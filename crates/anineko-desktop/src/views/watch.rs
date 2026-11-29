@@ -408,8 +408,8 @@ fn build_right_panel(app: &AninekoApp) -> view::AnyView {
     {
         let l = Arc::make_mut(&mut scroll.style.layout);
         l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Fill);
-        l.flex_grow = Some(1.0);
+        l.flex_grow = Some(0.0);
+        l.flex_shrink = Some(1.0);
         l.min_height = Some(LengthSpec::Px(0.0));
     }
 
@@ -418,16 +418,18 @@ fn build_right_panel(app: &AninekoApp) -> view::AnyView {
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
+                l.flex_shrink = Some(0.0);
                 l.padding_left = Some(LengthSpec::Px(14.0));
                 l.padding_right = Some(LengthSpec::Px(14.0));
                 l.padding_top = Some(LengthSpec::Px(14.0));
-                l.padding_bottom = Some(LengthSpec::Px(18.0));
+                l.padding_bottom = Some(LengthSpec::Px(14.0));
             }),
     )
     .children((body_content,));
 
     let side_panel = view::widget(surface_panel(0.0).with_layout(|l| {
-        l.flex_grow = Some(1.0);
+        l.flex_grow = Some(0.0);
+        l.flex_shrink = Some(1.0);
         l.min_height = Some(LengthSpec::Px(0.0));
         l.overflow_x = OverflowSpec::Hidden;
         l.overflow_y = OverflowSpec::Hidden;
@@ -441,6 +443,7 @@ fn build_right_panel(app: &AninekoApp) -> view::AnyView {
             .with_layout(|l| {
                 l.flex_shrink = Some(0.0);
                 l.align_items = AlignSpec::Stretch;
+                l.justify_content = JustifySpec::Start;
                 l.min_height = Some(LengthSpec::Px(0.0));
             }),
     )
