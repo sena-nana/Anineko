@@ -1,9 +1,39 @@
 //! Pure-Rust download engine (`librqbit` + HTTP/HLS), local HTTP Range streaming bridge,
 //! dual-domain storage policy, and Windows NTFS hardlink archiving.
 
+pub mod http_hls;
+pub mod manager;
+pub mod organizer;
+pub mod speed;
+pub mod stream_bridge;
+pub mod torrent;
+
 use anineko_core::{DownloadId, DownloadTaskSnapshot, FilePriority, StorageIntent};
 use std::path::PathBuf;
 use thiserror::Error;
+
+pub use http_hls::{
+    HlsSegment, HlsVariant, HttpHlsDownloader, HttpRangeChunk, HttpResumeMetadata, M3u8Playlist,
+    parse_m3u8, plan_http_chunks,
+};
+pub use manager::{
+    DOWNLOADS_STATE_SCHEMA_VERSION, DownloadCommand, DownloadHandle, DownloadManager,
+    DownloadManagerConfig, DownloadManagerSnapshot, PersistedDownloadState, PersistedTaskRecord,
+};
+pub use organizer::{
+    ArchiveOutcome, EvictionReport, StorageDomainConfig, dir_size_bytes, evict_stream_cache_lru,
+    hardlink_to_library, promote_to_permanent, sanitize_task_dir_name, touch_cache_entry,
+};
+pub use speed::{
+    EffectiveRateLimit, SpeedLimitPreset, SpeedLimiter, current_day_and_hour, evaluate_preset,
+    evaluate_speed_mode, evaluate_speed_settings, is_schedule_active_at, unix_secs_to_day_and_hour,
+};
+pub use stream_bridge::{
+    ByteRange, DEFAULT_HEADER_PIN_BYTES, DEFAULT_LOOKAHEAD_BYTES, DEFAULT_TRAILER_PIN_BYTES,
+    InvalidByteRange, LocalStreamBridge, PieceScheduler, StreamBacking, StreamWindowPlan,
+    parse_byte_range,
+};
+pub use torrent::{LibrqbitEngine, LibrqbitEngineConfig, TorrentStreamTarget};
 
 /// Errors produced by the download manager or its engine adapters.
 #[derive(Debug, Error)]
