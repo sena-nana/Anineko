@@ -10,11 +10,12 @@ pub use model::{
     AirDay, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DanmakuComment,
     DanmakuFilterKind, DanmakuFilterRule, DanmakuMode, DemoCatalog, DownloadBackendKind,
     DownloadFileEntry, DownloadId, DownloadSettings, DownloadState, DownloadTaskSnapshot,
-    EpisodeInfo, EpisodeStatus, FilePriority, LibraryEntry, LocalEpisodeFile, LocalLibraryFilter,
-    LocalLibraryGroup, LocalLibraryOrigin, LocalLibraryViewMode, LocalMediaItem, MediaSourceItem,
-    PeerInfo, PieceState, PlayerSettings, ScheduleDay, ScheduleEntry, SourceProtocol,
-    SpeedLimitMode, SpeedLimitSchedule, SpeedSample, StorageIntent, SubjectImages, ThemePreference,
-    TrackerInfo, WindowMaterialPreference, demo_catalog,
+    EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference, LibraryEntry, LocalEpisodeFile,
+    LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin, LocalLibraryViewMode,
+    LocalMediaItem, MediaSourceItem, PeerInfo, PieceState, PlayerSettings, ScheduleDay,
+    ScheduleEntry, SourceProtocol, SpeedLimitMode, SpeedLimitSchedule, SpeedSample, StorageIntent,
+    SubjectImages, SuperResolutionPreference, ThemePreference, TrackerInfo,
+    WindowMaterialPreference, demo_catalog,
 };
 pub use naming::{
     format_jellyfin_episode_path, format_jellyfin_relative_path, sanitize_windows_filename,

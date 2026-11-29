@@ -788,6 +788,102 @@ impl Default for DownloadSettings {
     }
 }
 
+/// Video super-resolution upscaling preference for the DX12/libmpv player pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuperResolutionPreference {
+    #[default]
+    Off,
+    NvidiaVsr,
+    QualityScaler,
+}
+
+impl SuperResolutionPreference {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Off, Self::NvidiaVsr, Self::QualityScaler]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::NvidiaVsr => "NVIDIA RTX VSR",
+            Self::QualityScaler => "高质量缩放",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label_zh(self) -> &'static str {
+        match self {
+            Self::Off => "VSR 关",
+            Self::NvidiaVsr => "RTX VSR",
+            Self::QualityScaler => "高质量缩放",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::NvidiaVsr,
+            Self::NvidiaVsr => Self::QualityScaler,
+            Self::QualityScaler => Self::Off,
+        }
+    }
+}
+
+/// HDR output and tone-mapping preference for the DX12/libmpv player pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrPreference {
+    #[default]
+    Auto,
+    Passthrough,
+    SdrToneMap,
+    Off,
+}
+
+impl HdrPreference {
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [Self::Auto, Self::Passthrough, Self::SdrToneMap, Self::Off]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动 (推荐)",
+            Self::Passthrough => "HDR 直通",
+            Self::SdrToneMap => "SDR 色调映射",
+            Self::Off => "关闭",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto HDR",
+            Self::Passthrough => "HDR 直通",
+            Self::SdrToneMap => "色调映射",
+            Self::Off => "HDR 关",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Passthrough,
+            Self::Passthrough => Self::SdrToneMap,
+            Self::SdrToneMap => Self::Off,
+            Self::Off => Self::Auto,
+        }
+    }
+}
+
+fn default_vsr_quality() -> u8 {
+    2
+}
+
 /// Media playback preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -800,6 +896,12 @@ pub struct PlayerSettings {
     /// Playback fraction (`0.0..=1.0`) at which Anineko offers/performs Bangumi episode check-in.
     pub auto_mark_watched_threshold: f32,
     pub volume: f32,
+    #[serde(default)]
+    pub super_resolution: SuperResolutionPreference,
+    #[serde(default = "default_vsr_quality")]
+    pub vsr_quality: u8,
+    #[serde(default)]
+    pub hdr_mode: HdrPreference,
 }
 
 impl Default for PlayerSettings {
@@ -812,6 +914,9 @@ impl Default for PlayerSettings {
             danmaku_density: 0.65,
             auto_mark_watched_threshold: 0.85,
             volume: 0.8,
+            super_resolution: SuperResolutionPreference::Off,
+            vsr_quality: default_vsr_quality(),
+            hdr_mode: HdrPreference::Auto,
         }
     }
 }
@@ -1488,15 +1593,25 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
         assert_eq!(parsed, settings);
 
-        // Verify backwards compatibility when older settings.json omits `user_library_dirs`.
+        // Verify backwards compatibility when older settings.json omits `user_library_dirs`
+        // and new player enhancement fields (`super_resolution`, `vsr_quality`, `hdr_mode`).
         let mut legacy_val: serde_json::Value =
             serde_json::from_str(&json).expect("parse json value");
-        legacy_val
-            .as_object_mut()
-            .expect("settings object")
-            .remove("user_library_dirs");
+        let root_obj = legacy_val.as_object_mut().expect("settings object");
+        root_obj.remove("user_library_dirs");
+        if let Some(player_obj) = root_obj.get_mut("player").and_then(|v| v.as_object_mut()) {
+            player_obj.remove("super_resolution");
+            player_obj.remove("vsr_quality");
+            player_obj.remove("hdr_mode");
+        }
         let decoded_legacy: AppSettings =
             serde_json::from_value(legacy_val).expect("deserialize legacy settings");
         assert!(decoded_legacy.user_library_dirs.is_empty());
+        assert_eq!(
+            decoded_legacy.player.super_resolution,
+            SuperResolutionPreference::Off
+        );
+        assert_eq!(decoded_legacy.player.vsr_quality, 2);
+        assert_eq!(decoded_legacy.player.hdr_mode, HdrPreference::Auto);
     }
 }

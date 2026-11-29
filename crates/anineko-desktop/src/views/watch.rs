@@ -17,9 +17,13 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, EpisodeDisplayMode, NewDownloadDraft, PlaybackState, Route,
-    WatchSideTab, format_bytes, format_episode_compact_label, format_episode_heading, format_speed,
+    WatchSideTab, WatchViewportMode, format_bytes, format_episode_compact_label,
+    format_episode_heading, format_speed,
 };
-use anineko_core::{CollectionStatus, EpisodeInfo, EpisodeStatus, SourceProtocol, StorageIntent};
+use anineko_core::{
+    CollectionStatus, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol, StorageIntent,
+    SuperResolutionPreference,
+};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
@@ -32,13 +36,14 @@ use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 
 use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_strip, capsule_tab_bar, capsule_tab_bar_fill,
-    full_pill_radii, subtle_row, surface_panel, warning_pill_badge,
+    full_pill_radii, status_dot, subtle_row, surface_panel, warning_pill_badge,
 };
 use crate::design::{
-    CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOCK_ICON,
-    CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAYLIST_ICON, SERVER_ICON,
-    body_text, hairline_divider, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
-    secondary_button, styled_text, transport_icons,
+    CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON,
+    CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON,
+    LAYOUT_GRID_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAYLIST_ICON,
+    SERVER_ICON, VSR_ICON, body_text, hairline_divider, meta_text, muted_text, on_media_text,
+    primary_button, quiet_badge, secondary_button, styled_text, transport_icons,
 };
 use crate::shell::resolve_theme;
 use crate::textures::{PLAYER_FRAME_SLOT, poster_slot};
@@ -46,6 +51,16 @@ use crate::theme::{paint_color, paint_rgba, palette};
 use crate::views::send_action;
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
+    match app.watch_viewport_mode {
+        WatchViewportMode::Normal => build_normal_watch_view(app),
+        WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
+            build_fullscreen_cinema_view(app)
+        }
+        WatchViewportMode::Pip => build_pip_mini_view(app),
+    }
+}
+
+fn build_normal_watch_view(app: &AninekoApp) -> view::AnyView {
     let left_col = build_left_column(app);
     let right_panel = build_right_panel(app);
 
@@ -64,6 +79,480 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }),
     )
     .children((left_col, right_panel))
+    .into_any()
+}
+
+/// Full-bleed cinema stage shared by `PageFullscreen` and `MonitorFullscreen`.
+fn build_fullscreen_cinema_view(app: &AninekoApp) -> view::AnyView {
+    let pb = &app.playback;
+    let subject = app.active_watch_subject();
+    let is_monitor_fs = app.watch_viewport_mode == WatchViewportMode::MonitorFullscreen;
+    let mode_label = app.watch_viewport_mode.label_zh();
+
+    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT);
+    video_tex.corner_radius = 0.0;
+    {
+        let l = Arc::make_mut(&mut video_tex.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+    }
+
+    let left_badge = view::widget(Stack::row(10.0).radius(RadiusTier::Full).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.padding_left = Some(LengthSpec::Px(12.0));
+        l.padding_right = Some(LengthSpec::Px(14.0));
+        l.padding_top = Some(LengthSpec::Px(6.0));
+        l.padding_bottom = Some(LengthSpec::Px(6.0));
+        l.border_width = Some(1.0);
+        l.paint_colors.background = Some(paint_rgba([0.06, 0.08, 0.12, 0.80]));
+        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.12]));
+    }))
+    .children((
+        accent_pill_badge(mode_label, true),
+        view::widget(on_media_text(
+            format!(
+                "{} · {}",
+                subject.display_title(),
+                format_episode_heading(pb.episode_number, &pb.episode_title)
+            ),
+            TypeRole::Body,
+            TextWeight::Semibold,
+            Some(1),
+        )),
+        view::widget(on_media_text(
+            if pb.download_id.is_none() && pb.buffer_speed_bps == 0 {
+                "本地文件 · 已就绪".to_owned()
+            } else {
+                format!(
+                    "缓冲 +{}s (↓ {})",
+                    pb.buffer_ahead_secs(),
+                    format_speed(pb.buffer_speed_bps)
+                )
+            },
+            TypeRole::Meta,
+            TextWeight::Regular,
+            Some(1),
+        )),
+    ));
+
+    let pip_btn = overlay_action_pill("画中画", PIP_ICON, false, |cx| {
+        send_action(cx, AppAction::TogglePip);
+    });
+    let alt_fs_btn = if is_monitor_fs {
+        overlay_action_pill("页面全屏", PAGE_FULLSCREEN_ICON, false, |cx| {
+            send_action(cx, AppAction::TogglePageFullscreen);
+        })
+    } else {
+        overlay_action_pill("显示器全屏", FULLSCREEN_ICON, false, |cx| {
+            send_action(cx, AppAction::ToggleMonitorFullscreen);
+        })
+    };
+    let exit_btn = overlay_action_pill("退出全屏", FULLSCREEN_EXIT_ICON, true, |cx| {
+        send_action(cx, AppAction::ExitSpecialViewportMode);
+    });
+
+    let right_controls = view::widget(Stack::row(8.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((pip_btn, alt_fs_btn, exit_btn));
+
+    let top_header = view::widget(Stack::row(12.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_top = Some(LengthSpec::Px(14.0));
+        l.offset_left = Some(LengthSpec::Px(18.0));
+        l.offset_right = Some(LengthSpec::Px(18.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.z_index = Some(25);
+    }))
+    .children((left_badge, right_controls));
+
+    let mut bar = MediaTransportBar::new()
+        .density(MediaTransportDensity::Stacked)
+        .placement(MediaTransportPlacement::Overlay)
+        .max_width(980.0)
+        .icons(transport_icons())
+        .show_play(true)
+        .show_fullscreen(true);
+    bar.playing = pb.state == PlaybackState::Playing;
+    bar.fullscreen = is_monitor_fs;
+    bar.position = pb.position_secs;
+    bar.duration = pb.duration_secs;
+    bar.volume = f64::from(pb.volume) * 100.0;
+    bar.muted = pb.muted;
+    bar.seekable = true;
+
+    let source_pill = quiet_badge(
+        &pb.source_label,
+        SemanticColorRole::Subtle,
+        SemanticColorRole::Muted,
+    );
+    let trailing_controls = build_transport_trailing_controls(app, true);
+
+    let transport = view::widget(bar)
+        .leading(source_pill)
+        .trailing(trailing_controls)
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+
+    view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.position = PositionSpec::Relative;
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.paint_colors.background = Some(paint_rgba([0.025, 0.032, 0.048, 1.0]));
+            }),
+    )
+    .children((view::widget(video_tex), top_header, transport))
+    .into_any()
+}
+
+/// Compact always-on-top Picture-in-Picture (`480×270`) mini-player view.
+fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
+    let pb = &app.playback;
+    let subject = app.active_watch_subject();
+
+    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT);
+    video_tex.corner_radius = 0.0;
+    {
+        let l = Arc::make_mut(&mut video_tex.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+    }
+
+    let mut pip_title = on_media_text(
+        format!(
+            "{} · 第 {} 话",
+            subject.display_title(),
+            pb.episode_number.round() as u32
+        ),
+        TypeRole::Meta,
+        TextWeight::Semibold,
+        Some(1),
+    );
+    {
+        let l = Arc::make_mut(&mut pip_title.style.layout);
+        l.max_width = Some(LengthSpec::Px(260.0));
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        l.text_overflow_ellipsis = true;
+        l.overflow_x = OverflowSpec::Hidden;
+    }
+
+    let drag_badge = view::widget(Stack::row(6.0).radius(RadiusTier::Full).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.padding_left = Some(LengthSpec::Px(9.0));
+        l.padding_right = Some(LengthSpec::Px(11.0));
+        l.padding_top = Some(LengthSpec::Px(4.0));
+        l.padding_bottom = Some(LengthSpec::Px(4.0));
+        l.pointer_events = Some(PointerEventsSpec::None);
+        l.paint_colors.background = Some(paint_rgba([0.05, 0.07, 0.11, 0.78]));
+    }))
+    .children((
+        status_dot(SemanticColorRole::Accent),
+        view::widget(pip_title),
+    ));
+
+    let restore_btn = pip_icon_button(PIP_EXIT_ICON, "还原到标准视图 (P / Esc)", |cx| {
+        send_action(cx, AppAction::ExitSpecialViewportMode);
+    });
+    let close_btn = pip_icon_button(CLOSE_ICON, "退出画中画", |cx| {
+        send_action(cx, AppAction::ExitSpecialViewportMode);
+    });
+
+    let top_actions = view::widget(Stack::row(6.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((restore_btn, close_btn));
+
+    let top_strip = view::widget(Stack::row(8.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_top = Some(LengthSpec::Px(8.0));
+        l.offset_left = Some(LengthSpec::Px(10.0));
+        l.offset_right = Some(LengthSpec::Px(10.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.z_index = Some(25);
+    }))
+    .children((drag_badge, top_actions));
+
+    let mut bar = MediaTransportBar::new()
+        .density(MediaTransportDensity::Mini)
+        .placement(MediaTransportPlacement::Overlay)
+        .max_width(480.0)
+        .icons(transport_icons())
+        .show_play(true)
+        .show_fullscreen(false);
+    bar.playing = pb.state == PlaybackState::Playing;
+    bar.position = pb.position_secs;
+    bar.duration = pb.duration_secs;
+    bar.volume = f64::from(pb.volume) * 100.0;
+    bar.muted = pb.muted;
+    bar.seekable = true;
+
+    let pip_trailing = view::widget(Stack::row(4.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((
+        transport_icon_button(PIP_EXIT_ICON, "还原标准视图 (P)", true, |cx| {
+            send_action(cx, AppAction::ExitSpecialViewportMode)
+        }),
+        transport_icon_button(FULLSCREEN_ICON, "切换显示器全屏 (F)", false, |cx| {
+            send_action(cx, AppAction::ToggleMonitorFullscreen)
+        }),
+    ));
+
+    let transport = view::widget(bar)
+        .trailing(pip_trailing)
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+
+    view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.position = PositionSpec::Relative;
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.paint_colors.background = Some(paint_rgba([0.025, 0.032, 0.048, 1.0]));
+            }),
+    )
+    .children((view::widget(video_tex), top_strip, transport))
+    .into_any()
+}
+
+fn handle_transport_event(
+    ev: &MediaTransportEvent,
+    cx: &mut nana_ui::runtime::ViewContext<'_, MediaTransportBar>,
+) {
+    match ev {
+        MediaTransportEvent::PlayPause => send_action(cx, AppAction::TogglePlayback),
+        MediaTransportEvent::Seek(pos) => send_action(cx, AppAction::SeekPlayback(*pos)),
+        MediaTransportEvent::Volume(v) => {
+            send_action(cx, AppAction::SetVolume((*v as f32) / 100.0));
+        }
+        MediaTransportEvent::Mute(_) => send_action(cx, AppAction::ToggleMute),
+        MediaTransportEvent::Fullscreen => send_action(cx, AppAction::ToggleMonitorFullscreen),
+        _ => {}
+    }
+}
+
+fn overlay_action_pill(
+    label: &'static str,
+    icon: nana_ui::Icon,
+    primary: bool,
+    on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, Button>) + Send + 'static,
+) -> view::AnyView {
+    let mut btn = Button::new(label)
+        .kind(if primary {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Ghost
+        })
+        .size(ControlSize::Small)
+        .icon(icon)
+        .icon_size(14.0);
+    btn.style.radius = Some(RadiusTier::Full);
+    if primary {
+        btn.style.background = Some(SemanticColorRole::Accent);
+        btn.style.foreground = Some(SemanticColorRole::AccentText);
+    } else {
+        btn.style.foreground = Some(SemanticColorRole::OnMedia);
+    }
+    {
+        let l = Arc::make_mut(&mut btn.style.layout);
+        l.height = Some(LengthSpec::Px(30.0));
+        l.min_height = Some(LengthSpec::Px(30.0));
+        l.padding_left = Some(LengthSpec::Px(11.0));
+        l.padding_right = Some(LengthSpec::Px(12.0));
+        l.flex_shrink = Some(0.0);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        if !primary {
+            l.border_width = Some(1.0);
+            l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.14, 0.80]));
+            l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.14]));
+        }
+    }
+    view::widget(btn)
+        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
+        .into_any()
+}
+
+fn pip_icon_button(
+    icon: nana_ui::Icon,
+    tooltip: &'static str,
+    on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, IconButton>) + Send + 'static,
+) -> view::AnyView {
+    let mut btn = IconButton::new(icon, tooltip)
+        .kind(ButtonKind::Ghost)
+        .size(ControlSize::Small)
+        .icon_size(14.0)
+        .with_tooltip(tooltip)
+        .colors_from_style();
+    btn.style.radius = Some(RadiusTier::Full);
+    btn.style.foreground = Some(SemanticColorRole::OnMedia);
+    btn.style.interaction.hovered.background = Some(SemanticColorRole::Accent);
+    btn.style.interaction.hovered.foreground = Some(SemanticColorRole::AccentText);
+    {
+        let l = Arc::make_mut(&mut btn.style.layout);
+        l.width = Some(LengthSpec::Px(26.0));
+        l.min_width = Some(LengthSpec::Px(26.0));
+        l.height = Some(LengthSpec::Px(26.0));
+        l.min_height = Some(LengthSpec::Px(26.0));
+        l.flex_shrink = Some(0.0);
+        l.border_width = Some(1.0);
+        l.paint.border_radii = Some(full_pill_radii());
+        l.paint_colors.background = Some(paint_rgba([0.06, 0.08, 0.13, 0.80]));
+        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.16]));
+    }
+    view::widget(btn)
+        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
+        .into_any()
+}
+
+fn transport_icon_button(
+    icon: nana_ui::Icon,
+    tooltip: &'static str,
+    active: bool,
+    on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, IconButton>) + Send + 'static,
+) -> view::AnyView {
+    let mut btn = IconButton::new(icon, tooltip)
+        .kind(if active {
+            ButtonKind::Subtle
+        } else {
+            ButtonKind::Ghost
+        })
+        .size(ControlSize::Small)
+        .icon_size(15.0)
+        .with_tooltip(tooltip)
+        .colors_from_style();
+    btn.style.radius = Some(RadiusTier::Full);
+    if active {
+        btn.style.background = Some(SemanticColorRole::Selected);
+        btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
+    } else {
+        btn.style.foreground = Some(SemanticColorRole::Muted);
+    }
+    btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
+    btn.style.interaction.pressed.background = Some(SemanticColorRole::Active);
+    {
+        let l = Arc::make_mut(&mut btn.style.layout);
+        l.width = Some(LengthSpec::Px(28.0));
+        l.min_width = Some(LengthSpec::Px(28.0));
+        l.height = Some(LengthSpec::Px(28.0));
+        l.min_height = Some(LengthSpec::Px(28.0));
+        l.flex_shrink = Some(0.0);
+        l.paint.border_radii = Some(full_pill_radii());
+    }
+    view::widget(btn)
+        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
+        .into_any()
+}
+
+fn transport_status_pill(
+    label: String,
+    icon: nana_ui::Icon,
+    active: bool,
+    warning: bool,
+    on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, Button>) + Send + 'static,
+) -> view::AnyView {
+    let mut btn = Button::new(label)
+        .kind(if active {
+            ButtonKind::Subtle
+        } else {
+            ButtonKind::Ghost
+        })
+        .size(ControlSize::Small)
+        .icon(icon)
+        .icon_size(13.0);
+    btn.style.radius = Some(RadiusTier::Full);
+    if warning {
+        btn.style.foreground = Some(SemanticColorRole::Warning);
+    } else if active {
+        btn.style.background = Some(SemanticColorRole::Selected);
+        btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
+    } else {
+        btn.style.background = Some(SemanticColorRole::Subtle);
+        btn.style.foreground = Some(SemanticColorRole::Muted);
+    }
+    {
+        let l = Arc::make_mut(&mut btn.style.layout);
+        l.height = Some(LengthSpec::Px(24.0));
+        l.min_height = Some(LengthSpec::Px(24.0));
+        l.padding_left = Some(LengthSpec::Px(8.0));
+        l.padding_right = Some(LengthSpec::Px(9.0));
+        l.flex_shrink = Some(0.0);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        if warning {
+            l.paint_colors.background = Some(paint_rgba([0.96, 0.62, 0.04, 0.16]));
+        }
+    }
+    view::widget(btn)
+        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
+        .into_any()
+}
+
+fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> view::AnyView {
+    let enh = &app.playback.enhancement;
+    let vsr_pref = app.settings.player.super_resolution;
+    let hdr_pref = app.settings.player.hdr_mode;
+
+    let vsr_warning =
+        vsr_pref == SuperResolutionPreference::NvidiaVsr && enh.fallback_reason.is_some();
+    let vsr_active = vsr_pref != SuperResolutionPreference::Off;
+    let vsr_pill = transport_status_pill(
+        enh.vsr_effective_label.clone(),
+        VSR_ICON,
+        vsr_active,
+        vsr_warning,
+        |cx| send_action(cx, AppAction::CycleSuperResolution),
+    );
+
+    let hdr_warning = hdr_pref == HdrPreference::Passthrough && !enh.display_hdr_supported;
+    let hdr_active = hdr_pref != HdrPreference::Off;
+    let hdr_pill = transport_status_pill(
+        enh.hdr_effective_label.clone(),
+        HDR_ICON,
+        hdr_active,
+        hdr_warning,
+        |cx| send_action(cx, AppAction::CycleHdrMode),
+    );
+
+    let pip_active = app.watch_viewport_mode == WatchViewportMode::Pip;
+    let pip_btn = transport_icon_button(
+        if pip_active { PIP_EXIT_ICON } else { PIP_ICON },
+        "画中画 (P)",
+        pip_active,
+        |cx| send_action(cx, AppAction::TogglePip),
+    );
+
+    let page_fs_active = app.watch_viewport_mode == WatchViewportMode::PageFullscreen;
+    let page_fs_btn = transport_icon_button(
+        PAGE_FULLSCREEN_ICON,
+        if in_fullscreen && page_fs_active {
+            "退出页面全屏 (T / W)"
+        } else {
+            "页面全屏 (T / W)"
+        },
+        page_fs_active,
+        |cx| send_action(cx, AppAction::TogglePageFullscreen),
+    );
+
+    view::widget(Stack::row(5.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((vsr_pill, hdr_pill, pip_btn, page_fs_btn))
     .into_any()
 }
 
@@ -157,18 +646,12 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
         SemanticColorRole::Subtle,
         SemanticColorRole::Muted,
     );
+    let trailing_controls = build_transport_trailing_controls(app, false);
 
     let transport = view::widget(bar)
         .leading(source_pill)
-        .on_cx::<MediaTransportEvent>(|_, ev, cx| match ev {
-            MediaTransportEvent::PlayPause => send_action(cx, AppAction::TogglePlayback),
-            MediaTransportEvent::Seek(pos) => send_action(cx, AppAction::SeekPlayback(*pos)),
-            MediaTransportEvent::Volume(v) => {
-                send_action(cx, AppAction::SetVolume((*v as f32) / 100.0));
-            }
-            MediaTransportEvent::Mute(_) => send_action(cx, AppAction::ToggleMute),
-            _ => {}
-        });
+        .trailing(trailing_controls)
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
 
     let transport_card = view::widget(surface_panel(0.0).with_layout(|l| {
         l.flex_shrink = Some(0.0);

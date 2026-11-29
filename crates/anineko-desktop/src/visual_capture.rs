@@ -11,9 +11,12 @@
 //! - `discover-season-dark.png` (`按季度` Year × Quarter filter strip + 5-column poster grid)
 //! - `watch-dark.png` (single-line List mode with status icons + top-right switcher)
 //! - `watch-grid-dark.png` (5-state pill Grid mode + top-right switcher)
+//! - `watch-page-fullscreen-dark.png` (full-bleed Page Fullscreen cinema stage + overlay transport)
+//! - `watch-pip-dark.png` (480×270 floating Picture-in-Picture mini-player)
 //! - `cache-dark.png`
 //! - `library-dark.png`
 //! - `library-light.png`
+//! - `settings-dark.png` (DX12 player pipeline with NVIDIA RTX VSR & Auto HDR controls)
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ use std::time::Duration;
 
 use anineko_app::{
     AninekoApp, AppAction, DiscoverTab, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks,
-    NoopServiceHooks, Route,
+    NoopServiceHooks, Route, WatchViewportMode,
 };
 use anineko_core::{AppPaths, AppSettings, ThemePreference};
 use nana_ui::NanaTextShaper;
@@ -45,11 +48,14 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         std::fs::create_dir_all(dir)?;
     }
 
-    let size = Size {
+    let default_size = Size {
         width: 1440,
         height: 900,
     };
-    let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
+    let pip_size = Size {
+        width: 480,
+        height: 270,
+    };
     let mut shaper = NanaTextShaper::default();
     let mut gpu = OffscreenSnapshots::new()?;
 
@@ -145,6 +151,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         route: Route,
         discover_tab: Option<DiscoverTab>,
         episode_mode: Option<EpisodeDisplayMode>,
+        viewport_mode: Option<WatchViewportMode>,
+        size: Size,
         theme_pref: ThemePreference,
         clear: [f32; 4],
     }
@@ -155,6 +163,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Tracking,
             discover_tab: None,
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
         },
@@ -163,6 +173,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Tracking,
             discover_tab: None,
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
         },
@@ -171,6 +183,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Watch(watch_subject_id),
             discover_tab: None,
             episode_mode: Some(EpisodeDisplayMode::List),
+            viewport_mode: Some(WatchViewportMode::Normal),
+            size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
         },
@@ -179,6 +193,28 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Watch(watch_subject_id),
             discover_tab: None,
             episode_mode: Some(EpisodeDisplayMode::Grid),
+            viewport_mode: Some(WatchViewportMode::Normal),
+            size: default_size,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "watch-page-fullscreen-dark.png",
+            route: Route::Watch(watch_subject_id),
+            discover_tab: None,
+            episode_mode: None,
+            viewport_mode: Some(WatchViewportMode::PageFullscreen),
+            size: default_size,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "watch-pip-dark.png",
+            route: Route::Watch(watch_subject_id),
+            discover_tab: None,
+            episode_mode: None,
+            viewport_mode: Some(WatchViewportMode::Pip),
+            size: pip_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
         },
@@ -187,6 +223,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Discover,
             discover_tab: Some(DiscoverTab::Featured),
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
         },
@@ -195,6 +233,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Discover,
             discover_tab: Some(DiscoverTab::Featured),
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
         },
@@ -203,6 +243,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Discover,
             discover_tab: Some(DiscoverTab::Seasonal),
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
         },
@@ -211,6 +253,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Cache,
             discover_tab: None,
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
         },
@@ -219,6 +263,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Library,
             discover_tab: None,
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
         },
@@ -227,8 +273,20 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             route: Route::Library,
             discover_tab: None,
             episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
+        },
+        CaptureScenario {
+            filename: "settings-dark.png",
+            route: Route::Settings,
+            discover_tab: None,
+            episode_mode: None,
+            viewport_mode: None,
+            size: default_size,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
         },
     ];
 
@@ -242,26 +300,31 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             shell.apply_action(AppAction::SetEpisodeDisplayMode(mode))?;
         }
         shell.apply_action(AppAction::Navigate(scenario.route))?;
+        if let Some(vp_mode) = scenario.viewport_mode {
+            shell.apply_action(AppAction::SetWatchViewportMode(vp_mode))?;
+        }
         shell.install_theme()?;
         shell.sync_textures(&gpu.gpu);
 
+        let scenario_viewport =
+            LayoutViewport::new(scenario.size.width as f32, scenario.size.height as f32);
         for _ in 0..3 {
-            shell.document.flush(viewport, &mut shaper)?;
+            shell.document.flush(scenario_viewport, &mut shaper)?;
             clock += Duration::from_secs(1);
             shell.document.context_mut().advance_animations(clock);
         }
-        shell.document.flush(viewport, &mut shaper)?;
+        shell.document.flush(scenario_viewport, &mut shaper)?;
 
         let pixels = gpu.paint_layers_scaled(
             &[(shell.document.scene(), true)],
-            size,
+            scenario.size,
             1.0,
             scenario.clear,
             Some(&textures),
             None,
         )?;
         let target_path = out_dir.join(scenario.filename);
-        write_png(&target_path, size, &pixels)?;
+        write_png(&target_path, scenario.size, &pixels)?;
         println!("Rendered {}", target_path.display());
 
         if let Some(dir) = &copy_dir {

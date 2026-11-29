@@ -18,10 +18,11 @@ use std::time::{Duration, Instant};
 
 use anineko_app::{
     AninekoApp, AppAction, BangumiHydrationPayload, LiveServiceHooks, NewDownloadDraft,
-    NoopServiceHooks, PlaybackState, Route, ToastSeverity, fetch_bangumi_hydration,
+    NoopServiceHooks, PlaybackState, Route, ToastSeverity, WatchViewportMode,
+    fetch_bangumi_hydration,
 };
 use anineko_core::{AppPaths, StorageIntent, ThemePreference, WindowMaterialPreference};
-use nana_ui::runtime::view::{self, IntoView, signal, text_input};
+use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
     ControlSize, Dialog, DocumentId, Entity, FrameworkError, IconButton, IconGlyph, JustifySpec,
@@ -36,7 +37,10 @@ use nana_ui::{
     RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
 };
 use nana_ui_platform::host::WindowCommand;
-use nana_ui_platform::{InputPayload, KeyState, WindowEvent, WindowId};
+use nana_ui_platform::{
+    FullscreenMode, FullscreenRequest, InputPayload, KeyState, PointerPhase, WindowEvent,
+    WindowGeometry, WindowId,
+};
 
 use crate::capsule::{
     NavSidebarSnapshot, SIDEBAR_WIDTH, build_nav_sidebar, full_pill_radii, status_dot,
@@ -50,6 +54,16 @@ use crate::theme::{self, compile_anineko_theme};
 use crate::views::{self, UiMsg, send_action};
 
 const SEARCH_PILL_HEIGHT: f32 = 32.0;
+const NORMAL_MIN_WINDOW_SIZE: (f64, f64) = (960.0, 640.0);
+const PIP_MIN_WINDOW_SIZE: (f64, f64) = (320.0, 180.0);
+const PIP_WINDOW_SIZE: (f32, f32) = (480.0, 270.0);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SavedWindowBounds {
+    position: (f32, f32),
+    size: (f32, f32),
+    maximized: bool,
+}
 
 /// Top-level desktop shell & NanaUI `RuntimeProgram`.
 pub(crate) struct AninekoShell {
@@ -57,6 +71,7 @@ pub(crate) struct AninekoShell {
     pub(crate) document: RuntimeDocument,
     pub(crate) textures: TextureStore,
     compiled_theme: Arc<CompiledTheme>,
+    chrome_visible: Signal<bool>,
     title_leading_host: StableNodeId,
     title_trailing_host: StableNodeId,
     sidebar_host: StableNodeId,
@@ -73,6 +88,9 @@ pub(crate) struct AninekoShell {
     last_toast_id: u64,
     file_dialog_req_id: u64,
     viewport_size: (f32, f32),
+    last_window_geometry: Option<WindowGeometry>,
+    saved_normal_bounds: Option<SavedWindowBounds>,
+    applied_viewport_mode: WatchViewportMode,
     live_polling: bool,
     next_service_tick: Instant,
     hydration_rx: Option<mpsc::Receiver<BangumiHydrationPayload>>,
@@ -91,6 +109,7 @@ impl AninekoShell {
             .set_theme_tokens(Arc::clone(&compiled_theme))?;
 
         let initial_commands = build_palette_items(&app, "");
+        let chrome_visible_sig = signal(!app.is_special_watch_viewport());
 
         let (
             _,
@@ -209,6 +228,7 @@ impl AninekoShell {
                             Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
                     }),
             )
+            .visible(chrome_visible_sig)
             .children((title_bar,));
 
             // Left 180px navigation sidebar host
@@ -222,6 +242,7 @@ impl AninekoShell {
                         l.align_items = AlignSpec::Stretch;
                     }),
             )
+            .visible(chrome_visible_sig)
             .node_ref(sidebar_ref);
 
             // Right primary page workspace
@@ -322,6 +343,7 @@ impl AninekoShell {
             document,
             textures: TextureStore::new(),
             compiled_theme,
+            chrome_visible: chrome_visible_sig,
             title_leading_host: leading_host,
             title_trailing_host: trailing_host,
             sidebar_host,
@@ -338,6 +360,9 @@ impl AninekoShell {
             last_toast_id: 0,
             file_dialog_req_id: 0,
             viewport_size: (1440.0, 900.0),
+            last_window_geometry: None,
+            saved_normal_bounds: None,
+            applied_viewport_mode: WatchViewportMode::Normal,
             live_polling: false,
             next_service_tick: Instant::now() + Duration::from_millis(250),
             hydration_rx: None,
@@ -400,6 +425,8 @@ impl AninekoShell {
         );
 
         self.app.dispatch(action);
+        self.chrome_visible
+            .set(!self.app.is_special_watch_viewport());
 
         if self.app.settings.theme != prev_theme {
             self.install_theme()?;
@@ -570,6 +597,149 @@ impl AninekoShell {
                 stack.place_in(viewport, PopoverAlignment::End, 360.0, insets, 320.0);
             });
     }
+
+    fn snapshot_normal_window_bounds(&mut self) {
+        if let Some(geom) = self.last_window_geometry {
+            let pos = geom.logical_position.unwrap_or((120.0, 80.0));
+            let size = (
+                geom.logical_size.0.max(NORMAL_MIN_WINDOW_SIZE.0 as f32),
+                geom.logical_size.1.max(NORMAL_MIN_WINDOW_SIZE.1 as f32),
+            );
+            self.saved_normal_bounds = Some(SavedWindowBounds {
+                position: pos,
+                size,
+                maximized: geom.maximized,
+            });
+        }
+    }
+
+    fn take_viewport_window_commands(&mut self) -> Vec<WindowCommand> {
+        let target = if matches!(self.app.route, Route::Watch(_)) {
+            self.app.watch_viewport_mode
+        } else {
+            WatchViewportMode::Normal
+        };
+        if target == self.applied_viewport_mode {
+            return Vec::new();
+        }
+
+        let prev = self.applied_viewport_mode;
+        self.applied_viewport_mode = target;
+        let mut cmds = Vec::new();
+
+        // 1. Cleanly leave the previous special OS window state.
+        if prev == WatchViewportMode::MonitorFullscreen {
+            cmds.push(WindowCommand::SetFullscreen {
+                id: WindowId::PRIMARY,
+                fullscreen: None,
+            });
+        }
+        if prev == WatchViewportMode::Pip {
+            cmds.push(WindowCommand::SetAlwaysOnTop {
+                id: WindowId::PRIMARY,
+                always_on_top: false,
+            });
+            cmds.push(WindowCommand::SetContentAspectRatio {
+                id: WindowId::PRIMARY,
+                ratio: None,
+            });
+            cmds.push(WindowCommand::SetSizeLimits {
+                id: WindowId::PRIMARY,
+                minimum: Some(NORMAL_MIN_WINDOW_SIZE),
+                maximum: None,
+            });
+            if target != WatchViewportMode::MonitorFullscreen {
+                let restore = self.saved_normal_bounds.unwrap_or(SavedWindowBounds {
+                    position: (120.0, 80.0),
+                    size: (
+                        self.app.settings.window_width.max(1280.0) as f32,
+                        self.app.settings.window_height.max(820.0) as f32,
+                    ),
+                    maximized: false,
+                });
+                cmds.push(WindowCommand::SetBounds {
+                    id: WindowId::PRIMARY,
+                    position: restore.position,
+                    size: restore.size,
+                });
+                if restore.maximized {
+                    cmds.push(WindowCommand::SetMaximized {
+                        id: WindowId::PRIMARY,
+                        maximized: true,
+                    });
+                }
+            }
+        }
+
+        // 2. Enter the requested OS window state.
+        match target {
+            WatchViewportMode::MonitorFullscreen => {
+                if matches!(
+                    prev,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
+                cmds.push(WindowCommand::SetFullscreen {
+                    id: WindowId::PRIMARY,
+                    fullscreen: Some(FullscreenRequest {
+                        mode: FullscreenMode::Borderless,
+                        display: None,
+                    }),
+                });
+            }
+            WatchViewportMode::Pip => {
+                if matches!(
+                    prev,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
+                let base = self.saved_normal_bounds.unwrap_or(SavedWindowBounds {
+                    position: (120.0, 80.0),
+                    size: self.viewport_size,
+                    maximized: false,
+                });
+                if base.maximized {
+                    cmds.push(WindowCommand::SetMaximized {
+                        id: WindowId::PRIMARY,
+                        maximized: false,
+                    });
+                }
+                let pip_x = (base.position.0 + base.size.0 - PIP_WINDOW_SIZE.0 - 28.0).max(24.0);
+                let pip_y = (base.position.1 + base.size.1 - PIP_WINDOW_SIZE.1 - 28.0).max(24.0);
+                cmds.push(WindowCommand::SetSizeLimits {
+                    id: WindowId::PRIMARY,
+                    minimum: Some(PIP_MIN_WINDOW_SIZE),
+                    maximum: None,
+                });
+                cmds.push(WindowCommand::SetBounds {
+                    id: WindowId::PRIMARY,
+                    position: (pip_x, pip_y),
+                    size: PIP_WINDOW_SIZE,
+                });
+                cmds.push(WindowCommand::SetContentAspectRatio {
+                    id: WindowId::PRIMARY,
+                    ratio: Some(16.0 / 9.0),
+                });
+                cmds.push(WindowCommand::SetAlwaysOnTop {
+                    id: WindowId::PRIMARY,
+                    always_on_top: true,
+                });
+            }
+            WatchViewportMode::Normal | WatchViewportMode::PageFullscreen => {}
+        }
+
+        cmds
+    }
+
+    fn redraw_with_viewport_sync(&mut self) -> RuntimeProgramUpdate {
+        let window_commands = self.take_viewport_window_commands();
+        RuntimeProgramUpdate {
+            window_commands,
+            ..RuntimeProgramUpdate::redraw_all()
+        }
+    }
 }
 
 impl RuntimeProgram for AninekoShell {
@@ -670,7 +840,7 @@ impl RuntimeProgram for AninekoShell {
                 };
             }
         }
-        RuntimeProgramUpdate::redraw_all()
+        self.redraw_with_viewport_sync()
     }
 
     fn input_event(
@@ -679,26 +849,81 @@ impl RuntimeProgram for AninekoShell {
         input: RoutedInput<'_>,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> Result<RuntimeProgramUpdate, FrameworkError> {
-        if id == WindowId::PRIMARY
-            && let InputPayload::Key(key) = &input.event.payload
+        if id != WindowId::PRIMARY {
+            return Ok(RuntimeProgramUpdate::default());
+        }
+
+        // Allow dragging the floating PiP mini-player by grabbing any non-interactive video/header area.
+        if matches!(self.app.route, Route::Watch(_))
+            && self.app.watch_viewport_mode == WatchViewportMode::Pip
+            && !input.disposition.prevent_default
+            && let InputPayload::Pointer(ptr) = &input.event.payload
+            && ptr.phase == PointerPhase::Down
+            && ptr.button == 0
+        {
+            return Ok(RuntimeProgramUpdate {
+                window_commands: vec![WindowCommand::Drag(WindowId::PRIMARY)],
+                ..Default::default()
+            });
+        }
+
+        if let InputPayload::Key(key) = &input.event.payload
             && key.state == KeyState::Pressed
         {
             if key.modifiers.control && key.logical.0.eq_ignore_ascii_case("k") {
                 self.apply_action(AppAction::ToggleCommandPalette)?;
-                return Ok(RuntimeProgramUpdate::redraw_all());
+                return Ok(self.redraw_with_viewport_sync());
             }
             if key.logical.0.eq_ignore_ascii_case("escape") {
                 if self.app.command_palette_open {
                     self.apply_action(AppAction::CloseCommandPalette)?;
-                    return Ok(RuntimeProgramUpdate::redraw_all());
+                    return Ok(self.redraw_with_viewport_sync());
                 }
                 if self.app.new_download_dialog_open {
                     self.apply_action(AppAction::CloseNewDownloadDialog)?;
-                    return Ok(RuntimeProgramUpdate::redraw_all());
+                    return Ok(self.redraw_with_viewport_sync());
                 }
                 if self.app.add_library_dialog_open {
                     self.apply_action(AppAction::CloseAddLibraryDialog)?;
-                    return Ok(RuntimeProgramUpdate::redraw_all());
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if self.app.is_special_watch_viewport() {
+                    self.apply_action(AppAction::ExitSpecialViewportMode)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+            }
+
+            // Watch page playback & viewport keyboard shortcuts (disabled while typing or inside modals).
+            let modal_open = self.app.command_palette_open
+                || self.app.new_download_dialog_open
+                || self.app.add_library_dialog_open;
+            let doc_id = DocumentId::new(1).expect("non-zero document id");
+            let text_focused = self.document.context().focused_text_input(doc_id).is_some();
+            let plain_key = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.meta;
+
+            if matches!(self.app.route, Route::Watch(_))
+                && !modal_open
+                && !text_focused
+                && plain_key
+            {
+                let logical: &str = &key.logical.0;
+                if logical.eq_ignore_ascii_case("f") {
+                    self.apply_action(AppAction::ToggleMonitorFullscreen)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("t") || logical.eq_ignore_ascii_case("w") {
+                    self.apply_action(AppAction::TogglePageFullscreen)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("p") {
+                    self.apply_action(AppAction::TogglePip)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if !input.disposition.prevent_default
+                    && (logical == " " || logical.eq_ignore_ascii_case("space"))
+                {
+                    self.apply_action(AppAction::TogglePlayback)?;
+                    return Ok(self.redraw_with_viewport_sync());
                 }
             }
         }
@@ -711,13 +936,47 @@ impl RuntimeProgram for AninekoShell {
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
         match event {
+            WindowEvent::Ready {
+                id: WindowId::PRIMARY,
+                geometry,
+            } => {
+                self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
+                self.last_window_geometry = Some(geometry);
+                if matches!(
+                    self.applied_viewport_mode,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
+                self.place_toast_stack();
+                return RuntimeProgramUpdate::redraw_all();
+            }
             WindowEvent::Resized {
                 id: WindowId::PRIMARY,
                 geometry,
             } => {
                 self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
+                self.last_window_geometry = Some(geometry);
+                if matches!(
+                    self.applied_viewport_mode,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
                 self.place_toast_stack();
                 return RuntimeProgramUpdate::redraw_all();
+            }
+            WindowEvent::Moved {
+                id: WindowId::PRIMARY,
+                geometry,
+            } => {
+                self.last_window_geometry = Some(geometry);
+                if matches!(
+                    self.applied_viewport_mode,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
             }
             WindowEvent::FileDialogCompleted {
                 id: WindowId::PRIMARY,
@@ -728,7 +987,7 @@ impl RuntimeProgram for AninekoShell {
                     if let Err(err) = self.apply_action(AppAction::AddUserLibraryPath(path_str)) {
                         eprintln!("Anineko local library folder pick error: {err}");
                     }
-                    return RuntimeProgramUpdate::redraw_all();
+                    return self.redraw_with_viewport_sync();
                 }
             }
             _ => {}

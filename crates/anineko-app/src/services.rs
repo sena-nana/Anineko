@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use anineko_core::{
     BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId, DownloadTaskSnapshot,
-    EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay, SpeedLimitMode, StorageIntent,
+    EpisodeStatus, FilePriority, MediaSourceItem, PlayerSettings, ScheduleDay, SpeedLimitMode,
+    StorageIntent,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{PlaybackSnapshot, VideoFrameSlot};
@@ -205,6 +206,14 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Sets playback volume (`0.0..=1.0`).
     fn on_playback_volume(&self, _volume: f32) {}
+
+    /// Applies updated VSR / HDR video enhancement preferences to the live media player.
+    fn on_video_enhancement_changed(&self, _settings: &PlayerSettings) {}
+
+    /// Queries live GPU/display enhancement capabilities and active VSR/HDR telemetry.
+    fn query_enhancement_telemetry(&self) -> Option<crate::EnhancementTelemetry> {
+        None
+    }
 
     /// Polls live telemetry (and advances frame rendering) from the active media player.
     fn poll_playback_snapshot(&self) -> Option<PlaybackSnapshot> {

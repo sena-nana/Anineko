@@ -9,14 +9,17 @@ use std::time::{Duration, Instant};
 
 use anineko_core::{
     AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
-    DownloadTaskSnapshot, EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay,
-    SpeedLimitMode, StorageIntent,
+    DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, MediaSourceItem,
+    PlayerSettings, ScheduleDay, SpeedLimitMode, StorageIntent, SuperResolutionPreference,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
     DownloadManagerSnapshot,
 };
-use anineko_media::{MediaPlayer, MediaPlayerConfig, PlaybackSnapshot, VideoFrameSlot};
+use anineko_media::{
+    DisplayCapabilities, EnhancementStatus, HdrMode, MediaPlayer, MediaPlayerConfig,
+    PlaybackSnapshot, SuperResolutionMode, VideoEnhancementConfig, VideoFrameSlot,
+};
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
 };
@@ -145,6 +148,8 @@ impl LiveServiceHooks {
             simulated_resolution: (960, 540),
             simulated_duration_secs: 1440.0,
             audio_output: config.offline_mode.then(|| "null".into()),
+            enhancement: player_settings_to_enhancement_config(&config.settings.player),
+            display_capabilities_override: None,
         };
         let player = if config.force_simulated_player {
             MediaPlayer::with_simulated_preview(player_cfg)
@@ -529,6 +534,20 @@ impl AppServiceHooks for LiveServiceHooks {
         }
     }
 
+    fn on_video_enhancement_changed(&self, settings: &PlayerSettings) {
+        if let Ok(mut player) = self.player.lock() {
+            let cfg = player_settings_to_enhancement_config(settings);
+            let _ = player.set_enhancement_config(cfg);
+        }
+    }
+
+    fn query_enhancement_telemetry(&self) -> Option<crate::EnhancementTelemetry> {
+        let player = self.player.lock().ok()?;
+        let caps = player.display_capabilities();
+        let status = player.enhancement_status();
+        Some(enhancement_telemetry_from_media(caps, status))
+    }
+
     fn poll_playback_snapshot(&self) -> Option<PlaybackSnapshot> {
         let dt = self
             .last_player_tick
@@ -550,5 +569,74 @@ impl AppServiceHooks for LiveServiceHooks {
 
     fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
         Some(Arc::clone(&self.frame_slot))
+    }
+}
+
+fn player_settings_to_enhancement_config(settings: &PlayerSettings) -> VideoEnhancementConfig {
+    let super_resolution = match settings.super_resolution {
+        SuperResolutionPreference::Off => SuperResolutionMode::Off,
+        SuperResolutionPreference::NvidiaVsr => SuperResolutionMode::NvidiaVsr,
+        SuperResolutionPreference::QualityScaler => SuperResolutionMode::QualityScaler,
+    };
+    let hdr_mode = match settings.hdr_mode {
+        HdrPreference::Auto => HdrMode::Auto,
+        HdrPreference::Passthrough => HdrMode::Passthrough,
+        HdrPreference::SdrToneMap => HdrMode::SdrToneMap,
+        HdrPreference::Off => HdrMode::Off,
+    };
+    VideoEnhancementConfig {
+        super_resolution,
+        vsr_quality: settings.vsr_quality.clamp(1, 4),
+        hdr_mode,
+    }
+}
+
+fn enhancement_telemetry_from_media(
+    caps: &DisplayCapabilities,
+    status: &EnhancementStatus,
+) -> crate::EnhancementTelemetry {
+    let gpu_name = caps
+        .adapter_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "DX12 硬件渲染器".to_owned());
+    let vsr_active = status.active_super_resolution != SuperResolutionMode::Off;
+    let vsr_effective_label = match status.active_super_resolution {
+        SuperResolutionMode::Off => "VSR 关".to_owned(),
+        SuperResolutionMode::NvidiaVsr => format!("RTX VSR L{}", status.vsr_quality.clamp(1, 4)),
+        SuperResolutionMode::QualityScaler => {
+            if status.requested_super_resolution == SuperResolutionMode::NvidiaVsr {
+                "高质量回退".to_owned()
+            } else {
+                "高质量缩放".to_owned()
+            }
+        }
+    };
+    let hdr_active = status.active_hdr_mode != HdrMode::Off;
+    let hdr_effective_label = match status.active_hdr_mode {
+        HdrMode::Auto => "Auto HDR".to_owned(),
+        HdrMode::Passthrough => "HDR 直通".to_owned(),
+        HdrMode::SdrToneMap => {
+            if status.requested_hdr_mode == HdrMode::Passthrough {
+                "色调映射回退".to_owned()
+            } else {
+                "SDR 色调映射".to_owned()
+            }
+        }
+        HdrMode::Off => "HDR 关".to_owned(),
+    };
+    crate::EnhancementTelemetry {
+        gpu_name,
+        nvidia_gpu_detected: caps.is_nvidia_gpu,
+        vsr_supported: caps.is_nvidia_gpu,
+        display_hdr_supported: caps.display_hdr_supported || caps.display_hdr_enabled,
+        display_max_luminance_nits: caps
+            .max_luminance_nits
+            .map_or(0, |nits| nits.round().max(0.0) as u32),
+        vsr_active,
+        vsr_effective_label,
+        hdr_active,
+        hdr_effective_label,
+        fallback_reason: status.fallback_reason.clone(),
     }
 }

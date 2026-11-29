@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use anineko_app::{AninekoApp, AppAction};
-use anineko_core::{ThemePreference, WindowMaterialPreference};
+use anineko_core::{
+    HdrPreference, SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
+};
 use nana_ui::runtime::view::{
     self, IntoView, group_row, select, settings_group, settings_row, signal, switch,
 };
@@ -13,9 +15,13 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{TextWeight, TypeRole};
 
-use crate::capsule::{CapsuleTabItem, accent_icon_glyph, accent_pill_badge, capsule_tab_bar};
+use crate::capsule::{
+    CapsuleTabItem, accent_icon_glyph, accent_pill_badge, capsule_tab_bar, emerald_pill_badge,
+    warning_pill_badge,
+};
 use crate::design::{
-    MOON_ICON, SETTINGS_ICON, SUN_ICON, muted_text, primary_button, quiet_badge, styled_text,
+    GPU_ICON, MOON_ICON, SETTINGS_ICON, SUN_ICON, VSR_ICON, muted_text, primary_button,
+    quiet_badge, styled_text,
 };
 use crate::views::send_action;
 
@@ -151,24 +157,185 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         )
         .inset();
 
-    // 3. DX12 Player Group
+    // 3. DX12 Player & Video Enhancement Group (VSR + Auto HDR)
     let dx12_sig = signal(app.settings.player.prefer_dx12_zero_copy);
+    let enh = &app.playback.enhancement;
+
+    let gpu_badge = if enh.nvidia_gpu_detected {
+        accent_pill_badge("NVIDIA RTX 就绪", false)
+    } else {
+        quiet_badge(
+            enh.gpu_name.as_str(),
+            SemanticColorRole::Subtle,
+            SemanticColorRole::Muted,
+        )
+    };
+    let hdr_display_badge = if enh.display_hdr_supported {
+        let label = if enh.display_max_luminance_nits > 0 {
+            format!("HDR 显示器 · {} nits", enh.display_max_luminance_nits)
+        } else {
+            "HDR 显示器就绪".to_owned()
+        };
+        emerald_pill_badge(label)
+    } else {
+        quiet_badge(
+            "SDR 显示器",
+            SemanticColorRole::Subtle,
+            SemanticColorRole::Muted,
+        )
+    };
+    let capability_badges = view::widget(Stack::row(6.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .with(|row| {
+        row.add(gpu_badge);
+        row.add(hdr_display_badge);
+        if enh.fallback_reason.is_some() {
+            row.add(warning_pill_badge("已自动回退"));
+        }
+    });
+    let capability_hint = match &enh.fallback_reason {
+        Some(reason) => format!(
+            "已检测显卡：{} · 当前增强：{} / {}（{reason}）",
+            enh.gpu_name, enh.vsr_effective_label, enh.hdr_effective_label
+        ),
+        None => format!(
+            "已检测显卡：{} · 当前增强：{} / {}",
+            enh.gpu_name, enh.vsr_effective_label, enh.hdr_effective_label
+        ),
+    };
+
+    let current_vsr = app.settings.player.super_resolution;
+    let vsr_pills = capsule_tab_bar(vec![
+        CapsuleTabItem {
+            label: "关闭".into(),
+            icon: None,
+            active: current_vsr == SuperResolutionPreference::Off,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetSuperResolution(SuperResolutionPreference::Off),
+                );
+            }),
+        },
+        CapsuleTabItem {
+            label: "RTX VSR".into(),
+            icon: Some(VSR_ICON),
+            active: current_vsr == SuperResolutionPreference::NvidiaVsr,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetSuperResolution(SuperResolutionPreference::NvidiaVsr),
+                );
+            }),
+        },
+        CapsuleTabItem {
+            label: "高质量缩放".into(),
+            icon: Some(GPU_ICON),
+            active: current_vsr == SuperResolutionPreference::QualityScaler,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetSuperResolution(SuperResolutionPreference::QualityScaler),
+                );
+            }),
+        },
+    ]);
+
+    let current_vsr_level = app.settings.player.vsr_quality.clamp(1, 4);
+    let vsr_level_pills = capsule_tab_bar(
+        (1..=4u8)
+            .map(|level| CapsuleTabItem {
+                label: format!("L{level}"),
+                icon: None,
+                active: current_vsr_level == level,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetVsrQuality(level));
+                }),
+            })
+            .collect(),
+    );
+
+    let current_hdr = app.settings.player.hdr_mode;
+    let hdr_pills = capsule_tab_bar(vec![
+        CapsuleTabItem {
+            label: "自动".into(),
+            icon: None,
+            active: current_hdr == HdrPreference::Auto,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetHdrMode(HdrPreference::Auto));
+            }),
+        },
+        CapsuleTabItem {
+            label: "HDR 直通".into(),
+            icon: None,
+            active: current_hdr == HdrPreference::Passthrough,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetHdrMode(HdrPreference::Passthrough));
+            }),
+        },
+        CapsuleTabItem {
+            label: "色调映射".into(),
+            icon: None,
+            active: current_hdr == HdrPreference::SdrToneMap,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetHdrMode(HdrPreference::SdrToneMap));
+            }),
+        },
+        CapsuleTabItem {
+            label: "关闭".into(),
+            icon: None,
+            active: current_hdr == HdrPreference::Off,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetHdrMode(HdrPreference::Off));
+            }),
+        },
+    ]);
 
     let player_group = settings_group(
-        Some("Windows DX12 播放器管线 (libmpv)".into()),
-        vec![group_row(
-            settings_row("DX12 / ANGLE 零拷贝视频呈现")
-                .hint(Some(Arc::from(
-                    "将 libmpv 渲染帧直通 HostTexture，不支持时自动回退 CPU 上传",
-                )))
-                .control(
-                    switch("")
-                        .model(dx12_sig)
-                        .on_cx::<ToggleChanged>(|_, ev, cx| {
-                            send_action(cx, AppAction::SetDx12ZeroCopy(ev.checked))
-                        }),
-                ),
-        )],
+        Some("Windows DX12 播放器管线 (libmpv · RTX VSR · Auto HDR)".into()),
+        vec![
+            group_row(
+                settings_row("DX12 / ANGLE 零拷贝视频呈现")
+                    .hint(Some(Arc::from(
+                        "将 libmpv 渲染帧直通 HostTexture，不支持时自动回退 CPU 上传",
+                    )))
+                    .control(
+                        switch("")
+                            .model(dx12_sig)
+                            .on_cx::<ToggleChanged>(|_, ev, cx| {
+                                send_action(cx, AppAction::SetDx12ZeroCopy(ev.checked))
+                            }),
+                    ),
+            ),
+            group_row(
+                settings_row("硬件与显示器能力检测")
+                    .hint(Some(Arc::from(capability_hint)))
+                    .control(capability_badges),
+            ),
+            group_row(
+                settings_row("超分辨率（NVIDIA RTX VSR / 高质量缩放）")
+                    .hint(Some(Arc::from(
+                        "NVIDIA RTX 显卡启用 D3D11 VSR 硬件超分，非 RTX 环境自动安全回退高质量缩放",
+                    )))
+                    .control(vsr_pills),
+            ),
+            group_row(
+                settings_row("VSR 锐化等级 (1–4)")
+                    .hint(Some(Arc::from(
+                        "L1 柔和 · L2 均衡（推荐）· L3 清晰 · L4 极致，实时同步至 libmpv 管线",
+                    )))
+                    .control(vsr_level_pills),
+            ),
+            group_row(
+                settings_row("自动 HDR / 色调映射")
+                    .hint(Some(Arc::from(
+                        "自动检测显示 HDR 能力，支持直通或 BT.2446a 色调映射",
+                    )))
+                    .control(hdr_pills),
+            ),
+        ],
     )
     .inset();
 

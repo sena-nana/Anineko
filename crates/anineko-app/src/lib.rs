@@ -15,9 +15,10 @@ use std::sync::Arc;
 use anineko_core::{
     AirDay, AppPaths, AppSettings, BangumiSubject, CollectionStatus, DemoCatalog,
     DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
-    EpisodeInfo, EpisodeStatus, FilePriority, MediaSourceItem, PieceState, ScheduleDay,
-    ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent, SubjectImages, ThemePreference,
-    WindowMaterialPreference, format_jellyfin_episode_path,
+    EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference, MediaSourceItem, PieceState,
+    PlayerSettings, ScheduleDay, ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent,
+    SubjectImages, SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
+    format_jellyfin_episode_path,
 };
 use anineko_download::AddDownloadRequest;
 use anineko_source::SourceQuery;
@@ -27,8 +28,9 @@ use anineko_tracker::{
 use serde::{Deserialize, Serialize};
 
 pub use anineko_core::{
-    LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
-    LocalLibraryViewMode, LocalMediaItem,
+    HdrPreference as CoreHdrPreference, LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup,
+    LocalLibraryOrigin, LocalLibraryViewMode, LocalMediaItem,
+    SuperResolutionPreference as CoreSuperResolutionPreference,
 };
 pub use anineko_media::{PlaybackState, VideoBackendKind, VideoFrameSlot};
 pub use anineko_tracker::{AnimeSubject, BangumiSort};
@@ -411,6 +413,153 @@ impl EpisodeDisplayMode {
     }
 }
 
+/// Watch viewport presentation mode on `Route::Watch(_)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchViewportMode {
+    /// Standard desktop Watch layout (sidebar + titlebar + cinema viewport + right episode panel).
+    #[default]
+    Normal,
+    /// Full-bleed cinema viewport filling 100% of the app window without changing OS window state.
+    PageFullscreen,
+    /// Full-bleed cinema viewport paired with true OS borderless monitor fullscreen.
+    MonitorFullscreen,
+    /// Compact always-on-top floating 16:9 mini-player window (`480×270`).
+    Pip,
+}
+
+impl WatchViewportMode {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Normal => "标准视图",
+            Self::PageFullscreen => "页面全屏",
+            Self::MonitorFullscreen => "显示器全屏",
+            Self::Pip => "画中画",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_special(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    #[must_use]
+    pub const fn is_fullscreen(self) -> bool {
+        matches!(self, Self::PageFullscreen | Self::MonitorFullscreen)
+    }
+
+    #[must_use]
+    pub const fn is_pip(self) -> bool {
+        matches!(self, Self::Pip)
+    }
+}
+
+/// Live hardware capability and active status telemetry for VSR super-resolution and Auto HDR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnhancementTelemetry {
+    pub gpu_name: String,
+    pub nvidia_gpu_detected: bool,
+    pub vsr_supported: bool,
+    pub display_hdr_supported: bool,
+    pub display_max_luminance_nits: u32,
+    pub vsr_active: bool,
+    pub vsr_effective_label: String,
+    pub hdr_active: bool,
+    pub hdr_effective_label: String,
+    pub fallback_reason: Option<String>,
+}
+
+impl EnhancementTelemetry {
+    /// Builds deterministic default/offline enhancement telemetry reflecting `settings`.
+    #[must_use]
+    pub fn from_settings(settings: &PlayerSettings) -> Self {
+        let quality = settings.vsr_quality.clamp(1, 4);
+        let (vsr_active, vsr_effective_label) = match settings.super_resolution {
+            SuperResolutionPreference::Off => (false, "VSR 关".to_owned()),
+            SuperResolutionPreference::NvidiaVsr => (true, format!("RTX VSR L{quality}")),
+            SuperResolutionPreference::QualityScaler => (true, "高质量缩放".to_owned()),
+        };
+        let (hdr_active, hdr_effective_label) = match settings.hdr_mode {
+            HdrPreference::Auto => (true, "Auto HDR".to_owned()),
+            HdrPreference::Passthrough => (true, "HDR 直通".to_owned()),
+            HdrPreference::SdrToneMap => (true, "SDR 色调映射".to_owned()),
+            HdrPreference::Off => (false, "HDR 关".to_owned()),
+        };
+        Self {
+            gpu_name: "DX12 硬件渲染器".to_owned(),
+            nvidia_gpu_detected: false,
+            vsr_supported: false,
+            display_hdr_supported: false,
+            display_max_luminance_nits: 0,
+            vsr_active,
+            vsr_effective_label,
+            hdr_active,
+            hdr_effective_label,
+            fallback_reason: None,
+        }
+    }
+
+    /// Updates the requested VSR/HDR labels immediately while retaining probed GPU/display flags.
+    pub fn sync_from_settings(&mut self, settings: &PlayerSettings) {
+        let quality = settings.vsr_quality.clamp(1, 4);
+        match settings.super_resolution {
+            SuperResolutionPreference::Off => {
+                self.vsr_active = false;
+                self.vsr_effective_label = "VSR 关".to_owned();
+                self.fallback_reason = None;
+            }
+            SuperResolutionPreference::NvidiaVsr => {
+                if self.nvidia_gpu_detected && self.vsr_supported {
+                    self.vsr_active = true;
+                    self.vsr_effective_label = format!("RTX VSR L{quality}");
+                    self.fallback_reason = None;
+                } else if self.gpu_name != "DX12 硬件渲染器" {
+                    self.vsr_active = false;
+                    self.vsr_effective_label = "高质量回退".to_owned();
+                    self.fallback_reason =
+                        Some("当前显卡不支持 RTX VSR，已自动回退高质量缩放".to_owned());
+                } else {
+                    self.vsr_active = true;
+                    self.vsr_effective_label = format!("RTX VSR L{quality}");
+                    self.fallback_reason = None;
+                }
+            }
+            SuperResolutionPreference::QualityScaler => {
+                self.vsr_active = true;
+                self.vsr_effective_label = "高质量缩放".to_owned();
+                self.fallback_reason = None;
+            }
+        }
+        match settings.hdr_mode {
+            HdrPreference::Auto => {
+                self.hdr_active = true;
+                self.hdr_effective_label = if self.display_hdr_supported {
+                    "HDR 直通".to_owned()
+                } else {
+                    "Auto HDR".to_owned()
+                };
+            }
+            HdrPreference::Passthrough => {
+                self.hdr_active = self.display_hdr_supported || self.gpu_name == "DX12 硬件渲染器";
+                self.hdr_effective_label = if self.hdr_active {
+                    "HDR 直通".to_owned()
+                } else {
+                    "SDR 回退".to_owned()
+                };
+            }
+            HdrPreference::SdrToneMap => {
+                self.hdr_active = true;
+                self.hdr_effective_label = "色调映射".to_owned();
+            }
+            HdrPreference::Off => {
+                self.hdr_active = false;
+                self.hdr_effective_label = "HDR 关".to_owned();
+            }
+        }
+    }
+}
+
 /// Download & local library status tabs inside `缓存`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -667,7 +816,11 @@ pub struct PlaybackSession {
     pub volume: f32,
     pub muted: bool,
     pub backend: VideoBackendKind,
+    pub enhancement: EnhancementTelemetry,
 }
+
+/// Alias matching UI view-model terminology for active playback + enhancement telemetry.
+pub type PlaybackViewState = PlaybackSession;
 
 impl PlaybackSession {
     /// Playback completion fraction in `0.0..=1.0`.
@@ -752,6 +905,11 @@ pub enum AppAction {
     ToggleMute,
     SelectWatchSideTab(WatchSideTab),
     SetEpisodeDisplayMode(EpisodeDisplayMode),
+    SetWatchViewportMode(WatchViewportMode),
+    TogglePageFullscreen,
+    ToggleMonitorFullscreen,
+    TogglePip,
+    ExitSpecialViewportMode,
     MarkCurrentEpisodeWatched,
     PromoteActiveStreamToPermanent,
     CacheSingleEpisode {
@@ -822,6 +980,11 @@ pub enum AppAction {
     SetWindowMaterial(WindowMaterialPreference),
     SetAutoHardlink(bool),
     SetDx12ZeroCopy(bool),
+    SetSuperResolution(SuperResolutionPreference),
+    SetVsrQuality(u8),
+    SetHdrMode(HdrPreference),
+    CycleSuperResolution,
+    CycleHdrMode,
     SetDhtEnabled(bool),
     SetStreamCacheQuota(u32),
     SaveSettings,
@@ -869,6 +1032,7 @@ pub struct AninekoApp {
     pub playback: PlaybackSession,
     pub watch_side_tab: WatchSideTab,
     pub episode_display_mode: EpisodeDisplayMode,
+    pub watch_viewport_mode: WatchViewportMode,
 
     // 缓存 (Downloads & Local Library) state
     pub selected_download_id: Option<DownloadId>,
@@ -966,6 +1130,9 @@ impl AninekoApp {
             volume: settings.player.volume,
             muted: false,
             backend: VideoBackendKind::Dx12ZeroCopy,
+            enhancement: services
+                .query_enhancement_telemetry()
+                .unwrap_or_else(|| EnhancementTelemetry::from_settings(&settings.player)),
         };
 
         let mut app = Self {
@@ -1000,6 +1167,7 @@ impl AninekoApp {
             playback,
             watch_side_tab: WatchSideTab::Episodes,
             episode_display_mode: EpisodeDisplayMode::List,
+            watch_viewport_mode: WatchViewportMode::Normal,
             selected_download_id,
             download_filter: DownloadFilter::All,
             download_search: String::new(),
@@ -1033,6 +1201,14 @@ impl AninekoApp {
         if paths.settings_file().exists() {
             app.settings = load_settings(&paths)?;
             app.playback.volume = app.settings.player.volume;
+            app.playback
+                .enhancement
+                .sync_from_settings(&app.settings.player);
+            app.services
+                .on_video_enhancement_changed(&app.settings.player);
+            if let Some(telemetry) = app.services.query_enhancement_telemetry() {
+                app.playback.enhancement = telemetry;
+            }
             app.rescan_local_library();
         }
         Ok(app)
@@ -1427,6 +1603,13 @@ impl AninekoApp {
             }
         }
 
+        if let Some(telemetry) = self.services.query_enhancement_telemetry()
+            && self.playback.enhancement != telemetry
+        {
+            self.playback.enhancement = telemetry;
+            changed = true;
+        }
+
         // Poll completed asynchronous Bangumi Discover queries (seasonal / genre / index search).
         let discover_responses = self.services.poll_discover_responses();
         if !discover_responses.is_empty() {
@@ -1731,6 +1914,36 @@ impl AninekoApp {
             }
             AppAction::SetEpisodeDisplayMode(mode) => {
                 self.episode_display_mode = mode;
+            }
+            AppAction::SetWatchViewportMode(mode) => {
+                self.set_watch_viewport_mode(mode);
+            }
+            AppAction::TogglePageFullscreen => {
+                let next = if self.watch_viewport_mode == WatchViewportMode::PageFullscreen {
+                    WatchViewportMode::Normal
+                } else {
+                    WatchViewportMode::PageFullscreen
+                };
+                self.set_watch_viewport_mode(next);
+            }
+            AppAction::ToggleMonitorFullscreen => {
+                let next = if self.watch_viewport_mode == WatchViewportMode::MonitorFullscreen {
+                    WatchViewportMode::Normal
+                } else {
+                    WatchViewportMode::MonitorFullscreen
+                };
+                self.set_watch_viewport_mode(next);
+            }
+            AppAction::TogglePip => {
+                let next = if self.watch_viewport_mode == WatchViewportMode::Pip {
+                    WatchViewportMode::Normal
+                } else {
+                    WatchViewportMode::Pip
+                };
+                self.set_watch_viewport_mode(next);
+            }
+            AppAction::ExitSpecialViewportMode => {
+                self.watch_viewport_mode = WatchViewportMode::Normal;
             }
             AppAction::MarkCurrentEpisodeWatched => {
                 let subject_id = self.playback.subject_id;
@@ -2089,6 +2302,38 @@ impl AninekoApp {
                     VideoBackendKind::CpuFallback
                 };
             }
+            AppAction::SetSuperResolution(pref) => {
+                self.settings.player.super_resolution = pref;
+                self.apply_video_enhancement_settings();
+            }
+            AppAction::SetVsrQuality(level) => {
+                self.settings.player.vsr_quality = level.clamp(1, 4);
+                self.apply_video_enhancement_settings();
+            }
+            AppAction::SetHdrMode(mode) => {
+                self.settings.player.hdr_mode = mode;
+                self.apply_video_enhancement_settings();
+            }
+            AppAction::CycleSuperResolution => {
+                let next = self.settings.player.super_resolution.next();
+                self.settings.player.super_resolution = next;
+                self.apply_video_enhancement_settings();
+                self.push_toast(
+                    format!("超分辨率：{}", next.label_zh()),
+                    self.playback.enhancement.fallback_reason.clone(),
+                    ToastSeverity::Info,
+                );
+            }
+            AppAction::CycleHdrMode => {
+                let next = self.settings.player.hdr_mode.next();
+                self.settings.player.hdr_mode = next;
+                self.apply_video_enhancement_settings();
+                self.push_toast(
+                    format!("HDR 模式：{}", next.label_zh()),
+                    None,
+                    ToastSeverity::Info,
+                );
+            }
             AppAction::SetDhtEnabled(enabled) => {
                 self.settings.download.enable_dht = enabled;
             }
@@ -2108,6 +2353,8 @@ impl AninekoApp {
             AppAction::ReloadSettings => match load_settings(&self.paths) {
                 Ok(loaded) => {
                     self.settings = loaded;
+                    self.playback.volume = self.settings.player.volume;
+                    self.apply_video_enhancement_settings();
                     self.rescan_local_library();
                     self.push_toast("已重新载入本地设置", None, ToastSeverity::Info);
                 }
@@ -2118,6 +2365,37 @@ impl AninekoApp {
                 ),
             },
         }
+
+        // Navigating away from Route::Watch(_) always restores Normal viewport mode cleanly.
+        if !matches!(self.route, Route::Watch(_)) {
+            self.watch_viewport_mode = WatchViewportMode::Normal;
+        }
+    }
+
+    fn set_watch_viewport_mode(&mut self, mode: WatchViewportMode) {
+        if matches!(self.route, Route::Watch(_)) {
+            self.watch_viewport_mode = mode;
+        } else {
+            self.watch_viewport_mode = WatchViewportMode::Normal;
+        }
+    }
+
+    fn apply_video_enhancement_settings(&mut self) {
+        self.settings.player.vsr_quality = self.settings.player.vsr_quality.clamp(1, 4);
+        self.playback
+            .enhancement
+            .sync_from_settings(&self.settings.player);
+        self.services
+            .on_video_enhancement_changed(&self.settings.player);
+        if let Some(telemetry) = self.services.query_enhancement_telemetry() {
+            self.playback.enhancement = telemetry;
+        }
+    }
+
+    /// Returns `true` when Watch is active in Page Fullscreen, Monitor Fullscreen, or PiP mode.
+    #[must_use]
+    pub fn is_special_watch_viewport(&self) -> bool {
+        matches!(self.route, Route::Watch(_)) && self.watch_viewport_mode.is_special()
     }
 
     // -------------------------------------------------------------------------
@@ -2822,6 +3100,36 @@ impl AninekoApp {
                 "同步 Bangumi 点格子进度",
                 None,
             ),
+            (
+                "action:toggle_page_fullscreen",
+                "切换页面全屏",
+                "在应用窗口内沉浸式铺满播放视口",
+                Some("T"),
+            ),
+            (
+                "action:toggle_monitor_fullscreen",
+                "切换显示器全屏",
+                "进入或退出无边框原生显示器全屏",
+                Some("F"),
+            ),
+            (
+                "action:toggle_pip",
+                "切换画中画 (PiP)",
+                "切换为置顶悬浮 16:9 迷你播放窗口",
+                Some("P"),
+            ),
+            (
+                "action:cycle_vsr",
+                "切换超分辨率 (RTX VSR / 高质量缩放)",
+                "循环切换视频超分增强管线",
+                None,
+            ),
+            (
+                "action:cycle_hdr",
+                "切换自动 HDR / 色调映射",
+                "循环切换 HDR 输出与色调映射模式",
+                None,
+            ),
         ];
         for (id, title, sub, shortcut) in actions {
             all.push(CommandEntry {
@@ -3120,6 +3428,7 @@ impl AninekoApp {
             } else {
                 VideoBackendKind::CpuFallback
             },
+            enhancement: self.playback.enhancement.clone(),
         };
         self.services
             .on_playback_open(&effective_uri, subject_id, ep_id);
@@ -3338,6 +3647,11 @@ impl AninekoApp {
                 self.dispatch(AppAction::SetTheme(next));
             }
             "action:mark_watched" => self.dispatch(AppAction::MarkCurrentEpisodeWatched),
+            "action:toggle_page_fullscreen" => self.dispatch(AppAction::TogglePageFullscreen),
+            "action:toggle_monitor_fullscreen" => self.dispatch(AppAction::ToggleMonitorFullscreen),
+            "action:toggle_pip" => self.dispatch(AppAction::TogglePip),
+            "action:cycle_vsr" => self.dispatch(AppAction::CycleSuperResolution),
+            "action:cycle_hdr" => self.dispatch(AppAction::CycleHdrMode),
             _ => {}
         }
     }
@@ -3506,6 +3820,7 @@ impl AninekoApp {
             } else {
                 VideoBackendKind::CpuFallback
             },
+            enhancement: self.playback.enhancement.clone(),
         };
 
         self.services.on_playback_open(path, resolved_sid, ep_id);
@@ -4647,5 +4962,89 @@ mod tests {
         let spring = app.seasonal_subjects(DiscoverSeasonYear::Y2025, DiscoverQuarter::Spring);
         assert!(spring.iter().any(|s| s.id == 904_002));
         assert!(!spring.iter().any(|s| s.id == 904_001));
+    }
+
+    #[test]
+    fn watch_viewport_modes_toggle_and_reset_on_route_exit() {
+        let mut app = AninekoApp::new(temp_app_paths("viewport-modes"), Arc::new(NoopServiceHooks));
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+
+        // Outside Route::Watch, viewport mode stays Normal.
+        app.dispatch(AppAction::TogglePageFullscreen);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+
+        // Inside Route::Watch, all viewport modes transition cleanly.
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+        app.dispatch(AppAction::TogglePageFullscreen);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::PageFullscreen);
+        assert!(app.is_special_watch_viewport());
+
+        app.dispatch(AppAction::ToggleMonitorFullscreen);
+        assert_eq!(
+            app.watch_viewport_mode,
+            WatchViewportMode::MonitorFullscreen
+        );
+
+        app.dispatch(AppAction::TogglePip);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Pip);
+
+        app.dispatch(AppAction::TogglePip);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+
+        app.dispatch(AppAction::SetWatchViewportMode(
+            WatchViewportMode::MonitorFullscreen,
+        ));
+        app.dispatch(AppAction::ExitSpecialViewportMode);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+
+        // Navigating away from Watch restores Normal automatically.
+        app.dispatch(AppAction::TogglePip);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Pip);
+        app.dispatch(AppAction::Navigate(Route::Tracking));
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+
+        // GoBack also restores Normal automatically.
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+        app.dispatch(AppAction::TogglePageFullscreen);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::PageFullscreen);
+        app.dispatch(AppAction::GoBack);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+    }
+
+    #[test]
+    fn video_enhancement_actions_clamp_and_update_telemetry() {
+        let mut app = AninekoApp::new(
+            temp_app_paths("video-enhancement"),
+            Arc::new(NoopServiceHooks),
+        );
+        assert_eq!(
+            app.settings.player.super_resolution,
+            SuperResolutionPreference::Off
+        );
+        assert_eq!(app.settings.player.vsr_quality, 2);
+        assert_eq!(app.settings.player.hdr_mode, HdrPreference::Auto);
+
+        app.dispatch(AppAction::SetSuperResolution(
+            SuperResolutionPreference::NvidiaVsr,
+        ));
+        app.dispatch(AppAction::SetVsrQuality(9));
+        assert_eq!(app.settings.player.vsr_quality, 4);
+        assert_eq!(app.playback.enhancement.vsr_effective_label, "RTX VSR L4");
+
+        app.dispatch(AppAction::SetVsrQuality(0));
+        assert_eq!(app.settings.player.vsr_quality, 1);
+        assert_eq!(app.playback.enhancement.vsr_effective_label, "RTX VSR L1");
+
+        app.dispatch(AppAction::SetHdrMode(HdrPreference::SdrToneMap));
+        assert_eq!(app.settings.player.hdr_mode, HdrPreference::SdrToneMap);
+        assert_eq!(app.playback.enhancement.hdr_effective_label, "色调映射");
+
+        app.dispatch(AppAction::CycleSuperResolution);
+        assert_eq!(
+            app.settings.player.super_resolution,
+            SuperResolutionPreference::QualityScaler
+        );
+        app.dispatch(AppAction::CycleHdrMode);
+        assert_eq!(app.settings.player.hdr_mode, HdrPreference::Off);
     }
 }
