@@ -4,8 +4,9 @@
 //! preloads real Bangumi cover artwork (with a bounded timeout and graceful offline fallback),
 //! applies Anineko's Clear Azure Blue `ThemeDefinition` in both Dark & Light modes, then renders
 //! crisp 1440×900 desktop PNGs through `nana-ui-devtools` `OffscreenSnapshots`:
-//! - `tracking-dark.png`
+//! - `tracking-dark.png` (honest unauthenticated onboarding state when no token is saved)
 //! - `tracking-light.png`
+//! - `bangumi-login-dark.png` (Bangumi Account Login modal dialog: Personal Access Token + OAuth2)
 //! - `discover-dark.png` (streaming `精选推荐` curated shelves)
 //! - `discover-light.png` (streaming `精选推荐` light theme)
 //! - `discover-season-dark.png` (`按季度` Year × Quarter filter strip + 5-column poster grid)
@@ -153,6 +154,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         episode_mode: Option<EpisodeDisplayMode>,
         viewport_mode: Option<WatchViewportMode>,
         watch_hovered: bool,
+        open_bangumi_dialog: bool,
         size: Size,
         theme_pref: ThemePreference,
         clear: [f32; 4],
@@ -166,6 +168,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -177,9 +180,22 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
+        },
+        CaptureScenario {
+            filename: "bangumi-login-dark.png",
+            route: Route::Tracking,
+            discover_tab: None,
+            episode_mode: None,
+            viewport_mode: None,
+            watch_hovered: false,
+            open_bangumi_dialog: true,
+            size: default_size,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
         },
         CaptureScenario {
             filename: "watch-dark.png",
@@ -188,6 +204,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: Some(EpisodeDisplayMode::List),
             viewport_mode: Some(WatchViewportMode::Normal),
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -199,6 +216,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: Some(EpisodeDisplayMode::List),
             viewport_mode: Some(WatchViewportMode::Normal),
             watch_hovered: true,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -210,6 +228,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: Some(EpisodeDisplayMode::Grid),
             viewport_mode: Some(WatchViewportMode::Normal),
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -221,6 +240,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: Some(WatchViewportMode::PageFullscreen),
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -232,6 +252,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: Some(WatchViewportMode::Pip),
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: pip_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -243,6 +264,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: Some(WatchViewportMode::Pip),
             watch_hovered: true,
+            open_bangumi_dialog: false,
             size: pip_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -254,6 +276,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -265,6 +288,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
@@ -276,6 +300,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -287,6 +312,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -298,6 +324,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -309,6 +336,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
@@ -320,6 +348,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             viewport_mode: None,
             watch_hovered: false,
+            open_bangumi_dialog: false,
             size: default_size,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -328,6 +357,9 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
 
     let mut clock = Duration::ZERO;
     for scenario in scenarios {
+        if shell.app.bangumi_dialog_open && !scenario.open_bangumi_dialog {
+            shell.apply_action(AppAction::CloseBangumiAccountDialog)?;
+        }
         shell.apply_action(AppAction::SetTheme(scenario.theme_pref))?;
         if let Some(tab) = scenario.discover_tab {
             shell.apply_action(AppAction::SetDiscoverTab(tab))?;
@@ -340,6 +372,9 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             shell.apply_action(AppAction::SetWatchViewportMode(vp_mode))?;
         }
         shell.apply_action(AppAction::SetWatchStageHovered(scenario.watch_hovered))?;
+        if scenario.open_bangumi_dialog {
+            shell.apply_action(AppAction::OpenBangumiAccountDialog)?;
+        }
         shell.install_theme()?;
         shell.sync_textures(&gpu.gpu);
 

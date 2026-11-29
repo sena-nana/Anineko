@@ -43,10 +43,50 @@ pub struct DiscoverQueryResponse {
     pub items: Vec<BangumiSubject>,
 }
 
+/// Asynchronous Bangumi account authentication and collection sync event delivered
+/// off the UI thread and polled via [`AppServiceHooks::poll_bangumi_events`].
+#[derive(Debug, Clone)]
+pub enum BangumiAsyncEvent {
+    /// Startup check found no saved token in the OS credential store.
+    SessionMissing,
+    /// Startup check found a saved token, but Bangumi rejected it (HTTP 401) and it was cleared.
+    SessionExpired(String),
+    /// Authentication (Personal Access Token, OAuth2, or startup session restore) succeeded
+    /// and returned the verified profile plus real collections.
+    AuthSucceeded {
+        account: BangumiAccountConfig,
+        collections: Vec<BangumiSubject>,
+        synced_at_unix: u64,
+        silent: bool,
+    },
+    /// Authentication attempt failed with a human-readable message.
+    AuthFailed(String),
+    /// Local loopback OAuth2 listener is ready; UI should open `authorize_url` in the browser.
+    OAuthAuthorizeReady { authorize_url: String },
+    /// Pending browser OAuth2 authorization was cancelled.
+    OAuthCancelled,
+    /// Real user collections finished syncing from Bangumi.
+    CollectionsSynced {
+        collections: Vec<BangumiSubject>,
+        synced_at_unix: u64,
+        silent: bool,
+    },
+    /// Full subject detail (including real per-episode watched state) was refreshed.
+    SubjectDetailRefreshed(BangumiSubject),
+    /// A live Bangumi write or sync operation failed.
+    SyncError { operation: String, message: String },
+}
+
 /// Clean service integration boundary connecting all 4 real backend crates
 /// (`TrackerService`, `SourceAggregator`, `DownloadManager`, `MediaPlayer`)
 /// into [`crate::AninekoApp`].
 pub trait AppServiceHooks: Send + Sync {
+    /// Returns `true` when backed by a real live Bangumi tracker runtime (as opposed to
+    /// offline deterministic `NoopServiceHooks` or unit test stubs).
+    fn is_live_bangumi_service(&self) -> bool {
+        false
+    }
+
     /// Connects a Bangumi account token via `TrackerService`.
     fn on_bangumi_connect(
         &self,
@@ -54,6 +94,44 @@ pub trait AppServiceHooks: Send + Sync {
         _username: Option<&str>,
     ) -> Option<BangumiAccountConfig> {
         None
+    }
+
+    /// Starts an asynchronous startup restore of any saved Bangumi credential from the OS keyring.
+    /// Returns `true` if queued asynchronously.
+    fn request_restore_bangumi_session(&self) -> bool {
+        false
+    }
+
+    /// Submits a Personal Access Token for asynchronous live verification (`/v0/me`)
+    /// and initial real collection sync. Returns `true` if queued asynchronously.
+    fn submit_bangumi_token_login(&self, _access_token: &str) -> bool {
+        false
+    }
+
+    /// Starts an asynchronous OAuth2 loopback authorization flow in the system browser.
+    /// Returns `true` if queued asynchronously.
+    fn start_bangumi_oauth_login(&self, _client_id: &str, _client_secret: &str) -> bool {
+        false
+    }
+
+    /// Cancels any in-flight OAuth2 loopback callback wait.
+    fn cancel_bangumi_oauth_login(&self) {}
+
+    /// Triggers an asynchronous refresh of the signed-in user's real Bangumi collections.
+    /// Returns `true` if queued asynchronously.
+    fn request_sync_bangumi_collections(&self) -> bool {
+        false
+    }
+
+    /// Triggers an asynchronous refresh of a subject's full metadata and user episode progress.
+    /// Returns `true` if queued asynchronously.
+    fn request_refresh_subject_detail(&self, _subject_id: u64) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed asynchronous Bangumi account & sync events.
+    fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
+        Vec::new()
     }
 
     /// Disconnects the Bangumi account and clears persisted credentials.

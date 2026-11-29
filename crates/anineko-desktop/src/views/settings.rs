@@ -20,8 +20,8 @@ use crate::capsule::{
     warning_pill_badge,
 };
 use crate::design::{
-    GPU_ICON, MOON_ICON, SETTINGS_ICON, SUN_ICON, VSR_ICON, muted_text, primary_button,
-    quiet_badge, styled_text,
+    GPU_ICON, MOON_ICON, REFRESH_ICON, SETTINGS_ICON, SUN_ICON, VSR_ICON, muted_text,
+    primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::views::send_action;
 
@@ -71,6 +71,59 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             send_action(cx, AppAction::SetWindowMaterial(mat));
         });
 
+    let bangumi_row = if app.settings.bangumi.connected {
+        let nickname = app
+            .settings
+            .bangumi
+            .nickname
+            .as_deref()
+            .or(app.settings.bangumi.username.as_deref())
+            .unwrap_or("Bangumi 用户");
+        let hint_text = match app.settings.bangumi.username.as_deref() {
+            Some(username) if !username.is_empty() => {
+                format!("已登录 {nickname} (@{username}) · 凭据保存在 Windows 凭据管理器")
+            }
+            _ => format!("已登录 {nickname} · 凭据保存在 Windows 凭据管理器"),
+        };
+        let sync_label = if app.bangumi_sync_busy {
+            "同步中…"
+        } else {
+            "立即同步"
+        };
+        let controls = view::widget(Stack::row(8.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        }))
+        .children((
+            view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::SyncBangumiCollections);
+            }),
+            view::widget(secondary_button("账号管理", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| {
+                    send_action(cx, AppAction::OpenBangumiAccountDialog);
+                },
+            ),
+        ));
+        group_row(
+            settings_row("Bangumi 账号同步")
+                .hint(Some(Arc::from(hint_text)))
+                .control(controls),
+        )
+    } else {
+        let login_btn = view::widget(primary_button("登录 Bangumi", ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::OpenBangumiAccountDialog);
+            });
+        group_row(
+            settings_row("Bangumi 账号同步")
+                .hint(Some(Arc::from(
+                    "未登录 · 支持 Personal Access Token 或 OAuth2，凭据保存在 Windows 凭据管理器",
+                )))
+                .control(login_btn),
+        )
+    };
+
     let appearance_group = settings_group(
         Some("外观主题与 Windows 原生材质".into()),
         vec![
@@ -88,17 +141,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     )))
                     .control(material_select),
             ),
-            group_row(
-                settings_row("Bangumi OAuth2 同步")
-                    .hint(Some(Arc::from(
-                        "已绑定账号 Sena · 凭据保存在 Windows OS Keyring",
-                    )))
-                    .control(quiet_badge(
-                        "已连接",
-                        SemanticColorRole::Subtle,
-                        SemanticColorRole::Success,
-                    )),
-            ),
+            bangumi_row,
         ],
     )
     .inset();

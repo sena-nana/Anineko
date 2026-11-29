@@ -10,20 +10,24 @@ use anineko_app::{AninekoApp, AppAction, Route, TrackingViewMode, format_ep};
 use anineko_core::{BangumiSubject, CollectionStatus, EpisodeStatus};
 use nana_ui::runtime::view::{self, IntoView, progress};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ContentFit, ControlSize, JustifySpec, LengthSpec, RadiusTier, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, Thumbnail,
+    Activate, AlignSpec, ContentFit, ControlSize, IconGlyph, JustifySpec, LengthSpec, NodeStyle,
+    RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{TextWeight, TypeRole};
 
-use crate::capsule::{CapsuleTabItem, capsule_tab_bar, subtle_row, surface_panel};
+use crate::capsule::{CAPSULE_HEIGHT, CapsuleTabItem, capsule_tab_bar, subtle_row, surface_panel};
 use crate::design::{
-    LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, meta_text, muted_text, primary_button,
-    secondary_button, styled_text,
+    DISCOVER_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, SPARKLES_ICON, meta_text,
+    muted_text, primary_button, secondary_button, styled_text,
 };
 use crate::textures::poster_slot;
 use crate::views::{poster_rows, poster_tile, send_action};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
+    if !app.settings.bangumi.connected {
+        return build_unauthenticated_onboarding(app);
+    }
+
     // Left full-pill collection tabs: 5 Bangumi states
     let state_tabs = capsule_tab_bar(
         CollectionStatus::all()
@@ -41,6 +45,24 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             })
             .collect(),
     );
+
+    // Compact manual sync button next to 海报网格 | 追番条
+    let sync_label = if app.bangumi_sync_busy {
+        "同步中…"
+    } else {
+        "同步"
+    };
+    let mut sync_btn = secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON);
+    sync_btn.style.radius = Some(RadiusTier::Full);
+    {
+        let l = Arc::make_mut(&mut sync_btn.style.layout);
+        l.height = Some(LengthSpec::Px(CAPSULE_HEIGHT));
+        l.min_height = Some(LengthSpec::Px(CAPSULE_HEIGHT));
+        l.padding_left = Some(LengthSpec::Px(13.0));
+        l.padding_right = Some(LengthSpec::Px(14.0));
+        l.flex_shrink = Some(0.0);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+    }
 
     // Right compact capsule switcher: 海报网格 | 追番条
     let mode_capsule = capsule_tab_bar(vec![
@@ -68,6 +90,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         },
     ]);
 
+    let right_controls = view::widget(Stack::row(10.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((
+        view::widget(sync_btn).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::SyncBangumiCollections);
+        }),
+        mode_capsule,
+    ));
+
     let top_bar = view::widget(Stack::row(16.0).width(LengthSpec::Fill).with_layout(|l| {
         l.justify_content = JustifySpec::SpaceBetween;
         l.align_items = AlignSpec::Center;
@@ -77,7 +110,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         l.padding_bottom = Some(LengthSpec::Px(12.0));
         l.flex_shrink = Some(0.0);
     }))
-    .children((state_tabs, mode_capsule));
+    .children((state_tabs, right_controls));
 
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
     let content: view::AnyView = if subjects.is_empty() {
@@ -152,6 +185,107 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }),
     )
     .children((top_bar, view::widget(scroll).children((body,))))
+    .into_any()
+}
+
+fn build_unauthenticated_onboarding(app: &AninekoApp) -> view::AnyView {
+    let badge_emblem = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(54.0))
+            .height(LengthSpec::Px(54.0))
+            .radius(RadiusTier::Full)
+            .surface(SemanticColorRole::Selected)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((view::widget(
+        IconGlyph::new(SPARKLES_ICON).size(26.0).style(NodeStyle {
+            foreground: Some(SemanticColorRole::Accent),
+            ..NodeStyle::default()
+        }),
+    ),));
+
+    let heading = view::widget(styled_text(
+        "登录 Bangumi 账号，开启真实追番同步",
+        TypeRole::Title,
+        TextWeight::Bold,
+        None,
+        Some(2),
+    ));
+
+    let mut desc = styled_text(
+        "登录你的 Bangumi 账号以同步真实追番进度、收藏状态与单集点格子。支持 Personal Access Token 与 OAuth2 授权，凭据仅加密保存于 Windows 凭据管理器。",
+        TypeRole::Body,
+        TextWeight::Regular,
+        Some(SemanticColorRole::Muted),
+        None,
+    );
+    {
+        let l = Arc::make_mut(&mut desc.style.layout);
+        l.max_width = Some(LengthSpec::Px(520.0));
+    }
+
+    let status_hint = if app.bangumi_sync_busy || app.bangumi_auth_busy {
+        Some(view::widget(meta_text(
+            "正在检查已保存的 Bangumi 凭据…",
+            SemanticColorRole::AccentOnSoft,
+        )))
+    } else {
+        None
+    };
+
+    let actions = view::widget(Stack::row(12.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::Center;
+        l.padding_top = Some(LengthSpec::Px(8.0));
+    }))
+    .children((
+        view::widget(primary_button("立即登录 Bangumi", ControlSize::Medium)).on_cx::<Activate>(
+            |_, _, cx| {
+                send_action(cx, AppAction::OpenBangumiAccountDialog);
+            },
+        ),
+        view::widget(secondary_button("先去「找番」探索", ControlSize::Medium).icon(DISCOVER_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::Navigate(Route::Discover));
+            }),
+    ));
+
+    let card = view::widget(surface_panel(14.0).with_layout(|l| {
+        l.max_width = Some(LengthSpec::Px(640.0));
+        l.padding_left = Some(LengthSpec::Px(40.0));
+        l.padding_right = Some(LengthSpec::Px(40.0));
+        l.padding_top = Some(LengthSpec::Px(44.0));
+        l.padding_bottom = Some(LengthSpec::Px(44.0));
+        l.align_items = AlignSpec::Center;
+    }))
+    .with(|col| {
+        col.add(badge_emblem);
+        col.add(heading);
+        col.add(view::widget(desc));
+        if let Some(hint) = status_hint {
+            col.add(hint);
+        }
+        col.add(actions);
+    });
+
+    view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::Center;
+                l.padding_left = Some(LengthSpec::Px(24.0));
+                l.padding_right = Some(LengthSpec::Px(24.0));
+                l.padding_top = Some(LengthSpec::Px(24.0));
+                l.padding_bottom = Some(LengthSpec::Px(48.0));
+            }),
+    )
+    .children((card,))
     .into_any()
 }
 

@@ -11,14 +11,15 @@ pub mod services;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
-    AirDay, AppPaths, AppSettings, BangumiSubject, CollectionStatus, DemoCatalog,
-    DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
-    EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference, MediaSourceItem, PieceState,
-    PlayerSettings, ScheduleDay, ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent,
-    SubjectImages, SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
-    format_jellyfin_episode_path,
+    AirDay, AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus,
+    DemoCatalog, DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState,
+    DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference, MediaSourceItem,
+    PieceState, PlayerSettings, ScheduleDay, ScheduleEntry, SpeedLimitMode, StorageError,
+    StorageIntent, SubjectImages, SuperResolutionPreference, ThemePreference,
+    WindowMaterialPreference, format_jellyfin_episode_path,
 };
 use anineko_download::AddDownloadRequest;
 use anineko_source::SourceQuery;
@@ -38,8 +39,8 @@ pub use live::{LiveRuntimeConfig, LiveServiceHooks};
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
 pub use services::{
-    AppServiceHooks, DiscoverQueryRequest, DiscoverQueryResponse, DiscoverQueryTarget,
-    NoopServiceHooks,
+    AppServiceHooks, BangumiAsyncEvent, DiscoverQueryRequest, DiscoverQueryResponse,
+    DiscoverQueryTarget, NoopServiceHooks,
 };
 
 /// Strongly-typed Bangumi subject identifier.
@@ -66,6 +67,27 @@ pub enum Route {
 
 /// Legacy alias retained for compatibility.
 pub type NavRoute = Route;
+
+/// Authentication tab selected inside the Bangumi Account modal dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BangumiAuthMethod {
+    /// Bangumi Personal Access Token (`https://next.bgm.tv/demo/access-token`, recommended).
+    #[default]
+    AccessToken,
+    /// Browser OAuth2 Authorization Code flow with local loopback callback.
+    OAuth2,
+}
+
+impl BangumiAuthMethod {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::AccessToken => "访问令牌 (推荐)",
+            Self::OAuth2 => "OAuth2 授权",
+        }
+    }
+}
 
 /// View density toggle on `我的追番`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -960,6 +982,16 @@ pub enum AppAction {
     },
 
     // Bangumi Account
+    OpenBangumiAccountDialog,
+    CloseBangumiAccountDialog,
+    SetBangumiAuthMethod(BangumiAuthMethod),
+    SetBangumiTokenInput(String),
+    SetBangumiOAuthClientId(String),
+    SetBangumiOAuthClientSecret(String),
+    SubmitBangumiTokenLogin,
+    StartBangumiOAuthLogin,
+    CancelBangumiOAuthLogin,
+    SyncBangumiCollections,
     ConnectBangumiToken {
         access_token: String,
         username: Option<String>,
@@ -1005,6 +1037,18 @@ pub struct AninekoApp {
     pub bangumi_hydrated: bool,
     pub trending_subject_ids: Vec<SubjectId>,
     pub top_ranked_subject_ids: Vec<SubjectId>,
+
+    // Bangumi Account modal & async auth/sync state (secrets kept in memory only, cleared on close/submit)
+    pub bangumi_dialog_open: bool,
+    pub bangumi_auth_method: BangumiAuthMethod,
+    pub bangumi_token_input: String,
+    pub bangumi_oauth_client_id: String,
+    pub bangumi_oauth_client_secret: String,
+    pub bangumi_auth_busy: bool,
+    pub bangumi_oauth_waiting: bool,
+    pub bangumi_auth_error: Option<String>,
+    pub bangumi_sync_busy: bool,
+    pending_external_urls: Vec<String>,
 
     // 找番 (Discover) state
     pub discover_tab: DiscoverTab,
@@ -1096,11 +1140,17 @@ impl AninekoApp {
         if settings.download.stream_cache_dir.is_empty() {
             settings.download.stream_cache_dir = r"%LOCALAPPDATA%\Anineko\stream_cache".into();
         }
-        settings.bangumi.connected = true;
-        settings.bangumi.username = Some("sena".into());
-        settings.bangumi.nickname = Some("Sena".into());
+        // Default Bangumi account MUST be disconnected (no fake hardcoded account).
+        settings.bangumi = BangumiAccountConfig::default();
 
-        let catalog = rich_demo_catalog();
+        let mut catalog = rich_demo_catalog();
+        // In live mode with no connected Bangumi account, clear synthetic demo collection flags
+        // so `我的追番` honestly shows the unauthenticated onboarding state instead of fake items.
+        if services.is_live_bangumi_service() && !settings.bangumi.connected {
+            for sub in &mut catalog.subjects {
+                sub.collection = None;
+            }
+        }
         let trending_subject_ids: Vec<SubjectId> = catalog.subjects.iter().map(|s| s.id).collect();
         let mut top_ranked: Vec<&BangumiSubject> = catalog.subjects.iter().collect();
         top_ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
@@ -1147,6 +1197,16 @@ impl AninekoApp {
             bangumi_hydrated: false,
             trending_subject_ids,
             top_ranked_subject_ids,
+            bangumi_dialog_open: false,
+            bangumi_auth_method: BangumiAuthMethod::AccessToken,
+            bangumi_token_input: String::new(),
+            bangumi_oauth_client_id: String::new(),
+            bangumi_oauth_client_secret: String::new(),
+            bangumi_auth_busy: false,
+            bangumi_oauth_waiting: false,
+            bangumi_auth_error: None,
+            bangumi_sync_busy: false,
+            pending_external_urls: Vec::new(),
             discover_tab: DiscoverTab::Featured,
             discover_day: AirDay::Friday,
             discover_search_query: String::new(),
@@ -1203,6 +1263,15 @@ impl AninekoApp {
         let mut app = Self::new(paths.clone(), services);
         if paths.settings_file().exists() {
             app.settings = load_settings(&paths)?;
+            // In live mode, never blindly trust a persisted `connected = true` flag until
+            // Windows Credential Manager confirms a real saved token via `restore_saved_session()`.
+            if app.services.is_live_bangumi_service() {
+                app.settings.bangumi = BangumiAccountConfig::default();
+                app.clear_all_collection_flags();
+            }
+            if let Some(client_id) = app.settings.bangumi_oauth_client_id.clone() {
+                app.bangumi_oauth_client_id = client_id;
+            }
             app.playback.volume = app.settings.player.volume;
             app.playback
                 .enhancement
@@ -1215,6 +1284,13 @@ impl AninekoApp {
             app.rescan_local_library();
         }
         Ok(app)
+    }
+
+    /// Triggers asynchronous startup restoration of any saved Bangumi credential from the OS keyring.
+    pub fn request_bangumi_session_restore(&mut self) {
+        if self.services.request_restore_bangumi_session() {
+            self.bangumi_sync_busy = true;
+        }
     }
 
     /// Replaces the service hooks implementation.
@@ -1244,8 +1320,7 @@ impl AninekoApp {
             return false;
         }
 
-        // Preserve any local subjects that have real Bangumi IDs & rich local episode progress
-        // (e.g. Frieren 400602, Bocchi 328609, Makeine 464376, Dandadan 467461, GBC 431767).
+        let is_authenticated = self.settings.bangumi.connected;
         let prev_map: BTreeMap<SubjectId, BangumiSubject> = self
             .catalog
             .subjects
@@ -1263,8 +1338,11 @@ impl AninekoApp {
             if incoming.display_title().trim().is_empty() {
                 return;
             }
+            if !is_authenticated {
+                incoming.collection = None;
+            }
             if let Some(prev) = prev_map.get(&incoming.id) {
-                if incoming.collection.is_none() {
+                if is_authenticated && incoming.collection.is_none() {
                     incoming.collection = prev.collection;
                 }
                 if incoming.summary.trim().is_empty() && !prev.summary.trim().is_empty() {
@@ -1288,7 +1366,9 @@ impl AninekoApp {
                 if !prev.episodes.is_empty() {
                     if incoming.episodes.is_empty() {
                         incoming.episodes = prev.episodes.clone();
-                        incoming.watched_episodes = prev.watched_episodes;
+                        if is_authenticated {
+                            incoming.watched_episodes = prev.watched_episodes;
+                        }
                     } else {
                         for ep in &mut incoming.episodes {
                             if let Some(old) = prev
@@ -1296,7 +1376,9 @@ impl AninekoApp {
                                 .iter()
                                 .find(|e| (e.number - ep.number).abs() < 0.05)
                             {
-                                ep.status = old.status;
+                                if is_authenticated || old.status != EpisodeStatus::Watched {
+                                    ep.status = old.status;
+                                }
                                 ep.download_progress = old.download_progress;
                                 ep.local_path = old.local_path.clone();
                                 ep.resume_position_secs = old.resume_position_secs;
@@ -1408,53 +1490,30 @@ impl AninekoApp {
         for sub in payload.calendar_subjects {
             ingest(sub);
         }
+        drop(ingest);
+
+        // 7. If authenticated, retain any real user-synced Bangumi collections even if they
+        // are older classics not present in current seasonal/trending/calendar payloads.
+        if is_authenticated {
+            for prev in prev_map.values() {
+                if prev.collection.is_some() && !merged_map.contains_key(&prev.id) {
+                    let id = prev.id;
+                    merged_map.insert(id, prev.clone());
+                    if seen.insert(id) {
+                        ordered_ids.push(id);
+                    }
+                }
+            }
+        }
 
         if merged_map.is_empty() {
             return false;
         }
 
-        // Ensure "在看" has 10 lush real Bangumi anime (2 full 5-column poster rows),
-        // plus populated "想看" / "看过" / "搁置" tabs for an authentic Animeko experience.
-        let mut watching_count = merged_map
-            .values()
-            .filter(|s| s.collection == Some(CollectionStatus::Watching))
-            .count();
-        let mut wish_count = merged_map
-            .values()
-            .filter(|s| s.collection == Some(CollectionStatus::Wish))
-            .count();
-        let mut done_count = merged_map
-            .values()
-            .filter(|s| s.collection == Some(CollectionStatus::Done))
-            .count();
-
-        for &id in &trending_ids {
-            if let Some(sub) = merged_map.get_mut(&id)
-                && sub.collection.is_none()
-                && sub.images.poster_url.starts_with("http")
-            {
-                if watching_count < 10 && sub.total_episodes > 1 {
-                    sub.collection = Some(CollectionStatus::Watching);
-                    let total = sub.total_episodes;
-                    let watched = (total / 2).clamp(1, total.saturating_sub(1).max(1));
-                    sub.watched_episodes = watched;
-                    for ep in &mut sub.episodes {
-                        if (ep.number.round() as u32) <= watched {
-                            ep.status = EpisodeStatus::Watched;
-                        }
-                    }
-                    watching_count += 1;
-                } else if wish_count < 5 {
-                    sub.collection = Some(CollectionStatus::Wish);
-                    wish_count += 1;
-                } else if done_count < 5 {
-                    sub.collection = Some(CollectionStatus::Done);
-                    sub.watched_episodes = sub.total_episodes.max(1);
-                    for ep in &mut sub.episodes {
-                        ep.status = EpisodeStatus::Watched;
-                    }
-                    done_count += 1;
-                }
+        // Never synthesize fake collection flags when unauthenticated.
+        if !is_authenticated {
+            for sub in merged_map.values_mut() {
+                sub.collection = None;
             }
         }
 
@@ -1622,7 +1681,21 @@ impl AninekoApp {
             changed = true;
         }
 
+        // Poll completed asynchronous Bangumi Account & Collection Sync events.
+        let bangumi_events = self.services.poll_bangumi_events();
+        if !bangumi_events.is_empty() {
+            for ev in bangumi_events {
+                self.apply_bangumi_event(ev);
+            }
+            changed = true;
+        }
+
         changed
+    }
+
+    /// Alias for [`Self::tick_live_services`].
+    pub fn poll_live_updates(&mut self) -> bool {
+        self.tick_live_services()
     }
 
     /// Returns true while any asynchronous Bangumi Discover query is still in flight.
@@ -1631,6 +1704,46 @@ impl AninekoApp {
         self.pending_season_query_id.is_some()
             || self.pending_index_query_id.is_some()
             || self.pending_genre_query_id.is_some()
+    }
+
+    /// Returns true while any Bangumi authentication, OAuth2 callback wait, or collection sync is active.
+    #[must_use]
+    pub fn has_pending_bangumi_activity(&self) -> bool {
+        self.bangumi_auth_busy || self.bangumi_oauth_waiting || self.bangumi_sync_busy
+    }
+
+    /// Drains any external HTTPS URLs queued by async flows (e.g. OAuth2 browser authorization).
+    pub fn take_pending_external_urls(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_external_urls)
+    }
+
+    /// Total number of anime subjects currently tracked across all 5 Bangumi collection buckets.
+    #[must_use]
+    pub fn total_bangumi_collection_count(&self) -> usize {
+        self.catalog
+            .subjects
+            .iter()
+            .filter(|s| s.collection.is_some())
+            .count()
+    }
+
+    /// Human-readable relative/formatted Chinese label for the last successful Bangumi sync time.
+    #[must_use]
+    pub fn format_last_sync_zh(&self) -> String {
+        let Some(ts) = self.settings.bangumi_last_sync_unix else {
+            return "尚未同步".into();
+        };
+        let now = now_unix_secs();
+        let diff = now.saturating_sub(ts);
+        if diff < 60 {
+            "刚刚同步".into()
+        } else if diff < 3600 {
+            format!("{} 分钟前", diff / 60)
+        } else if diff < 86_400 {
+            format!("{} 小时前", diff / 3600)
+        } else {
+            format!("{} 天前", diff / 86_400)
+        }
     }
 
     /// Queries the live multi-source aggregator for a subject/episode and refreshes `catalog.sources`.
@@ -1668,10 +1781,13 @@ impl AninekoApp {
                     self.previous_route = self.route;
                 }
                 self.route = route;
-                if let Route::Watch(subject_id) = route
-                    && self.playback.subject_id != subject_id
-                {
-                    self.activate_watch_subject(subject_id, None, None, false);
+                if let Route::Watch(subject_id) = route {
+                    if self.playback.subject_id != subject_id {
+                        self.activate_watch_subject(subject_id, None, None, false);
+                    }
+                    if self.settings.bangumi.connected {
+                        let _ = self.services.request_refresh_subject_detail(subject_id);
+                    }
                 }
             }
             AppAction::GoBack => {
@@ -1813,6 +1929,14 @@ impl AninekoApp {
                 self.tracking_view_mode = mode;
             }
             AppAction::SetSubjectCollection { subject_id, status } => {
+                if self.services.is_live_bangumi_service() && !self.settings.bangumi.connected {
+                    self.push_toast(
+                        "请先登录 Bangumi 账号",
+                        Some("登录后即可同步真实追番收藏与进度".into()),
+                        ToastSeverity::Warning,
+                    );
+                    return;
+                }
                 let title = if let Some(subject) = self.subject_mut(subject_id) {
                     subject.collection = Some(status);
                     Some(subject.display_title().to_owned())
@@ -1821,9 +1945,14 @@ impl AninekoApp {
                 };
                 if let Some(title) = title {
                     self.services.on_collection_updated(subject_id, status);
+                    let detail = if self.settings.bangumi.connected {
+                        Some("正在同步至 Bangumi 收藏".into())
+                    } else {
+                        Some("离线预览模式：仅更新本地状态".into())
+                    };
                     self.push_toast(
                         format!("已将《{title}》标记为「{}」", status.label_zh()),
-                        Some("已同步至 Bangumi 收藏".into()),
+                        detail,
                         ToastSeverity::Success,
                     );
                 }
@@ -1833,17 +1962,30 @@ impl AninekoApp {
                 episode_id,
                 status,
             } => {
+                if self.services.is_live_bangumi_service() && !self.settings.bangumi.connected {
+                    self.push_toast(
+                        "请先登录 Bangumi 账号",
+                        Some("登录后即可将单集点格子同步至 Bangumi".into()),
+                        ToastSeverity::Warning,
+                    );
+                    return;
+                }
                 let updated = self.mutate_episode_status(subject_id, episode_id, status);
                 if let Some((title, ep_num)) = updated {
                     self.services
                         .on_episode_status_updated(subject_id, episode_id, status);
+                    let detail = if self.settings.bangumi.connected {
+                        Some("正在同步至 Bangumi 点格子".into())
+                    } else {
+                        Some("离线预览模式：仅更新本地进度".into())
+                    };
                     self.push_toast(
                         format!(
                             "《{title}》第 {} 话 → {}",
                             format_ep(ep_num),
                             status.label_zh()
                         ),
-                        Some("Bangumi 点格子状态已更新".into()),
+                        detail,
                         ToastSeverity::Success,
                     );
                 }
@@ -2238,28 +2380,192 @@ impl AninekoApp {
             } => {
                 self.play_local_file(subject_id, &title, episode_number, &path);
             }
+            AppAction::OpenBangumiAccountDialog => {
+                self.bangumi_dialog_open = true;
+                self.bangumi_auth_error = None;
+                if self.bangumi_oauth_client_id.is_empty()
+                    && let Some(saved_id) = &self.settings.bangumi_oauth_client_id
+                {
+                    self.bangumi_oauth_client_id = saved_id.clone();
+                }
+            }
+            AppAction::CloseBangumiAccountDialog => {
+                self.bangumi_dialog_open = false;
+                self.bangumi_token_input.clear();
+                self.bangumi_oauth_client_secret.clear();
+                self.bangumi_auth_error = None;
+                if self.bangumi_oauth_waiting {
+                    self.services.cancel_bangumi_oauth_login();
+                    self.bangumi_oauth_waiting = false;
+                    self.bangumi_auth_busy = false;
+                }
+            }
+            AppAction::SetBangumiAuthMethod(method) => {
+                self.bangumi_auth_method = method;
+                self.bangumi_auth_error = None;
+            }
+            AppAction::SetBangumiTokenInput(token) => {
+                self.bangumi_token_input = token;
+                self.bangumi_auth_error = None;
+            }
+            AppAction::SetBangumiOAuthClientId(client_id) => {
+                self.bangumi_oauth_client_id = client_id;
+                self.bangumi_auth_error = None;
+            }
+            AppAction::SetBangumiOAuthClientSecret(client_secret) => {
+                self.bangumi_oauth_client_secret = client_secret;
+                self.bangumi_auth_error = None;
+            }
+            AppAction::SubmitBangumiTokenLogin => {
+                if self.bangumi_auth_busy {
+                    return;
+                }
+                let token = self.bangumi_token_input.trim().to_owned();
+                if token.is_empty() {
+                    self.bangumi_auth_error = Some("请输入 Bangumi Personal Access Token".into());
+                    return;
+                }
+                self.bangumi_auth_error = None;
+                self.bangumi_token_input.clear();
+
+                if self.services.submit_bangumi_token_login(&token) {
+                    self.bangumi_auth_busy = true;
+                } else if let Some(account) = self.services.on_bangumi_connect(&token, None) {
+                    let display = account
+                        .nickname
+                        .clone()
+                        .or_else(|| account.username.clone())
+                        .unwrap_or_else(|| "Bangumi".into());
+                    self.settings.bangumi = account;
+                    self.settings.bangumi_last_sync_unix = Some(now_unix_secs());
+                    self.bangumi_dialog_open = false;
+                    let _ = save_settings(&self.paths, &self.settings);
+                    self.push_toast(
+                        format!("已登录 Bangumi · {display}"),
+                        Some("凭据已加密保存于 Windows 凭据管理器".into()),
+                        ToastSeverity::Success,
+                    );
+                } else if !self.services.is_live_bangumi_service() {
+                    self.settings.bangumi = BangumiAccountConfig {
+                        user_id: None,
+                        username: Some("bangumi_user".into()),
+                        nickname: Some("Bangumi 离线用户".into()),
+                        avatar_url: None,
+                        connected: true,
+                    };
+                    self.settings.bangumi_last_sync_unix = Some(now_unix_secs());
+                    self.bangumi_dialog_open = false;
+                    self.push_toast("Bangumi 令牌已配置（离线模式）", None, ToastSeverity::Info);
+                } else {
+                    self.bangumi_auth_error =
+                        Some("无法验证 Bangumi 令牌，请检查网络或令牌是否有效".into());
+                }
+            }
+            AppAction::StartBangumiOAuthLogin => {
+                if self.bangumi_auth_busy || self.bangumi_oauth_waiting {
+                    return;
+                }
+                let client_id = self.bangumi_oauth_client_id.trim().to_owned();
+                let client_secret = self.bangumi_oauth_client_secret.trim().to_owned();
+                if client_id.is_empty() {
+                    self.bangumi_auth_error = Some("请输入 Bangumi OAuth2 App ID".into());
+                    return;
+                }
+                if client_secret.is_empty() {
+                    self.bangumi_auth_error = Some("请输入 Bangumi OAuth2 App Secret".into());
+                    return;
+                }
+                self.bangumi_auth_error = None;
+                self.settings.bangumi_oauth_client_id = Some(client_id.clone());
+                self.bangumi_oauth_client_secret.clear();
+                let _ = save_settings(&self.paths, &self.settings);
+
+                if self
+                    .services
+                    .start_bangumi_oauth_login(&client_id, &client_secret)
+                {
+                    self.bangumi_auth_busy = true;
+                    self.bangumi_oauth_waiting = true;
+                } else {
+                    self.bangumi_auth_error =
+                        Some("当前处于离线模式，无法启动本地 OAuth2 浏览器授权".into());
+                }
+            }
+            AppAction::CancelBangumiOAuthLogin => {
+                self.services.cancel_bangumi_oauth_login();
+                self.bangumi_oauth_waiting = false;
+                self.bangumi_auth_busy = false;
+                self.bangumi_oauth_client_secret.clear();
+                self.bangumi_auth_error = Some("已取消浏览器授权".into());
+            }
+            AppAction::SyncBangumiCollections => {
+                if !self.settings.bangumi.connected {
+                    self.push_toast(
+                        "请先登录 Bangumi 账号",
+                        Some("登录后即可拉取真实追番列表".into()),
+                        ToastSeverity::Warning,
+                    );
+                    return;
+                }
+                if self.bangumi_sync_busy {
+                    return;
+                }
+                if self.services.request_sync_bangumi_collections() {
+                    self.bangumi_sync_busy = true;
+                } else {
+                    self.settings.bangumi_last_sync_unix = Some(now_unix_secs());
+                    self.push_toast("已完成本地追番列表刷新", None, ToastSeverity::Info);
+                }
+            }
             AppAction::ConnectBangumiToken {
                 access_token,
                 username,
             } => {
+                if access_token.trim().is_empty() {
+                    self.push_toast("Bangumi 令牌不能为空", None, ToastSeverity::Warning);
+                    return;
+                }
                 if let Some(account) = self
                     .services
                     .on_bangumi_connect(&access_token, username.as_deref())
                 {
                     self.settings.bangumi = account;
+                    self.settings.bangumi_last_sync_unix = Some(now_unix_secs());
+                    let _ = save_settings(&self.paths, &self.settings);
                     self.push_toast("已连接 Bangumi 账号", None, ToastSeverity::Success);
-                } else {
+                } else if !self.services.is_live_bangumi_service() {
                     self.settings.bangumi.connected = true;
                     if username.is_some() {
                         self.settings.bangumi.username = username;
                     }
                     self.push_toast("Bangumi 令牌已配置", None, ToastSeverity::Info);
+                } else {
+                    self.settings.bangumi = BangumiAccountConfig::default();
+                    self.push_toast(
+                        "Bangumi 令牌验证失败",
+                        Some("Token 无效或网络不可达".into()),
+                        ToastSeverity::Error,
+                    );
                 }
             }
             AppAction::DisconnectBangumi => {
+                self.services.cancel_bangumi_oauth_login();
                 self.services.on_bangumi_disconnect();
-                self.settings.bangumi = Default::default();
-                self.push_toast("已断开 Bangumi 账号连接", None, ToastSeverity::Info);
+                self.settings.bangumi = BangumiAccountConfig::default();
+                self.settings.bangumi_last_sync_unix = None;
+                self.bangumi_auth_busy = false;
+                self.bangumi_oauth_waiting = false;
+                self.bangumi_sync_busy = false;
+                self.bangumi_auth_error = None;
+                self.bangumi_token_input.clear();
+                self.bangumi_oauth_client_secret.clear();
+                self.clear_all_collection_flags();
+                let _ = save_settings(&self.paths, &self.settings);
+                self.push_toast(
+                    "已退出 Bangumi 账号",
+                    Some("已清除 Windows 凭据管理器中的登录凭据".into()),
+                    ToastSeverity::Info,
+                );
             }
             AppAction::ToggleCommandPalette => {
                 self.command_palette_open = !self.command_palette_open;
@@ -3080,6 +3386,18 @@ impl AninekoApp {
         // 3. Quick actions
         let actions = [
             (
+                "action:bangumi_account",
+                "登录 / 管理 Bangumi 账号",
+                "配置个人访问令牌或 OAuth2 授权以同步真实追番",
+                None,
+            ),
+            (
+                "action:sync_bangumi",
+                "立即同步 Bangumi 追番列表",
+                "从 Bangumi 拉取最新五态收藏并推送待同步点格子",
+                None,
+            ),
+            (
                 "action:new_download",
                 "新建缓存任务",
                 "粘贴磁力链 / HTTP / HLS 并预解析",
@@ -3173,6 +3491,246 @@ impl AninekoApp {
     // -------------------------------------------------------------------------
     // Internal Helpers
     // -------------------------------------------------------------------------
+
+    fn clear_all_collection_flags(&mut self) {
+        for subject in &mut self.catalog.subjects {
+            subject.collection = None;
+        }
+    }
+
+    fn apply_bangumi_event(&mut self, event: BangumiAsyncEvent) {
+        match event {
+            BangumiAsyncEvent::SessionMissing => {
+                self.bangumi_sync_busy = false;
+                self.bangumi_auth_busy = false;
+                self.bangumi_oauth_waiting = false;
+                let was_connected = self.settings.bangumi.connected;
+                self.settings.bangumi = BangumiAccountConfig::default();
+                self.settings.bangumi_last_sync_unix = None;
+                self.clear_all_collection_flags();
+                if was_connected {
+                    let _ = save_settings(&self.paths, &self.settings);
+                }
+            }
+            BangumiAsyncEvent::SessionExpired(msg) => {
+                self.bangumi_sync_busy = false;
+                self.bangumi_auth_busy = false;
+                self.bangumi_oauth_waiting = false;
+                self.settings.bangumi = BangumiAccountConfig::default();
+                self.settings.bangumi_last_sync_unix = None;
+                self.clear_all_collection_flags();
+                let _ = save_settings(&self.paths, &self.settings);
+                self.push_toast("Bangumi 登录凭据已过期", Some(msg), ToastSeverity::Warning);
+            }
+            BangumiAsyncEvent::AuthSucceeded {
+                account,
+                collections,
+                synced_at_unix,
+                silent,
+            } => {
+                let display = account
+                    .nickname
+                    .clone()
+                    .or_else(|| account.username.clone())
+                    .unwrap_or_else(|| "Bangumi".into());
+                let count = collections.len();
+                self.settings.bangumi = account;
+                self.bangumi_auth_busy = false;
+                self.bangumi_oauth_waiting = false;
+                self.bangumi_sync_busy = false;
+                self.bangumi_auth_error = None;
+                self.bangumi_token_input.clear();
+                self.bangumi_oauth_client_secret.clear();
+                self.apply_bangumi_collections(collections, synced_at_unix);
+                if !silent {
+                    self.bangumi_dialog_open = false;
+                    self.push_toast(
+                        format!("已登录 Bangumi · {display}"),
+                        Some(format!("已同步 {count} 部真实追番收藏")),
+                        ToastSeverity::Success,
+                    );
+                }
+            }
+            BangumiAsyncEvent::AuthFailed(message) => {
+                self.bangumi_auth_busy = false;
+                self.bangumi_oauth_waiting = false;
+                self.bangumi_sync_busy = false;
+                self.bangumi_auth_error = Some(message.clone());
+                self.push_toast("Bangumi 登录失败", Some(message), ToastSeverity::Error);
+            }
+            BangumiAsyncEvent::OAuthAuthorizeReady { authorize_url } => {
+                if authorize_url.starts_with("https://") {
+                    self.pending_external_urls.push(authorize_url);
+                }
+            }
+            BangumiAsyncEvent::OAuthCancelled => {
+                self.bangumi_oauth_waiting = false;
+                self.bangumi_auth_busy = false;
+            }
+            BangumiAsyncEvent::CollectionsSynced {
+                collections,
+                synced_at_unix,
+                silent,
+            } => {
+                let count = collections.len();
+                self.bangumi_sync_busy = false;
+                self.apply_bangumi_collections(collections, synced_at_unix);
+                if !silent {
+                    self.push_toast(
+                        format!("Bangumi 追番同步完成（共 {count} 部）"),
+                        Some("已更新全部五态收藏与观看进度".into()),
+                        ToastSeverity::Success,
+                    );
+                }
+            }
+            BangumiAsyncEvent::SubjectDetailRefreshed(incoming) => {
+                self.apply_subject_detail_refresh(incoming);
+            }
+            BangumiAsyncEvent::SyncError { operation, message } => {
+                self.bangumi_sync_busy = false;
+                self.push_toast(
+                    format!("Bangumi {operation}失败"),
+                    Some(message),
+                    ToastSeverity::Error,
+                );
+            }
+        }
+    }
+
+    fn apply_bangumi_collections(&mut self, collections: Vec<BangumiSubject>, synced_at_unix: u64) {
+        self.clear_all_collection_flags();
+        for mut incoming in collections {
+            if incoming.display_title().trim().is_empty() {
+                continue;
+            }
+            let watched = incoming.watched_episodes;
+            if incoming.episodes.is_empty() {
+                let total = incoming.total_episodes.max(watched).clamp(1, 200);
+                let mut synth = synth_episodes_for_subject(&incoming, total);
+                for ep in &mut synth {
+                    if (ep.number.round() as u32) <= watched {
+                        ep.status = EpisodeStatus::Watched;
+                    } else if ep.status == EpisodeStatus::Watched {
+                        ep.status = EpisodeStatus::Unwatched;
+                    }
+                }
+                incoming.episodes = synth;
+                if incoming.total_episodes == 0 {
+                    incoming.total_episodes = total;
+                }
+            }
+            if let Some(existing) = self.subject_mut(incoming.id) {
+                existing.collection = incoming.collection;
+                existing.watched_episodes = incoming.watched_episodes;
+                if incoming.total_episodes > 0 {
+                    existing.total_episodes = incoming.total_episodes;
+                }
+                if incoming.aired_episodes > 0 {
+                    existing.aired_episodes = incoming.aired_episodes;
+                }
+                if incoming.score > 0.0 {
+                    existing.score = incoming.score;
+                }
+                if incoming.rank.is_some() {
+                    existing.rank = incoming.rank;
+                }
+                if incoming.images.poster_url.starts_with("http") {
+                    existing.images = incoming.images;
+                }
+                if existing.summary.trim().is_empty() && !incoming.summary.trim().is_empty() {
+                    existing.summary = incoming.summary;
+                }
+                if existing.air_date.trim().is_empty() && !incoming.air_date.trim().is_empty() {
+                    existing.air_date = incoming.air_date;
+                }
+                for tag in incoming.tags {
+                    if !existing.tags.iter().any(|t| t == &tag) && existing.tags.len() < 16 {
+                        existing.tags.push(tag);
+                    }
+                }
+                if existing.episodes.is_empty() {
+                    existing.episodes = incoming.episodes;
+                } else {
+                    for ep in &mut existing.episodes {
+                        let ep_num = ep.number.round() as u32;
+                        if ep_num <= watched {
+                            ep.status = EpisodeStatus::Watched;
+                        } else if ep.status == EpisodeStatus::Watched {
+                            ep.status = EpisodeStatus::Unwatched;
+                        }
+                    }
+                }
+            } else {
+                self.catalog.subjects.push(incoming);
+            }
+        }
+        self.settings.bangumi_last_sync_unix = Some(synced_at_unix);
+        let _ = save_settings(&self.paths, &self.settings);
+    }
+
+    fn apply_subject_detail_refresh(&mut self, mut incoming: BangumiSubject) {
+        if incoming.display_title().trim().is_empty() {
+            return;
+        }
+        let sid = incoming.id;
+        if let Some(existing) = self.subject_mut(sid) {
+            if incoming.collection.is_none() {
+                incoming.collection = existing.collection;
+            }
+            if incoming.summary.trim().is_empty() && !existing.summary.trim().is_empty() {
+                incoming.summary = existing.summary.clone();
+            }
+            if incoming.studio.is_none() {
+                incoming.studio = existing.studio.clone();
+            }
+            if !incoming.images.poster_url.starts_with("http")
+                && existing.images.poster_url.starts_with("http")
+            {
+                incoming.images = existing.images.clone();
+            }
+            if !incoming.episodes.is_empty() {
+                for ep in &mut incoming.episodes {
+                    if let Some(old) = existing
+                        .episodes
+                        .iter()
+                        .find(|e| (e.number - ep.number).abs() < 0.05)
+                    {
+                        ep.download_progress = old.download_progress;
+                        ep.local_path = old.local_path.clone();
+                        ep.resume_position_secs = old.resume_position_secs;
+                        if ep.status == EpisodeStatus::Unwatched
+                            && matches!(
+                                old.status,
+                                EpisodeStatus::Cached | EpisodeStatus::Downloading
+                            )
+                        {
+                            ep.status = old.status;
+                        }
+                    }
+                }
+            } else {
+                incoming.episodes = existing.episodes.clone();
+            }
+            *existing = incoming;
+        } else {
+            self.catalog.subjects.push(incoming);
+        }
+
+        if self.playback.subject_id == sid
+            && let Some(sub) = self.subject(sid).cloned()
+            && let Some(ep) = sub
+                .episodes
+                .iter()
+                .find(|e| (e.number - self.playback.episode_number).abs() < 0.05)
+                .or_else(|| sub.episodes.first())
+        {
+            self.playback.episode_id = ep.id;
+            self.playback.episode_number = ep.number;
+            if !ep.display_title().is_empty() {
+                self.playback.episode_title = ep.display_title().to_owned();
+            }
+        }
+    }
 
     fn trigger_season_query(&mut self) {
         let bounds = air_date_bounds_for_filter(self.discover_season_year, self.discover_quarter);
@@ -3647,6 +4205,8 @@ impl AninekoApp {
             "route:cache" => self.dispatch(AppAction::Navigate(Route::Cache)),
             "route:library" => self.dispatch(AppAction::Navigate(Route::Library)),
             "route:settings" => self.dispatch(AppAction::Navigate(Route::Settings)),
+            "action:bangumi_account" => self.dispatch(AppAction::OpenBangumiAccountDialog),
+            "action:sync_bangumi" => self.dispatch(AppAction::SyncBangumiCollections),
             "action:new_download" => self.dispatch(AppAction::OpenNewDownloadDialog(None)),
             "action:add_library_dir" => {
                 self.dispatch(AppAction::Navigate(Route::Library));
@@ -3931,6 +4491,12 @@ impl AninekoApp {
         });
         synthetic_id
     }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn is_curated_genre_tag(tag: &str) -> bool {
@@ -4511,7 +5077,7 @@ mod tests {
 
         app.dispatch(AppAction::ConnectBangumiToken {
             access_token: "test-pat-123".into(),
-            username: Some("sena".into()),
+            username: Some("test_user".into()),
         });
         assert!(app.settings.bangumi.connected);
         assert!(hooks.tracker().is_authenticated());
@@ -5093,5 +5659,183 @@ mod tests {
         app.dispatch(AppAction::SetWatchStageHovered(true));
         app.dispatch(AppAction::Navigate(Route::Tracking));
         assert!(!app.watch_stage_hovered);
+    }
+
+    #[test]
+    fn default_account_is_disconnected_and_live_mode_clears_synthetic_collections() {
+        let app = AninekoApp::default();
+        assert!(!app.settings.bangumi.connected);
+        assert!(app.settings.bangumi.username.is_none());
+        assert!(app.settings.bangumi.nickname.is_none());
+
+        struct LiveStub {
+            events: std::sync::Mutex<Vec<BangumiAsyncEvent>>,
+            cancelled: AtomicUsize,
+            detail_requests: std::sync::Mutex<Vec<u64>>,
+        }
+
+        impl AppServiceHooks for LiveStub {
+            fn is_live_bangumi_service(&self) -> bool {
+                true
+            }
+            fn submit_bangumi_token_login(&self, _access_token: &str) -> bool {
+                true
+            }
+            fn start_bangumi_oauth_login(&self, _client_id: &str, _client_secret: &str) -> bool {
+                true
+            }
+            fn cancel_bangumi_oauth_login(&self) {
+                self.cancelled.fetch_add(1, Ordering::SeqCst);
+            }
+            fn request_sync_bangumi_collections(&self) -> bool {
+                true
+            }
+            fn request_refresh_subject_detail(&self, subject_id: u64) -> bool {
+                self.detail_requests.lock().unwrap().push(subject_id);
+                true
+            }
+            fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let stub = Arc::new(LiveStub {
+            events: std::sync::Mutex::new(Vec::new()),
+            cancelled: AtomicUsize::new(0),
+            detail_requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let paths = temp_app_paths("bangumi-account-flow");
+        let mut live_app = AninekoApp::new(paths.clone(), stub.clone());
+
+        // Live unauthenticated startup MUST NOT show synthetic collections!
+        assert!(!live_app.settings.bangumi.connected);
+        assert_eq!(live_app.total_bangumi_collection_count(), 0);
+        assert!(
+            live_app
+                .subjects_in_collection(CollectionStatus::Watching)
+                .is_empty()
+        );
+
+        // Live hydration while unauthenticated still loads subjects for Discover, but keeps tracking empty.
+        let hydrated = live_app.apply_bangumi_hydration(BangumiHydrationPayload {
+            trending_subjects: vec![test_subject(
+                880_001,
+                "公开热门番",
+                "2026-10-01",
+                8.5,
+                Some(20),
+                &["奇幻"],
+                None,
+            )],
+            ..Default::default()
+        });
+        assert!(hydrated);
+        assert!(live_app.subject(880_001).is_some());
+        assert_eq!(live_app.total_bangumi_collection_count(), 0);
+
+        // Open dialog and test empty token validation.
+        live_app.dispatch(AppAction::OpenBangumiAccountDialog);
+        assert!(live_app.bangumi_dialog_open);
+        live_app.dispatch(AppAction::SubmitBangumiTokenLogin);
+        assert!(live_app.bangumi_auth_error.is_some());
+        assert!(!live_app.bangumi_auth_busy);
+
+        // Submit non-empty token -> enters busy state and clears secret from memory immediately.
+        live_app.dispatch(AppAction::SetBangumiTokenInput("pat-secret-value".into()));
+        live_app.dispatch(AppAction::SubmitBangumiTokenLogin);
+        assert!(live_app.bangumi_auth_busy);
+        assert!(live_app.bangumi_token_input.is_empty());
+
+        // Auth failure surfaces error inline.
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::AuthFailed(
+                "Token 无效或已过期 (HTTP 401)".into(),
+            ));
+        assert!(live_app.tick_live_services());
+        assert!(!live_app.bangumi_auth_busy);
+        assert!(!live_app.settings.bangumi.connected);
+        assert!(
+            live_app
+                .bangumi_auth_error
+                .as_deref()
+                .is_some_and(|e| e.contains("401"))
+        );
+
+        // OAuth2 flow queues browser URL and cancels cleanly.
+        live_app.dispatch(AppAction::SetBangumiAuthMethod(BangumiAuthMethod::OAuth2));
+        live_app.dispatch(AppAction::SetBangumiOAuthClientId("bgm12345".into()));
+        live_app.dispatch(AppAction::SetBangumiOAuthClientSecret("sec999".into()));
+        live_app.dispatch(AppAction::StartBangumiOAuthLogin);
+        assert!(live_app.bangumi_oauth_waiting);
+        assert!(live_app.bangumi_oauth_client_secret.is_empty());
+        assert_eq!(
+            live_app.settings.bangumi_oauth_client_id.as_deref(),
+            Some("bgm12345")
+        );
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::OAuthAuthorizeReady {
+                authorize_url: "https://bgm.tv/oauth/authorize?client_id=bgm12345".into(),
+            });
+        assert!(live_app.tick_live_services());
+        assert_eq!(
+            live_app.take_pending_external_urls(),
+            vec!["https://bgm.tv/oauth/authorize?client_id=bgm12345".to_owned()]
+        );
+        live_app.dispatch(AppAction::CancelBangumiOAuthLogin);
+        assert!(!live_app.bangumi_oauth_waiting);
+        assert_eq!(stub.cancelled.load(Ordering::SeqCst), 1);
+
+        // Real AuthSucceeded populates account & collections and closes dialog.
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::AuthSucceeded {
+                account: BangumiAccountConfig {
+                    user_id: Some(777_888),
+                    username: Some("real_bgm_user".into()),
+                    nickname: Some("真实昵称".into()),
+                    avatar_url: None,
+                    connected: true,
+                },
+                collections: vec![test_subject(
+                    880_001,
+                    "公开热门番",
+                    "2026-10-01",
+                    8.5,
+                    Some(20),
+                    &["奇幻"],
+                    Some(CollectionStatus::Watching),
+                )],
+                synced_at_unix: 1_800_000_000,
+                silent: false,
+            });
+        assert!(live_app.tick_live_services());
+        assert!(live_app.settings.bangumi.connected);
+        assert_eq!(
+            live_app.settings.bangumi.nickname.as_deref(),
+            Some("真实昵称")
+        );
+        assert!(!live_app.bangumi_dialog_open);
+        assert_eq!(
+            live_app
+                .subjects_in_collection(CollectionStatus::Watching)
+                .len(),
+            1
+        );
+
+        // Navigating to Watch while logged in requests async subject detail refresh.
+        live_app.dispatch(AppAction::Navigate(Route::Watch(880_001)));
+        assert_eq!(*stub.detail_requests.lock().unwrap(), vec![880_001]);
+
+        // Disconnect clears account & collection flags.
+        live_app.dispatch(AppAction::DisconnectBangumi);
+        assert!(!live_app.settings.bangumi.connected);
+        assert_eq!(live_app.total_bangumi_collection_count(), 0);
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

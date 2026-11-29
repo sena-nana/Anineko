@@ -949,6 +949,12 @@ pub struct AppSettings {
     pub download: DownloadSettings,
     pub player: PlayerSettings,
     pub bangumi: BangumiAccountConfig,
+    /// Non-secret Unix timestamp of the last successful Bangumi collection sync.
+    #[serde(default)]
+    pub bangumi_last_sync_unix: Option<u64>,
+    /// Non-secret Bangumi OAuth2 App ID remembered across restarts (client secrets & tokens are NEVER persisted here).
+    #[serde(default)]
+    pub bangumi_oauth_client_id: Option<String>,
     #[serde(default)]
     pub danmaku_filters: Vec<DanmakuFilterRule>,
     /// User-added local anime folders or video file paths indexed by `本地库`.
@@ -974,6 +980,8 @@ impl Default for AppSettings {
             download: DownloadSettings::default(),
             player: PlayerSettings::default(),
             bangumi: BangumiAccountConfig::default(),
+            bangumi_last_sync_unix: None,
+            bangumi_oauth_client_id: None,
             danmaku_filters: Vec::new(),
             user_library_dirs: Vec::new(),
         }
@@ -1593,12 +1601,15 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
         assert_eq!(parsed, settings);
 
-        // Verify backwards compatibility when older settings.json omits `user_library_dirs`
+        // Verify backwards compatibility when older settings.json omits `user_library_dirs`,
+        // `bangumi_last_sync_unix`, `bangumi_oauth_client_id`,
         // and new player enhancement fields (`super_resolution`, `vsr_quality`, `hdr_mode`).
         let mut legacy_val: serde_json::Value =
             serde_json::from_str(&json).expect("parse json value");
         let root_obj = legacy_val.as_object_mut().expect("settings object");
         root_obj.remove("user_library_dirs");
+        root_obj.remove("bangumi_last_sync_unix");
+        root_obj.remove("bangumi_oauth_client_id");
         if let Some(player_obj) = root_obj.get_mut("player").and_then(|v| v.as_object_mut()) {
             player_obj.remove("super_resolution");
             player_obj.remove("vsr_quality");
@@ -1607,6 +1618,9 @@ mod tests {
         let decoded_legacy: AppSettings =
             serde_json::from_value(legacy_val).expect("deserialize legacy settings");
         assert!(decoded_legacy.user_library_dirs.is_empty());
+        assert!(!decoded_legacy.bangumi.connected);
+        assert_eq!(decoded_legacy.bangumi_last_sync_unix, None);
+        assert_eq!(decoded_legacy.bangumi_oauth_client_id, None);
         assert_eq!(
             decoded_legacy.player.super_resolution,
             SuperResolutionPreference::Off

@@ -4,8 +4,9 @@
 //! - [`anineko_download::DownloadManager`] (`librqbit` + HTTP/HLS + speed limiter + NTFS hardlink + local HTTP Range stream bridge)
 //! - [`anineko_media::MediaPlayer`] (dynamic `libmpv` + DX12/ANGLE zero-copy / CPU RGBA / simulated preview + [`VideoFrameSlot`])
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
     AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
@@ -24,11 +25,13 @@ use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
 };
 use anineko_tracker::{
-    BangumiSort, BangumiTracker, SearchSort, SearchSubjectsRequest, StoredToken, TrackerService,
-    calendar_to_schedule_days,
+    BangumiSort, BangumiTracker, OAuthLoopbackSession, SearchSort, SearchSubjectsRequest,
+    StoredToken, TrackerError, TrackerService, calendar_to_schedule_days,
 };
 
-use crate::services::{AppServiceHooks, DiscoverQueryRequest, DiscoverQueryResponse};
+use crate::services::{
+    AppServiceHooks, BangumiAsyncEvent, DiscoverQueryRequest, DiscoverQueryResponse,
+};
 
 /// Startup configuration for [`LiveServiceHooks`].
 #[derive(Debug, Clone)]
@@ -71,6 +74,7 @@ impl LiveRuntimeConfig {
 /// and coordinating all 4 real Anineko backend crates.
 pub struct LiveServiceHooks {
     tokio_rt: tokio::runtime::Runtime,
+    offline_mode: bool,
     tracker: Arc<TrackerService>,
     sources: Arc<SourceAggregator>,
     source_pref: RwLock<SourcePreference>,
@@ -80,6 +84,9 @@ pub struct LiveServiceHooks {
     last_player_tick: Mutex<Instant>,
     discover_tx: mpsc::Sender<DiscoverQueryResponse>,
     discover_rx: Mutex<mpsc::Receiver<DiscoverQueryResponse>>,
+    bangumi_tx: mpsc::Sender<BangumiAsyncEvent>,
+    bangumi_rx: Mutex<mpsc::Receiver<BangumiAsyncEvent>>,
+    oauth_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl std::fmt::Debug for LiveServiceHooks {
@@ -158,9 +165,11 @@ impl LiveServiceHooks {
         };
         let frame_slot = player.frame_slot();
         let (discover_tx, discover_rx) = mpsc::channel();
+        let (bangumi_tx, bangumi_rx) = mpsc::channel();
 
         Ok(Arc::new(Self {
             tokio_rt,
+            offline_mode: config.offline_mode,
             tracker,
             sources,
             source_pref: RwLock::new(source_pref),
@@ -170,6 +179,9 @@ impl LiveServiceHooks {
             last_player_tick: Mutex::new(Instant::now()),
             discover_tx,
             discover_rx: Mutex::new(discover_rx),
+            bangumi_tx,
+            bangumi_rx: Mutex::new(bangumi_rx),
+            oauth_cancel: Mutex::new(None),
         }))
     }
 
@@ -220,6 +232,10 @@ impl Drop for LiveServiceHooks {
 }
 
 impl AppServiceHooks for LiveServiceHooks {
+    fn is_live_bangumi_service(&self) -> bool {
+        !self.offline_mode
+    }
+
     fn on_bangumi_connect(
         &self,
         access_token: &str,
@@ -234,21 +250,281 @@ impl AppServiceHooks for LiveServiceHooks {
         self.tracker.connect_with_token(token).ok()
     }
 
+    fn request_restore_bangumi_session(&self) -> bool {
+        if self.offline_mode {
+            return false;
+        }
+        let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+        self.tokio_rt
+            .spawn_blocking(move || match tracker.restore_saved_session() {
+                Ok(None) => {
+                    let _ = tx.send(BangumiAsyncEvent::SessionMissing);
+                }
+                Ok(Some(account)) => match tracker.sync_user_collections() {
+                    Ok(collections) => {
+                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                            account,
+                            collections,
+                            synced_at_unix: now_unix_secs(),
+                            silent: true,
+                        });
+                    }
+                    Err(TrackerError::Unauthorized) => {
+                        let _ = tracker.disconnect();
+                        let _ = tx.send(BangumiAsyncEvent::SessionExpired(
+                            "保存的 Bangumi 令牌已失效 (HTTP 401)，请重新登录".into(),
+                        ));
+                    }
+                    Err(err) => {
+                        let cached = tracker.list_collection(None).unwrap_or_default();
+                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                            account,
+                            collections: cached,
+                            synced_at_unix: now_unix_secs(),
+                            silent: true,
+                        });
+                        let _ = tx.send(BangumiAsyncEvent::SyncError {
+                            operation: "启动同步".into(),
+                            message: tracker_error_zh(&err),
+                        });
+                    }
+                },
+                Err(TrackerError::Unauthorized) => {
+                    let _ = tx.send(BangumiAsyncEvent::SessionExpired(
+                        "保存的 Bangumi 令牌已失效或被撤销 (HTTP 401)，请重新登录".into(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(BangumiAsyncEvent::SyncError {
+                        operation: "会话恢复".into(),
+                        message: tracker_error_zh(&err),
+                    });
+                }
+            });
+        true
+    }
+
+    fn submit_bangumi_token_login(&self, access_token: &str) -> bool {
+        if self.offline_mode {
+            return false;
+        }
+        let token_str = access_token.trim().to_owned();
+        let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let token = StoredToken {
+                access_token: token_str,
+                refresh_token: None,
+                expires_at_unix: None,
+                username: None,
+            };
+            match tracker.connect_with_token(token) {
+                Ok(account) => match tracker.sync_user_collections() {
+                    Ok(collections) => {
+                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                            account,
+                            collections,
+                            synced_at_unix: now_unix_secs(),
+                            silent: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                            account,
+                            collections: Vec::new(),
+                            synced_at_unix: now_unix_secs(),
+                            silent: false,
+                        });
+                        let _ = tx.send(BangumiAsyncEvent::SyncError {
+                            operation: "初始追番同步".into(),
+                            message: tracker_error_zh(&err),
+                        });
+                    }
+                },
+                Err(err) => {
+                    let _ = tx.send(BangumiAsyncEvent::AuthFailed(tracker_error_zh(&err)));
+                }
+            }
+        });
+        true
+    }
+
+    fn start_bangumi_oauth_login(&self, client_id: &str, client_secret: &str) -> bool {
+        if self.offline_mode {
+            return false;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.oauth_cancel.lock()
+            && let Some(prev) = guard.replace(Arc::clone(&cancel))
+        {
+            prev.store(true, Ordering::SeqCst);
+        }
+
+        let client_id = client_id.trim().to_owned();
+        let client_secret = client_secret.trim().to_owned();
+        let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+
+        self.tokio_rt.spawn_blocking(move || {
+            let session = match OAuthLoopbackSession::bind_ephemeral() {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = tx.send(BangumiAsyncEvent::AuthFailed(tracker_error_zh(&err)));
+                    return;
+                }
+            };
+            let authorize_url = match session.authorize_url(&client_id) {
+                Ok(url) => url,
+                Err(err) => {
+                    let _ = tx.send(BangumiAsyncEvent::AuthFailed(tracker_error_zh(&err)));
+                    return;
+                }
+            };
+            let oauth_cfg = session.oauth_config(&client_id);
+            let _ = tx.send(BangumiAsyncEvent::OAuthAuthorizeReady { authorize_url });
+
+            let code = match session.wait_for_code(Duration::from_secs(180), &cancel) {
+                Ok(code) => code,
+                Err(err) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send(BangumiAsyncEvent::OAuthCancelled);
+                    } else {
+                        let _ = tx.send(BangumiAsyncEvent::AuthFailed(tracker_error_zh(&err)));
+                    }
+                    return;
+                }
+            };
+
+            match tracker.connect_with_oauth_code(&oauth_cfg, &client_secret, &code) {
+                Ok(account) => match tracker.sync_user_collections() {
+                    Ok(collections) => {
+                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                            account,
+                            collections,
+                            synced_at_unix: now_unix_secs(),
+                            silent: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                            account,
+                            collections: Vec::new(),
+                            synced_at_unix: now_unix_secs(),
+                            silent: false,
+                        });
+                        let _ = tx.send(BangumiAsyncEvent::SyncError {
+                            operation: "初始追番同步".into(),
+                            message: tracker_error_zh(&err),
+                        });
+                    }
+                },
+                Err(err) => {
+                    let _ = tx.send(BangumiAsyncEvent::AuthFailed(tracker_error_zh(&err)));
+                }
+            }
+        });
+        true
+    }
+
+    fn cancel_bangumi_oauth_login(&self) {
+        if let Ok(mut guard) = self.oauth_cancel.lock()
+            && let Some(flag) = guard.take()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn request_sync_bangumi_collections(&self) -> bool {
+        if self.offline_mode {
+            return false;
+        }
+        let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+        self.tokio_rt
+            .spawn_blocking(move || match tracker.sync_user_collections() {
+                Ok(collections) => {
+                    let _ = tx.send(BangumiAsyncEvent::CollectionsSynced {
+                        collections,
+                        synced_at_unix: now_unix_secs(),
+                        silent: false,
+                    });
+                }
+                Err(TrackerError::Unauthorized) => {
+                    let _ = tracker.disconnect();
+                    let _ = tx.send(BangumiAsyncEvent::SessionExpired(
+                        "Bangumi 令牌已过期或被撤销 (HTTP 401)，请重新登录".into(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.send(BangumiAsyncEvent::SyncError {
+                        operation: "追番同步".into(),
+                        message: tracker_error_zh(&err),
+                    });
+                }
+            });
+        true
+    }
+
+    fn request_refresh_subject_detail(&self, subject_id: u64) -> bool {
+        if self.offline_mode {
+            return false;
+        }
+        let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            if let Ok(subject) = tracker.fetch_subject(subject_id) {
+                let _ = tx.send(BangumiAsyncEvent::SubjectDetailRefreshed(subject));
+            }
+        });
+        true
+    }
+
+    fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
+        let Ok(rx) = self.bangumi_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
     fn on_bangumi_disconnect(&self) {
+        self.cancel_bangumi_oauth_login();
         let _ = self.tracker.disconnect();
     }
 
     fn on_collection_updated(&self, subject_id: u64, status: CollectionStatus) {
         let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+        let offline = self.offline_mode;
         self.tokio_rt.spawn_blocking(move || {
-            let _ = tracker.set_collection_status(subject_id, status);
+            if let Err(err) = tracker.set_collection_status(subject_id, status)
+                && !offline
+            {
+                let _ = tx.send(BangumiAsyncEvent::SyncError {
+                    operation: "收藏同步".into(),
+                    message: tracker_error_zh(&err),
+                });
+            }
         });
     }
 
     fn on_episode_status_updated(&self, subject_id: u64, episode_id: u64, status: EpisodeStatus) {
         let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+        let offline = self.offline_mode;
         self.tokio_rt.spawn_blocking(move || {
-            let _ = tracker.set_episode_status(subject_id, episode_id, status);
+            if let Err(err) = tracker.set_episode_status(subject_id, episode_id, status)
+                && !offline
+            {
+                let _ = tx.send(BangumiAsyncEvent::SyncError {
+                    operation: "点格子同步".into(),
+                    message: tracker_error_zh(&err),
+                });
+            }
         });
     }
 
@@ -638,5 +914,23 @@ fn enhancement_telemetry_from_media(
         hdr_active,
         hdr_effective_label,
         fallback_reason: status.fallback_reason.clone(),
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn tracker_error_zh(err: &TrackerError) -> String {
+    match err {
+        TrackerError::Unauthorized => "Token 无效或已过期 (HTTP 401)".into(),
+        TrackerError::InvalidRequest(msg) => format!("请求参数无效：{msg}"),
+        TrackerError::Network(msg) => format!("网络请求失败：{msg}"),
+        TrackerError::NotFound(id) => format!("未找到条目 #{id}"),
+        TrackerError::EpisodeNotFound(id) => format!("未找到章节 #{id}"),
+        TrackerError::InvalidResponse(msg) => format!("Bangumi 响应解析失败：{msg}"),
+        TrackerError::Storage(msg) => format!("本地凭据/缓存读写失败：{msg}"),
     }
 }

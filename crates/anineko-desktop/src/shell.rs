@@ -7,29 +7,31 @@
 //! - Clean integrated top `AppTitleBar` (`controls_capsule(false)` for native window controls):
 //!   - Left: Anineko mark + wordmark (in Watch: soft azure pill `← 返回` + anime title).
 //!   - Center: Clean full-pill search input (`搜索 Bangumi 番剧… Enter / Ctrl+K`).
-//!   - Right: Soft Bangumi account pill (`● Bangumi · Sena`) + round theme toggle + native buttons.
+//!   - Right: Clickable Bangumi account pill (`● 登录 Bangumi` / `● Bangumi · <昵称>`) + round theme toggle + native buttons.
 //! - Clean `180px` left navigation sidebar (`Subtle` surface + `1px` right hairline) with icon +
 //!   readable label for `我的追番`, `找番`, `缓存` (plus numeric pill badge), and footer `设置`,
 //!   using a lively full-pill solid azure blue active capsule.
-//! - Full-window `OverlayHost` (`CommandPalette` + New Download `Dialog`) and `ToastStack`.
+//! - Full-window `OverlayHost` (`CommandPalette` + New Download / Add Library / Bangumi Account `Dialog`s) and `ToastStack`.
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anineko_app::{
-    AninekoApp, AppAction, BangumiHydrationPayload, LiveServiceHooks, NewDownloadDraft,
-    NoopServiceHooks, PlaybackState, Route, ToastSeverity, WatchViewportMode,
+    AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, LiveServiceHooks,
+    NewDownloadDraft, NoopServiceHooks, PlaybackState, Route, ToastSeverity, WatchViewportMode,
     fetch_bangumi_hydration,
 };
-use anineko_core::{AppPaths, StorageIntent, ThemePreference, WindowMaterialPreference};
+use anineko_core::{
+    AppPaths, CollectionStatus, StorageIntent, ThemePreference, WindowMaterialPreference,
+};
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
-    Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
-    ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
-    JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost, PanelInsets,
-    PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
-    SemanticColorRole, StableNodeId, Stack, TextInput, TextSubmitted, Toast, ToastDismissed,
-    ToastStack, ToastTone, View, WhiteSpaceSpec,
+    Activate, AlignSpec, AppTitleBar, Button, CommandPalette, CommandPaletteEvent,
+    CommandPaletteItem, ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError,
+    IconButton, IconGlyph, JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost,
+    PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
+    SemanticColorRole, StableNodeId, Stack, TextChanged, TextInput, TextSubmitted, Toast,
+    ToastDismissed, ToastStack, ToastTone, View, WhiteSpaceSpec,
 };
 use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{
@@ -44,20 +46,58 @@ use nana_ui_platform::{
 };
 
 use crate::capsule::{
-    NavSidebarSnapshot, SIDEBAR_WIDTH, build_nav_sidebar, full_pill_radii, status_dot,
+    CapsuleTabItem, NavSidebarSnapshot, SIDEBAR_WIDTH, accent_pill_badge, build_nav_sidebar,
+    capsule_tab_bar_fill, emerald_pill_badge, full_pill_radii, status_dot,
 };
 use crate::design::{
-    BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, MOON_ICON, SEARCH_ICON, SPARKLES_ICON, SUN_ICON,
-    VIDEO_ICON, ghost_button, meta_text, muted_text, primary_button, secondary_button, styled_text,
+    BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON, MOON_ICON, REFRESH_ICON, SEARCH_ICON,
+    SPARKLES_ICON, SUN_ICON, VIDEO_ICON, body_text, ghost_button, meta_text, muted_text,
+    primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::textures::TextureStore;
-use crate::theme::{self, compile_anineko_theme};
+use crate::theme::{self, compile_anineko_theme, paint_rgba};
 use crate::views::{self, UiMsg, send_action};
 
 const SEARCH_PILL_HEIGHT: f32 = 32.0;
 const NORMAL_MIN_WINDOW_SIZE: (f64, f64) = (960.0, 640.0);
 const PIP_MIN_WINDOW_SIZE: (f64, f64) = (320.0, 180.0);
 const PIP_WINDOW_SIZE: (f32, f32) = (480.0, 270.0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BangumiDialogSnapshot {
+    connected: bool,
+    user_id: Option<u64>,
+    username: Option<String>,
+    nickname: Option<String>,
+    auth_method: BangumiAuthMethod,
+    auth_busy: bool,
+    oauth_waiting: bool,
+    sync_busy: bool,
+    auth_error: Option<String>,
+    collection_counts: [usize; 5],
+    last_sync_unix: Option<u64>,
+}
+
+impl BangumiDialogSnapshot {
+    fn capture(app: &AninekoApp) -> Self {
+        let statuses = CollectionStatus::all();
+        Self {
+            connected: app.settings.bangumi.connected,
+            user_id: app.settings.bangumi.user_id,
+            username: app.settings.bangumi.username.clone(),
+            nickname: app.settings.bangumi.nickname.clone(),
+            auth_method: app.bangumi_auth_method,
+            auth_busy: app.bangumi_auth_busy,
+            oauth_waiting: app.bangumi_oauth_waiting,
+            sync_busy: app.bangumi_sync_busy,
+            auth_error: app.bangumi_auth_error.clone(),
+            collection_counts: std::array::from_fn(|i| {
+                app.subjects_in_collection(statuses[i]).len()
+            }),
+            last_sync_unix: app.settings.bangumi_last_sync_unix,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SavedWindowBounds {
@@ -85,6 +125,14 @@ pub(crate) struct AninekoShell {
     palette_entity: Entity<CommandPalette>,
     new_dl_dialog: Entity<Dialog>,
     add_lib_dialog: Entity<Dialog>,
+    bangumi_dialog: Entity<Dialog>,
+    bangumi_dialog_body_host: StableNodeId,
+    bangumi_dialog_footer_host: StableNodeId,
+    mounted_bangumi_body: Option<MountedView>,
+    mounted_bangumi_footer: Option<MountedView>,
+    bangumi_token_sig: Signal<String>,
+    bangumi_oauth_id_sig: Signal<String>,
+    bangumi_oauth_secret_sig: Signal<String>,
     toast_stack: Entity<ToastStack>,
     last_toast_id: u64,
     file_dialog_req_id: u64,
@@ -111,16 +159,27 @@ impl AninekoShell {
 
         let initial_commands = build_palette_items(&app, "");
         let chrome_visible_sig = signal(!app.is_special_watch_viewport());
+        let bangumi_token_sig = signal(String::new());
+        let bangumi_oauth_id_sig = signal(app.bangumi_oauth_client_id.clone());
+        let bangumi_oauth_secret_sig = signal(String::new());
 
         let (
             _,
             (
-                (leading_host, trailing_host, sidebar_host, primary_host),
+                (
+                    leading_host,
+                    trailing_host,
+                    sidebar_host,
+                    primary_host,
+                    bangumi_body_host,
+                    bangumi_footer_host,
+                ),
                 (
                     overlay_entity,
                     palette_entity,
                     dialog_entity,
                     add_lib_dialog_entity,
+                    bangumi_dialog_entity,
                     toast_entity,
                 ),
             ),
@@ -129,10 +188,13 @@ impl AninekoShell {
             let trailing_ref = view::node_ref();
             let sidebar_ref = view::node_ref();
             let primary_ref = view::node_ref();
+            let bangumi_body_ref = view::node_ref();
+            let bangumi_footer_ref = view::node_ref();
             let overlay_ref = view::entity_ref::<OverlayHost>();
             let palette_ref = view::entity_ref::<CommandPalette>();
             let dialog_ref = view::entity_ref::<Dialog>();
             let add_lib_dialog_ref = view::entity_ref::<Dialog>();
+            let bangumi_dialog_ref = view::entity_ref::<Dialog>();
             let toast_ref = view::entity_ref::<ToastStack>();
 
             let leading_slot = view::widget(Stack::row(0.0).with_layout(|l| {
@@ -295,6 +357,28 @@ impl AninekoShell {
 
             let new_dl_view = build_new_download_dialog(dialog_ref);
             let add_lib_view = build_add_library_dialog(add_lib_dialog_ref);
+            let bangumi_body_slot = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            )
+            .node_ref(bangumi_body_ref);
+            let bangumi_footer_slot = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .node_ref(bangumi_footer_ref);
+            let bangumi_dialog_view =
+                view::widget(Dialog::new("Bangumi 账号").size(DialogSize::Medium))
+                    .entity_ref(bangumi_dialog_ref)
+                    .body(bangumi_body_slot)
+                    .footer(bangumi_footer_slot)
+                    .on_cx::<DialogToggled>(|_, ev, cx| {
+                        if !ev.open {
+                            send_action(cx, AppAction::CloseBangumiAccountDialog);
+                        }
+                    });
 
             let mut overlay_host = OverlayHost::new();
             {
@@ -304,7 +388,7 @@ impl AninekoShell {
             }
             let overlay_view = view::widget(overlay_host)
                 .entity_ref(overlay_ref)
-                .children((palette_view, new_dl_view, add_lib_view));
+                .children((palette_view, new_dl_view, add_lib_view, bangumi_dialog_view));
 
             // Toast stack
             let mut toast_corner = ToastStack::new().max_visible(3).label("Anineko 通知");
@@ -327,12 +411,20 @@ impl AninekoShell {
             view::with_refs(
                 root,
                 (
-                    (leading_ref, trailing_ref, sidebar_ref, primary_ref),
+                    (
+                        leading_ref,
+                        trailing_ref,
+                        sidebar_ref,
+                        primary_ref,
+                        bangumi_body_ref,
+                        bangumi_footer_ref,
+                    ),
                     (
                         overlay_ref,
                         palette_ref,
                         dialog_ref,
                         add_lib_dialog_ref,
+                        bangumi_dialog_ref,
                         toast_ref,
                     ),
                 ),
@@ -357,6 +449,14 @@ impl AninekoShell {
             palette_entity,
             new_dl_dialog: dialog_entity,
             add_lib_dialog: add_lib_dialog_entity,
+            bangumi_dialog: bangumi_dialog_entity,
+            bangumi_dialog_body_host: bangumi_body_host,
+            bangumi_dialog_footer_host: bangumi_footer_host,
+            mounted_bangumi_body: None,
+            mounted_bangumi_footer: None,
+            bangumi_token_sig,
+            bangumi_oauth_id_sig,
+            bangumi_oauth_secret_sig,
             toast_stack: toast_entity,
             last_toast_id: 0,
             file_dialog_req_id: 0,
@@ -370,15 +470,18 @@ impl AninekoShell {
         };
         shell.remount_chrome()?;
         shell.remount_active_page()?;
+        shell.remount_bangumi_dialog()?;
         shell.place_toast_stack();
         Ok(shell)
     }
 
     /// Enables throttled background polling (`DownloadManager`, `MediaPlayer`, async cover uploads)
-    /// and starts asynchronous live Bangumi calendar/trending hydration off the UI thread.
+    /// and starts asynchronous live Bangumi calendar/trending hydration plus saved session restore
+    /// off the UI thread.
     pub(crate) fn enable_live_polling(&mut self) {
         self.live_polling = true;
         self.next_service_tick = Instant::now() + Duration::from_millis(200);
+        self.app.request_bangumi_session_restore();
 
         let services = self.app.services();
         let (tx, rx) = mpsc::channel();
@@ -412,7 +515,35 @@ impl AninekoShell {
         let prev_palette = self.app.command_palette_open;
         let prev_dialog = self.app.new_download_dialog_open;
         let prev_add_lib_dialog = self.app.add_library_dialog_open;
+        let prev_bangumi_dialog = self.app.bangumi_dialog_open;
 
+        let is_bangumi_text_edit = matches!(
+            action,
+            AppAction::SetBangumiTokenInput(_)
+                | AppAction::SetBangumiOAuthClientId(_)
+                | AppAction::SetBangumiOAuthClientSecret(_)
+        );
+        let clear_bangumi_secrets = matches!(
+            action,
+            AppAction::OpenBangumiAccountDialog
+                | AppAction::CloseBangumiAccountDialog
+                | AppAction::SubmitBangumiTokenLogin
+                | AppAction::StartBangumiOAuthLogin
+                | AppAction::CancelBangumiOAuthLogin
+                | AppAction::DisconnectBangumi
+        );
+        let needs_bangumi_dialog_remount = matches!(
+            action,
+            AppAction::OpenBangumiAccountDialog
+                | AppAction::CloseBangumiAccountDialog
+                | AppAction::SetBangumiAuthMethod(_)
+                | AppAction::SubmitBangumiTokenLogin
+                | AppAction::StartBangumiOAuthLogin
+                | AppAction::CancelBangumiOAuthLogin
+                | AppAction::SyncBangumiCollections
+                | AppAction::ConnectBangumiToken { .. }
+                | AppAction::DisconnectBangumi
+        );
         let needs_page_remount = !matches!(
             action,
             AppAction::ToggleCommandPalette
@@ -422,12 +553,29 @@ impl AninekoShell {
                 | AppAction::CloseNewDownloadDialog
                 | AppAction::OpenAddLibraryDialog
                 | AppAction::CloseAddLibraryDialog
+                | AppAction::OpenBangumiAccountDialog
+                | AppAction::CloseBangumiAccountDialog
+                | AppAction::SetBangumiAuthMethod(_)
+                | AppAction::SetBangumiTokenInput(_)
+                | AppAction::SetBangumiOAuthClientId(_)
+                | AppAction::SetBangumiOAuthClientSecret(_)
                 | AppAction::DismissToast(_)
         );
+
+        let is_opening_bangumi = matches!(action, AppAction::OpenBangumiAccountDialog);
 
         self.app.dispatch(action);
         self.chrome_visible
             .set(!self.app.is_special_watch_viewport());
+
+        if clear_bangumi_secrets {
+            self.bangumi_token_sig.set(String::new());
+            self.bangumi_oauth_secret_sig.set(String::new());
+        }
+        if is_opening_bangumi {
+            self.bangumi_oauth_id_sig
+                .set(self.app.bangumi_oauth_client_id.clone());
+        }
 
         if self.app.settings.theme != prev_theme {
             self.install_theme()?;
@@ -436,6 +584,10 @@ impl AninekoShell {
         if needs_page_remount {
             self.remount_chrome()?;
             self.remount_active_page()?;
+        }
+
+        if needs_bangumi_dialog_remount && !is_bangumi_text_edit {
+            self.remount_bangumi_dialog()?;
         }
 
         if self.app.command_palette_open != prev_palette {
@@ -458,6 +610,11 @@ impl AninekoShell {
             self.sync_overlay(self.add_lib_dialog, self.app.add_library_dialog_open)?;
         }
 
+        if self.app.bangumi_dialog_open != prev_bangumi_dialog {
+            self.sync_overlay(self.bangumi_dialog, self.app.bangumi_dialog_open)?;
+        }
+
+        self.drain_pending_external_urls();
         self.sync_toasts()?;
         self.document.context_mut().flush_reactive()?;
         Ok(())
@@ -514,6 +671,37 @@ impl AninekoShell {
         let mounted = cx.mount_view(self.primary_host, || views::build_page(app_ref))?;
         self.active_page_view = Some(mounted);
         Ok(())
+    }
+
+    fn remount_bangumi_dialog(&mut self) -> Result<(), FrameworkError> {
+        let body_view = build_bangumi_dialog_body(
+            &self.app,
+            self.bangumi_token_sig,
+            self.bangumi_oauth_id_sig,
+            self.bangumi_oauth_secret_sig,
+        );
+        let footer_view = build_bangumi_dialog_footer(&self.app);
+        let cx = self.document.context_mut();
+        if let Some(prev) = self.mounted_bangumi_body.take() {
+            prev.unmount(cx)?;
+        }
+        if let Some(prev) = self.mounted_bangumi_footer.take() {
+            prev.unmount(cx)?;
+        }
+        self.mounted_bangumi_body =
+            Some(cx.mount_view(self.bangumi_dialog_body_host, || body_view)?);
+        self.mounted_bangumi_footer =
+            Some(cx.mount_view(self.bangumi_dialog_footer_host, || footer_view)?);
+        Ok(())
+    }
+
+    fn drain_pending_external_urls(&mut self) {
+        for url in self.app.take_pending_external_urls() {
+            if let Err(err) = open_external_https_url(&url) {
+                self.app
+                    .push_toast("无法打开系统浏览器", Some(err), ToastSeverity::Error);
+            }
+        }
     }
 
     fn sync_overlay<O: View>(
@@ -925,6 +1113,14 @@ impl RuntimeProgram for AninekoShell {
                     ..Default::default()
                 };
             }
+            UiMsg::OpenExternalUrl(url) => {
+                if let Err(err) = open_external_https_url(&url) {
+                    self.app
+                        .push_toast("无法打开外部链接", Some(err), ToastSeverity::Error);
+                    let _ = self.sync_toasts();
+                    let _ = self.document.context_mut().flush_reactive();
+                }
+            }
         }
         self.redraw_with_viewport_sync()
     }
@@ -973,6 +1169,10 @@ impl RuntimeProgram for AninekoShell {
                     self.apply_action(AppAction::CloseAddLibraryDialog)?;
                     return Ok(self.redraw_with_viewport_sync());
                 }
+                if self.app.bangumi_dialog_open {
+                    self.apply_action(AppAction::CloseBangumiAccountDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
                 if self.app.is_special_watch_viewport() {
                     self.apply_action(AppAction::ExitSpecialViewportMode)?;
                     return Ok(self.redraw_with_viewport_sync());
@@ -982,7 +1182,8 @@ impl RuntimeProgram for AninekoShell {
             // Watch page playback & viewport keyboard shortcuts (disabled while typing or inside modals).
             let modal_open = self.app.command_palette_open
                 || self.app.new_download_dialog_open
-                || self.app.add_library_dialog_open;
+                || self.app.add_library_dialog_open
+                || self.app.bangumi_dialog_open;
             let doc_id = DocumentId::new(1).expect("non-zero document id");
             let text_focused = self.document.context().focused_text_input(doc_id).is_some();
             let plain_key = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.meta;
@@ -1078,21 +1279,41 @@ impl RuntimeProgram for AninekoShell {
             }
         }
 
-        // 2. Poll live DownloadManager, MediaPlayer & async Bangumi Discover query responses.
+        // 2. Poll live DownloadManager, MediaPlayer, async Discover & Bangumi Account/Sync events.
+        let prev_bangumi_dialog = self.app.bangumi_dialog_open;
+        let prev_bangumi_snap = BangumiDialogSnapshot::capture(&self.app);
         if self.app.tick_live_services() {
+            let bangumi_changed = BangumiDialogSnapshot::capture(&self.app) != prev_bangumi_snap;
+            if self.app.bangumi_dialog_open != prev_bangumi_dialog {
+                if !self.app.bangumi_dialog_open {
+                    self.bangumi_token_sig.set(String::new());
+                    self.bangumi_oauth_secret_sig.set(String::new());
+                }
+                let _ = self.sync_overlay(self.bangumi_dialog, self.app.bangumi_dialog_open);
+            }
+            if self.app.bangumi_dialog_open && bangumi_changed {
+                let _ = self.remount_bangumi_dialog();
+            }
             let _ = self.remount_chrome();
-            if matches!(
-                self.app.route,
-                Route::Cache | Route::Watch(_) | Route::Discover
-            ) {
+            if bangumi_changed
+                || matches!(
+                    self.app.route,
+                    Route::Cache | Route::Watch(_) | Route::Discover
+                )
+            {
                 let _ = self.remount_active_page();
             }
+            self.drain_pending_external_urls();
+            let _ = self.sync_toasts();
             let _ = self.document.context_mut().flush_reactive();
             needs_redraw = true;
         }
 
-        // 3. Keep redrawing while real Bangumi cover textures finish decoding or Discover queries finish.
-        if self.textures.has_pending_covers() || self.app.has_pending_discover_queries() {
+        // 3. Keep redrawing while real Bangumi cover textures finish decoding or async queries finish.
+        if self.textures.has_pending_covers()
+            || self.app.has_pending_discover_queries()
+            || self.app.has_pending_bangumi_activity()
+        {
             needs_redraw = true;
         }
 
@@ -1199,7 +1420,7 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
 }
 
 /// Top-right integrated title bar slot:
-/// Soft Bangumi account pill (`● Bangumi · Sena`) + round dark/light icon button.
+/// Clickable Bangumi account pill (`● 登录 Bangumi` / `● Bangumi · <真实昵称>`) + round dark/light icon button.
 fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::AnyView {
     let is_dark = appearance == ThemeAppearance::Dark;
     let connected = app.settings.bangumi.connected;
@@ -1211,9 +1432,15 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
             .as_deref()
             .or(app.settings.bangumi.username.as_deref())
             .unwrap_or("Bangumi");
-        format!("Bangumi · {name}")
+        if app.bangumi_sync_busy {
+            format!("Bangumi · {name} · 同步中…")
+        } else {
+            format!("Bangumi · {name}")
+        }
+    } else if app.bangumi_auth_busy || app.bangumi_oauth_waiting {
+        "Bangumi 登录中…".into()
     } else {
-        "Bangumi 未登录".into()
+        "登录 Bangumi".into()
     };
 
     let mut status_label = meta_text(
@@ -1221,10 +1448,55 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
         if connected {
             SemanticColorRole::AccentOnSoft
         } else {
-            SemanticColorRole::Muted
+            SemanticColorRole::Text
         },
     );
-    Arc::make_mut(&mut status_label.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+    {
+        let l = Arc::make_mut(&mut status_label.style.layout);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        l.pointer_events = Some(PointerEventsSpec::None);
+    }
+
+    let mut account_hit = Button::new("")
+        .kind(ButtonKind::Ghost)
+        .size(ControlSize::Small);
+    account_hit.style.radius = Some(RadiusTier::Full);
+    account_hit.style.control_padding_x = None;
+    account_hit.style.interaction.hovered.background = Some(if connected {
+        SemanticColorRole::SelectedHover
+    } else {
+        SemanticColorRole::Hover
+    });
+    account_hit.style.interaction.pressed.background = Some(if connected {
+        SemanticColorRole::SelectedPressed
+    } else {
+        SemanticColorRole::Active
+    });
+    {
+        let l = Arc::make_mut(&mut account_hit.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+        l.paint.border_radii = Some(full_pill_radii());
+    }
+
+    let dot = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(7.0))
+            .height(LengthSpec::Px(7.0))
+            .radius(RadiusTier::Full)
+            .surface(if connected {
+                SemanticColorRole::Success
+            } else {
+                SemanticColorRole::Muted
+            })
+            .with_layout(|l| {
+                l.flex_shrink = Some(0.0);
+                l.pointer_events = Some(PointerEventsSpec::None);
+            }),
+    );
 
     let account_pill = view::widget(
         Stack::row(7.0)
@@ -1234,7 +1506,9 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
             } else {
                 SemanticColorRole::Subtle
             })
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
+                l.position = PositionSpec::Relative;
                 l.height = Some(LengthSpec::Px(28.0));
                 l.padding_left = Some(LengthSpec::Px(11.0));
                 l.padding_right = Some(LengthSpec::Px(12.0));
@@ -1243,11 +1517,10 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
             }),
     )
     .children((
-        status_dot(if connected {
-            SemanticColorRole::Success
-        } else {
-            SemanticColorRole::Muted
+        view::widget(account_hit).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::OpenBangumiAccountDialog);
         }),
+        dot,
         view::widget(status_label),
     ));
 
@@ -1429,6 +1702,465 @@ fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVie
         .into_any()
 }
 
+fn build_bangumi_dialog_body(
+    app: &AninekoApp,
+    token_sig: Signal<String>,
+    oauth_id_sig: Signal<String>,
+    oauth_secret_sig: Signal<String>,
+) -> view::AnyView {
+    if app.settings.bangumi.connected {
+        let nickname = app
+            .settings
+            .bangumi
+            .nickname
+            .as_deref()
+            .or(app.settings.bangumi.username.as_deref())
+            .unwrap_or("Bangumi 用户");
+        let username_str = app
+            .settings
+            .bangumi
+            .username
+            .as_deref()
+            .map(|u| format!("@{u}"))
+            .unwrap_or_default();
+        let uid_badge = app
+            .settings
+            .bangumi
+            .user_id
+            .map(|uid| accent_pill_badge(format!("UID {uid}"), false));
+
+        let identity_row = view::widget(Stack::row(8.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+        }))
+        .with(|row| {
+            row.add(status_dot(SemanticColorRole::Success));
+            row.add(view::widget(styled_text(
+                nickname,
+                TypeRole::Section,
+                TextWeight::Bold,
+                None,
+                Some(1),
+            )));
+            if !username_str.is_empty() {
+                row.add(view::widget(muted_text(username_str)));
+            }
+            if let Some(badge) = uid_badge {
+                row.add(badge);
+            }
+        });
+
+        let total_synced = app.total_bangumi_collection_count();
+        let sync_time_str = if app.bangumi_sync_busy {
+            "正在从 Bangumi 同步追番列表…".to_owned()
+        } else {
+            format!(
+                "共同步 {total_synced} 部番剧 · 上次同步：{}",
+                app.format_last_sync_zh()
+            )
+        };
+
+        let counts_row = view::widget(Stack::row(6.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+        }))
+        .with(|row| {
+            for st in CollectionStatus::all() {
+                let cnt = app.subjects_in_collection(st).len();
+                row.add(quiet_badge(
+                    format!("{} {cnt}", st.label_zh()),
+                    SemanticColorRole::Surface,
+                    if cnt > 0 {
+                        SemanticColorRole::Text
+                    } else {
+                        SemanticColorRole::Muted
+                    },
+                ));
+            }
+        });
+
+        let account_card = view::widget(
+            Stack::column(10.0)
+                .width(LengthSpec::Fill)
+                .surface(SemanticColorRole::Subtle)
+                .border(SemanticColorRole::BorderSoft, 1.0)
+                .radius(RadiusTier::Md)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Stretch;
+                    l.padding_left = Some(LengthSpec::Px(16.0));
+                    l.padding_right = Some(LengthSpec::Px(16.0));
+                    l.padding_top = Some(LengthSpec::Px(14.0));
+                    l.padding_bottom = Some(LengthSpec::Px(14.0));
+                }),
+        )
+        .children((
+            identity_row,
+            view::widget(Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                .children((emerald_pill_badge("凭据已加密保存于 Windows 凭据管理器"),)),
+            counts_row,
+            view::widget(muted_text(sync_time_str)),
+        ));
+
+        return view::widget(
+            Stack::column(12.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| l.align_items = AlignSpec::Stretch),
+        )
+        .children((account_card,))
+        .into_any();
+    }
+
+    // Disconnected state: capsule tab bar (AccessToken vs OAuth2)
+    let method_tabs = capsule_tab_bar_fill(vec![
+        CapsuleTabItem {
+            label: BangumiAuthMethod::AccessToken.label_zh().into(),
+            icon: None,
+            active: app.bangumi_auth_method == BangumiAuthMethod::AccessToken,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetBangumiAuthMethod(BangumiAuthMethod::AccessToken),
+                );
+            }),
+        },
+        CapsuleTabItem {
+            label: BangumiAuthMethod::OAuth2.label_zh().into(),
+            icon: None,
+            active: app.bangumi_auth_method == BangumiAuthMethod::OAuth2,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetBangumiAuthMethod(BangumiAuthMethod::OAuth2),
+                );
+            }),
+        },
+    ]);
+
+    let error_banner = app.bangumi_auth_error.as_ref().map(|err| {
+        view::widget(
+            Stack::row(8.0)
+                .width(LengthSpec::Fill)
+                .radius(RadiusTier::Md)
+                .border(SemanticColorRole::Danger, 1.0)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.padding_left = Some(LengthSpec::Px(12.0));
+                    l.padding_right = Some(LengthSpec::Px(12.0));
+                    l.padding_top = Some(LengthSpec::Px(9.0));
+                    l.padding_bottom = Some(LengthSpec::Px(9.0));
+                    l.paint_colors.background = Some(paint_rgba([0.90, 0.28, 0.43, 0.14]));
+                }),
+        )
+        .children((view::widget(styled_text(
+            err.as_str(),
+            TypeRole::Meta,
+            TextWeight::Medium,
+            Some(SemanticColorRole::Danger),
+            Some(3),
+        )),))
+        .into_any()
+    });
+
+    match app.bangumi_auth_method {
+        BangumiAuthMethod::AccessToken => {
+            let guide_box = view::widget(
+                Stack::column(6.0)
+                    .width(LengthSpec::Fill)
+                    .surface(SemanticColorRole::Subtle)
+                    .border(SemanticColorRole::BorderSoft, 1.0)
+                    .radius(RadiusTier::Md)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Stretch;
+                        l.padding_left = Some(LengthSpec::Px(14.0));
+                        l.padding_right = Some(LengthSpec::Px(14.0));
+                        l.padding_top = Some(LengthSpec::Px(12.0));
+                        l.padding_bottom = Some(LengthSpec::Px(12.0));
+                    }),
+            )
+            .children((
+                view::widget(body_text(
+                    "1. 点击下方按钮在浏览器打开 Bangumi 令牌页，创建个人访问令牌。",
+                )),
+                view::widget(body_text(
+                    "2. 将生成的令牌粘贴到下方，校验通过后仅加密保存于 Windows 凭据管理器。",
+                )),
+                view::widget(Stack::row(8.0).with_layout(|l| {
+                    l.padding_top = Some(LengthSpec::Px(4.0));
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((view::widget(
+                    secondary_button("打开 Bangumi 令牌页面", ControlSize::Small).icon(LINK_ICON),
+                )
+                .on_cx::<Activate>(|_, _, cx| {
+                    cx.dispatch_program_all(UiMsg::OpenExternalUrl(
+                        "https://next.bgm.tv/demo/access-token".into(),
+                    ));
+                }),)),
+            ));
+
+            let token_input = text_input()
+                .placeholder("粘贴 Bangumi Personal Access Token…")
+                .model(token_sig)
+                .on_cx::<TextChanged>(|_, ev, cx| {
+                    send_action(cx, AppAction::SetBangumiTokenInput(ev.value.to_string()));
+                })
+                .on_cx::<TextSubmitted>(|_, ev, cx| {
+                    send_action(cx, AppAction::SetBangumiTokenInput(ev.value.clone()));
+                    send_action(cx, AppAction::SubmitBangumiTokenLogin);
+                });
+
+            view::widget(
+                Stack::column(12.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            )
+            .with(|col| {
+                col.add(method_tabs);
+                col.add(guide_box);
+                col.add(view::widget(muted_text(
+                    "个人访问令牌 (Personal Access Token)：",
+                )));
+                col.add(token_input);
+                if let Some(banner) = error_banner {
+                    col.add(banner);
+                }
+            })
+            .into_any()
+        }
+        BangumiAuthMethod::OAuth2 => {
+            let note_box = view::widget(
+                Stack::column(4.0)
+                    .width(LengthSpec::Fill)
+                    .surface(SemanticColorRole::Subtle)
+                    .border(SemanticColorRole::BorderSoft, 1.0)
+                    .radius(RadiusTier::Md)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Stretch;
+                        l.padding_left = Some(LengthSpec::Px(14.0));
+                        l.padding_right = Some(LengthSpec::Px(14.0));
+                        l.padding_top = Some(LengthSpec::Px(10.0));
+                        l.padding_bottom = Some(LengthSpec::Px(10.0));
+                    }),
+            )
+            .children((
+                view::widget(body_text(
+                    "使用本地环回回调 (http://127.0.0.1:<端口>/oauth/callback) 在系统浏览器中完成 Bangumi OAuth2 授权。",
+                )),
+                view::widget(muted_text(
+                    "App Secret 仅用于本次令牌交换，关闭窗口即刻从内存清除，绝不写入 settings.json。",
+                )),
+            ));
+
+            let id_input = text_input()
+                .placeholder("Bangumi OAuth2 App ID (client_id)")
+                .model(oauth_id_sig)
+                .on_cx::<TextChanged>(|_, ev, cx| {
+                    send_action(cx, AppAction::SetBangumiOAuthClientId(ev.value.to_string()));
+                });
+
+            let secret_input = text_input()
+                .placeholder("Bangumi OAuth2 App Secret (client_secret)")
+                .model(oauth_secret_sig)
+                .on_cx::<TextChanged>(|_, ev, cx| {
+                    send_action(
+                        cx,
+                        AppAction::SetBangumiOAuthClientSecret(ev.value.to_string()),
+                    );
+                })
+                .on_cx::<TextSubmitted>(|_, ev, cx| {
+                    send_action(cx, AppAction::SetBangumiOAuthClientSecret(ev.value.clone()));
+                    send_action(cx, AppAction::StartBangumiOAuthLogin);
+                });
+
+            let waiting_banner = app.bangumi_oauth_waiting.then(|| {
+                view::widget(
+                    Stack::row(8.0)
+                        .width(LengthSpec::Fill)
+                        .surface(SemanticColorRole::Selected)
+                        .radius(RadiusTier::Md)
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                            l.padding_left = Some(LengthSpec::Px(12.0));
+                            l.padding_right = Some(LengthSpec::Px(12.0));
+                            l.padding_top = Some(LengthSpec::Px(9.0));
+                            l.padding_bottom = Some(LengthSpec::Px(9.0));
+                        }),
+                )
+                .children((
+                    status_dot(SemanticColorRole::Accent),
+                    view::widget(meta_text(
+                        "等待浏览器回调中… 请在已打开的 Bangumi 页面点击允许授权",
+                        SemanticColorRole::AccentOnSoft,
+                    )),
+                ))
+                .into_any()
+            });
+
+            view::widget(
+                Stack::column(10.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            )
+            .with(|col| {
+                col.add(method_tabs);
+                col.add(note_box);
+                col.add(view::widget(muted_text("App ID：")));
+                col.add(id_input);
+                col.add(view::widget(muted_text("App Secret：")));
+                col.add(secret_input);
+                if let Some(wait) = waiting_banner {
+                    col.add(wait);
+                }
+                if let Some(banner) = error_banner {
+                    col.add(banner);
+                }
+            })
+            .into_any()
+        }
+    }
+}
+
+fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
+    if app.settings.bangumi.connected {
+        let mut logout_btn = secondary_button("退出登录", ControlSize::Small);
+        logout_btn.style.foreground = Some(SemanticColorRole::Danger);
+
+        let sync_label = if app.bangumi_sync_busy {
+            "同步中…"
+        } else {
+            "立即同步追番"
+        };
+
+        return view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.justify_content = JustifySpec::SpaceBetween;
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(logout_btn).on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::DisconnectBangumi);
+            }),
+            view::widget(Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                .children((
+                    view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
+                        |_, _, cx| {
+                            send_action(cx, AppAction::CloseBangumiAccountDialog);
+                        },
+                    ),
+                    view::widget(primary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
+                        .on_cx::<Activate>(|_, _, cx| {
+                            send_action(cx, AppAction::SyncBangumiCollections);
+                        }),
+                )),
+        ))
+        .into_any();
+    }
+
+    match app.bangumi_auth_method {
+        BangumiAuthMethod::AccessToken => {
+            let submit_label = if app.bangumi_auth_busy {
+                "验证中…"
+            } else {
+                "验证并登录"
+            };
+            view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+                l.justify_content = JustifySpec::End;
+                l.align_items = AlignSpec::Center;
+            }))
+            .children((
+                view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(
+                    |_, _, cx| {
+                        send_action(cx, AppAction::CloseBangumiAccountDialog);
+                    },
+                ),
+                view::widget(primary_button(submit_label, ControlSize::Small)).on_cx::<Activate>(
+                    |_, _, cx| {
+                        send_action(cx, AppAction::SubmitBangumiTokenLogin);
+                    },
+                ),
+            ))
+            .into_any()
+        }
+        BangumiAuthMethod::OAuth2 => {
+            if app.bangumi_oauth_waiting {
+                view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+                    l.justify_content = JustifySpec::End;
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((
+                    view::widget(secondary_button("取消授权", ControlSize::Small))
+                        .on_cx::<Activate>(|_, _, cx| {
+                            send_action(cx, AppAction::CancelBangumiOAuthLogin);
+                        }),
+                ))
+                .into_any()
+            } else {
+                let auth_label = if app.bangumi_auth_busy {
+                    "授权中…"
+                } else {
+                    "在浏览器中授权"
+                };
+                view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+                    l.justify_content = JustifySpec::End;
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((
+                    view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(
+                        |_, _, cx| {
+                            send_action(cx, AppAction::CloseBangumiAccountDialog);
+                        },
+                    ),
+                    view::widget(primary_button(auth_label, ControlSize::Small).icon(LINK_ICON))
+                        .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::StartBangumiOAuthLogin);
+                    }),
+                ))
+                .into_any()
+            }
+        }
+    }
+}
+
+/// Strictly validates an HTTPS URL and launches it in the OS default browser.
+fn open_external_https_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("仅允许打开安全的 https:// 链接".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("链接包含非法控制字符".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{PCWSTR, w};
+
+        let wide: Vec<u16> = OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the synchronous ShellExecuteW call.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result.0 as isize) <= 32 {
+            return Err(format!("ShellExecuteW 返回错误码 {}", result.0 as isize));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("当前平台不支持直接打开浏览器：{trimmed}"))
+    }
+}
+
 fn build_palette_items(app: &AninekoApp, query: &str) -> Vec<CommandPaletteItem> {
     app.search_commands(query)
         .into_iter()
@@ -1472,7 +2204,10 @@ mod tests {
         let secondary = WindowId(2);
         let update = shell.handle_window_event(WindowEvent::CloseRequested { id: secondary });
         assert!(!update.exit);
-        assert_eq!(update.window_commands, vec![WindowCommand::Close(secondary)]);
+        assert_eq!(
+            update.window_commands,
+            vec![WindowCommand::Close(secondary)]
+        );
     }
 
     #[test]
@@ -1496,5 +2231,34 @@ mod tests {
             .sync_overlay(shell.new_dl_dialog, false)
             .expect("dismiss inactive overlay should be a no-op");
         assert_eq!(active(&shell), Some(shell.add_lib_dialog.stable_id()));
+    }
+
+    #[test]
+    fn bangumi_dialog_snapshot_ignores_text_typing_and_detects_state_changes() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        shell
+            .apply_action(AppAction::OpenBangumiAccountDialog)
+            .expect("open bangumi dialog");
+        let snap_open = BangumiDialogSnapshot::capture(&shell.app);
+
+        // Typing into the token input must not change the dialog structural snapshot.
+        shell
+            .apply_action(AppAction::SetBangumiTokenInput("typing-in-progress".into()))
+            .expect("type token");
+        assert_eq!(BangumiDialogSnapshot::capture(&shell.app), snap_open);
+
+        // Switching auth method or triggering an error changes the snapshot.
+        shell
+            .apply_action(AppAction::SetBangumiAuthMethod(BangumiAuthMethod::OAuth2))
+            .expect("switch to oauth2");
+        assert_ne!(BangumiDialogSnapshot::capture(&shell.app), snap_open);
+
+        // Closing clears in-memory secrets and dismisses overlay.
+        shell
+            .apply_action(AppAction::CloseBangumiAccountDialog)
+            .expect("close bangumi dialog");
+        assert!(!shell.app.bangumi_dialog_open);
+        assert!(shell.app.bangumi_token_input.is_empty());
+        assert!(shell.app.bangumi_oauth_client_secret.is_empty());
     }
 }
