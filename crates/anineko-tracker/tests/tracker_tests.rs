@@ -1,7 +1,8 @@
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,11 +10,12 @@ use anineko_core::{AirDay, BangumiAccountConfig, CollectionStatus, EpisodeStatus
 use anineko_tracker::{
     BangumiClient, BangumiClientConfig, BangumiSort, BangumiTracker, CollectionUpdateRequest,
     DEFAULT_USER_AGENT, EpisodeCollectionType, FileTokenStore, MemoryTokenStore, OAuthConfig,
-    SearchSort, SearchSubjectsRequest, StoredToken, TokenStore, TrackerError, TrackerService,
-    apply_user_episode_collections, calendar_to_schedule_days, matches_air_date_bounds,
-    parse_calendar_json, parse_episodes_json, parse_search_response_json, parse_subject_json,
-    parse_user_collections_json, parse_user_episodes_json, parse_user_profile_json,
-    season_air_date_bounds, year_air_date_bounds,
+    OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, StoredToken, TokenStore, TrackerError,
+    TrackerService, apply_user_episode_collections, calendar_to_schedule_days,
+    matches_air_date_bounds, parse_calendar_json, parse_episodes_json,
+    parse_oauth_token_response_json, parse_search_response_json, parse_subject_json,
+    parse_user_collections_json, parse_user_collections_page_json, parse_user_episodes_json,
+    parse_user_profile_json, season_air_date_bounds, year_air_date_bounds,
 };
 
 const CALENDAR_FIXTURE: &str = r#"[
@@ -488,12 +490,12 @@ fn bangumi_client_sends_user_agent_bearer_and_handles_endpoints_over_loopback() 
                 ("200 OK", EPISODES_FIXTURE)
             } else if first_line.starts_with("GET /v0/users/sena_nana/collections?") {
                 ("200 OK", USER_COLLECTIONS_FIXTURE)
-            } else if first_line.starts_with("PUT /v0/users/-/collections/400602 ") {
+            } else if first_line.starts_with("POST /v0/users/-/collections/400602 ") {
                 assert!(
                     req.contains("\"type\":3"),
                     "expected Watching type=3: {req}"
                 );
-                ("204 No Content", "")
+                ("202 Accepted", "")
             } else if first_line.starts_with("PUT /v0/users/-/collections/-/episodes/1200001 ") {
                 assert!(req.contains("\"type\":2"), "expected Watched type=2: {req}");
                 ("204 No Content", "")
@@ -544,7 +546,7 @@ fn bangumi_client_sends_user_agent_bearer_and_handles_endpoints_over_loopback() 
             400602,
             &CollectionUpdateRequest::status(CollectionStatus::Watching),
         )
-        .expect("put collection");
+        .expect("post collection");
 
     client
         .update_episode_collection(1200001, EpisodeCollectionType::Watched)
@@ -773,4 +775,550 @@ fn windows_credential_store_round_trip() {
         store.delete().expect("delete from credential manager");
         assert!(store.load().expect("deleted").is_none());
     }
+}
+
+fn build_collections_page_json(start_id: u64, count: usize, total: u32, offset: usize) -> String {
+    let entries: Vec<String> = (0..count)
+        .map(|i| {
+            let id = start_id + i as u64;
+            let status_type = if i % 2 == 0 { 3 } else { 1 };
+            format!(
+                r#"{{"subject_id":{id},"subject_type":2,"type":{status_type},"ep_status":2,"subject":{{"id":{id},"name":"Anime {id}","name_cn":"番剧 {id}","short_summary":"简介 {id}","date":"2025-04-01","eps":12,"score":8.1}}}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"data":[{}],"total":{total},"limit":50,"offset":{offset}}}"#,
+        entries.join(",")
+    )
+}
+
+#[test]
+fn strict_connect_rejects_empty_and_401_without_persisting_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let req = read_http_request(&mut stream);
+        assert!(req.starts_with("GET /v0/me "), "unexpected request: {req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer invalid-token"),
+            "missing bearer header: {req}"
+        );
+        let body = r#"{"title":"Unauthorized","description":"Invalid token"}"#;
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write 401");
+    });
+
+    let dir = unique_temp_path("strict-connect-401");
+    let cache_path = dir.join("tracker_cache.json");
+    let token_store = Arc::new(MemoryTokenStore::default());
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_secs(5),
+        ..BangumiClientConfig::default()
+    });
+    let service = TrackerService::new(client, cache_path, token_store.clone());
+
+    // Whitespace-only token is rejected immediately without network.
+    assert!(matches!(
+        service.connect_with_token(StoredToken::from_access_token("   ")),
+        Err(TrackerError::InvalidRequest(_))
+    ));
+    assert!(!service.is_authenticated());
+    assert!(token_store.load().expect("load").is_none());
+
+    // 401 from /v0/me must fail cleanly and NOT persist token or set connected = true.
+    let err = service
+        .connect_with_token(StoredToken::from_access_token("invalid-token"))
+        .expect_err("invalid token must fail");
+    assert!(matches!(err, TrackerError::Unauthorized));
+    assert!(!service.is_authenticated());
+    assert!(!service.account_config().connected);
+    assert!(token_store.load().expect("token not stored").is_none());
+
+    // Online unauthenticated list_collection must NOT leak synthetic demo items.
+    let colls = service.list_collection(None).expect("unauth list");
+    assert!(colls.is_empty());
+    assert!(matches!(
+        service.sync_user_collections(),
+        Err(TrackerError::Unauthorized)
+    ));
+
+    handle.join().expect("server thread finished");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connect_and_restore_saved_session_hydrates_profile_and_handles_revocation() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        // Request 1: connect_with_token -> 200 /v0/me
+        // Request 2: restore_saved_session -> 200 /v0/me
+        // Request 3: restore_saved_session (revoked) -> 401 /v0/me
+        for idx in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_http_request(&mut stream);
+            assert!(
+                req.starts_with("GET /v0/me "),
+                "unexpected req #{idx}: {req}"
+            );
+            let (status, body) = if idx < 2 {
+                ("200 OK", USER_PROFILE_FIXTURE)
+            } else {
+                ("401 Unauthorized", r#"{"title":"Unauthorized"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+        }
+    });
+
+    let dir = unique_temp_path("restore-session");
+    let cache_path = dir.join("tracker_cache.json");
+    let token_store = Arc::new(MemoryTokenStore::default());
+    let mk_service = |store: Arc<MemoryTokenStore>| {
+        let client = BangumiClient::new(BangumiClientConfig {
+            api_base: format!("http://{addr}"),
+            timeout: Duration::from_secs(5),
+            ..BangumiClientConfig::default()
+        });
+        TrackerService::new(client, cache_path.clone(), store)
+    };
+
+    // Empty store -> restore returns Ok(None) and disconnected account.
+    let service = mk_service(token_store.clone());
+    assert_eq!(
+        service.restore_saved_session().expect("empty restore"),
+        None
+    );
+    assert!(!service.account_config().connected);
+
+    // Valid token -> verified via /v0/me, persisted with resolved username.
+    let connected = service
+        .connect_with_token(StoredToken::from_access_token("valid-pat-token"))
+        .expect("connect valid");
+    assert!(connected.connected);
+    assert_eq!(connected.user_id, Some(88421));
+    assert_eq!(connected.username.as_deref(), Some("sena_nana"));
+    assert_eq!(connected.nickname.as_deref(), Some("Sena"));
+    assert_eq!(
+        token_store.load().expect("load").and_then(|t| t.username),
+        Some("sena_nana".to_owned())
+    );
+
+    // Simulated restart: restore_saved_session refreshes profile from /v0/me.
+    let restored_svc = mk_service(token_store.clone());
+    let restored = restored_svc
+        .restore_saved_session()
+        .expect("restore ok")
+        .expect("should return account");
+    assert!(restored.connected);
+    assert_eq!(restored.username.as_deref(), Some("sena_nana"));
+    assert_eq!(restored.nickname.as_deref(), Some("Sena"));
+
+    // Revoked token -> restore disconnects cleanly, deletes token, returns Unauthorized.
+    let err = restored_svc
+        .restore_saved_session()
+        .expect_err("revoked token must error");
+    assert!(matches!(err, TrackerError::Unauthorized));
+    assert!(!restored_svc.is_authenticated());
+    assert!(!restored_svc.account_config().connected);
+    assert!(token_store.load().expect("cleared after 401").is_none());
+
+    handle.join().expect("server thread finished");
+
+    // Server is now shut down: re-seed token + cache and verify transient network error retains cache.
+    token_store
+        .save(&StoredToken::from_access_token("offline-cached-pat").with_username("sena_nana"))
+        .expect("seed token");
+    let offline_svc = mk_service(token_store.clone());
+    let retained = offline_svc
+        .restore_saved_session()
+        .expect("transient outage should keep session")
+        .expect("cached account retained");
+    assert!(retained.connected);
+    assert_eq!(retained.username.as_deref(), Some("sena_nana"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paginated_collections_sync_flushes_pending_and_disconnect_clears_stale_flags() {
+    let page1 = build_collections_page_json(1000, 50, 62, 0);
+    let page2 = build_collections_page_json(1050, 12, 62, 50);
+
+    // Verify pure page parser directly too.
+    let parsed_p1 = parse_user_collections_page_json(&page1).expect("parse page1");
+    assert_eq!(parsed_p1.items.len(), 50);
+    assert_eq!(parsed_p1.total, 62);
+    assert_eq!(parsed_p1.offset, 0);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        // Expect 5 requests:
+        // 1. GET /v0/me (connect_with_token)
+        // 2. POST /v0/users/-/collections/1000 (flush_pending_updates during sync)
+        // 3. GET /v0/users/sena_nana/collections?...limit=50&offset=0
+        // 4. GET /v0/users/sena_nana/collections?...limit=50&offset=50
+        // 5. GET /v0/users/sena_nana/collections?...limit=50&offset=0 (second sync where item 1000 was removed!)
+        let mut saw_pending_post = false;
+        let mut saw_offset_0 = false;
+        let mut saw_offset_50 = false;
+        let mut sync_pass = 0u32;
+
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_http_request(&mut stream);
+            let first_line = req.lines().next().unwrap_or("");
+
+            let (status, body) = if first_line.starts_with("GET /v0/me ") {
+                ("200 OK", USER_PROFILE_FIXTURE.to_owned())
+            } else if first_line.starts_with("POST /v0/users/-/collections/1000 ") {
+                saw_pending_post = true;
+                ("202 Accepted", String::new())
+            } else if first_line.starts_with("GET /v0/users/sena_nana/collections?")
+                && first_line.contains("offset=0")
+            {
+                saw_offset_0 = true;
+                sync_pass += 1;
+                if sync_pass == 1 {
+                    ("200 OK", page1.clone())
+                } else {
+                    // Second sync only returns 1 item (id 1050), simulating removal of id 1000 on Bangumi.
+                    ("200 OK", build_collections_page_json(1050, 1, 1, 0))
+                }
+            } else if first_line.starts_with("GET /v0/users/sena_nana/collections?")
+                && first_line.contains("offset=50")
+            {
+                saw_offset_50 = true;
+                ("200 OK", page2.clone())
+            } else {
+                panic!("unexpected request: {first_line}");
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+        }
+
+        assert!(saw_pending_post, "expected pending collection POST flush");
+        assert!(saw_offset_0, "expected page 1 (offset=0)");
+        assert!(saw_offset_50, "expected page 2 (offset=50)");
+    });
+
+    let dir = unique_temp_path("paginated-sync");
+    let cache_path = dir.join("tracker_cache.json");
+    let token_store = Arc::new(MemoryTokenStore::default());
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_secs(5),
+        ..BangumiClientConfig::default()
+    });
+    let service = TrackerService::new(client, cache_path, token_store.clone());
+
+    service
+        .connect_with_token(StoredToken::from_access_token("pat-sync-token"))
+        .expect("connect");
+
+    // Queue an offline collection update on subject 1000 (seeded via offline mode so it enters pending map).
+    {
+        let mut snap = service.cache_snapshot();
+        snap.subjects.insert(
+            1000,
+            parse_subject_json(SUBJECT_DETAIL_FIXTURE).expect("seed"),
+        );
+        snap.subjects.get_mut(&1000).expect("seeded").id = 1000;
+        snap.pending_collection_updates
+            .insert(1000, CollectionStatus::Done);
+        snap.save_atomic(service.cache_path()).expect("save seed");
+        service.reload_cache().expect("reload seed");
+    }
+
+    // First sync flushes pending POST and fetches all 62 items across 2 pages (offset=0 & offset=50).
+    let synced = service.sync_user_collections().expect("first sync");
+    assert_eq!(synced.len(), 62);
+    assert!(
+        service
+            .cache_snapshot()
+            .pending_collection_updates
+            .is_empty()
+    );
+    assert!(
+        service
+            .cache_snapshot()
+            .subjects
+            .get(&1000)
+            .and_then(|s| s.collection)
+            .is_some()
+    );
+    assert!(
+        service
+            .cache_snapshot()
+            .subjects
+            .get(&1061)
+            .and_then(|s| s.collection)
+            .is_some()
+    );
+
+    // Second sync: subject 1000 removed on Bangumi -> stale collection flag MUST be cleared!
+    let synced2 = service.sync_user_collections().expect("second sync");
+    assert_eq!(synced2.len(), 1);
+    assert_eq!(synced2[0].id, 1050);
+    assert_eq!(
+        service
+            .cache_snapshot()
+            .subjects
+            .get(&1000)
+            .and_then(|s| s.collection),
+        None
+    );
+    assert!(
+        service
+            .cache_snapshot()
+            .subjects
+            .get(&1050)
+            .and_then(|s| s.collection)
+            .is_some()
+    );
+
+    // Disconnect must clear token, account, collection flags, and pending updates.
+    service.disconnect().expect("disconnect");
+    assert!(!service.is_authenticated());
+    assert!(token_store.load().expect("cleared").is_none());
+    let snap = service.cache_snapshot();
+    assert!(!snap.account.connected);
+    assert!(snap.subjects.values().all(|s| s.collection.is_none()));
+    assert!(snap.pending_collection_updates.is_empty());
+    assert!(snap.pending_episode_updates.is_empty());
+
+    handle.join().expect("server thread finished");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oauth_loopback_session_validates_state_ignores_favicon_and_handles_cancel() {
+    // 1. Happy path: browser hits /favicon.ico first, then /oauth/callback?code=...&state=...
+    let session = OAuthLoopbackSession::bind_ephemeral().expect("bind ephemeral");
+    let auth_url = session.authorize_url("bgm-app-id").expect("authorize url");
+    assert!(auth_url.contains("client_id=bgm-app-id"));
+    assert!(auth_url.contains("response_type=code"));
+    assert!(auth_url.contains(&format!("state={}", session.state())));
+    let port = session.port();
+    let expected_state = session.state().to_owned();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let client_thread = thread::spawn(move || {
+        // First request: /favicon.ico -> should receive 404 and keep session listening.
+        let mut fav = TcpStream::connect(("127.0.0.1", port)).expect("connect favicon");
+        fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("write favicon");
+        let mut fav_resp = String::new();
+        fav.read_to_string(&mut fav_resp)
+            .expect("read favicon resp");
+        assert!(fav_resp.starts_with("HTTP/1.1 404"));
+
+        // Second request: valid OAuth callback.
+        let mut cb = TcpStream::connect(("127.0.0.1", port)).expect("connect callback");
+        let req = format!(
+            "GET /oauth/callback?code=auth-code-999&state={expected_state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        cb.write_all(req.as_bytes()).expect("write callback");
+        let mut cb_resp = String::new();
+        cb.read_to_string(&mut cb_resp).expect("read callback resp");
+        assert!(cb_resp.starts_with("HTTP/1.1 200 OK"), "resp: {cb_resp}");
+        assert!(
+            cb_resp.contains("授权成功，可返回 Anineko"),
+            "missing Chinese success HTML: {cb_resp}"
+        );
+    });
+
+    let code = session
+        .wait_for_code(Duration::from_secs(5), &cancel)
+        .expect("receive code");
+    assert_eq!(code, "auth-code-999");
+    client_thread.join().expect("client thread finished");
+
+    // 2. Mismatched CSRF state must be rejected with 400 + InvalidRequest.
+    let bad_session = OAuthLoopbackSession::bind_ephemeral().expect("bind bad state");
+    let bad_port = bad_session.port();
+    let bad_thread = thread::spawn(move || {
+        let mut cb = TcpStream::connect(("127.0.0.1", bad_port)).expect("connect bad");
+        cb.write_all(
+            b"GET /oauth/callback?code=stolen&state=wrong-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .expect("write bad");
+        let mut resp = String::new();
+        cb.read_to_string(&mut resp).expect("read bad resp");
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp: {resp}");
+    });
+    let bad_err = bad_session
+        .wait_for_code(Duration::from_secs(5), &cancel)
+        .expect_err("mismatched state must fail");
+    assert!(matches!(bad_err, TrackerError::InvalidRequest(_)));
+    bad_thread.join().expect("bad thread finished");
+
+    // 3. Cancellation via AtomicBool exits promptly.
+    let cancel_session = OAuthLoopbackSession::bind_ephemeral().expect("bind cancel");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&cancel_flag);
+    let cancel_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        trigger.store(true, Ordering::Relaxed);
+    });
+    let cancel_err = cancel_session
+        .wait_for_code(Duration::from_secs(5), &cancel_flag)
+        .expect_err("cancelled session must return error");
+    assert!(matches!(cancel_err, TrackerError::InvalidRequest(_)));
+    cancel_thread.join().expect("cancel thread finished");
+}
+
+#[test]
+fn oauth_code_exchange_and_refresh_token_over_loopback() {
+    let token_payload = r#"{
+      "access_token": "oauth-access-1",
+      "token_type": "Bearer",
+      "expires_in": 604800,
+      "refresh_token": "oauth-refresh-1",
+      "user_id": 88421
+    }"#;
+    let refreshed_payload = r#"{
+      "access_token": "oauth-access-2",
+      "token_type": "Bearer",
+      "expires_in": 604800,
+      "refresh_token": "oauth-refresh-2",
+      "user_id": 88421
+    }"#;
+
+    let parsed = parse_oauth_token_response_json(token_payload).expect("parse oauth json");
+    assert_eq!(parsed.access_token, "oauth-access-1");
+    assert_eq!(parsed.user_id, Some(88421));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        // Request 1: POST /oauth/access_token (authorization_code)
+        // Request 2: GET /v0/me (verify exchanged token)
+        // Request 3: POST /oauth/access_token (refresh_token)
+        // Request 4: GET /v0/me (verify refreshed token)
+        for idx in 0..4 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_http_request(&mut stream);
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, body) = match idx {
+                0 => {
+                    assert!(
+                        first_line.starts_with("POST /oauth/access_token "),
+                        "req 0: {first_line}"
+                    );
+                    assert!(
+                        req.contains("\"grant_type\":\"authorization_code\""),
+                        "req 0: {req}"
+                    );
+                    assert!(
+                        req.contains("\"client_id\":\"bgm-client-1\""),
+                        "req 0: {req}"
+                    );
+                    assert!(
+                        req.contains("\"client_secret\":\"secret-xyz\""),
+                        "req 0: {req}"
+                    );
+                    assert!(req.contains("\"code\":\"code-abc\""), "req 0: {req}");
+                    ("200 OK", token_payload)
+                }
+                1 => {
+                    assert!(first_line.starts_with("GET /v0/me "), "req 1: {first_line}");
+                    assert!(
+                        req.to_ascii_lowercase()
+                            .contains("authorization: bearer oauth-access-1"),
+                        "req 1: {req}"
+                    );
+                    ("200 OK", USER_PROFILE_FIXTURE)
+                }
+                2 => {
+                    assert!(
+                        first_line.starts_with("POST /oauth/access_token "),
+                        "req 2: {first_line}"
+                    );
+                    assert!(
+                        req.contains("\"grant_type\":\"refresh_token\""),
+                        "req 2: {req}"
+                    );
+                    assert!(
+                        req.contains("\"refresh_token\":\"oauth-refresh-1\""),
+                        "req 2: {req}"
+                    );
+                    ("200 OK", refreshed_payload)
+                }
+                3 => {
+                    assert!(first_line.starts_with("GET /v0/me "), "req 3: {first_line}");
+                    assert!(
+                        req.to_ascii_lowercase()
+                            .contains("authorization: bearer oauth-access-2"),
+                        "req 3: {req}"
+                    );
+                    ("200 OK", USER_PROFILE_FIXTURE)
+                }
+                _ => unreachable!(),
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+        }
+    });
+
+    let dir = unique_temp_path("oauth-exchange");
+    let cache_path = dir.join("tracker_cache.json");
+    let token_store = Arc::new(MemoryTokenStore::default());
+    let base = format!("http://{addr}");
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: base.clone(),
+        timeout: Duration::from_secs(5),
+        ..BangumiClientConfig::default()
+    });
+    let service = TrackerService::new(client, cache_path, token_store.clone());
+
+    let oauth = OAuthConfig {
+        client_id: "bgm-client-1".to_owned(),
+        redirect_uri: "http://127.0.0.1:48123/oauth/callback".to_owned(),
+        oauth_base: base,
+    };
+
+    let account = service
+        .connect_with_oauth_code(&oauth, "secret-xyz", "code-abc")
+        .expect("oauth connect");
+    assert!(account.connected);
+    assert_eq!(account.username.as_deref(), Some("sena_nana"));
+    let stored1 = token_store.load().expect("load 1").expect("stored 1");
+    assert_eq!(stored1.access_token, "oauth-access-1");
+    assert_eq!(stored1.refresh_token.as_deref(), Some("oauth-refresh-1"));
+    assert!(stored1.expires_at_unix.is_some());
+
+    let refreshed_account = service
+        .refresh_oauth_token(&oauth, "secret-xyz")
+        .expect("oauth refresh");
+    assert!(refreshed_account.connected);
+    let stored2 = token_store.load().expect("load 2").expect("stored 2");
+    assert_eq!(stored2.access_token, "oauth-access-2");
+    assert_eq!(stored2.refresh_token.as_deref(), Some("oauth-refresh-2"));
+
+    handle.join().expect("server thread finished");
+    let _ = std::fs::remove_dir_all(&dir);
 }

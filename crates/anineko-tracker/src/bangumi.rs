@@ -3,7 +3,7 @@
 //! Uses `ureq` (`=3.4.2`) with the required `User-Agent` header and optional OAuth2 /
 //! Personal Access Token (`Authorization: Bearer <token>`).
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
     AirDay, BangumiAccountConfig, BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus,
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::TrackerError;
+use crate::token_store::StoredToken;
 
 /// Default Bangumi REST API base URL.
 pub const DEFAULT_API_BASE: &str = "https://api.bgm.tv";
@@ -303,7 +304,60 @@ pub struct SearchResult {
     pub offset: u32,
 }
 
-/// Payload for `PUT /v0/users/-/collections/{subject_id}`.
+/// Paginated user anime collections response from `GET /v0/users/{username}/collections`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserCollectionsPage {
+    pub items: Vec<BangumiSubject>,
+    pub total: u32,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+/// OAuth2 token response returned by `POST {oauth_base}/oauth/access_token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthTokenResponse {
+    pub access_token: String,
+    #[serde(default)]
+    pub token_type: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+}
+
+impl OAuthTokenResponse {
+    /// Converts this OAuth token payload into a persistable [`StoredToken`].
+    pub fn into_stored_token(self) -> Result<StoredToken, TrackerError> {
+        let access_token = self.access_token.trim().to_owned();
+        if access_token.is_empty() {
+            return Err(TrackerError::InvalidResponse(
+                "OAuth token response contained an empty access_token".into(),
+            ));
+        }
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let expires_at_unix = self
+            .expires_in
+            .filter(|&secs| secs > 0)
+            .and_then(|secs| now_unix.checked_add(secs));
+        let refresh_token = self
+            .refresh_token
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok(StoredToken {
+            access_token,
+            refresh_token,
+            expires_at_unix,
+            username: None,
+        })
+    }
+}
+
+/// Payload for `POST /v0/users/-/collections/{subject_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionUpdateRequest {
     #[serde(rename = "type")]
@@ -584,14 +638,20 @@ impl BangumiClient {
         Ok(subject)
     }
 
-    /// `GET /v0/users/{username}/collections` — lists a user's anime collections.
-    pub fn fetch_user_collections(
+    /// `GET /v0/users/{username}/collections` — fetches a single page of a user's anime collections.
+    pub fn fetch_user_collections_page(
         &self,
         username: &str,
         status: Option<CollectionStatus>,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<BangumiSubject>, TrackerError> {
+    ) -> Result<UserCollectionsPage, TrackerError> {
+        let trimmed_user = username.trim();
+        if trimmed_user.is_empty() {
+            return Err(TrackerError::InvalidRequest(
+                "Bangumi username cannot be empty".into(),
+            ));
+        }
         let mut url = Url::parse(&format!("{}/v0/users", self.api_base))
             .map_err(|err| TrackerError::InvalidRequest(err.to_string()))?;
         {
@@ -599,7 +659,7 @@ impl BangumiClient {
                 .path_segments_mut()
                 .map_err(|()| TrackerError::InvalidRequest("invalid api_base URL".into()))?;
             segs.pop_if_empty();
-            segs.push(username);
+            segs.push(trimmed_user);
             segs.push("collections");
         }
         {
@@ -608,12 +668,151 @@ impl BangumiClient {
             if let Some(st) = status {
                 pairs.append_pair("type", &st.bangumi_type_id().to_string());
             }
-            pairs.append_pair("limit", &limit.clamp(1, 100).to_string());
+            pairs.append_pair("limit", &limit.clamp(1, 50).to_string());
             pairs.append_pair("offset", &offset.to_string());
         }
 
         let body = self.get_text(url.as_str(), None)?;
-        parse_user_collections_json(&body)
+        parse_user_collections_page_json(&body)
+    }
+
+    /// `GET /v0/users/{username}/collections` — lists a single page of a user's anime collections.
+    pub fn fetch_user_collections(
+        &self,
+        username: &str,
+        status: Option<CollectionStatus>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<BangumiSubject>, TrackerError> {
+        Ok(self
+            .fetch_user_collections_page(username, status, limit, offset)?
+            .items)
+    }
+
+    /// Paginates `GET /v0/users/{username}/collections?subject_type=2&limit=50&offset=...` until
+    /// all real anime collections are retrieved (safely bounded by `max_items`).
+    pub fn fetch_all_user_collections(
+        &self,
+        username: &str,
+        status: Option<CollectionStatus>,
+        max_items: usize,
+    ) -> Result<Vec<BangumiSubject>, TrackerError> {
+        if max_items == 0 {
+            return Ok(Vec::new());
+        }
+        const PAGE_SIZE: usize = 50;
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+
+        while all.len() < max_items {
+            let remaining = max_items.saturating_sub(all.len());
+            let req_limit = remaining.min(PAGE_SIZE);
+            let page = self.fetch_user_collections_page(username, status, req_limit, offset)?;
+            let page_count = page.items.len();
+            if page_count == 0 {
+                break;
+            }
+            for item in page.items {
+                if !all
+                    .iter()
+                    .any(|existing: &BangumiSubject| existing.id == item.id)
+                {
+                    all.push(item);
+                    if all.len() >= max_items {
+                        break;
+                    }
+                }
+            }
+            offset = offset.saturating_add(page_count);
+            if page.total > 0 {
+                if offset >= page.total as usize {
+                    break;
+                }
+            } else if page_count < req_limit {
+                break;
+            }
+        }
+
+        Ok(all)
+    }
+
+    /// `POST {oauth_base}/oauth/access_token` (`grant_type=authorization_code`) — exchanges an
+    /// OAuth2 authorization code for a Bangumi access & refresh token pair.
+    pub fn exchange_oauth_code(
+        &self,
+        oauth: &OAuthConfig,
+        client_secret: &str,
+        code: &str,
+    ) -> Result<StoredToken, TrackerError> {
+        let client_id = oauth.client_id.trim();
+        let redirect_uri = oauth.redirect_uri.trim();
+        let client_secret = client_secret.trim();
+        let code = code.trim();
+        if client_id.is_empty()
+            || redirect_uri.is_empty()
+            || client_secret.is_empty()
+            || code.is_empty()
+        {
+            return Err(TrackerError::InvalidRequest(
+                "OAuth client_id, client_secret, redirect_uri, and code are required".into(),
+            ));
+        }
+
+        let url = format!(
+            "{}/oauth/access_token",
+            oauth.oauth_base.trim_end_matches('/')
+        );
+        let payload = OAuthCodeExchangeRequest {
+            grant_type: "authorization_code",
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+        };
+        let body = self.post_oauth_json_text(&url, &payload)?;
+        parse_oauth_token_response_json(&body)?.into_stored_token()
+    }
+
+    /// `POST {oauth_base}/oauth/access_token` (`grant_type=refresh_token`) — exchanges a refresh
+    /// token for a fresh Bangumi access token.
+    pub fn refresh_oauth_token(
+        &self,
+        oauth: &OAuthConfig,
+        client_secret: &str,
+        refresh_token: &str,
+    ) -> Result<StoredToken, TrackerError> {
+        let client_id = oauth.client_id.trim();
+        let redirect_uri = oauth.redirect_uri.trim();
+        let client_secret = client_secret.trim();
+        let refresh_token = refresh_token.trim();
+        if client_id.is_empty()
+            || redirect_uri.is_empty()
+            || client_secret.is_empty()
+            || refresh_token.is_empty()
+        {
+            return Err(TrackerError::InvalidRequest(
+                "OAuth client_id, client_secret, redirect_uri, and refresh_token are required"
+                    .into(),
+            ));
+        }
+
+        let url = format!(
+            "{}/oauth/access_token",
+            oauth.oauth_base.trim_end_matches('/')
+        );
+        let payload = OAuthRefreshRequest {
+            grant_type: "refresh_token",
+            client_id,
+            client_secret,
+            refresh_token,
+            redirect_uri,
+        };
+        let body = self.post_oauth_json_text(&url, &payload)?;
+        let mut token = parse_oauth_token_response_json(&body)?.into_stored_token()?;
+        if token.refresh_token.is_none() {
+            token.refresh_token = Some(refresh_token.to_owned());
+        }
+        Ok(token)
     }
 
     /// `GET /v0/users/-/collections/{subject_id}/episodes` — fetches authenticated user's episode states.
@@ -630,7 +829,7 @@ impl BangumiClient {
         parse_user_episodes_json(&body)
     }
 
-    /// `PUT /v0/users/-/collections/{subject_id}` — creates or updates a subject's collection status.
+    /// `POST /v0/users/-/collections/{subject_id}` — creates or updates a subject's collection status.
     pub fn update_collection(
         &self,
         subject_id: u64,
@@ -638,7 +837,7 @@ impl BangumiClient {
     ) -> Result<(), TrackerError> {
         self.require_token()?;
         let url = format!("{}/v0/users/-/collections/{subject_id}", self.api_base);
-        self.put_json(&url, request, Some(subject_id))
+        self.post_json(&url, request, Some(subject_id))
     }
 
     /// `PUT /v0/users/-/collections/-/episodes/{episode_id}` — checks in or updates a single episode.
@@ -714,6 +913,60 @@ impl BangumiClient {
         let mut resp = req
             .send(body_bytes.as_slice())
             .map_err(|err| map_ureq_error(err, None))?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|err| TrackerError::Network(err.to_string()))
+    }
+
+    fn post_json<T: Serialize>(
+        &self,
+        url: &str,
+        payload: &T,
+        subject_id: Option<u64>,
+    ) -> Result<(), TrackerError> {
+        let body_bytes = serde_json::to_vec(payload)
+            .map_err(|err| TrackerError::InvalidRequest(err.to_string()))?;
+        let mut req = self
+            .agent
+            .post(url)
+            .header("User-Agent", &self.user_agent)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some(token) = self
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+
+        let _resp = req
+            .send(body_bytes.as_slice())
+            .map_err(|err| map_ureq_error(err, subject_id))?;
+        Ok(())
+    }
+
+    fn post_oauth_json_text<T: Serialize>(
+        &self,
+        url: &str,
+        payload: &T,
+    ) -> Result<String, TrackerError> {
+        let body_bytes = serde_json::to_vec(payload)
+            .map_err(|err| TrackerError::InvalidRequest(err.to_string()))?;
+        let req = self
+            .agent
+            .post(url)
+            .header("User-Agent", &self.user_agent)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json");
+
+        let mut resp = req.send(body_bytes.as_slice()).map_err(|err| match err {
+            ureq::Error::StatusCode(400) => {
+                TrackerError::InvalidRequest("OAuth token request rejected (HTTP 400)".into())
+            }
+            other => map_ureq_error(other, None),
+        })?;
         resp.body_mut()
             .read_to_string()
             .map_err(|err| TrackerError::Network(err.to_string()))
@@ -887,15 +1140,38 @@ pub fn parse_episodes_json(json: &str) -> Result<Vec<EpisodeInfo>, TrackerError>
     Ok(episodes)
 }
 
-/// Parses the JSON payload of `GET /v0/users/{username}/collections`.
-pub fn parse_user_collections_json(json: &str) -> Result<Vec<BangumiSubject>, TrackerError> {
+/// Parses the paginated JSON payload of `GET /v0/users/{username}/collections`.
+pub fn parse_user_collections_page_json(json: &str) -> Result<UserCollectionsPage, TrackerError> {
     let raw: RawPaginated<RawUserCollection> =
         serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
-    Ok(raw
+    let items: Vec<BangumiSubject> = raw
         .data
         .into_iter()
         .filter_map(RawUserCollection::into_domain)
-        .collect())
+        .collect();
+    Ok(UserCollectionsPage {
+        items,
+        total: raw.total,
+        limit: raw.limit,
+        offset: raw.offset,
+    })
+}
+
+/// Parses the JSON payload of `GET /v0/users/{username}/collections`.
+pub fn parse_user_collections_json(json: &str) -> Result<Vec<BangumiSubject>, TrackerError> {
+    Ok(parse_user_collections_page_json(json)?.items)
+}
+
+/// Parses the JSON payload of `POST {oauth_base}/oauth/access_token`.
+pub fn parse_oauth_token_response_json(json: &str) -> Result<OAuthTokenResponse, TrackerError> {
+    let parsed: OAuthTokenResponse =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    if parsed.access_token.trim().is_empty() {
+        return Err(TrackerError::InvalidResponse(
+            "OAuth token response missing access_token".into(),
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Parses the JSON payload of `GET /v0/users/-/collections/{subject_id}/episodes`.
@@ -937,6 +1213,24 @@ pub fn parse_user_profile_json(json: &str) -> Result<BangumiUserProfile, Tracker
 // ============================================================================
 // Raw Bangumi Wire DTOs
 // ============================================================================
+
+#[derive(Debug, Serialize)]
+struct OAuthCodeExchangeRequest<'a> {
+    grant_type: &'a str,
+    client_id: &'a str,
+    client_secret: &'a str,
+    code: &'a str,
+    redirect_uri: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct OAuthRefreshRequest<'a> {
+    grant_type: &'a str,
+    client_id: &'a str,
+    client_secret: &'a str,
+    refresh_token: &'a str,
+    redirect_uri: &'a str,
+}
 
 #[derive(Debug, Deserialize)]
 struct RawPaginated<T> {

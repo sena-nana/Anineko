@@ -2,6 +2,7 @@
 //! and 5-state collection / episode check-in synchronization.
 
 pub mod bangumi;
+pub mod oauth;
 pub mod service;
 pub mod token_store;
 
@@ -17,12 +18,15 @@ pub use bangumi::{
     BANGUMI_SUBJECT_TYPE_ANIME, BangumiClient, BangumiClientConfig, BangumiSort,
     BangumiUserProfile, CollectionUpdateRequest, DEFAULT_API_BASE, DEFAULT_OAUTH_BASE,
     DEFAULT_USER_AGENT, EpisodeCollectionType, EpisodeCollectionUpdateRequest, OAuthConfig,
-    SearchFilter, SearchResult, SearchSort, SearchSubjectsRequest, UserEpisodeCollection,
-    apply_user_episode_collections, calendar_to_schedule_days, matches_air_date_bounds,
-    parse_calendar_json, parse_episodes_json, parse_search_response_json, parse_subject_json,
-    parse_user_collections_json, parse_user_episodes_json, parse_user_profile_json,
-    recalculate_subject_episode_counts, season_air_date_bounds, year_air_date_bounds,
+    OAuthTokenResponse, SearchFilter, SearchResult, SearchSort, SearchSubjectsRequest,
+    UserCollectionsPage, UserEpisodeCollection, apply_user_episode_collections,
+    calendar_to_schedule_days, matches_air_date_bounds, parse_calendar_json, parse_episodes_json,
+    parse_oauth_token_response_json, parse_search_response_json, parse_subject_json,
+    parse_user_collections_json, parse_user_collections_page_json, parse_user_episodes_json,
+    parse_user_profile_json, recalculate_subject_episode_counts, season_air_date_bounds,
+    year_air_date_bounds,
 };
+pub use oauth::OAuthLoopbackSession;
 pub use service::{TRACKER_CACHE_SCHEMA_VERSION, TrackerCache, TrackerService};
 #[cfg(windows)]
 pub use token_store::WindowsCredentialStore;

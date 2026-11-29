@@ -14,9 +14,9 @@ use anineko_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::bangumi::{
-    BangumiClient, BangumiSort, CollectionUpdateRequest, EpisodeCollectionType, SearchResult,
-    SearchSort, SearchSubjectsRequest, calendar_to_schedule_days, matches_air_date_bounds,
-    recalculate_subject_episode_counts,
+    BangumiClient, BangumiSort, CollectionUpdateRequest, EpisodeCollectionType, OAuthConfig,
+    SearchResult, SearchSort, SearchSubjectsRequest, calendar_to_schedule_days,
+    matches_air_date_bounds, recalculate_subject_episode_counts,
 };
 use crate::token_store::{DefaultTokenStore, MemoryTokenStore, StoredToken, TokenStore};
 use crate::{BangumiTracker, TrackerError};
@@ -95,14 +95,18 @@ impl TrackerService {
     ) -> Self {
         let mut cache = TrackerCache::load_or_default(&cache_path);
 
-        if let Ok(Some(stored)) = token_store.load() {
-            client.set_access_token(Some(stored.access_token));
+        if let Ok(Some(stored)) = token_store.load()
+            && !stored.access_token.trim().is_empty()
+        {
+            client.set_access_token(Some(stored.access_token.trim().to_owned()));
             cache.account.connected = true;
             if stored.username.is_some() {
                 cache.account.username = stored.username;
             }
         } else if client.has_token() {
             cache.account.connected = true;
+        } else {
+            cache.account = BangumiAccountConfig::default();
         }
 
         Self {
@@ -201,15 +205,58 @@ impl TrackerService {
         Ok(())
     }
 
-    /// Connects a Bangumi account with a Personal Access Token or OAuth2 token, persists it via
-    /// [`TokenStore`], and (when online) hydrates the profile from `GET /v0/me`.
+    /// Connects a Bangumi account with a Personal Access Token or OAuth2 token.
+    ///
+    /// When online, strictly validates the token via `GET /v0/me` BEFORE persisting it to
+    /// [`TokenStore`] or marking the account as connected. In explicit offline mode (used for
+    /// offline tests), stores the token with the provided username without hitting the network.
     pub fn connect_with_token(
         &self,
-        token: StoredToken,
+        mut token: StoredToken,
     ) -> Result<BangumiAccountConfig, TrackerError> {
-        self.token_store.save(&token)?;
+        let trimmed = token.access_token.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(TrackerError::InvalidRequest(
+                "Bangumi 访问令牌不能为空".into(),
+            ));
+        }
+        token.access_token = trimmed;
 
-        let (client_clone, offline) = {
+        let (probe_client, offline) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+            (
+                guard
+                    .client
+                    .with_updated_token(Some(token.access_token.clone())),
+                guard.offline_mode,
+            )
+        };
+
+        if !offline {
+            let profile = probe_client.fetch_me()?;
+            token.username = Some(profile.username.clone());
+            self.token_store.save(&token)?;
+
+            let account = BangumiAccountConfig::from(&profile);
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                guard
+                    .client
+                    .set_access_token(Some(token.access_token.clone()));
+                guard.cache.account = account.clone();
+            }
+            let _ = self.save_cache();
+            return Ok(account);
+        }
+
+        self.token_store.save(&token)?;
+        let account = {
             let mut guard = self
                 .state
                 .write()
@@ -221,21 +268,327 @@ impl TrackerService {
             if token.username.is_some() {
                 guard.cache.account.username = token.username.clone();
             }
-            (guard.client.clone(), guard.offline_mode)
+            guard.cache.account.clone()
         };
-
-        if !offline
-            && let Ok(profile) = client_clone.fetch_me()
-            && let Ok(mut guard) = self.state.write()
-        {
-            guard.cache.account = BangumiAccountConfig::from(&profile);
-        }
-
         let _ = self.save_cache();
-        Ok(self.account_config())
+        Ok(account)
     }
 
-    /// Disconnects the Bangumi account, removing the stored token from [`TokenStore`].
+    /// Exchanges an OAuth2 authorization `code` using this service's [`BangumiClient`].
+    pub fn exchange_oauth_code(
+        &self,
+        oauth: &OAuthConfig,
+        client_secret: &str,
+        code: &str,
+    ) -> Result<StoredToken, TrackerError> {
+        let (client, offline) = self.client_and_mode()?;
+        if offline {
+            return Err(TrackerError::Network(
+                "cannot exchange OAuth code while in offline mode".into(),
+            ));
+        }
+        client.exchange_oauth_code(oauth, client_secret, code)
+    }
+
+    /// Exchanges an OAuth2 authorization `code`, verifies the resulting token against `GET /v0/me`,
+    /// persists it in [`TokenStore`], and returns the verified [`BangumiAccountConfig`].
+    pub fn connect_with_oauth_code(
+        &self,
+        oauth: &OAuthConfig,
+        client_secret: &str,
+        code: &str,
+    ) -> Result<BangumiAccountConfig, TrackerError> {
+        let token = self.exchange_oauth_code(oauth, client_secret, code)?;
+        self.connect_with_token(token)
+    }
+
+    /// Refreshes the stored OAuth2 token using its saved `refresh_token`, verifies the fresh token
+    /// via `GET /v0/me`, and persists the updated credentials in [`TokenStore`].
+    pub fn refresh_oauth_token(
+        &self,
+        oauth: &OAuthConfig,
+        client_secret: &str,
+    ) -> Result<BangumiAccountConfig, TrackerError> {
+        let stored = self.token_store.load()?.ok_or(TrackerError::Unauthorized)?;
+        let refresh = stored
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(TrackerError::Unauthorized)?;
+        let (client, offline) = self.client_and_mode()?;
+        if offline {
+            return Err(TrackerError::Network(
+                "cannot refresh OAuth token while in offline mode".into(),
+            ));
+        }
+        let fresh = client.refresh_oauth_token(oauth, client_secret, refresh)?;
+        self.connect_with_token(fresh)
+    }
+
+    /// Restores a previously saved Bangumi session from [`TokenStore`].
+    ///
+    /// - If no token is stored, resets `cache.account` to disconnected (`connected = false`) and
+    ///   returns `Ok(None)`.
+    /// - If a token is stored and online, refreshes the profile via `GET /v0/me`:
+    ///   - On `TrackerError::Unauthorized` (revoked/expired token), disconnects cleanly and returns
+    ///     `Err(TrackerError::Unauthorized)`.
+    ///   - On transient network errors, retains the cached account profile and returns `Ok(Some(_))`.
+    pub fn restore_saved_session(&self) -> Result<Option<BangumiAccountConfig>, TrackerError> {
+        let loaded = self.token_store.load()?;
+        let Some(mut stored) = loaded.filter(|t| !t.access_token.trim().is_empty()) else {
+            let had_connected = {
+                let mut guard = self
+                    .state
+                    .write()
+                    .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                let was_connected = guard.cache.account.connected;
+                guard.client.set_access_token(None);
+                guard.cache.account = BangumiAccountConfig::default();
+                was_connected
+            };
+            if had_connected {
+                let _ = self.save_cache();
+            }
+            return Ok(None);
+        };
+        stored.access_token = stored.access_token.trim().to_owned();
+
+        let (probe_client, offline) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+            (
+                guard
+                    .client
+                    .with_updated_token(Some(stored.access_token.clone())),
+                guard.offline_mode,
+            )
+        };
+
+        if offline {
+            let account = {
+                let mut guard = self
+                    .state
+                    .write()
+                    .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                guard
+                    .client
+                    .set_access_token(Some(stored.access_token.clone()));
+                guard.cache.account.connected = true;
+                if stored.username.is_some() {
+                    guard.cache.account.username = stored.username.clone();
+                }
+                guard.cache.account.clone()
+            };
+            return Ok(Some(account));
+        }
+
+        match probe_client.fetch_me() {
+            Ok(profile) => {
+                if stored.username.as_deref() != Some(profile.username.as_str()) {
+                    stored.username = Some(profile.username.clone());
+                    let _ = self.token_store.save(&stored);
+                }
+                let account = BangumiAccountConfig::from(&profile);
+                {
+                    let mut guard = self
+                        .state
+                        .write()
+                        .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                    guard
+                        .client
+                        .set_access_token(Some(stored.access_token.clone()));
+                    guard.cache.account = account.clone();
+                }
+                let _ = self.save_cache();
+                Ok(Some(account))
+            }
+            Err(TrackerError::Unauthorized) => {
+                self.disconnect()?;
+                Err(TrackerError::Unauthorized)
+            }
+            Err(_) => {
+                let account = {
+                    let mut guard = self
+                        .state
+                        .write()
+                        .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                    guard
+                        .client
+                        .set_access_token(Some(stored.access_token.clone()));
+                    if !guard.cache.account.connected {
+                        guard.cache.account.connected = true;
+                        if stored.username.is_some() {
+                            guard.cache.account.username = stored.username.clone();
+                        }
+                    }
+                    guard.cache.account.clone()
+                };
+                Ok(Some(account))
+            }
+        }
+    }
+
+    /// Flushes queued offline collection status and episode check-in updates to Bangumi OpenAPI.
+    ///
+    /// Returns the number of queued updates successfully pushed to Bangumi.
+    pub fn flush_pending_updates(&self) -> Result<usize, TrackerError> {
+        let (client, offline, pending_collections, pending_episodes) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+            (
+                guard.client.clone(),
+                guard.offline_mode,
+                guard.cache.pending_collection_updates.clone(),
+                guard.cache.pending_episode_updates.clone(),
+            )
+        };
+
+        if offline || !client.has_token() {
+            return Ok(0);
+        }
+
+        let mut flushed_collections = Vec::new();
+        for (subject_id, status) in pending_collections {
+            let req = CollectionUpdateRequest::status(status);
+            match client.update_collection(subject_id, &req) {
+                Ok(()) => flushed_collections.push(subject_id),
+                Err(TrackerError::Unauthorized) => return Err(TrackerError::Unauthorized),
+                Err(_) => {}
+            }
+        }
+
+        let mut flushed_episodes = Vec::new();
+        for (episode_id, ep_status) in pending_episodes {
+            let ep_type = EpisodeCollectionType::from_episode_status(ep_status);
+            match client.update_episode_collection(episode_id, ep_type) {
+                Ok(()) => flushed_episodes.push(episode_id),
+                Err(TrackerError::Unauthorized) => return Err(TrackerError::Unauthorized),
+                Err(_) => {}
+            }
+        }
+
+        let total_flushed = flushed_collections.len() + flushed_episodes.len();
+        if total_flushed > 0 {
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                for subject_id in flushed_collections {
+                    guard.cache.pending_collection_updates.remove(&subject_id);
+                }
+                for episode_id in flushed_episodes {
+                    guard.cache.pending_episode_updates.remove(&episode_id);
+                }
+            }
+            let _ = self.save_cache();
+        }
+        Ok(total_flushed)
+    }
+
+    /// Synchronizes ALL real Bangumi anime collections for the authenticated account.
+    ///
+    /// - Requires a valid authenticated session (`client.has_token()` + resolved `username`).
+    /// - Flushes queued pending updates via [`Self::flush_pending_updates`] first.
+    /// - Paginates `GET /v0/users/{username}/collections?subject_type=2&limit=50&offset=...`
+    ///   (up to 500 items), clears stale collection flags on cached subjects removed on Bangumi,
+    ///   upserts all returned subjects, saves the cache, and returns the real collection list.
+    /// - Never falls back to [`demo_catalog`].
+    pub fn sync_user_collections(&self) -> Result<Vec<BangumiSubject>, TrackerError> {
+        let (client, offline, mut username) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+            (
+                guard.client.clone(),
+                guard.offline_mode,
+                guard
+                    .cache
+                    .account
+                    .username
+                    .clone()
+                    .map(|u| u.trim().to_owned())
+                    .filter(|u| !u.is_empty()),
+            )
+        };
+
+        if !client.has_token() {
+            return Err(TrackerError::Unauthorized);
+        }
+
+        if username.is_none() {
+            if offline {
+                return Err(TrackerError::Unauthorized);
+            }
+            let profile = client.fetch_me()?;
+            let resolved_username = profile.username.trim().to_owned();
+            if resolved_username.is_empty() {
+                return Err(TrackerError::Unauthorized);
+            }
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                guard.cache.account = BangumiAccountConfig::from(&profile);
+            }
+            username = Some(resolved_username);
+        }
+
+        let Some(username) = username else {
+            return Err(TrackerError::Unauthorized);
+        };
+
+        if offline {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+            return Ok(guard
+                .cache
+                .subjects
+                .values()
+                .filter(|s| s.collection.is_some())
+                .cloned()
+                .collect());
+        }
+
+        if let Err(TrackerError::Unauthorized) = self.flush_pending_updates() {
+            return Err(TrackerError::Unauthorized);
+        }
+
+        let remote_items = client.fetch_all_user_collections(&username, None, 500)?;
+        let synced = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+            for sub in guard.cache.subjects.values_mut() {
+                sub.collection = None;
+            }
+            let mut merged = Vec::with_capacity(remote_items.len());
+            for sub in remote_items {
+                merged.push(upsert_subject_preserving_local(
+                    &mut guard.cache.subjects,
+                    sub,
+                ));
+            }
+            merged
+        };
+
+        self.save_cache()?;
+        Ok(synced)
+    }
+
+    /// Disconnects the Bangumi account, removing the stored token from [`TokenStore`],
+    /// resetting account metadata, clearing stale collection flags and pending updates,
+    /// and persisting the cleaned cache.
     pub fn disconnect(&self) -> Result<(), TrackerError> {
         self.token_store.delete()?;
         {
@@ -245,9 +598,13 @@ impl TrackerService {
                 .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
             guard.client.set_access_token(None);
             guard.cache.account = BangumiAccountConfig::default();
+            for sub in guard.cache.subjects.values_mut() {
+                sub.collection = None;
+            }
+            guard.cache.pending_collection_updates.clear();
+            guard.cache.pending_episode_updates.clear();
         }
-        let _ = self.save_cache();
-        Ok(())
+        self.save_cache()
     }
 
     /// Fetches the 7-day airing calendar (`GET /calendar`), falling back gracefully to local
@@ -573,19 +930,34 @@ impl BangumiTracker for TrackerService {
         if !offline
             && client.has_token()
             && let Some(ref user) = username
-            && let Ok(remote_items) = client.fetch_user_collections(user, status, 50, 0)
+            && let Ok(remote_items) = client.fetch_all_user_collections(user, status, 500)
         {
-            {
+            let synced = {
                 let mut guard = self
                     .state
                     .write()
                     .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
-                for sub in &remote_items {
-                    upsert_subject_preserving_local(&mut guard.cache.subjects, sub.clone());
+                if status.is_none() {
+                    for sub in guard.cache.subjects.values_mut() {
+                        sub.collection = None;
+                    }
                 }
-            }
+                let mut merged = Vec::with_capacity(remote_items.len());
+                for sub in remote_items {
+                    merged.push(upsert_subject_preserving_local(
+                        &mut guard.cache.subjects,
+                        sub,
+                    ));
+                }
+                merged
+            };
             let _ = self.save_cache();
-            return Ok(remote_items);
+            return Ok(synced);
+        }
+
+        // In online mode without authentication, never leak synthetic demo collections.
+        if !offline && !client.has_token() {
+            return Ok(Vec::new());
         }
 
         let guard = self
@@ -601,7 +973,7 @@ impl BangumiTracker for TrackerService {
             .cloned()
             .collect();
 
-        let source_list = if !cached_collections.is_empty() {
+        let source_list = if !cached_collections.is_empty() || !offline {
             cached_collections
         } else {
             self.demo.subjects.clone()
@@ -758,7 +1130,9 @@ fn upsert_subject_preserving_local(
         }
         if incoming.episodes.is_empty() && !existing.episodes.is_empty() {
             incoming.episodes = existing.episodes.clone();
-            incoming.watched_episodes = existing.watched_episodes;
+            if incoming.collection.is_none() {
+                incoming.watched_episodes = existing.watched_episodes;
+            }
         } else {
             for ep in &mut incoming.episodes {
                 if let Some(prev) = existing.episodes.iter().find(|e| e.id == ep.id) {
