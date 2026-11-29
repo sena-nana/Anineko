@@ -3,8 +3,9 @@
 //! Styled with Anineko's native Clear Azure Blue Capsule identity:
 //! - Top bar: Left full-pill filter tabs (`全部 (N)` | `已缓存 (N)` | `本地添加 (N)`),
 //!   Right primary `+ 添加本地目录` pill, subtle `重新扫描` pill, and `海报网格 | 文件列表` toggle.
-//! - Source directories strip: shows `默认缓存库 · 自动同步` pill plus each user-added folder
-//!   pill with a compact `×` remove action (index-only removal; never deletes disk files).
+//! - Optional user directories strip: rendered only when the user has added custom local
+//!   folders, showing each removable folder pill with a compact `×` action (index-only
+//!   removal; never deletes disk files).
 //! - Poster Grid mode (default): airy 5-column 2:3 posters reusing real Bangumi covers when
 //!   `subject_id` matches, with top-right origin pill (`已缓存` soft azure / `本地添加` soft emerald),
 //!   bottom-left episode & size pill (`N 话 · 1.25 GiB`), and 2 clean caption lines below.
@@ -43,7 +44,7 @@ use crate::views::{poster_rows, send_action};
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let is_dark = resolve_theme(app.settings.theme) == ThemeAppearance::Dark;
     let top_bar = build_top_bar(app);
-    let sources_strip = build_sources_strip(app, is_dark);
+    let user_dirs_strip = build_user_dirs_strip(app, is_dark);
 
     let groups = app.filtered_local_library_groups();
     let files = app.filtered_local_media_items();
@@ -93,11 +94,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.min_height = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((
-        top_bar,
-        sources_strip,
-        view::widget(scroll).children((body,)),
-    ))
+    .with(|root| {
+        root.add(top_bar);
+        if let Some(strip) = user_dirs_strip {
+            root.add(strip);
+        }
+        root.add(view::widget(scroll).children((body,)));
+    })
     .into_any()
 }
 
@@ -182,52 +185,45 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
         mode_capsule,
     ));
 
-    view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.align_items = AlignSpec::Center;
-        l.padding_left = Some(LengthSpec::Px(24.0));
-        l.padding_right = Some(LengthSpec::Px(24.0));
-        l.padding_top = Some(LengthSpec::Px(16.0));
-        l.padding_bottom = Some(LengthSpec::Px(10.0));
-        l.flex_shrink = Some(0.0);
-    }))
+    let top_bar_padding_bottom = if app.settings.user_library_dirs.is_empty() {
+        12.0
+    } else {
+        10.0
+    };
+
+    view::widget(
+        Stack::row(12.0)
+            .width(LengthSpec::Fill)
+            .with_layout(move |l| {
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.align_items = AlignSpec::Center;
+                l.padding_left = Some(LengthSpec::Px(24.0));
+                l.padding_right = Some(LengthSpec::Px(24.0));
+                l.padding_top = Some(LengthSpec::Px(16.0));
+                l.padding_bottom = Some(LengthSpec::Px(top_bar_padding_bottom));
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((filter_tabs, right_controls))
     .into_any()
 }
 
-fn build_sources_strip(app: &AninekoApp, is_dark: bool) -> view::AnyView {
-    let default_pill_icon = view::widget(IconGlyph::new(FOLDER_OPEN_ICON).size(14.0).style(
-        NodeStyle {
-            foreground: Some(SemanticColorRole::AccentOnSoft),
-            ..NodeStyle::default()
-        },
-    ));
-    let mut default_label = meta_text("默认缓存库 · 自动同步", SemanticColorRole::AccentOnSoft);
-    Arc::make_mut(&mut default_label.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+fn build_user_dirs_strip(app: &AninekoApp, is_dark: bool) -> Option<view::AnyView> {
+    if app.settings.user_library_dirs.is_empty() {
+        return None;
+    }
 
-    let default_pill = view::widget(
-        Stack::row(6.0)
-            .radius(RadiusTier::Full)
-            .surface(SemanticColorRole::Selected)
-            .with_layout(|l| {
-                l.height = Some(LengthSpec::Px(28.0));
-                l.padding_left = Some(LengthSpec::Px(11.0));
-                l.padding_right = Some(LengthSpec::Px(12.0));
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((default_pill_icon, view::widget(default_label)));
-
-    let pills_row =
-        view::widget(Stack::row(8.0).with_layout(|l| {
+    let strip =
+        view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
             l.align_items = AlignSpec::Center;
-            l.flex_grow = Some(1.0);
+            l.padding_left = Some(LengthSpec::Px(24.0));
+            l.padding_right = Some(LengthSpec::Px(24.0));
+            l.padding_bottom = Some(LengthSpec::Px(12.0));
             l.min_width = Some(LengthSpec::Px(0.0));
+            l.flex_shrink = Some(0.0);
             l.overflow_x = OverflowSpec::Hidden;
         }))
         .with(|row| {
-            row.add(default_pill);
             for dir in &app.settings.user_library_dirs {
                 let dir_for_remove = dir.clone();
                 let display = compact_display_path(dir, 30);
@@ -291,27 +287,10 @@ fn build_sources_strip(app: &AninekoApp, is_dark: bool) -> view::AnyView {
                 ));
                 row.add(dir_pill);
             }
-        });
+        })
+        .into_any();
 
-    let group_cnt = app.local_library_group_count(app.library_filter);
-    let file_cnt = app.local_media_items_for_filter(app.library_filter).len();
-    let total_bytes = app.local_library_total_bytes(app.library_filter);
-    let mut summary = muted_text(format!(
-        "共 {group_cnt} 部番剧 · {file_cnt} 个文件 · {}",
-        format_bytes(total_bytes)
-    ));
-    Arc::make_mut(&mut summary.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-
-    view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.align_items = AlignSpec::Center;
-        l.padding_left = Some(LengthSpec::Px(24.0));
-        l.padding_right = Some(LengthSpec::Px(24.0));
-        l.padding_bottom = Some(LengthSpec::Px(12.0));
-        l.flex_shrink = Some(0.0);
-    }))
-    .children((pills_row, view::widget(summary)))
-    .into_any()
+    Some(strip)
 }
 
 fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView {
