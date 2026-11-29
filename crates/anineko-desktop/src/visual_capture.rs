@@ -1,7 +1,7 @@
 //! Opt-in headless visual capture host (`--features visual-capture -- --visual-capture <dir>`).
 //!
 //! Hydrates live Bangumi online calendar & trending data and preloads real Bangumi cover
-//! artwork (with a bounded timeout and graceful offline fallback), applies Anineko's Cyan-Mint
+//! artwork (with a bounded timeout and graceful offline fallback), applies Anineko's Clear Azure Blue
 //! `ThemeDefinition` in both Dark & Light modes, then renders 6 crisp 1440×900 desktop PNGs
 //! through `nana-ui-devtools` `OffscreenSnapshots`:
 //! - `tracking-dark.png`

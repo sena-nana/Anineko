@@ -1,16 +1,16 @@
-//! Production NanaUI Cyan-Mint Desktop Shell for Anineko.
+//! Production NanaUI Clear Azure Blue Desktop Shell for Anineko.
 //!
 //! Architecture:
-//! - Full Anineko Cyan-Mint `ThemeDefinition` installed via `RuntimeProgram::theme` +
-//!   `set_theme_tokens` in both Light (`#F6F9F9` canvas, `#FFFFFF` surfaces, `#0AA5A8` cyan-teal)
-//!   and Dark (`#121517` charcoal-slate canvas, `#1F2529` surfaces, `#2DD4BF` luminous mint-cyan).
+//! - Full Anineko Clear Azure Blue `ThemeDefinition` installed via `RuntimeProgram::theme` +
+//!   `set_theme_tokens` in both Light (`#F7F9FC` canvas, `#FFFFFF` surfaces, `#2580F5` clear azure blue)
+//!   and Dark (`#12151B` graphite-slate canvas, `#1F2530` surfaces, `#5CA8FF` luminous sky blue).
 //! - Clean integrated top `AppTitleBar` (`controls_capsule(false)` for native window controls):
-//!   - Left: Anineko mark + wordmark (in Watch: soft mint pill `← 返回` + anime title).
+//!   - Left: Anineko mark + wordmark (in Watch: soft azure pill `← 返回` + anime title).
 //!   - Center: Clean full-pill search input (`搜索 Bangumi 番剧… Enter / Ctrl+K`).
 //!   - Right: Soft Bangumi account pill (`● Bangumi · Sena`) + round theme toggle + native buttons.
 //! - Clean `180px` left navigation sidebar (`Subtle` surface + `1px` right hairline) with icon +
 //!   readable label for `我的追番`, `找番`, `缓存` (plus numeric pill badge), and footer `设置`,
-//!   using a lively full-pill solid cyan-mint active capsule.
+//!   using a lively full-pill solid azure blue active capsule.
 //! - Full-window `OverlayHost` (`CommandPalette` + New Download `Dialog`) and `ToastStack`.
 
 use std::sync::{Arc, mpsc};
@@ -360,7 +360,7 @@ impl AninekoShell {
             });
     }
 
-    /// Reinstalls Anineko's compiled Cyan-Mint `ThemeDefinition` for the current appearance.
+    /// Reinstalls Anineko's compiled Clear Azure Blue `ThemeDefinition` for the current appearance.
     pub(crate) fn install_theme(&mut self) -> Result<(), FrameworkError> {
         let appearance = resolve_theme(self.app.settings.theme);
         let compiled = compile_anineko_theme(appearance);
@@ -768,8 +768,8 @@ impl RuntimeProgram for AninekoShell {
 }
 
 /// Top-left integrated title bar slot:
-/// - Default: Anineko cyan-mint emblem + crisp wordmark
-/// - Watch view: soft mint pill `← 返回` + active anime title
+/// - Default: Anineko azure blue emblem + crisp wordmark
+/// - Watch view: soft azure pill `← 返回` + active anime title
 fn build_top_leading(app: &AninekoApp) -> view::AnyView {
     if matches!(app.route, Route::Watch(_)) {
         let title = app.active_watch_subject().display_title().to_owned();

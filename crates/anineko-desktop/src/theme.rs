@@ -1,17 +1,17 @@
-//! Anineko's native Fresh Cyan-Mint Capsule design system.
+//! Anineko's native Clear Azure Blue Capsule design system.
 //!
-//! - **Light Mode**: crisp clean white surfaces (`#FFFFFF`) over a refreshing mist canvas
-//!   (`#F6F9F9`), soft mint-tinted sidebar/rows (`#EDF4F4`), deep teal-slate typography
-//!   (`#132A2E`), and vibrant fresh cyan-teal accents (`#0AA5A8`).
-//! - **Dark Mode**: clean charcoal-slate canvas (`#121517`), softly layered slate panels
-//!   (`#181C1F` / `#1F2529`), crisp pale-mint ink (`#EAF2F3`), and luminous mint-cyan
-//!   accents (`#2DD4BF`) with deep teal ink (`#0B2222`) on solid capsules.
+//! - **Light Mode**: crisp clean white surfaces (`#FFFFFF`) over a clean mist canvas
+//!   (`#F7F9FC`), soft azure-tinted sidebar/rows (`#EFF4FA`), deep slate-navy typography
+//!   (`#152438`), and vibrant clear azure blue accents (`#2580F5`).
+//! - **Dark Mode**: clean graphite-slate canvas (`#12151B`), softly layered slate panels
+//!   (`#181C24` / `#1F2530`), crisp pale-sky ink (`#EDF2F8`), and luminous sky blue
+//!   accents (`#5CA8FF`) with deep navy ink (`#0B1A2E`) on solid capsules.
 //! - **Lively Capsule Shape Language**: full pills (`RadiusTier::Full`) for buttons,
 //!   icon buttons, tags, active navigation items, and tabs; `Md` (`11px`) for fields and
 //!   rows; `Lg` (`15px`) for anime posters and surface panels.
-//! - **Two-Step Cyan-Mint Button Ladder**: solid `Primary` (`AccentText` on `Accent`) paired
-//!   with soft mint-tinted `Subtle` (`AccentOnSoft` on `Selected`).
-//! - **Lively Semantic Accents**: warm amber `#F59E0B` (ratings / downloading), mint green
+//! - **Two-Step Azure Blue Button Ladder**: solid `Primary` (`AccentText` on `Accent`) paired
+//!   with soft azure-tinted `Subtle` (`AccentOnSoft` on `Selected`).
+//! - **Lively Semantic Accents**: warm amber `#F59E0B` (ratings / downloading), emerald green
 //!   `#10B981` (watched / cached / online), and coral rose `#E5486D` (danger).
 
 use std::sync::Arc;
@@ -40,105 +40,90 @@ pub(crate) const TYPOGRAPHY_HEADING: f32 = 18.0;
 pub(crate) const TYPOGRAPHY_TITLE: f32 = 21.0;
 pub(crate) const TYPOGRAPHY_DISPLAY: f32 = 24.0;
 
-/// Fresh cyan-teal wash base for Light Mode translucent accents (`#0AA5A8`).
-const CYAN_TEAL_LIGHT: (u8, u8, u8) = (10, 165, 168);
-/// Luminous mint-cyan wash base for Dark Mode translucent accents (`#2DD4BF`).
-const MINT_CYAN_DARK: (u8, u8, u8) = (45, 212, 191);
+/// Clear azure blue wash base for Light Mode translucent accents (`#2580F5`).
+const AZURE_LIGHT: (u8, u8, u8) = (37, 128, 245);
+/// Luminous sky blue wash base for Dark Mode translucent accents (`#5CA8FF`).
+const SKY_BLUE_DARK: (u8, u8, u8) = (92, 168, 255);
 
-/// Light Mode: crisp clean white + refreshing cyan-mint.
+/// Light Mode: crisp clean white + clear azure blue.
 pub(crate) const LIGHT_PALETTE: SemanticPalette = SemanticPalette {
-    background: SemanticColor::rgb8(246, 249, 249), // #F6F9F9
+    background: SemanticColor::rgb8(247, 249, 252), // #F7F9FC
     surface: SemanticColor::rgb8(255, 255, 255),    // #FFFFFF
     raised: SemanticColor::rgb8(255, 255, 255),     // #FFFFFF
-    subtle: SemanticColor::rgb8(237, 244, 244),     // #EDF4F4
+    subtle: SemanticColor::rgb8(239, 244, 250),     // #EFF4FA
     header: SemanticColor::rgb8(255, 255, 255),     // #FFFFFF
-    hover: SemanticColor::rgb8(226, 240, 240),      // #E2F0F0
-    active: SemanticColor::rgb8(205, 231, 231),     // #CDE7E7
-    selected: SemanticColor::rgb8(212, 243, 242),   // #D4F3F2
-    selected_hover: SemanticColor::rgb8(190, 236, 235),
-    selected_pressed: SemanticColor::rgb8(164, 227, 225),
-    border: SemanticColor::rgb8(198, 221, 221), // #C6DDDD
-    border_soft: SemanticColor::rgb8(220, 234, 234), // #DCEAEA
-    border_strong: SemanticColor::rgb8(154, 194, 196),
-    text: SemanticColor::rgb8(19, 42, 46),           // #132A2E
-    muted: SemanticColor::rgb8(78, 107, 112),        // #4E6B70
-    faint: SemanticColor::rgb8(130, 159, 164),       // #829FA4
-    accent: SemanticColor::rgb8(10, 165, 168),       // #0AA5A8
-    accent_strong: SemanticColor::rgb8(8, 137, 140), // #08898C
-    accent_soft: SemanticColor::rgba8(
-        CYAN_TEAL_LIGHT.0,
-        CYAN_TEAL_LIGHT.1,
-        CYAN_TEAL_LIGHT.2,
-        0.12,
-    ),
-    accent_soft_hover: SemanticColor::rgba8(
-        CYAN_TEAL_LIGHT.0,
-        CYAN_TEAL_LIGHT.1,
-        CYAN_TEAL_LIGHT.2,
-        0.20,
-    ),
-    accent_soft_pressed: SemanticColor::rgba8(
-        CYAN_TEAL_LIGHT.0,
-        CYAN_TEAL_LIGHT.1,
-        CYAN_TEAL_LIGHT.2,
-        0.28,
-    ),
-    accent_on_soft: SemanticColor::rgb8(7, 108, 110), // #076C6E
+    hover: SemanticColor::rgb8(228, 238, 249),      // #E4EEF9
+    active: SemanticColor::rgb8(207, 225, 247),     // #CFE1F7
+    selected: SemanticColor::rgb8(220, 235, 255),   // #DCEBFF
+    selected_hover: SemanticColor::rgb8(200, 224, 255),
+    selected_pressed: SemanticColor::rgb8(176, 210, 255),
+    border: SemanticColor::rgb8(200, 216, 236), // #C8D8EC
+    border_soft: SemanticColor::rgb8(223, 232, 243), // #DFE8F3
+    border_strong: SemanticColor::rgb8(166, 191, 224),
+    text: SemanticColor::rgb8(21, 36, 56),            // #152438
+    muted: SemanticColor::rgb8(82, 103, 128),         // #526780
+    faint: SemanticColor::rgb8(135, 154, 178),        // #879AB2
+    accent: SemanticColor::rgb8(37, 128, 245),        // #2580F5
+    accent_strong: SemanticColor::rgb8(21, 101, 216), // #1565D8
+    accent_soft: SemanticColor::rgba8(AZURE_LIGHT.0, AZURE_LIGHT.1, AZURE_LIGHT.2, 0.12),
+    accent_soft_hover: SemanticColor::rgba8(AZURE_LIGHT.0, AZURE_LIGHT.1, AZURE_LIGHT.2, 0.20),
+    accent_soft_pressed: SemanticColor::rgba8(AZURE_LIGHT.0, AZURE_LIGHT.1, AZURE_LIGHT.2, 0.28),
+    accent_on_soft: SemanticColor::rgb8(18, 84, 181), // #1254B5
     accent_text: SemanticColor::rgb8(255, 255, 255),  // #FFFFFF
-    focus_surface: SemanticColor::rgba8(8, 137, 140, 0.94),
-    focus_border: SemanticColor::rgb8(8, 137, 140),
+    focus_surface: SemanticColor::rgba8(21, 101, 216, 0.94),
+    focus_border: SemanticColor::rgb8(21, 101, 216),
     focus_text: SemanticColor::rgb8(255, 255, 255),
-    highlight: SemanticColor::rgb8(10, 165, 168),
-    highlight_hover: SemanticColor::rgb8(8, 137, 140),
-    highlight_pressed: SemanticColor::rgb8(7, 108, 110),
+    highlight: SemanticColor::rgb8(37, 128, 245),
+    highlight_hover: SemanticColor::rgb8(21, 101, 216),
+    highlight_pressed: SemanticColor::rgb8(18, 84, 181),
     highlight_text: SemanticColor::rgb8(255, 255, 255),
     success: SemanticColor::rgb8(16, 185, 129), // #10B981
     warning: SemanticColor::rgb8(245, 158, 11), // #F59E0B
     danger: SemanticColor::rgb8(229, 72, 109),  // #E5486D
 };
 
-/// Dark Mode: clean charcoal-slate + luminous mint-cyan.
+/// Dark Mode: clean graphite-slate + luminous sky blue.
 pub(crate) const DARK_PALETTE: SemanticPalette = SemanticPalette {
-    background: SemanticColor::rgb8(18, 21, 23), // #121517
-    surface: SemanticColor::rgb8(31, 37, 41),    // #1F2529
-    raised: SemanticColor::rgb8(31, 37, 41),     // #1F2529
-    subtle: SemanticColor::rgb8(24, 28, 31),     // #181C1F
-    header: SemanticColor::rgb8(24, 28, 31),     // #181C1F
-    hover: SemanticColor::rgb8(39, 48, 53),      // #273035
-    active: SemanticColor::rgb8(49, 61, 68),     // #313D44
-    selected: SemanticColor::rgb8(27, 59, 59),   // #1B3B3B
-    selected_hover: SemanticColor::rgb8(34, 73, 73),
-    selected_pressed: SemanticColor::rgb8(22, 49, 49),
-    border: SemanticColor::rgb8(59, 71, 78),      // #3B474E
-    border_soft: SemanticColor::rgb8(42, 51, 56), // #2A3338
-    border_strong: SemanticColor::rgb8(81, 98, 108),
-    text: SemanticColor::rgb8(234, 242, 243),  // #EAF2F3
-    muted: SemanticColor::rgb8(154, 176, 181), // #9AB0B5
-    faint: SemanticColor::rgb8(109, 131, 137), // #6D8389
-    accent: SemanticColor::rgb8(45, 212, 191), // #2DD4BF
-    accent_strong: SemanticColor::rgb8(94, 234, 212), // #5EEAD4
-    accent_soft: SemanticColor::rgba8(MINT_CYAN_DARK.0, MINT_CYAN_DARK.1, MINT_CYAN_DARK.2, 0.14),
+    background: SemanticColor::rgb8(18, 21, 27), // #12151B
+    surface: SemanticColor::rgb8(31, 37, 48),    // #1F2530
+    raised: SemanticColor::rgb8(31, 37, 48),     // #1F2530
+    subtle: SemanticColor::rgb8(24, 28, 36),     // #181C24
+    header: SemanticColor::rgb8(24, 28, 36),     // #181C24
+    hover: SemanticColor::rgb8(38, 46, 60),      // #262E3C
+    active: SemanticColor::rgb8(48, 59, 77),     // #303B4D
+    selected: SemanticColor::rgb8(29, 53, 84),   // #1D3554
+    selected_hover: SemanticColor::rgb8(36, 65, 102),
+    selected_pressed: SemanticColor::rgb8(24, 44, 70),
+    border: SemanticColor::rgb8(61, 73, 92),      // #3D495C
+    border_soft: SemanticColor::rgb8(43, 52, 66), // #2B3442
+    border_strong: SemanticColor::rgb8(83, 99, 124),
+    text: SemanticColor::rgb8(237, 242, 248),  // #EDF2F8
+    muted: SemanticColor::rgb8(155, 169, 188), // #9BA9BC
+    faint: SemanticColor::rgb8(109, 124, 146), // #6D7C92
+    accent: SemanticColor::rgb8(92, 168, 255), // #5CA8FF
+    accent_strong: SemanticColor::rgb8(128, 188, 255), // #80BCFF
+    accent_soft: SemanticColor::rgba8(SKY_BLUE_DARK.0, SKY_BLUE_DARK.1, SKY_BLUE_DARK.2, 0.14),
     accent_soft_hover: SemanticColor::rgba8(
-        MINT_CYAN_DARK.0,
-        MINT_CYAN_DARK.1,
-        MINT_CYAN_DARK.2,
+        SKY_BLUE_DARK.0,
+        SKY_BLUE_DARK.1,
+        SKY_BLUE_DARK.2,
         0.22,
     ),
     accent_soft_pressed: SemanticColor::rgba8(
-        MINT_CYAN_DARK.0,
-        MINT_CYAN_DARK.1,
-        MINT_CYAN_DARK.2,
+        SKY_BLUE_DARK.0,
+        SKY_BLUE_DARK.1,
+        SKY_BLUE_DARK.2,
         0.30,
     ),
-    accent_on_soft: SemanticColor::rgb8(124, 242, 227), // #7CF2E3
-    accent_text: SemanticColor::rgb8(11, 34, 34),       // #0B2222
-    focus_surface: SemanticColor::rgba8(45, 212, 191, 0.85),
-    focus_border: SemanticColor::rgb8(45, 212, 191),
-    focus_text: SemanticColor::rgb8(11, 34, 34),
-    highlight: SemanticColor::rgb8(45, 212, 191),
-    highlight_hover: SemanticColor::rgb8(94, 234, 212),
-    highlight_pressed: SemanticColor::rgb8(20, 184, 166),
-    highlight_text: SemanticColor::rgb8(11, 34, 34),
+    accent_on_soft: SemanticColor::rgb8(147, 197, 253), // #93C5FD
+    accent_text: SemanticColor::rgb8(11, 26, 46),       // #0B1A2E
+    focus_surface: SemanticColor::rgba8(92, 168, 255, 0.85),
+    focus_border: SemanticColor::rgb8(92, 168, 255),
+    focus_text: SemanticColor::rgb8(11, 26, 46),
+    highlight: SemanticColor::rgb8(92, 168, 255),
+    highlight_hover: SemanticColor::rgb8(128, 188, 255),
+    highlight_pressed: SemanticColor::rgb8(59, 142, 245),
+    highlight_text: SemanticColor::rgb8(11, 26, 46),
     success: SemanticColor::rgb8(16, 185, 129), // #10B981
     warning: SemanticColor::rgb8(245, 158, 11), // #F59E0B
     danger: SemanticColor::rgb8(229, 72, 109),  // #E5486D
@@ -157,7 +142,7 @@ pub(crate) const SHAPE: ShapeRecipe = ShapeRecipe {
     ..ShapeRecipe::DEFAULT
 };
 
-/// Returns Anineko's cyan-mint palette for `mode`.
+/// Returns Anineko's azure blue palette for `mode`.
 #[must_use]
 pub(crate) const fn palette(mode: ThemeAppearance) -> SemanticPalette {
     match mode {
@@ -227,9 +212,9 @@ fn apply_elevation(definition: &mut ThemeDefinition) {
     definition.effects.overlay.spread_radius = os;
 }
 
-/// Two-step cyan-mint button ladder:
-/// - `Primary`: solid cyan-mint pill (`AccentText` on `Accent`).
-/// - `Subtle`: soft mint-tinted pill (`AccentOnSoft` on `Selected`).
+/// Two-step azure blue button ladder:
+/// - `Primary`: solid azure blue pill (`AccentText` on `Accent`).
+/// - `Subtle`: soft azure-tinted pill (`AccentOnSoft` on `Selected`).
 /// - `Selected`: deeper solid accent pill (`AccentText` on `AccentStrong`).
 fn apply_buttons(definition: &mut ThemeDefinition) {
     let mut recipe = definition.components.button;
@@ -349,12 +334,12 @@ fn apply_toasts(definition: &mut ThemeDefinition) {
     });
 }
 
-/// Builds Anineko's complete cyan-mint [`ThemeDefinition`] for `mode`.
+/// Builds Anineko's complete clear azure blue [`ThemeDefinition`] for `mode`.
 #[must_use]
 pub(crate) fn anineko_definition(mode: ThemeAppearance) -> ThemeDefinition {
     let id = match mode {
-        ThemeAppearance::Dark => ThemeId::new("anineko.mint.dark"),
-        ThemeAppearance::Light | ThemeAppearance::Custom => ThemeId::new("anineko.mint.light"),
+        ThemeAppearance::Dark => ThemeId::new("anineko.azure.dark"),
+        ThemeAppearance::Light | ThemeAppearance::Custom => ThemeId::new("anineko.azure.light"),
     };
     let mut def = apply_scrollbar(
         mode,
@@ -370,12 +355,12 @@ pub(crate) fn anineko_definition(mode: ThemeAppearance) -> ThemeDefinition {
     apply_toasts(&mut def);
     def.effects.modal_scrim = match mode {
         ThemeAppearance::Dark => SemanticColor::rgba8(0, 0, 0, 0.54),
-        ThemeAppearance::Light | ThemeAppearance::Custom => SemanticColor::rgba8(19, 42, 46, 0.28),
+        ThemeAppearance::Light | ThemeAppearance::Custom => SemanticColor::rgba8(21, 36, 56, 0.28),
     };
     def.bump()
 }
 
-/// Compiles Anineko's cyan-mint [`CompiledTheme`] for `mode`.
+/// Compiles Anineko's clear azure blue [`CompiledTheme`] for `mode`.
 #[must_use]
 pub(crate) fn compile_anineko_theme(mode: ThemeAppearance) -> Arc<CompiledTheme> {
     anineko_definition(mode)
@@ -393,7 +378,7 @@ mod tests {
         for mode in [ThemeAppearance::Light, ThemeAppearance::Dark] {
             let compiled = anineko_definition(mode)
                 .compile()
-                .expect("anineko mint theme compiles");
+                .expect("anineko azure theme compiles");
             assert_eq!(compiled.recipes().shape(), SHAPE);
             assert_eq!(compiled.style_model().metrics.radius_md, DEFAULT_RADIUS_MD);
             assert_eq!(compiled.style_model().metrics.radius_lg, DEFAULT_RADIUS_LG);
@@ -401,16 +386,18 @@ mod tests {
     }
 
     #[test]
-    fn palettes_match_anineko_cyan_mint_identity() {
+    fn palettes_match_anineko_azure_blue_identity() {
         let light = palette(ThemeAppearance::Light);
         let dark = palette(ThemeAppearance::Dark);
         assert!(light.background.r > 0.9);
         assert!(dark.background.r < 0.1);
-        // Light accent is cyan-teal (#0AA5A8): green & blue significantly stronger than red.
-        assert!(light.accent.g > light.accent.r * 5.0);
-        assert!(light.accent.b > light.accent.r * 5.0);
-        // Dark accent is luminous mint-cyan (#2DD4BF).
-        assert!(dark.accent.g > 0.8);
-        assert!(dark.accent.b > 0.7);
+        // Light accent is clear azure blue (#2580F5): blue dominant over green and red.
+        assert!(light.accent.b > 0.9);
+        assert!(light.accent.b > light.accent.g);
+        assert!(light.accent.g > light.accent.r * 2.5);
+        // Dark accent is luminous sky blue (#5CA8FF): blue dominant over green and red.
+        assert!(dark.accent.b > 0.9);
+        assert!(dark.accent.b > dark.accent.g);
+        assert!(dark.accent.g > dark.accent.r * 1.5);
     }
 }

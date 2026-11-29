@@ -1,4 +1,4 @@
-//! Default Landing View: 我的追番 (Anineko Cyan-Mint Capsule Identity).
+//! Default Landing View: 我的追番 (Anineko Clear Azure Blue Capsule Identity).
 //!
 //! Top bar features lively full-pill collection tabs (`在看` / `想看` / `看过` / `搁置` / `抛弃`)
 //! paired with a right-side `海报网格 | 追番条` capsule switcher, above an airy 5-column real

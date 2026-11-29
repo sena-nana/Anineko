@@ -1,14 +1,14 @@
-//! Unified Animeko Watch Page (`Route::Watch(SubjectId)`) — Cyan-Mint Capsule Identity.
+//! Unified Animeko Watch Page (`Route::Watch(SubjectId)`) — Clear Azure Blue Capsule Identity.
 //!
 //! Layout:
 //! - Left primary column (~68%, scrollable):
 //!   - Rounded `Lg` (`15px`) 16:9 cinema viewport (`HostTexture` + full-pill danmaku overlay)
 //!   - Clean rounded transport & danmaku dock (`MediaTransportBar`)
 //!   - Clean rounded metadata card (real Bangumi poster, 5-state collection pills, playful
-//!     cyan-mint/soft-mint action pills `批量缓存未看集` / `转永久保留` / `标记本集已看`, tags & synopsis)
+//!     azure-blue/soft-azure action pills `批量缓存未看集` / `转永久保留` / `标记本集已看`, tags & synopsis)
 //! - Right column (`376px`):
 //!   - Clean, directly readable **full-pill text tabs** (`选集` | `数据源` | `弹幕` — all 3
-//!     clearly labeled with icon + text and active solid cyan-mint pill!)
+//!     clearly labeled with icon + text and active solid azure blue pill!)
 //!   - Clean rounded panel holding the 5-state pill episode grid & crisp episode rows.
 
 use std::sync::Arc;
@@ -95,7 +95,7 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
             l.padding_top = Some(LengthSpec::Px(5.0));
             l.padding_bottom = Some(LengthSpec::Px(5.0));
             l.align_items = AlignSpec::Center;
-            l.paint_colors.background = Some(paint_rgba([0.07, 0.11, 0.12, 0.80]));
+            l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.13, 0.80]));
         }))
         .children((
             view::widget(on_media_text(
@@ -368,7 +368,7 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
         .collect(),
     );
 
-    // Playful two-step cyan-mint action pills (`Primary` solid + `Subtle` soft mint)
+    // Playful two-step azure blue action pills (`Primary` solid + `Subtle` soft azure)
     let action_row = view::widget(Stack::row(8.0).with_layout(|l| {
         l.align_items = AlignSpec::Center;
     }))
@@ -534,7 +534,7 @@ fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
                             l.padding_right = Some(LengthSpec::Px(11.0));
                             l.padding_top = Some(LengthSpec::Px(3.0));
                             l.padding_bottom = Some(LengthSpec::Px(3.0));
-                            l.paint_colors.background = Some(paint_rgba([0.07, 0.11, 0.12, 0.72]));
+                            l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.13, 0.72]));
                         },
                     ))
                     .children((view::widget(on_media_text(
@@ -557,7 +557,7 @@ fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
                             l.padding_right = Some(LengthSpec::Px(11.0));
                             l.padding_top = Some(LengthSpec::Px(3.0));
                             l.padding_bottom = Some(LengthSpec::Px(3.0));
-                            l.paint_colors.background = Some(paint_rgba([0.07, 0.11, 0.12, 0.72]));
+                            l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.13, 0.72]));
                         },
                     ))
                     .children((view::widget(on_media_text(
@@ -574,7 +574,7 @@ fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
 }
 
 /// Right side panel with directly readable **full-pill text tabs** (`选集` | `数据源` | `弹幕`),
-/// all 3 clearly labeled with icon + text and active solid cyan-mint pill.
+/// all 3 clearly labeled with icon + text and active solid azure blue pill.
 fn build_right_panel(app: &AninekoApp) -> view::AnyView {
     let tab_bar = capsule_tab_bar_fill(vec![
         CapsuleTabItem {

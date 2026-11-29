@@ -12,7 +12,7 @@ use anineko_app::{
 };
 use anineko_core::{DownloadState, DownloadTaskSnapshot, SpeedLimitMode, StorageIntent};
 use nana_ui::SplitAxis;
-use nana_ui::runtime::chart::{Animation, Axis, ChartOption, Legend, LineSeries};
+use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
 use nana_ui::runtime::view::{self, IntoView, progress, select, signal, switch};
 use nana_ui::runtime::{
     Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView,
@@ -746,11 +746,23 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
 
     let option = ChartOption::new()
         .animation(Animation::disabled())
+        .color([
+            ChartColor::Role(SemanticColorRole::Accent),
+            ChartColor::Role(SemanticColorRole::Success),
+        ])
         .legend(Legend::default())
         .x_axis(Axis::category(labels))
         .y_axis(Axis::value())
-        .series(LineSeries::new("下载 MB/s", dl_series).smooth(true))
-        .series(LineSeries::new("上传 MB/s", ul_series).smooth(true));
+        .series(
+            LineSeries::new("下载 MB/s", dl_series)
+                .smooth(true)
+                .color(ChartColor::Role(SemanticColorRole::Accent)),
+        )
+        .series(
+            LineSeries::new("上传 MB/s", ul_series)
+                .smooth(true)
+                .color(ChartColor::Role(SemanticColorRole::Success)),
+        );
 
     let mut chart = Chart::new(option).label("实时传输速率曲线");
     {

@@ -1,6 +1,6 @@
-//! View 2: 找番 (Discover: 每日放送 / Bangumi 热门 / 番剧检索 — Anineko Cyan-Mint Capsule).
+//! View 2: 找番 (Discover: 每日放送 / Bangumi 热门 / 番剧检索 — Anineko Clear Azure Blue Capsule).
 //!
-//! Lively cyan-mint capsule sub-tabs + weekday/filter pills directly above a full-width
+//! Lively azure blue capsule sub-tabs + weekday/filter pills directly above a full-width
 //! 5-column real Bangumi 2:3 poster wall (`RadiusTier::Lg` 15px corners).
 
 use std::sync::Arc;
@@ -34,7 +34,7 @@ const INDEX_YEARS: [(&str, &str); 5] = [
 ];
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    // Cyan-mint capsule sub-tabs: 每日放送 / Bangumi 热门 / 番剧检索
+    // Azure blue capsule sub-tabs: 每日放送 / Bangumi 热门 / 番剧检索
     let sub_tabs = capsule_tab_bar(
         DiscoverTab::all()
             .into_iter()

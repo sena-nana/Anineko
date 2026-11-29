@@ -1,4 +1,4 @@
-//! View 4: 设置 — Clean rounded `SettingsGroup` sections with lively cyan-mint toggles & pills.
+//! View 4: 设置 — Clean rounded `SettingsGroup` sections with lively azure blue toggles & pills.
 
 use std::sync::Arc;
 

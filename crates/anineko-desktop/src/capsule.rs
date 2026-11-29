@@ -1,16 +1,16 @@
-//! Anineko's native Cyan-Mint Capsule primitives and Left Navigation Sidebar.
+//! Anineko's native Clear Azure Blue Capsule primitives and Left Navigation Sidebar.
 //!
 //! Provides:
 //! - [`surface_panel`]: clean `Lg` (`15px`) rounded `Surface` panel with `1px BorderSoft` border.
 //! - [`subtle_row`]: soft `Subtle` `Md`-rounded interior row (`4-6px` list cadence).
 //! - [`capsule_tab_bar`]: horizontal full-pill tab strip where the active entry renders as a
-//!   lively solid cyan-mint pill (`AccentText` on `Accent`) and inactive entries stay crisp.
-//! - [`filter_pill`]: interactive full-pill filter button (cyan-mint solid when selected,
+//!   lively solid azure blue pill (`AccentText` on `Accent`) and inactive entries stay crisp.
+//! - [`filter_pill`]: interactive full-pill filter button (azure blue solid when selected,
 //!   crisp `Surface` pill with soft border when unselected).
-//! - [`accent_pill_badge`]: full-pill cyan-mint badge (`solid` or soft `Selected` tint).
+//! - [`accent_pill_badge`]: full-pill azure blue badge (`solid` or soft `Selected` tint).
 //! - [`build_nav_sidebar`]: clean `180px` left navigation column (`Subtle` surface + `1px` right
 //!   hairline) with icon + readable label for all 4 Animeko entries (`我的追番`, `找番`, `缓存`
-//!   with playful numeric pill badge, footer `设置`) and solid cyan-mint capsule active state.
+//!   with playful numeric pill badge, footer `设置`) and solid azure blue capsule active state.
 
 use std::sync::Arc;
 
@@ -125,7 +125,7 @@ pub(crate) fn warning_pill_badge(label: impl Into<String>) -> view::AnyView {
     .into_any()
 }
 
-/// Single full-pill cyan-mint badge (`solid`: `AccentText` on `Accent`; soft: `AccentOnSoft` on `Selected`).
+/// Single full-pill azure blue badge (`solid`: `AccentText` on `Accent`; soft: `AccentOnSoft` on `Selected`).
 pub(crate) fn accent_pill_badge(label: impl Into<String>, solid: bool) -> view::AnyView {
     let bg = if solid {
         SemanticColorRole::Accent
@@ -169,9 +169,9 @@ pub(crate) struct CapsuleTabItem {
     pub on_select: ButtonActivateCb,
 }
 
-/// Horizontal full-pill cyan-mint capsule tab bar (`Surface` plate, `1px BorderSoft` border).
+/// Horizontal full-pill azure blue capsule tab bar (`Surface` plate, `1px BorderSoft` border).
 ///
-/// The active tab renders as a lively solid cyan-mint full pill (`AccentText` on `Accent`);
+/// The active tab renders as a lively solid azure blue full pill (`AccentText` on `Accent`);
 /// inactive tabs stay crisp compact pills on the plate with subtle hover.
 pub(crate) fn capsule_tab_bar(items: Vec<CapsuleTabItem>) -> view::AnyView {
     capsule_tab_bar_inner(items, false)
@@ -237,7 +237,7 @@ fn capsule_tab_bar_inner(items: Vec<CapsuleTabItem>, fill_width: bool) -> view::
         .into_any()
 }
 
-/// Interactive full-pill filter button (solid cyan-mint when selected, crisp `Surface` pill when unselected).
+/// Interactive full-pill filter button (solid azure blue when selected, crisp `Surface` pill when unselected).
 pub(crate) fn filter_pill(
     label: impl Into<String>,
     selected: bool,
@@ -294,9 +294,9 @@ impl NavSidebarSnapshot {
 
 /// Builds Anineko's clean, airy **180px Left Navigation Sidebar**:
 /// - Soft `Subtle` tinted full-height column with a crisp `1px` right `BorderSoft` hairline
-/// - Top group: `我的追番`, `找番`, `缓存` (with playful cyan-mint numeric pill badge when downloads are active)
+/// - Top group: `我的追番`, `找番`, `缓存` (with playful azure blue numeric pill badge when downloads are active)
 /// - Footer: subtle hairline divider + `设置`
-/// - Active item = full-pill solid cyan-mint capsule (`Accent` fill + `AccentText` icon & bold text)
+/// - Active item = full-pill solid azure blue capsule (`Accent` fill + `AccentText` icon & bold text)
 /// - Inactive item = clean icon + readable label with subtle pill hover
 pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
     let top_group = view::widget(Stack::column(6.0).width(LengthSpec::Fill).with_layout(|l| {
@@ -507,7 +507,7 @@ pub(crate) fn status_dot(color: SemanticColorRole) -> view::AnyView {
     .into_any()
 }
 
-/// Helper for rendering an icon glyph tinted with Anineko's cyan-mint accent.
+/// Helper for rendering an icon glyph tinted with Anineko's azure blue accent.
 pub(crate) fn accent_icon_glyph(icon: Icon, size: f32) -> view::AnyView {
     view::widget(IconGlyph::new(icon).size(size).style(NodeStyle {
         foreground: Some(SemanticColorRole::Accent),

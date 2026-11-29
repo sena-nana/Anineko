@@ -1,9 +1,9 @@
-//! Anineko desktop views styled with Anineko's native Cyan-Mint Capsule identity:
+//! Anineko desktop views styled with Anineko's native Clear Azure Blue Capsule identity:
 //! - `tracking`: 我的追番 (default landing, 5-column real Bangumi poster grid / tracking rows)
 //! - `discover`: 找番 (每日放送 / Bangumi 热门 / 番剧检索, 5-column poster wall)
 //! - `watch`: Unified Watch Page (16:9 cinema viewport, metadata, full-pill text tabs `选集`/`数据源`/`弹幕`)
 //! - `cache`: 缓存 (Pro PC Download Center, Inspector, Local Media Library & view-local bottom status bar)
-//! - `settings`: 设置 (Clean rounded `SettingsGroup` sections with cyan-mint pills & toggles)
+//! - `settings`: 设置 (Clean rounded `SettingsGroup` sections with clear blue pills & toggles)
 
 pub(crate) mod cache;
 pub(crate) mod discover;
@@ -56,7 +56,7 @@ pub(crate) fn build_page(app: &AninekoApp) -> view::AnyView {
 }
 
 /// Clean 2:3 Bangumi anime poster tile with `RadiusTier::Lg` (`15px`) corners,
-/// playful full-pill `★ 8.5` (warm amber) & `剩 21 话` (cyan-mint) corner badges, and 2-line caption.
+/// playful full-pill `★ 8.5` (warm amber) & `剩 21 话` (azure blue) corner badges, and 2-line caption.
 /// Clicking anywhere on the poster or title opens the unified Watch page (`Route::Watch`).
 pub(crate) fn poster_tile(
     subject: &BangumiSubject,
@@ -142,7 +142,7 @@ pub(crate) fn poster_tile(
                     l.padding_right = Some(LengthSpec::Px(8.0));
                     l.padding_top = Some(LengthSpec::Px(2.0));
                     l.padding_bottom = Some(LengthSpec::Px(2.0));
-                    l.paint_colors.background = Some(paint_rgba([0.07, 0.11, 0.12, 0.84]));
+                    l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.13, 0.84]));
                 }))
                 .children((view::widget(score_text),));
             box_el.add(score_pill);
