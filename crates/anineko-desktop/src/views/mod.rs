@@ -7,6 +7,7 @@
 
 pub(crate) mod cache;
 pub(crate) mod discover;
+pub(crate) mod library;
 pub(crate) mod settings;
 pub(crate) mod tracking;
 pub(crate) mod watch;
@@ -33,6 +34,8 @@ use crate::theme::paint_rgba;
 pub(crate) enum UiMsg {
     Action(AppAction),
     ToggleThemeQuick,
+    PickLocalLibraryFolder,
+    PickLocalLibraryFile,
     RemoveToast { id: u64, entity: Entity<Toast> },
 }
 
@@ -51,6 +54,7 @@ pub(crate) fn build_page(app: &AninekoApp) -> view::AnyView {
         Route::Discover => discover::view(app),
         Route::Watch(_) => watch::view(app),
         Route::Cache => cache::view(app),
+        Route::Library => library::view(app),
         Route::Settings => settings::view(app),
     }
 }

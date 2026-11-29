@@ -619,6 +619,121 @@ pub struct LibraryEntry {
     pub last_accessed_unix: u64,
 }
 
+/// Source origin of an item displayed inside `本地库` (Local Library).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalLibraryOrigin {
+    /// Automatically populated from Anineko's cached/completed downloads & archive library.
+    #[default]
+    Cached,
+    /// Explicitly added by the user via a local folder or video file path.
+    UserAdded,
+}
+
+impl LocalLibraryOrigin {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Cached => "已缓存",
+            Self::UserAdded => "本地添加",
+        }
+    }
+}
+
+/// Top filter tabs inside `本地库` (Local Library).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalLibraryFilter {
+    #[default]
+    All,
+    Cached,
+    UserAdded,
+}
+
+impl LocalLibraryFilter {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::All, Self::Cached, Self::UserAdded]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Cached => "已缓存",
+            Self::UserAdded => "本地添加",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches_origin(self, origin: LocalLibraryOrigin) -> bool {
+        match self {
+            Self::All => true,
+            Self::Cached => matches!(origin, LocalLibraryOrigin::Cached),
+            Self::UserAdded => matches!(origin, LocalLibraryOrigin::UserAdded),
+        }
+    }
+}
+
+/// View density switcher inside `本地库` (Local Library).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalLibraryViewMode {
+    #[default]
+    PosterGrid,
+    FileList,
+}
+
+impl LocalLibraryViewMode {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::PosterGrid => "海报网格",
+            Self::FileList => "文件列表",
+        }
+    }
+}
+
+/// Single playable local episode file belonging to a [`LocalLibraryGroup`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalEpisodeFile {
+    pub path: String,
+    pub episode_number: f32,
+    pub resolution: Option<String>,
+    pub codec: Option<String>,
+    pub fansub_group: Option<String>,
+    pub size_bytes: u64,
+    pub origin: LocalLibraryOrigin,
+}
+
+/// Flat indexed local media file item (used for scanning & `文件列表` view).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalMediaItem {
+    pub id: String,
+    pub subject_id: Option<u64>,
+    pub title: String,
+    pub origin: LocalLibraryOrigin,
+    pub path: String,
+    pub directory: String,
+    pub episode_number: f32,
+    pub resolution: Option<String>,
+    pub codec: Option<String>,
+    pub fansub_group: Option<String>,
+    pub size_bytes: u64,
+}
+
+/// Grouped local anime entry aggregating one or more local episode files under one title.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalLibraryGroup {
+    pub subject_id: Option<u64>,
+    pub title: String,
+    pub origin: LocalLibraryOrigin,
+    pub episode_count: usize,
+    pub total_size_bytes: u64,
+    pub directory: String,
+    pub episodes: Vec<LocalEpisodeFile>,
+}
+
 /// Appearance theme mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -731,6 +846,9 @@ pub struct AppSettings {
     pub bangumi: BangumiAccountConfig,
     #[serde(default)]
     pub danmaku_filters: Vec<DanmakuFilterRule>,
+    /// User-added local anime folders or video file paths indexed by `本地库`.
+    #[serde(default)]
+    pub user_library_dirs: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -752,6 +870,7 @@ impl Default for AppSettings {
             player: PlayerSettings::default(),
             bangumi: BangumiAccountConfig::default(),
             danmaku_filters: Vec::new(),
+            user_library_dirs: Vec::new(),
         }
     }
 }
@@ -1364,8 +1483,20 @@ mod tests {
         assert_eq!(settings.download.stream_cache_quota_gib, 20);
         assert!(settings.download.auto_hardlink_on_complete);
         assert!(settings.player.prefer_dx12_zero_copy);
+        assert!(settings.user_library_dirs.is_empty());
         let json = serde_json::to_string(&settings).expect("serialize settings");
         let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
         assert_eq!(parsed, settings);
+
+        // Verify backwards compatibility when older settings.json omits `user_library_dirs`.
+        let mut legacy_val: serde_json::Value =
+            serde_json::from_str(&json).expect("parse json value");
+        legacy_val
+            .as_object_mut()
+            .expect("settings object")
+            .remove("user_library_dirs");
+        let decoded_legacy: AppSettings =
+            serde_json::from_value(legacy_val).expect("deserialize legacy settings");
+        assert!(decoded_legacy.user_library_dirs.is_empty());
     }
 }

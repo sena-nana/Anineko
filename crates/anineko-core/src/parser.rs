@@ -23,7 +23,7 @@ pub struct ParsedAnimeTitle {
     pub container: Option<String>,
 }
 
-const KNOWN_VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "ts", "m2ts", "avi", "webm", "mov"];
+const KNOWN_VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "ts", "m2ts", "avi", "webm", "mov", "m4v"];
 
 #[derive(Debug, Clone)]
 struct Segment {

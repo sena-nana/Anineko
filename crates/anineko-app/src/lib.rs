@@ -2,6 +2,7 @@
 //! state, action dispatcher, command palette search, toast queue, live Bangumi hydration,
 //! pluggable service hooks, and atomic settings persistence for Anineko.
 
+pub mod library;
 pub mod live;
 pub mod persistence;
 pub mod seed;
@@ -15,7 +16,7 @@ use anineko_core::{
     AirDay, AppPaths, AppSettings, BangumiSubject, CollectionStatus, DemoCatalog,
     DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
     EpisodeInfo, EpisodeStatus, FilePriority, MediaSourceItem, PieceState, ScheduleDay,
-    ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent, ThemePreference,
+    ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent, SubjectImages, ThemePreference,
     WindowMaterialPreference, format_jellyfin_episode_path,
 };
 use anineko_download::AddDownloadRequest;
@@ -23,6 +24,10 @@ use anineko_source::SourceQuery;
 use anineko_tracker::SearchSort;
 use serde::{Deserialize, Serialize};
 
+pub use anineko_core::{
+    LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
+    LocalLibraryViewMode, LocalMediaItem,
+};
 pub use anineko_media::{PlaybackState, VideoBackendKind, VideoFrameSlot};
 pub use live::{LiveRuntimeConfig, LiveServiceHooks};
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
@@ -45,6 +50,8 @@ pub enum Route {
     Watch(SubjectId),
     /// 缓存 (Pro PC Download Manager, Piece Map, Speed Chart & Local NTFS Hardlink Library).
     Cache,
+    /// 本地库 (Cached Anime + User-Added Local Folders & Direct Local Video Playback).
+    Library,
     /// 设置 (Appearance, Windows material, Bangumi account, download engine, and player settings).
     Settings,
 }
@@ -497,6 +504,21 @@ pub enum AppAction {
     ClearStreamCache,
     HardlinkDownload(DownloadId),
 
+    // 本地库 (Local Library: Cached Anime + User-Added Local Folders)
+    SetLibraryFilter(LocalLibraryFilter),
+    SetLibraryViewMode(LocalLibraryViewMode),
+    OpenAddLibraryDialog,
+    CloseAddLibraryDialog,
+    AddUserLibraryPath(String),
+    RemoveUserLibraryPath(String),
+    RescanLocalLibrary,
+    PlayLocalFile {
+        subject_id: Option<SubjectId>,
+        title: String,
+        episode_number: f32,
+        path: String,
+    },
+
     // Bangumi Account
     ConnectBangumiToken {
         access_token: String,
@@ -564,6 +586,12 @@ pub struct AninekoApp {
     pub cache_inspector_open: bool,
     pub dht_nodes: u32,
     pub free_disk_gib: f32,
+
+    // 本地库 (Local Library) state
+    pub library_filter: LocalLibraryFilter,
+    pub library_view_mode: LocalLibraryViewMode,
+    pub add_library_dialog_open: bool,
+    pub local_media_items: Vec<LocalMediaItem>,
 
     // Overlays & Toasts
     pub command_palette_open: bool,
@@ -645,7 +673,7 @@ impl AninekoApp {
             backend: VideoBackendKind::Dx12ZeroCopy,
         };
 
-        Self {
+        let mut app = Self {
             route: Route::Tracking,
             previous_route: Route::Tracking,
             settings,
@@ -673,6 +701,10 @@ impl AninekoApp {
             cache_inspector_open: true,
             dht_nodes: 342,
             free_disk_gib: 412.6,
+            library_filter: LocalLibraryFilter::All,
+            library_view_mode: LocalLibraryViewMode::PosterGrid,
+            add_library_dialog_open: false,
+            local_media_items: Vec::new(),
             command_palette_open: false,
             command_query: String::new(),
             new_download_dialog_open: false,
@@ -681,7 +713,9 @@ impl AninekoApp {
             next_toast_id: 1,
             next_task_seq: 100,
             services,
-        }
+        };
+        app.rescan_local_library();
+        app
     }
 
     /// Constructs an `AninekoApp` and loads persisted `AppSettings` from `paths` if present.
@@ -693,6 +727,7 @@ impl AninekoApp {
         if paths.settings_file().exists() {
             app.settings = load_settings(&paths)?;
             app.playback.volume = app.settings.player.volume;
+            app.rescan_local_library();
         }
         Ok(app)
     }
@@ -955,6 +990,8 @@ impl AninekoApp {
                 self.playback.episode_title = ep.display_title().to_owned();
             }
         }
+
+        self.rescan_local_library();
 
         true
     }
@@ -1438,6 +1475,7 @@ impl AninekoApp {
                     Some("永久媒体库硬链接文件不受影响".into()),
                     ToastSeverity::Success,
                 );
+                self.rescan_local_library();
             }
             AppAction::HardlinkDownload(id) => {
                 if let Some(task) = self.catalog.downloads.iter().find(|d| d.id == id).cloned() {
@@ -1461,6 +1499,42 @@ impl AninekoApp {
                         ToastSeverity::Success,
                     );
                 }
+            }
+            AppAction::SetLibraryFilter(filter) => {
+                self.library_filter = filter;
+            }
+            AppAction::SetLibraryViewMode(mode) => {
+                self.library_view_mode = mode;
+            }
+            AppAction::OpenAddLibraryDialog => {
+                self.add_library_dialog_open = true;
+            }
+            AppAction::CloseAddLibraryDialog => {
+                self.add_library_dialog_open = false;
+            }
+            AppAction::AddUserLibraryPath(raw_path) => {
+                self.add_user_library_path(&raw_path);
+            }
+            AppAction::RemoveUserLibraryPath(path_to_remove) => {
+                self.remove_user_library_path(&path_to_remove);
+            }
+            AppAction::RescanLocalLibrary => {
+                self.rescan_local_library();
+                let groups = self.local_library_group_count(LocalLibraryFilter::All);
+                let files = self.local_media_items.len();
+                self.push_toast(
+                    "本地库重新扫描完成",
+                    Some(format!("共索引 {groups} 部番剧 · {files} 个视频文件")),
+                    ToastSeverity::Success,
+                );
+            }
+            AppAction::PlayLocalFile {
+                subject_id,
+                title,
+                episode_number,
+                path,
+            } => {
+                self.play_local_file(subject_id, &title, episode_number, &path);
             }
             AppAction::ConnectBangumiToken {
                 access_token,
@@ -1552,6 +1626,7 @@ impl AninekoApp {
             AppAction::ReloadSettings => match load_settings(&self.paths) {
                 Ok(loaded) => {
                     self.settings = loaded;
+                    self.rescan_local_library();
                     self.push_toast("已重新载入本地设置", None, ToastSeverity::Info);
                 }
                 Err(err) => self.push_toast(
@@ -1779,6 +1854,78 @@ impl AninekoApp {
             })
     }
 
+    /// Rebuilds the in-memory `本地库` index from cached downloads/library entries and
+    /// all user-added directories (`settings.user_library_dirs`).
+    pub fn rescan_local_library(&mut self) {
+        let mut combined = library::build_cached_local_items(&self.catalog, &self.settings);
+        let mut seen_paths: HashSet<String> = combined
+            .iter()
+            .map(|item| library::normalize_path_key(&item.path))
+            .collect();
+
+        let user_items = library::scan_user_library_dirs(
+            &self.settings.user_library_dirs,
+            &self.catalog.subjects,
+        );
+        for item in user_items {
+            if seen_paths.insert(library::normalize_path_key(&item.path)) {
+                combined.push(item);
+            }
+        }
+        self.local_media_items = combined;
+    }
+
+    /// Returns all indexed local media files matching `filter`.
+    #[must_use]
+    pub fn local_media_items_for_filter(&self, filter: LocalLibraryFilter) -> Vec<&LocalMediaItem> {
+        self.local_media_items
+            .iter()
+            .filter(|item| filter.matches_origin(item.origin))
+            .collect()
+    }
+
+    /// Returns local media files matching the active `self.library_filter` (for `文件列表` view).
+    #[must_use]
+    pub fn filtered_local_media_items(&self) -> Vec<&LocalMediaItem> {
+        self.local_media_items_for_filter(self.library_filter)
+    }
+
+    /// Returns grouped anime entries for a specific [`LocalLibraryFilter`].
+    #[must_use]
+    pub fn local_library_groups_for_filter(
+        &self,
+        filter: LocalLibraryFilter,
+    ) -> Vec<LocalLibraryGroup> {
+        let filtered: Vec<LocalMediaItem> = self
+            .local_media_items
+            .iter()
+            .filter(|item| filter.matches_origin(item.origin))
+            .cloned()
+            .collect();
+        library::group_local_media_items(&filtered)
+    }
+
+    /// Returns grouped anime entries for the active `self.library_filter` (for `海报网格` view).
+    #[must_use]
+    pub fn filtered_local_library_groups(&self) -> Vec<LocalLibraryGroup> {
+        self.local_library_groups_for_filter(self.library_filter)
+    }
+
+    /// Number of anime groups matching `filter` inside `本地库`.
+    #[must_use]
+    pub fn local_library_group_count(&self, filter: LocalLibraryFilter) -> usize {
+        self.local_library_groups_for_filter(filter).len()
+    }
+
+    /// Aggregate file size in bytes across all indexed files matching `filter`.
+    #[must_use]
+    pub fn local_library_total_bytes(&self, filter: LocalLibraryFilter) -> u64 {
+        self.local_media_items
+            .iter()
+            .filter(|item| filter.matches_origin(item.origin))
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
+    }
+
     /// Searches anime titles, navigation routes, and quick actions for `Ctrl+K` Command Palette.
     #[must_use]
     pub fn search_commands(&self, query: &str) -> Vec<CommandEntry> {
@@ -1820,6 +1967,12 @@ impl AninekoApp {
                 Some("Alt+3"),
             ),
             (
+                "route:library",
+                "前往 本地库",
+                "已缓存番剧与用户添加本地目录，一键本地播放",
+                Some("Alt+4"),
+            ),
+            (
                 "route:settings",
                 "前往 设置",
                 "Windows Mica 材质、Bangumi 同步与引擎配置",
@@ -1844,6 +1997,12 @@ impl AninekoApp {
                 "新建缓存任务",
                 "粘贴磁力链 / HTTP / HLS 并预解析",
                 Some("Ctrl+N"),
+            ),
+            (
+                "action:add_library_dir",
+                "添加本地番剧目录",
+                "扫描本地动画文件夹或视频文件加入本地库",
+                None,
             ),
             (
                 "action:pause_all",
@@ -2249,8 +2408,13 @@ impl AninekoApp {
             "route:tracking" => self.dispatch(AppAction::Navigate(Route::Tracking)),
             "route:discover" => self.dispatch(AppAction::Navigate(Route::Discover)),
             "route:cache" => self.dispatch(AppAction::Navigate(Route::Cache)),
+            "route:library" => self.dispatch(AppAction::Navigate(Route::Library)),
             "route:settings" => self.dispatch(AppAction::Navigate(Route::Settings)),
             "action:new_download" => self.dispatch(AppAction::OpenNewDownloadDialog(None)),
+            "action:add_library_dir" => {
+                self.dispatch(AppAction::Navigate(Route::Library));
+                self.dispatch(AppAction::OpenAddLibraryDialog);
+            }
             "action:pause_all" => self.dispatch(AppAction::PauseAllDownloads),
             "action:resume_all" => self.dispatch(AppAction::ResumeAllDownloads),
             "action:toggle_theme" => {
@@ -2284,6 +2448,245 @@ impl AninekoApp {
             let overflow = self.toasts.len() - 6;
             self.toasts.drain(0..overflow);
         }
+    }
+
+    fn add_user_library_path(&mut self, raw_path: &str) {
+        let cleaned = library::sanitize_user_path(raw_path);
+        if cleaned.is_empty() {
+            self.push_toast("请输入本地目录或视频文件路径", None, ToastSeverity::Warning);
+            return;
+        }
+        let target = Path::new(&cleaned);
+        if !target.exists() {
+            self.push_toast("路径不存在或无法访问", Some(cleaned), ToastSeverity::Error);
+            return;
+        }
+        if target.is_file() && !library::is_supported_video_path(target) {
+            self.push_toast(
+                "不支持的视频文件格式",
+                Some("支持 .mkv / .mp4 / .webm / .avi / .mov / .m4v".into()),
+                ToastSeverity::Warning,
+            );
+            return;
+        }
+
+        let new_key = library::normalize_path_key(&cleaned);
+        let already_exists = self
+            .settings
+            .user_library_dirs
+            .iter()
+            .any(|existing| library::normalize_path_key(existing) == new_key);
+
+        if already_exists {
+            self.add_library_dialog_open = false;
+            self.rescan_local_library();
+            self.push_toast(
+                "该本地路径已在库中，已重新扫描",
+                Some(compact_display_path(&cleaned, 48)),
+                ToastSeverity::Info,
+            );
+            return;
+        }
+
+        let scanned_count = library::scan_path_for_media(
+            target,
+            LocalLibraryOrigin::UserAdded,
+            &self.catalog.subjects,
+        )
+        .len();
+
+        self.settings.user_library_dirs.push(cleaned.clone());
+        self.add_library_dialog_open = false;
+        self.rescan_local_library();
+        let _ = save_settings(&self.paths, &self.settings);
+
+        if scanned_count > 0 {
+            self.push_toast(
+                format!("已添加本地路径并扫描到 {scanned_count} 个视频文件"),
+                Some(compact_display_path(&cleaned, 48)),
+                ToastSeverity::Success,
+            );
+        } else {
+            self.push_toast(
+                "已添加本地目录（暂未发现视频文件）",
+                Some("放入 .mkv / .mp4 等动画视频后点击「重新扫描」即可显示".into()),
+                ToastSeverity::Info,
+            );
+        }
+    }
+
+    fn remove_user_library_path(&mut self, path_to_remove: &str) {
+        let remove_key = library::normalize_path_key(path_to_remove);
+        let before = self.settings.user_library_dirs.len();
+        self.settings
+            .user_library_dirs
+            .retain(|existing| library::normalize_path_key(existing) != remove_key);
+
+        if self.settings.user_library_dirs.len() < before {
+            self.rescan_local_library();
+            let _ = save_settings(&self.paths, &self.settings);
+            self.push_toast(
+                "已从本地库索引移除该目录",
+                Some("磁盘上的本地文件未被删除".into()),
+                ToastSeverity::Info,
+            );
+        }
+    }
+
+    fn play_local_file(
+        &mut self,
+        subject_id: Option<SubjectId>,
+        title: &str,
+        episode_number: f32,
+        path: &str,
+    ) {
+        if !matches!(self.route, Route::Watch(_)) {
+            self.previous_route = self.route;
+        }
+
+        let resolved_sid = subject_id
+            .filter(|&sid| self.subject(sid).is_some())
+            .or_else(|| library::match_subject_id(title, &[], &self.catalog.subjects))
+            .unwrap_or_else(|| self.ensure_local_watch_subject(title, episode_number, path));
+
+        let (ep_id, ep_title, resume_pos) = self
+            .subject(resolved_sid)
+            .and_then(|sub| {
+                sub.episodes
+                    .iter()
+                    .find(|ep| (ep.number - episode_number).abs() < 0.05)
+                    .map(|ep| {
+                        (
+                            ep.id,
+                            ep.display_title().to_owned(),
+                            ep.resume_position_secs.unwrap_or(0.0),
+                        )
+                    })
+            })
+            .unwrap_or_else(|| {
+                (
+                    resolved_sid
+                        .saturating_mul(1000)
+                        .saturating_add(episode_number.max(1.0).round() as u64),
+                    title.to_owned(),
+                    0.0,
+                )
+            });
+
+        self.playback = PlaybackSession {
+            subject_id: resolved_sid,
+            episode_id: ep_id,
+            episode_number,
+            episode_title: ep_title,
+            source_label: format!("本地文件 · {}", compact_display_path(path, 34)),
+            stream_uri: path.to_owned(),
+            download_id: None,
+            state: PlaybackState::Playing,
+            position_secs: resume_pos,
+            duration_secs: 1440.0,
+            buffered_until_secs: 1440.0,
+            buffer_speed_bps: 0,
+            volume: self.settings.player.volume,
+            muted: false,
+            backend: if self.settings.player.prefer_dx12_zero_copy {
+                VideoBackendKind::Dx12ZeroCopy
+            } else {
+                VideoBackendKind::CpuFallback
+            },
+        };
+
+        self.services.on_playback_open(path, resolved_sid, ep_id);
+        self.route = Route::Watch(resolved_sid);
+        self.push_toast(
+            format!("正在本地播放《{title}》第 {} 话", format_ep(episode_number)),
+            Some(compact_display_path(path, 48)),
+            ToastSeverity::Info,
+        );
+    }
+
+    fn ensure_local_watch_subject(
+        &mut self,
+        title: &str,
+        episode_number: f32,
+        path: &str,
+    ) -> SubjectId {
+        let title_key = library::normalize_title_key(title);
+        let synthetic_id = 900_000_000u64 + (library::fnv1a_64(&title_key) % 90_000_000);
+        if self.subject(synthetic_id).is_some() {
+            return synthetic_id;
+        }
+
+        let matching_files: Vec<LocalMediaItem> = self
+            .local_media_items
+            .iter()
+            .filter(|item| library::normalize_title_key(&item.title) == title_key)
+            .cloned()
+            .collect();
+
+        let episodes: Vec<EpisodeInfo> = if matching_files.is_empty() {
+            vec![EpisodeInfo {
+                id: synthetic_id * 1000 + episode_number.max(1.0).round() as u64,
+                subject_id: synthetic_id,
+                number: episode_number,
+                sort_order: episode_number.max(1.0).round() as u32,
+                name: format!("Episode {}", format_ep(episode_number)),
+                name_cn: format!("第 {} 话（本地文件）", format_ep(episode_number)),
+                air_date: None,
+                duration_secs: Some(1440),
+                thumbnail_url: None,
+                status: EpisodeStatus::Cached,
+                download_progress: None,
+                local_path: Some(path.to_owned()),
+                resume_position_secs: None,
+            }]
+        } else {
+            matching_files
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| EpisodeInfo {
+                    id: synthetic_id * 1000 + (idx as u64) + 1,
+                    subject_id: synthetic_id,
+                    number: item.episode_number,
+                    sort_order: (idx as u32) + 1,
+                    name: format!("Episode {}", format_ep(item.episode_number)),
+                    name_cn: Path::new(&item.path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&item.title)
+                        .to_owned(),
+                    air_date: None,
+                    duration_secs: Some(1440),
+                    thumbnail_url: None,
+                    status: EpisodeStatus::Cached,
+                    download_progress: None,
+                    local_path: Some(item.path.clone()),
+                    resume_position_secs: None,
+                })
+                .collect()
+        };
+
+        let total = episodes.len() as u32;
+        self.catalog.subjects.push(BangumiSubject {
+            id: synthetic_id,
+            name: title.to_owned(),
+            name_cn: title.to_owned(),
+            summary: format!("用户添加的本地番剧目录（共 {total} 个本地视频文件）。"),
+            score: 0.0,
+            rank: None,
+            air_date: String::new(),
+            air_day: None,
+            air_time: None,
+            total_episodes: total,
+            aired_episodes: total,
+            watched_episodes: 0,
+            season_number: 1,
+            studio: Some("本地媒体库".into()),
+            tags: vec!["本地添加".into()],
+            images: SubjectImages::default(),
+            collection: None,
+            episodes,
+        });
+        synthetic_id
     }
 }
 
@@ -2490,6 +2893,7 @@ mod tests {
         episode_updates: AtomicUsize,
         downloads_paused: AtomicUsize,
         downloads_promoted: AtomicUsize,
+        last_opened_uri: std::sync::Mutex<Option<String>>,
     }
 
     impl CountingHooks {
@@ -2499,6 +2903,7 @@ mod tests {
                 episode_updates: AtomicUsize::new(0),
                 downloads_paused: AtomicUsize::new(0),
                 downloads_promoted: AtomicUsize::new(0),
+                last_opened_uri: std::sync::Mutex::new(None),
             }
         }
     }
@@ -2520,6 +2925,11 @@ mod tests {
         }
         fn on_download_promoted(&self, _id: &DownloadId, _target_intent: StorageIntent) {
             self.downloads_promoted.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
+            if let Ok(mut guard) = self.last_opened_uri.lock() {
+                *guard = Some(uri.to_owned());
+            }
         }
     }
 
@@ -2792,6 +3202,159 @@ mod tests {
         assert!(!hooks.tracker().is_authenticated());
 
         hooks.shutdown();
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn local_library_populates_default_cached_entries_automatically() {
+        let app = AninekoApp::default();
+
+        let all_groups = app.local_library_groups_for_filter(LocalLibraryFilter::All);
+        let cached_groups = app.local_library_groups_for_filter(LocalLibraryFilter::Cached);
+        let user_groups = app.local_library_groups_for_filter(LocalLibraryFilter::UserAdded);
+
+        assert!(
+            cached_groups.len() >= 4,
+            "default local library should auto-populate cached anime groups, got {}",
+            cached_groups.len()
+        );
+        assert_eq!(all_groups.len(), cached_groups.len());
+        assert!(user_groups.is_empty());
+        assert!(
+            cached_groups
+                .iter()
+                .all(|g| g.origin == LocalLibraryOrigin::Cached && g.episode_count > 0)
+        );
+        assert!(
+            cached_groups.iter().any(|g| g.subject_id == Some(400_602)),
+            "Frieren should appear in default cached library"
+        );
+
+        let cmd_hits = app.search_commands("本地库");
+        assert!(cmd_hits.iter().any(|c| c.id == "route:library"));
+    }
+
+    #[test]
+    fn local_library_scans_user_folder_filters_plays_and_removes_without_deleting_files() {
+        let paths = temp_app_paths("local-library");
+        let media_dir = paths.cache_dir.join("user_anime_folder");
+        let sub_dir = media_dir.join("Nested");
+        std::fs::create_dir_all(&sub_dir).expect("create temp anime folder");
+
+        // Use a valid Windows filename with fansub, title, episode, resolution & codec.
+        let mkv_file =
+            media_dir.join("[LoliHouse] 葬送的芙莉莲 - 11 [WebRip 1080p HEVC-10bit AAC].mkv");
+        let mp4_file = sub_dir.join("[ANi] 胆大党 - 05 [1080P][WEB-DL][AAC AVC].mp4");
+        let ignored_txt = media_dir.join("readme.txt");
+
+        std::fs::write(&mkv_file, vec![0u8; 4096]).expect("write mkv");
+        std::fs::write(&mp4_file, vec![0u8; 8192]).expect("write mp4");
+        std::fs::write(&ignored_txt, b"not a video").expect("write txt");
+
+        let hooks = Arc::new(CountingHooks::new());
+        let mut app = AninekoApp::new(paths.clone(), hooks.clone());
+
+        // Navigate & open dialog
+        app.dispatch(AppAction::Navigate(Route::Library));
+        assert_eq!(app.route, Route::Library);
+        app.dispatch(AppAction::OpenAddLibraryDialog);
+        assert!(app.add_library_dialog_open);
+
+        // Add user directory (with surrounding quotes to test Windows "Copy as path" cleanup)
+        let quoted_dir = format!("\"{}\"", media_dir.to_string_lossy());
+        app.dispatch(AppAction::AddUserLibraryPath(quoted_dir));
+        assert!(!app.add_library_dialog_open);
+        assert_eq!(app.settings.user_library_dirs.len(), 1);
+
+        // Verify filter counts: UserAdded sees the 2 scanned files (ignoring readme.txt)
+        app.dispatch(AppAction::SetLibraryFilter(LocalLibraryFilter::UserAdded));
+        let user_files = app.filtered_local_media_items();
+        assert_eq!(user_files.len(), 2);
+        assert!(
+            user_files
+                .iter()
+                .all(|f| f.origin == LocalLibraryOrigin::UserAdded)
+        );
+
+        let frieren_user = user_files
+            .iter()
+            .find(|f| (f.episode_number - 11.0).abs() < 0.05)
+            .expect("parsed Frieren ep 11");
+        assert_eq!(frieren_user.subject_id, Some(400_602));
+        assert_eq!(frieren_user.resolution.as_deref(), Some("1080p"));
+        assert_eq!(frieren_user.codec.as_deref(), Some("HEVC"));
+        assert_eq!(frieren_user.size_bytes, 4096);
+
+        let dandadan_user = user_files
+            .iter()
+            .find(|f| (f.episode_number - 5.0).abs() < 0.05)
+            .expect("parsed Dandadan ep 5");
+        assert_eq!(dandadan_user.subject_id, Some(467_461));
+        assert_eq!(dandadan_user.resolution.as_deref(), Some("1080p"));
+        assert_eq!(dandadan_user.codec.as_deref(), Some("AVC"));
+        assert_eq!(dandadan_user.size_bytes, 8192);
+        let user_file_count = user_files.len();
+
+        // Verify Cached filter excludes UserAdded items and All includes both
+        app.dispatch(AppAction::SetLibraryFilter(LocalLibraryFilter::Cached));
+        assert!(
+            app.filtered_local_media_items()
+                .iter()
+                .all(|f| f.origin == LocalLibraryOrigin::Cached)
+        );
+        app.dispatch(AppAction::SetLibraryFilter(LocalLibraryFilter::All));
+        assert!(app.filtered_local_media_items().len() > user_file_count);
+
+        // Verify view mode switch
+        assert_eq!(app.library_view_mode, LocalLibraryViewMode::PosterGrid);
+        app.dispatch(AppAction::SetLibraryViewMode(
+            LocalLibraryViewMode::FileList,
+        ));
+        assert_eq!(app.library_view_mode, LocalLibraryViewMode::FileList);
+
+        // Verify settings persistence across reload
+        let reloaded = AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks))
+            .expect("reload settings with user_library_dirs");
+        assert_eq!(reloaded.settings.user_library_dirs.len(), 1);
+        assert_eq!(
+            reloaded
+                .local_media_items_for_filter(LocalLibraryFilter::UserAdded)
+                .len(),
+            2
+        );
+
+        // Verify PlayLocalFile opens Route::Watch and forwards exact local path to MediaPlayer
+        let mp4_path_str = mp4_file.to_string_lossy().into_owned();
+        app.dispatch(AppAction::PlayLocalFile {
+            subject_id: Some(467_461),
+            title: "胆大党".into(),
+            episode_number: 5.0,
+            path: mp4_path_str.clone(),
+        });
+        assert_eq!(app.route, Route::Watch(467_461));
+        assert_eq!(app.playback.stream_uri, mp4_path_str);
+        assert_eq!(
+            hooks.last_opened_uri.lock().unwrap().as_deref(),
+            Some(mp4_path_str.as_str())
+        );
+
+        // Remove user library folder — MUST NOT delete files on disk!
+        let dir_str = media_dir.to_string_lossy().into_owned();
+        app.dispatch(AppAction::RemoveUserLibraryPath(dir_str));
+        assert!(app.settings.user_library_dirs.is_empty());
+        assert!(
+            app.local_media_items_for_filter(LocalLibraryFilter::UserAdded)
+                .is_empty()
+        );
+        assert!(
+            mkv_file.exists(),
+            "removing library dir must never delete mkv on disk"
+        );
+        assert!(
+            mp4_file.exists(),
+            "removing library dir must never delete mp4 on disk"
+        );
+
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

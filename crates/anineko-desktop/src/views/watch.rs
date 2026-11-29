@@ -108,11 +108,15 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
                 Some(1),
             )),
             view::widget(on_media_text(
-                format!(
-                    "缓冲 +{}s (↓ {})",
-                    pb.buffer_ahead_secs(),
-                    format_speed(pb.buffer_speed_bps)
-                ),
+                if pb.download_id.is_none() && pb.buffer_speed_bps == 0 {
+                    "本地文件 · 已就绪".to_owned()
+                } else {
+                    format!(
+                        "缓冲 +{}s (↓ {})",
+                        pb.buffer_ahead_secs(),
+                        format_speed(pb.buffer_speed_bps)
+                    )
+                },
                 TypeRole::Meta,
                 TextWeight::Regular,
                 Some(1),

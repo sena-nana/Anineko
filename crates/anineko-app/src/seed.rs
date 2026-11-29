@@ -537,6 +537,60 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             added_at_unix: 1_760_700_000,
             last_accessed_unix: 1_760_790_000,
         },
+        LibraryEntry {
+            id: "lib-makeine-s01e12".into(),
+            subject_id: Some(464_376),
+            subject_title: "败犬女主太多了！".into(),
+            season: 1,
+            episode: Some(12.0),
+            fansub_group: Some("Sakurato".into()),
+            file_path:
+                r"D:\Anime\败犬女主太多了！\Season 01\败犬女主太多了！ - S01E12 [Sakurato].mkv"
+                    .into(),
+            source_seed_path: Some(
+                r"D:\Anime\_seeding\[Sakurato] Make Heroine ga Oosugiru! [12][HEVC-10bit 1080p].mkv"
+                    .into(),
+            ),
+            is_hardlinked: true,
+            intent: StorageIntent::PermanentLibrary,
+            size_bytes: 564_120_000,
+            added_at_unix: 1_760_650_000,
+            last_accessed_unix: 1_760_780_000,
+        },
+        LibraryEntry {
+            id: "lib-dandadan-s01e01".into(),
+            subject_id: Some(467_461),
+            subject_title: "胆大党".into(),
+            season: 1,
+            episode: Some(1.0),
+            fansub_group: Some("ANi".into()),
+            file_path: r"D:\Anime\胆大党\Season 01\胆大党 - S01E01 [ANi].mp4".into(),
+            source_seed_path: Some(r"D:\Anime\_seeding\[ANi] DAN DA DAN - 01 [1080P].mp4".into()),
+            is_hardlinked: true,
+            intent: StorageIntent::PermanentLibrary,
+            size_bytes: 492_800_000,
+            added_at_unix: 1_760_640_000,
+            last_accessed_unix: 1_760_775_000,
+        },
+        LibraryEntry {
+            id: "lib-gbc-s01e04".into(),
+            subject_id: Some(431_767),
+            subject_title: "哭泣少女乐队".into(),
+            season: 1,
+            episode: Some(4.0),
+            fansub_group: Some("Nekomoe kissaten".into()),
+            file_path:
+                r"D:\Anime\哭泣少女乐队\Season 01\哭泣少女乐队 - S01E04 [Nekomoe kissaten].mkv"
+                    .into(),
+            source_seed_path: Some(
+                r"D:\Anime\_seeding\[Nekomoe kissaten] Girls Band Cry - 04 [1080p HEVC].mkv".into(),
+            ),
+            is_hardlinked: true,
+            intent: StorageIntent::PermanentLibrary,
+            size_bytes: 548_300_000,
+            added_at_unix: 1_760_630_000,
+            last_accessed_unix: 1_760_770_000,
+        },
     ]);
 
     catalog

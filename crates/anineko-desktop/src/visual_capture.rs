@@ -11,6 +11,8 @@
 //! - `watch-dark.png` (single-line List mode with status icons + top-right switcher)
 //! - `watch-grid-dark.png` (5-state pill Grid mode + top-right switcher)
 //! - `cache-dark.png`
+//! - `library-dark.png`
+//! - `library-light.png`
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -86,11 +88,27 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         .unwrap_or(400_602);
 
     let mut shell = AninekoShell::mount(app)?;
-    // Prioritize loading real Bangumi cover artwork for visible tracking + trending subjects (bounded 10s).
+    // Prioritize loading real Bangumi cover artwork for visible tracking, trending, and local library subjects (bounded 10s).
+    let mut cover_targets: Vec<_> = shell
+        .app
+        .catalog
+        .subjects
+        .iter()
+        .take(24)
+        .cloned()
+        .collect();
+    for item in &shell.app.local_media_items {
+        if let Some(sid) = item.subject_id
+            && !cover_targets.iter().any(|s| s.id == sid)
+            && let Some(sub) = shell.app.subject(sid)
+        {
+            cover_targets.push(sub.clone());
+        }
+    }
     let loaded_covers = shell.textures.preload_covers_blocking(
         &gpu.gpu,
-        &shell.app.catalog.subjects,
-        24,
+        &cover_targets,
+        cover_targets.len(),
         Duration::from_secs(10),
     );
     println!("Loaded {loaded_covers} real Bangumi cover textures");
@@ -157,6 +175,20 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             episode_mode: None,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "library-dark.png",
+            route: Route::Library,
+            episode_mode: None,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "library-light.png",
+            route: Route::Library,
+            episode_mode: None,
+            theme_pref: ThemePreference::Light,
+            clear: light_clear,
         },
     ];
 

@@ -25,7 +25,8 @@ use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{ButtonKind, Icon};
 
 use crate::design::{
-    CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, HAIRLINE, SETTINGS_ICON, styled_text,
+    CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, SETTINGS_ICON,
+    styled_text,
 };
 use crate::views::send_action;
 
@@ -120,6 +121,30 @@ pub(crate) fn warning_pill_badge(label: impl Into<String>) -> view::AnyView {
         l.padding_bottom = Some(LengthSpec::Px(2.0));
         l.flex_shrink = Some(0.0);
         l.paint_colors.background = Some(crate::theme::paint_rgba([0.96, 0.62, 0.04, 0.16]));
+    }))
+    .children((view::widget(text),))
+    .into_any()
+}
+
+/// Soft emerald full-pill badge for user-added local media items (high contrast in Light & Dark).
+pub(crate) fn emerald_pill_badge(label: impl Into<String>) -> view::AnyView {
+    let mut text = styled_text(
+        label,
+        TypeRole::Meta,
+        TextWeight::Medium,
+        Some(SemanticColorRole::Success),
+        Some(1),
+    );
+    Arc::make_mut(&mut text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+
+    view::widget(Stack::row(4.0).radius(RadiusTier::Full).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.padding_left = Some(LengthSpec::Px(9.0));
+        l.padding_right = Some(LengthSpec::Px(9.0));
+        l.padding_top = Some(LengthSpec::Px(2.0));
+        l.padding_bottom = Some(LengthSpec::Px(2.0));
+        l.flex_shrink = Some(0.0);
+        l.paint_colors.background = Some(crate::theme::paint_rgba([0.06, 0.72, 0.50, 0.16]));
     }))
     .children((view::widget(text),))
     .into_any()
@@ -313,6 +338,7 @@ pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
             snap,
             snap.active_dl_count,
         ),
+        nav_sidebar_item("本地库", FOLDER_OPEN_ICON, Route::Library, snap, 0),
     ));
 
     let spacer = view::widget(Stack::column(0.0).with_layout(|l| {

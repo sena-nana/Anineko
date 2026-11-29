@@ -1,0 +1,646 @@
+//! Local Library (`本地库`) media scanner, cached-item aggregator, Bangumi title matcher,
+//! and anime-title grouper.
+//!
+//! Responsibilities:
+//! - Automatically collect already-cached/downloaded anime from completed/seeding
+//!   [`DownloadTaskSnapshot`]s, [`LibraryEntry`] archives, catalog subjects with
+//!   [`EpisodeStatus::Cached`], and any real video files present in `permanent_library_dir`
+//!   or `stream_cache_dir`, tagged as [`LocalLibraryOrigin::Cached`].
+//! - Scan user-added local directories or individual video files (`.mkv`, `.mp4`, `.webm`,
+//!   `.avi`, `.mov`, `.m4v`) via [`anineko_core::parse_anime_title`], tagged as
+//!   [`LocalLibraryOrigin::UserAdded`].
+//! - Match parsed anime titles against known [`BangumiSubject`] entries so local libraries
+//!   reuse real Bangumi cover artwork whenever possible.
+//! - Group individual files into [`LocalLibraryGroup`] buckets sorted deterministically.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anineko_core::{
+    AppSettings, BangumiSubject, DemoCatalog, DownloadState, EpisodeStatus, LocalEpisodeFile,
+    LocalLibraryGroup, LocalLibraryOrigin, LocalMediaItem, parse_anime_title,
+};
+
+use crate::SubjectId;
+
+/// Supported local video file extensions scanned by `本地库`.
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "webm", "avi", "mov", "m4v"];
+
+/// Maximum recursive directory traversal depth when scanning a local folder.
+const MAX_SCAN_DEPTH: usize = 6;
+
+/// Returns `true` when `path` ends with a supported local anime video extension.
+#[must_use]
+pub fn is_supported_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            SUPPORTED_VIDEO_EXTENSIONS.contains(&lower.as_str())
+        })
+}
+
+/// Cleans user-entered path strings (trims whitespace and outer quotes from Windows "Copy as path").
+#[must_use]
+pub fn sanitize_user_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    unquoted.trim().to_owned()
+}
+
+/// Canonicalizes a path string into a comparison key for duplicate detection.
+#[must_use]
+pub fn normalize_path_key(path: &str) -> String {
+    let unified = path.trim().replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+/// Scans a single local directory (recursively up to [`MAX_SCAN_DEPTH`]) or video file
+/// and parses each discovered video using [`parse_anime_title`].
+#[must_use]
+pub fn scan_path_for_media(
+    target: &Path,
+    origin: LocalLibraryOrigin,
+    subjects: &[BangumiSubject],
+) -> Vec<LocalMediaItem> {
+    if !target.exists() {
+        return Vec::new();
+    }
+
+    let mut files = Vec::new();
+    if target.is_file() {
+        if is_supported_video_path(target) {
+            files.push(target.to_path_buf());
+        }
+    } else if target.is_dir() {
+        collect_video_files(target, 0, &mut files);
+    }
+
+    files.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+
+    let root_dir = if target.is_dir() {
+        target.to_string_lossy().into_owned()
+    } else {
+        target
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+
+    files
+        .into_iter()
+        .map(|file_path| build_item_from_disk_file(&file_path, &root_dir, origin, subjects))
+        .collect()
+}
+
+/// Aggregates all automatically cached items from completed/seeding downloads,
+/// `catalog.library`, subjects with [`EpisodeStatus::Cached`], and real files found in
+/// `permanent_library_dir` / `stream_cache_dir`.
+#[must_use]
+pub fn build_cached_local_items(
+    catalog: &DemoCatalog,
+    settings: &AppSettings,
+) -> Vec<LocalMediaItem> {
+    let mut items = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut seen_subject_eps: HashSet<(SubjectId, i32)> = HashSet::new();
+
+    // 1. Real files found on disk inside permanent_library_dir & stream_cache_dir.
+    for dir_str in [
+        settings.download.permanent_library_dir.as_str(),
+        settings.download.stream_cache_dir.as_str(),
+    ] {
+        let trimmed = dir_str.trim();
+        if trimmed.is_empty() || trimmed.contains('%') {
+            continue;
+        }
+        let dir_path = Path::new(trimmed);
+        if dir_path.is_dir() {
+            for item in scan_path_for_media(dir_path, LocalLibraryOrigin::Cached, &catalog.subjects)
+            {
+                let key = normalize_path_key(&item.path);
+                if seen_paths.insert(key) {
+                    if let Some(sid) = item.subject_id {
+                        seen_subject_eps.insert((sid, (item.episode_number * 10.0).round() as i32));
+                    }
+                    items.push(item);
+                }
+            }
+        }
+    }
+
+    // 2. Indexed LibraryEntry records (permanent hardlinks & cached streams).
+    for entry in &catalog.library {
+        let path_key = normalize_path_key(&entry.file_path);
+        if !seen_paths.insert(path_key) {
+            continue;
+        }
+        let filename = Path::new(&entry.file_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&entry.subject_title);
+        let parsed = parse_anime_title(filename);
+
+        let subject_id = entry
+            .subject_id
+            .filter(|&sid| catalog.subjects.iter().any(|s| s.id == sid))
+            .or_else(|| {
+                match_subject_id(&entry.subject_title, &parsed.alt_titles, &catalog.subjects)
+            });
+        let title = subject_id
+            .and_then(|sid| catalog.subjects.iter().find(|s| s.id == sid))
+            .map(|s| s.display_title().to_owned())
+            .unwrap_or_else(|| {
+                if !entry.subject_title.trim().is_empty() {
+                    entry.subject_title.clone()
+                } else {
+                    parsed.title.clone()
+                }
+            });
+        let ep_num = entry.episode.or(parsed.episode).unwrap_or(1.0);
+        if let Some(sid) = subject_id {
+            seen_subject_eps.insert((sid, (ep_num * 10.0).round() as i32));
+        }
+
+        let directory = Path::new(&entry.file_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| settings.download.permanent_library_dir.clone());
+
+        let default_codec = if entry.file_path.to_ascii_lowercase().ends_with(".mp4") {
+            "AVC"
+        } else {
+            "HEVC"
+        };
+
+        items.push(LocalMediaItem {
+            id: format!("cached-lib-{}", entry.id),
+            subject_id,
+            title,
+            origin: LocalLibraryOrigin::Cached,
+            path: entry.file_path.clone(),
+            directory,
+            episode_number: ep_num,
+            resolution: parsed.resolution.or_else(|| Some("1080p".into())),
+            codec: parsed.video_codec.or_else(|| Some(default_codec.into())),
+            fansub_group: entry.fansub_group.clone().or(parsed.fansub_group),
+            size_bytes: entry.size_bytes,
+        });
+    }
+
+    // 3. Completed / Seeding DownloadTaskSnapshots (and fully downloaded video files inside batches).
+    for task in &catalog.downloads {
+        let task_done = matches!(
+            task.state,
+            DownloadState::Completed | DownloadState::Seeding
+        ) || task.progress >= 0.999;
+
+        let parsed_task = parse_anime_title(&task.name);
+
+        let completed_files: Vec<_> = task
+            .files
+            .iter()
+            .filter(|f| {
+                f.is_video
+                    && (task_done || (f.size_bytes > 0 && f.downloaded_bytes >= f.size_bytes))
+            })
+            .collect();
+
+        for file in completed_files {
+            let parsed_file = parse_anime_title(&file.relative_path);
+            let ep_num = file
+                .parsed_episode
+                .or(parsed_file.episode)
+                .or(task.episode_number)
+                .or(parsed_task.episode)
+                .unwrap_or(1.0);
+            let subject_id = task
+                .subject_id
+                .filter(|&sid| catalog.subjects.iter().any(|s| s.id == sid))
+                .or_else(|| {
+                    match_subject_id(
+                        &parsed_file.title,
+                        &parsed_file.alt_titles,
+                        &catalog.subjects,
+                    )
+                });
+
+            if let Some(sid) = subject_id
+                && seen_subject_eps.contains(&(sid, (ep_num * 10.0).round() as i32))
+            {
+                continue;
+            }
+
+            let path = if task.files.len() == 1
+                && let Some(hl) = &task.hardlink_target
+            {
+                hl.clone()
+            } else {
+                Path::new(&task.save_dir)
+                    .join(&file.relative_path)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+
+            let path_key = normalize_path_key(&path);
+            if !seen_paths.insert(path_key) {
+                continue;
+            }
+            if let Some(sid) = subject_id {
+                seen_subject_eps.insert((sid, (ep_num * 10.0).round() as i32));
+            }
+
+            let title = subject_id
+                .and_then(|sid| catalog.subjects.iter().find(|s| s.id == sid))
+                .map(|s| s.display_title().to_owned())
+                .unwrap_or_else(|| {
+                    if !parsed_file.title.is_empty() {
+                        parsed_file.title.clone()
+                    } else if !parsed_task.title.is_empty() {
+                        parsed_task.title.clone()
+                    } else {
+                        task.name.clone()
+                    }
+                });
+
+            let directory = Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| task.save_dir.clone());
+
+            items.push(LocalMediaItem {
+                id: format!("cached-dl-{}-{}", task.id, file.index),
+                subject_id,
+                title,
+                origin: LocalLibraryOrigin::Cached,
+                path,
+                directory,
+                episode_number: ep_num,
+                resolution: parsed_file
+                    .resolution
+                    .or_else(|| parsed_task.resolution.clone())
+                    .or_else(|| Some("1080p".into())),
+                codec: parsed_file
+                    .video_codec
+                    .or_else(|| parsed_task.video_codec.clone())
+                    .or_else(|| Some("HEVC".into())),
+                fansub_group: parsed_file
+                    .fansub_group
+                    .or_else(|| parsed_task.fansub_group.clone()),
+                size_bytes: if file.size_bytes > 0 {
+                    file.size_bytes
+                } else {
+                    task.total_bytes
+                },
+            });
+        }
+    }
+
+    // 4. Catalog subjects with EpisodeStatus::Cached.
+    for subject in &catalog.subjects {
+        for ep in &subject.episodes {
+            if ep.status != EpisodeStatus::Cached {
+                continue;
+            }
+            let ep_key = (subject.id, (ep.number * 10.0).round() as i32);
+            if seen_subject_eps.contains(&ep_key) {
+                continue;
+            }
+            let path = ep.local_path.clone().unwrap_or_else(|| {
+                format!(
+                    r"{}\{}\Season {:02}\{} - S{:02}E{:02}.mkv",
+                    settings.download.permanent_library_dir,
+                    subject.display_title(),
+                    subject.season_number.max(1),
+                    subject.display_title(),
+                    subject.season_number.max(1),
+                    ep.number.round() as u32
+                )
+            });
+            let path_key = normalize_path_key(&path);
+            if !seen_paths.insert(path_key) {
+                continue;
+            }
+            seen_subject_eps.insert(ep_key);
+
+            let filename = Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let parsed = parse_anime_title(filename);
+            let directory = Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| settings.download.permanent_library_dir.clone());
+
+            items.push(LocalMediaItem {
+                id: format!("cached-ep-{}-{}", subject.id, ep.id),
+                subject_id: Some(subject.id),
+                title: subject.display_title().to_owned(),
+                origin: LocalLibraryOrigin::Cached,
+                path,
+                directory,
+                episode_number: ep.number,
+                resolution: parsed.resolution.or_else(|| Some("1080p".into())),
+                codec: parsed.video_codec.or_else(|| Some("HEVC".into())),
+                fansub_group: parsed.fansub_group,
+                size_bytes: 536_870_912,
+            });
+        }
+    }
+
+    items
+}
+
+/// Scans all user-added directories / video files in `settings.user_library_dirs`.
+#[must_use]
+pub fn scan_user_library_dirs(
+    user_dirs: &[String],
+    subjects: &[BangumiSubject],
+) -> Vec<LocalMediaItem> {
+    let mut items = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for dir_str in user_dirs {
+        let cleaned = sanitize_user_path(dir_str);
+        if cleaned.is_empty() {
+            continue;
+        }
+        for item in
+            scan_path_for_media(Path::new(&cleaned), LocalLibraryOrigin::UserAdded, subjects)
+        {
+            if seen_paths.insert(normalize_path_key(&item.path)) {
+                items.push(item);
+            }
+        }
+    }
+    items
+}
+
+/// Groups flat [`LocalMediaItem`]s by anime title / Bangumi `subject_id` in stable display order.
+#[must_use]
+pub fn group_local_media_items(items: &[LocalMediaItem]) -> Vec<LocalLibraryGroup> {
+    let mut order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, LocalLibraryGroup> = HashMap::new();
+
+    for item in items {
+        let key = match item.subject_id {
+            Some(sid) => format!("sid:{sid}"),
+            None => format!("title:{}", normalize_title_key(&item.title)),
+        };
+
+        let ep_file = LocalEpisodeFile {
+            path: item.path.clone(),
+            episode_number: item.episode_number,
+            resolution: item.resolution.clone(),
+            codec: item.codec.clone(),
+            fansub_group: item.fansub_group.clone(),
+            size_bytes: item.size_bytes,
+            origin: item.origin,
+        };
+
+        if let Some(group) = buckets.get_mut(&key) {
+            group.episodes.push(ep_file);
+            group.episode_count = group.episodes.len();
+            group.total_size_bytes = group.total_size_bytes.saturating_add(item.size_bytes);
+            if item.origin == LocalLibraryOrigin::UserAdded
+                && group
+                    .episodes
+                    .iter()
+                    .all(|e| e.origin == LocalLibraryOrigin::UserAdded)
+            {
+                group.origin = LocalLibraryOrigin::UserAdded;
+            }
+        } else {
+            order.push(key.clone());
+            buckets.insert(
+                key,
+                LocalLibraryGroup {
+                    subject_id: item.subject_id,
+                    title: item.title.clone(),
+                    origin: item.origin,
+                    episode_count: 1,
+                    total_size_bytes: item.size_bytes,
+                    directory: item.directory.clone(),
+                    episodes: vec![ep_file],
+                },
+            );
+        }
+    }
+
+    let mut groups = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some(mut group) = buckets.remove(&key) {
+            group.episodes.sort_by(|a, b| {
+                a.episode_number
+                    .total_cmp(&b.episode_number)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            groups.push(group);
+        }
+    }
+    // Keep groups with matched Bangumi posters ahead of fallback cards while preserving order.
+    groups.sort_by_key(|g| usize::from(g.subject_id.is_none()));
+    groups
+}
+
+/// Attempts to match a parsed anime title against known Bangumi catalog subjects.
+#[must_use]
+pub fn match_subject_id(
+    title: &str,
+    alt_titles: &[String],
+    subjects: &[BangumiSubject],
+) -> Option<SubjectId> {
+    let mut candidates = Vec::with_capacity(1 + alt_titles.len());
+    let primary = normalize_title_key(title);
+    if !primary.is_empty() {
+        candidates.push(primary);
+    }
+    for alt in alt_titles {
+        let norm = normalize_title_key(alt);
+        if !norm.is_empty() && !candidates.contains(&norm) {
+            candidates.push(norm);
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Pass 1: exact normalized title match.
+    for sub in subjects {
+        let cn = normalize_title_key(&sub.name_cn);
+        let jp = normalize_title_key(&sub.name);
+        if candidates
+            .iter()
+            .any(|c| (!cn.is_empty() && c == &cn) || (!jp.is_empty() && c == &jp))
+        {
+            return Some(sub.id);
+        }
+    }
+
+    // Pass 2: substring match for sufficiently descriptive titles (>= 3 chars).
+    for sub in subjects {
+        let cn = normalize_title_key(&sub.name_cn);
+        let jp = normalize_title_key(&sub.name);
+        for cand in &candidates {
+            if cand.chars().count() < 3 {
+                continue;
+            }
+            if (!cn.is_empty()
+                && cn.chars().count() >= 3
+                && (cn.contains(cand.as_str()) || cand.contains(cn.as_str())))
+                || (!jp.is_empty()
+                    && jp.chars().count() >= 3
+                    && (jp.contains(cand.as_str()) || cand.contains(jp.as_str())))
+            {
+                return Some(sub.id);
+            }
+        }
+    }
+
+    None
+}
+
+fn collect_video_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read_dir.filter_map(Result::ok).map(|e| e.path()).collect();
+    entries.sort();
+
+    for path in entries {
+        if path.is_dir() {
+            collect_video_files(&path, depth + 1, out);
+        } else if path.is_file() && is_supported_video_path(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn build_item_from_disk_file(
+    file_path: &Path,
+    root_dir: &str,
+    origin: LocalLibraryOrigin,
+    subjects: &[BangumiSubject],
+) -> LocalMediaItem {
+    let filename = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let parsed = parse_anime_title(filename);
+
+    let fallback_title = || {
+        file_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|name| {
+                !name.eq_ignore_ascii_case("Season 01") && !name.eq_ignore_ascii_case("Season 1")
+            })
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| filename.to_owned())
+    };
+
+    let raw_title = if parsed.title.trim().is_empty() {
+        fallback_title()
+    } else {
+        parsed.title.clone()
+    };
+
+    let subject_id = match_subject_id(&raw_title, &parsed.alt_titles, subjects);
+    let display_title = subject_id
+        .and_then(|sid| subjects.iter().find(|s| s.id == sid))
+        .map(|s| s.display_title().to_owned())
+        .unwrap_or(raw_title);
+
+    let size_bytes = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+    let path_str = file_path.to_string_lossy().into_owned();
+    let directory = if root_dir.is_empty() {
+        file_path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        root_dir.to_owned()
+    };
+
+    LocalMediaItem {
+        id: format!(
+            "local-file-{:016x}",
+            fnv1a_64(&normalize_path_key(&path_str))
+        ),
+        subject_id,
+        title: display_title,
+        origin,
+        path: path_str,
+        directory,
+        episode_number: parsed.episode.unwrap_or(1.0),
+        resolution: parsed.resolution,
+        codec: parsed.video_codec,
+        fansub_group: parsed.fansub_group,
+        size_bytes,
+    }
+}
+
+pub(crate) fn normalize_title_key(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_whitespace() && !is_ignorable_punct(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_ignorable_punct(c: char) -> bool {
+    matches!(
+        c,
+        '!' | '！'
+            | '?'
+            | '？'
+            | ':'
+            | '：'
+            | '-'
+            | '—'
+            | '–'
+            | '・'
+            | '·'
+            | '.'
+            | '。'
+            | ','
+            | '，'
+            | '_'
+            | '/'
+    )
+}
+
+pub(crate) fn fnv1a_64(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}

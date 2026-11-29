@@ -31,17 +31,19 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{
-    ButtonKind, CompiledTheme, DialogSize, GpuContext, HostTextureRegistry, MaterialEffect,
-    RoutedInput, RuntimeProgram, RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
+    ButtonKind, CompiledTheme, DialogSize, FileDialogKind, FileDialogRequest, FileFilter,
+    GpuContext, HostTextureRegistry, MaterialEffect, RoutedInput, RuntimeProgram,
+    RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
 };
+use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{InputPayload, KeyState, WindowEvent, WindowId};
 
 use crate::capsule::{
     NavSidebarSnapshot, SIDEBAR_WIDTH, build_nav_sidebar, full_pill_radii, status_dot,
 };
 use crate::design::{
-    BACK_ICON, HAIRLINE, MOON_ICON, SEARCH_ICON, SPARKLES_ICON, SUN_ICON, ghost_button, meta_text,
-    muted_text, primary_button, secondary_button, styled_text,
+    BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, MOON_ICON, SEARCH_ICON, SPARKLES_ICON, SUN_ICON,
+    VIDEO_ICON, ghost_button, meta_text, muted_text, primary_button, secondary_button, styled_text,
 };
 use crate::textures::TextureStore;
 use crate::theme::{self, compile_anineko_theme};
@@ -66,8 +68,10 @@ pub(crate) struct AninekoShell {
     active_page_view: Option<MountedView>,
     palette_entity: Entity<CommandPalette>,
     new_dl_dialog: Entity<Dialog>,
+    add_lib_dialog: Entity<Dialog>,
     toast_stack: Entity<ToastStack>,
     last_toast_id: u64,
+    file_dialog_req_id: u64,
     viewport_size: (f32, f32),
     live_polling: bool,
     next_service_tick: Instant,
@@ -91,14 +95,14 @@ impl AninekoShell {
         let (
             _,
             (
-                leading_host,
-                trailing_host,
-                sidebar_host,
-                primary_host,
-                overlay_entity,
-                palette_entity,
-                dialog_entity,
-                toast_entity,
+                (leading_host, trailing_host, sidebar_host, primary_host),
+                (
+                    overlay_entity,
+                    palette_entity,
+                    dialog_entity,
+                    add_lib_dialog_entity,
+                    toast_entity,
+                ),
             ),
         ) = document.context_mut().mount_view_root(doc_id, || {
             let leading_ref = view::node_ref();
@@ -108,6 +112,7 @@ impl AninekoShell {
             let overlay_ref = view::entity_ref::<OverlayHost>();
             let palette_ref = view::entity_ref::<CommandPalette>();
             let dialog_ref = view::entity_ref::<Dialog>();
+            let add_lib_dialog_ref = view::entity_ref::<Dialog>();
             let toast_ref = view::entity_ref::<ToastStack>();
 
             let leading_slot = view::widget(Stack::row(0.0).with_layout(|l| {
@@ -267,6 +272,7 @@ impl AninekoShell {
             });
 
             let new_dl_view = build_new_download_dialog(dialog_ref);
+            let add_lib_view = build_add_library_dialog(add_lib_dialog_ref);
 
             let mut overlay_host = OverlayHost::new();
             {
@@ -276,7 +282,7 @@ impl AninekoShell {
             }
             let overlay_view = view::widget(overlay_host)
                 .entity_ref(overlay_ref)
-                .children((palette_view, new_dl_view));
+                .children((palette_view, new_dl_view, add_lib_view));
 
             // Toast stack
             let mut toast_corner = ToastStack::new().max_visible(3).label("Anineko 通知");
@@ -299,14 +305,14 @@ impl AninekoShell {
             view::with_refs(
                 root,
                 (
-                    leading_ref,
-                    trailing_ref,
-                    sidebar_ref,
-                    primary_ref,
-                    overlay_ref,
-                    palette_ref,
-                    dialog_ref,
-                    toast_ref,
+                    (leading_ref, trailing_ref, sidebar_ref, primary_ref),
+                    (
+                        overlay_ref,
+                        palette_ref,
+                        dialog_ref,
+                        add_lib_dialog_ref,
+                        toast_ref,
+                    ),
                 ),
             )
         })?;
@@ -327,8 +333,10 @@ impl AninekoShell {
             active_page_view: None,
             palette_entity,
             new_dl_dialog: dialog_entity,
+            add_lib_dialog: add_lib_dialog_entity,
             toast_stack: toast_entity,
             last_toast_id: 0,
+            file_dialog_req_id: 0,
             viewport_size: (1440.0, 900.0),
             live_polling: false,
             next_service_tick: Instant::now() + Duration::from_millis(250),
@@ -377,6 +385,7 @@ impl AninekoShell {
         let prev_theme = self.app.settings.theme;
         let prev_palette = self.app.command_palette_open;
         let prev_dialog = self.app.new_download_dialog_open;
+        let prev_add_lib_dialog = self.app.add_library_dialog_open;
 
         let needs_page_remount = !matches!(
             action,
@@ -385,6 +394,8 @@ impl AninekoShell {
                 | AppAction::SetCommandQuery(_)
                 | AppAction::OpenNewDownloadDialog(_)
                 | AppAction::CloseNewDownloadDialog
+                | AppAction::OpenAddLibraryDialog
+                | AppAction::CloseAddLibraryDialog
                 | AppAction::DismissToast(_)
         );
 
@@ -418,6 +429,13 @@ impl AninekoShell {
             self.sync_overlay(
                 self.new_dl_dialog.stable_id(),
                 self.app.new_download_dialog_open,
+            )?;
+        }
+
+        if self.app.add_library_dialog_open != prev_add_lib_dialog {
+            self.sync_overlay(
+                self.add_lib_dialog.stable_id(),
+                self.app.add_library_dialog_open,
             )?;
         }
 
@@ -621,6 +639,36 @@ impl RuntimeProgram for AninekoShell {
                     eprintln!("Anineko theme switch error: {err}");
                 }
             }
+            UiMsg::PickLocalLibraryFolder => {
+                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
+                let request =
+                    FileDialogRequest::new(self.file_dialog_req_id, FileDialogKind::PickFolder)
+                        .title("选择本地番剧目录");
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::OpenFileDialog {
+                        id: WindowId::PRIMARY,
+                        request,
+                    }],
+                    ..Default::default()
+                };
+            }
+            UiMsg::PickLocalLibraryFile => {
+                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
+                let request =
+                    FileDialogRequest::new(self.file_dialog_req_id, FileDialogKind::OpenFile)
+                        .title("选择本地动画视频文件")
+                        .filters([FileFilter::new(
+                            "视频文件",
+                            ["mkv", "mp4", "webm", "avi", "mov", "m4v"],
+                        )]);
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::OpenFileDialog {
+                        id: WindowId::PRIMARY,
+                        request,
+                    }],
+                    ..Default::default()
+                };
+            }
         }
         RuntimeProgramUpdate::redraw_all()
     }
@@ -648,6 +696,10 @@ impl RuntimeProgram for AninekoShell {
                     self.apply_action(AppAction::CloseNewDownloadDialog)?;
                     return Ok(RuntimeProgramUpdate::redraw_all());
                 }
+                if self.app.add_library_dialog_open {
+                    self.apply_action(AppAction::CloseAddLibraryDialog)?;
+                    return Ok(RuntimeProgramUpdate::redraw_all());
+                }
             }
         }
         Ok(RuntimeProgramUpdate::default())
@@ -658,14 +710,28 @@ impl RuntimeProgram for AninekoShell {
         event: WindowEvent,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        if let WindowEvent::Resized {
-            id: WindowId::PRIMARY,
-            geometry,
-        } = event
-        {
-            self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
-            self.place_toast_stack();
-            return RuntimeProgramUpdate::redraw_all();
+        match event {
+            WindowEvent::Resized {
+                id: WindowId::PRIMARY,
+                geometry,
+            } => {
+                self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
+                self.place_toast_stack();
+                return RuntimeProgramUpdate::redraw_all();
+            }
+            WindowEvent::FileDialogCompleted {
+                id: WindowId::PRIMARY,
+                result,
+            } => {
+                if let Some(picked) = result.paths.into_iter().next() {
+                    let path_str = picked.to_string_lossy().into_owned();
+                    if let Err(err) = self.apply_action(AppAction::AddUserLibraryPath(path_str)) {
+                        eprintln!("Anineko local library folder pick error: {err}");
+                    }
+                    return RuntimeProgramUpdate::redraw_all();
+                }
+            }
+            _ => {}
         }
         RuntimeProgramUpdate::default()
     }
@@ -988,6 +1054,74 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
     ));
 
     view::widget(Dialog::new("新建纯 Rust 缓存任务").size(DialogSize::Medium))
+        .entity_ref(dialog_ref)
+        .body(body)
+        .footer(footer)
+        .into_any()
+}
+
+fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyView {
+    let path_sig = signal(String::new());
+
+    let picker_row = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+    }))
+    .children((
+        view::widget(secondary_button("浏览文件夹…", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
+            cx.dispatch_program_all(UiMsg::PickLocalLibraryFolder);
+        }),
+        view::widget(ghost_button("选择单个视频文件…", ControlSize::Small).icon(VIDEO_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
+            cx.dispatch_program_all(UiMsg::PickLocalLibraryFile);
+        }),
+    ));
+
+    let body = view::widget(
+        Stack::column(12.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((
+        view::widget(muted_text(
+            "选择或粘贴包含动画视频的本地目录（或单个视频文件）：",
+        )),
+        text_input()
+            .placeholder(r"例如：D:\Anime\2025秋番 或 D:\Videos\葬送的芙莉莲 - 01.mkv")
+            .model(path_sig)
+            .on_cx::<TextSubmitted>(move |_, ev, cx| {
+                let path = ev.value.trim().to_owned();
+                if !path.is_empty() {
+                    path_sig.set(String::new());
+                    send_action(cx, AppAction::AddUserLibraryPath(path));
+                }
+            }),
+        picker_row,
+        view::widget(muted_text(
+            "支持 .mkv / .mp4 / .webm / .avi / .mov / .m4v；自动解析番剧标题与话数，移除目录绝不删除磁盘文件。",
+        )),
+    ));
+
+    let footer = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::End;
+        l.align_items = AlignSpec::Center;
+    }))
+    .children((
+        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::CloseAddLibraryDialog);
+        }),
+        view::widget(primary_button("添加并扫描", ControlSize::Small)).on_cx::<Activate>(
+            move |_, _, cx| {
+                let path = path_sig.get_untracked();
+                if !path.trim().is_empty() {
+                    path_sig.set(String::new());
+                }
+                send_action(cx, AppAction::AddUserLibraryPath(path));
+            },
+        ),
+    ));
+
+    view::widget(Dialog::new("添加本地番剧目录").size(DialogSize::Medium))
         .entity_ref(dialog_ref)
         .body(body)
         .footer(footer)
