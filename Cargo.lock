@@ -153,6 +153,7 @@ version = "0.1.0"
 dependencies = [
  "anineko-core",
  "md-5",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -198,6 +199,7 @@ dependencies = [
  "anineko-core",
  "nana-gpu",
  "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]
