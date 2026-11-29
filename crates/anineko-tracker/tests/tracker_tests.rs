@@ -7,12 +7,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{AirDay, BangumiAccountConfig, CollectionStatus, EpisodeStatus};
 use anineko_tracker::{
-    BangumiClient, BangumiClientConfig, BangumiTracker, CollectionUpdateRequest,
+    BangumiClient, BangumiClientConfig, BangumiSort, BangumiTracker, CollectionUpdateRequest,
     DEFAULT_USER_AGENT, EpisodeCollectionType, FileTokenStore, MemoryTokenStore, OAuthConfig,
     SearchSort, SearchSubjectsRequest, StoredToken, TokenStore, TrackerError, TrackerService,
-    apply_user_episode_collections, calendar_to_schedule_days, parse_calendar_json,
-    parse_episodes_json, parse_search_response_json, parse_subject_json,
+    apply_user_episode_collections, calendar_to_schedule_days, matches_air_date_bounds,
+    parse_calendar_json, parse_episodes_json, parse_search_response_json, parse_subject_json,
     parse_user_collections_json, parse_user_episodes_json, parse_user_profile_json,
+    season_air_date_bounds, year_air_date_bounds,
 };
 
 const CALENDAR_FIXTURE: &str = r#"[
@@ -627,6 +628,126 @@ fn service_connect_and_disconnect_persist_token_and_account() {
     assert!(token_store.load().expect("cleared").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn serializes_seasonal_tag_and_sort_search_request_json() {
+    let req = SearchSubjectsRequest::for_season(2026, 4, BangumiSort::Heat)
+        .with_tags(["奇幻", "冒险"])
+        .with_meta_tags(["TV"]);
+    let json: serde_json::Value = serde_json::to_value(&req).expect("serialize request");
+
+    assert_eq!(json["keyword"], "");
+    assert_eq!(json["sort"], "heat");
+    assert_eq!(json["filter"]["type"], serde_json::json!([2]));
+    assert_eq!(
+        json["filter"]["air_date"],
+        serde_json::json!([">=2026-10-01", "<2027-01-01"])
+    );
+    assert_eq!(json["filter"]["tag"], serde_json::json!(["奇幻", "冒险"]));
+    assert_eq!(json["filter"]["meta_tags"], serde_json::json!(["TV"]));
+
+    // Omitting optional filter arrays keeps wire JSON compact.
+    let plain = SearchSubjectsRequest::anime("芙莉莲").with_sort(BangumiSort::Score);
+    let plain_json: serde_json::Value = serde_json::to_value(&plain).expect("serialize plain");
+    assert_eq!(plain_json["sort"], "score");
+    assert!(plain_json["filter"].get("air_date").is_none());
+    assert!(plain_json["filter"].get("tag").is_none());
+    assert!(plain_json["filter"].get("meta_tags").is_none());
+
+    // Bounds helpers & local matcher.
+    let q1 = season_air_date_bounds(2026, 1).expect("Q1 bounds");
+    assert_eq!(q1, vec![">=2026-01-01", "<2026-04-01"]);
+    assert!(matches_air_date_bounds("2026-01-10", &q1));
+    assert!(!matches_air_date_bounds("2026-04-01", &q1));
+
+    let yr = year_air_date_bounds(2025);
+    assert!(matches_air_date_bounds("2025-10-02", &yr));
+    assert!(!matches_air_date_bounds("2026-01-01", &yr));
+}
+
+#[test]
+fn parses_search_response_tags_meta_tags_and_air_date() {
+    let payload = r#"{
+      "data": [
+        {
+          "id": 512345,
+          "name": "テストアニメ",
+          "name_cn": "测试异世界番",
+          "summary": "秋季奇幻冒险新番。",
+          "date": "2026-10-02",
+          "images": {
+            "large": "https://lain.bgm.tv/pic/cover/l/test.jpg",
+            "common": "https://lain.bgm.tv/r/400/pic/cover/l/test.jpg"
+          },
+          "score": 8.7,
+          "rank": 19,
+          "eps": 12,
+          "tags": [
+            { "name": "奇幻", "count": 4200 },
+            { "name": "治愈", "count": 5100 }
+          ],
+          "meta_tags": ["TV", "奇幻", "冒险"]
+        }
+      ],
+      "total": 1,
+      "limit": 25,
+      "offset": 0
+    }"#;
+
+    let res = parse_search_response_json(payload).expect("parse search response");
+    assert_eq!(res.items.len(), 1);
+    let sub = &res.items[0];
+    assert_eq!(sub.air_date, "2026-10-02");
+    assert_eq!(sub.score, 8.7);
+    assert_eq!(sub.rank, Some(19));
+    assert_eq!(
+        sub.cover_url(),
+        "https://lain.bgm.tv/r/400/pic/cover/l/test.jpg"
+    );
+    // Count-sorted tags followed by deduplicated meta_tags.
+    assert_eq!(sub.tags, vec!["治愈", "奇幻", "TV", "冒险"]);
+}
+
+#[test]
+fn client_fetch_season_sends_air_date_filter_over_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let req = read_http_request(&mut stream);
+        assert!(
+            req.starts_with("POST /v0/search/subjects"),
+            "unexpected path: {req}"
+        );
+        assert!(
+            req.contains("\">=2023-07-01\"") && req.contains("\"<2023-10-01\""),
+            "missing seasonal air_date bounds: {req}"
+        );
+        assert!(
+            req.contains("\"sort\":\"rank\""),
+            "missing rank sort: {req}"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SEARCH_FIXTURE}",
+            SEARCH_FIXTURE.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write");
+    });
+
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_secs(5),
+        ..BangumiClientConfig::default()
+    });
+
+    let items = client
+        .fetch_season(2023, 3, BangumiSort::Rank, 25)
+        .expect("fetch_season");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, 400602);
+    handle.join().expect("server thread finished");
 }
 
 #[cfg(windows)]

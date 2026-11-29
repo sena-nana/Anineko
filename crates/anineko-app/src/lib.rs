@@ -8,7 +8,7 @@ pub mod persistence;
 pub mod seed;
 pub mod services;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,7 +21,9 @@ use anineko_core::{
 };
 use anineko_download::AddDownloadRequest;
 use anineko_source::SourceQuery;
-use anineko_tracker::SearchSort;
+use anineko_tracker::{
+    SearchSort, SearchSubjectsRequest, season_air_date_bounds, year_air_date_bounds,
+};
 use serde::{Deserialize, Serialize};
 
 pub use anineko_core::{
@@ -29,10 +31,14 @@ pub use anineko_core::{
     LocalLibraryViewMode, LocalMediaItem,
 };
 pub use anineko_media::{PlaybackState, VideoBackendKind, VideoFrameSlot};
+pub use anineko_tracker::{AnimeSubject, BangumiSort};
 pub use live::{LiveRuntimeConfig, LiveServiceHooks};
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
-pub use services::{AppServiceHooks, NoopServiceHooks};
+pub use services::{
+    AppServiceHooks, DiscoverQueryRequest, DiscoverQueryResponse, DiscoverQueryTarget,
+    NoopServiceHooks,
+};
 
 /// Strongly-typed Bangumi subject identifier.
 pub type SubjectId = u64;
@@ -68,67 +74,295 @@ pub enum TrackingViewMode {
     TrackingRows,
 }
 
-/// Sub-tabs on `找番`.
+/// Curated genre pills offered on `精选推荐 -> 题材探索` and `分类索引`.
+pub const DISCOVER_GENRES: [&str; 8] = [
+    "奇幻", "科幻", "日常", "恋爱", "治愈", "音乐", "搞笑", "悬疑",
+];
+
+/// Sub-tabs on `找番` (streaming-platform discovery modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoverTab {
-    /// 每日放送 (Mon–Sun schedule pills + poster grid).
-    Schedule,
-    /// Bangumi 热门 (real Bangumi trending anime poster wall).
+    /// 精选推荐 (curated streaming shelves: seasonal, same-type, genre, top-ranked).
     #[default]
-    Hot,
-    /// 番剧检索 (inline filter chips + live Bangumi search).
+    Featured,
+    /// 按季度 (Year × Quarter seasonal archive).
+    Seasonal,
+    /// 每日放送 (Mon–Sun broadcast schedule).
+    Schedule,
+    /// 分类索引 (multi-faceted streaming filter catalog).
     Index,
 }
 
 impl DiscoverTab {
     #[must_use]
-    pub const fn all() -> [Self; 3] {
-        [Self::Schedule, Self::Hot, Self::Index]
+    pub const fn all() -> [Self; 4] {
+        [Self::Featured, Self::Seasonal, Self::Schedule, Self::Index]
     }
 
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
+            Self::Featured => "精选推荐",
+            Self::Seasonal => "按季度",
             Self::Schedule => "每日放送",
-            Self::Hot => "Bangumi 热门",
-            Self::Index => "番剧检索",
+            Self::Index => "分类索引",
         }
     }
 }
 
-/// Sort ordering for `找番 -> 番剧检索`.
+/// Year filter for `找番 -> 按季度` and `分类索引`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DiscoverSort {
+pub enum DiscoverSeasonYear {
     #[default]
-    Heat,
-    Score,
-    Rank,
+    All,
+    Y2026,
+    Y2025,
+    Y2024,
+    Y2023,
+    Y2022,
+    Earlier,
 }
 
-impl DiscoverSort {
+impl DiscoverSeasonYear {
     #[must_use]
-    pub const fn all() -> [Self; 3] {
-        [Self::Heat, Self::Score, Self::Rank]
+    pub const fn all() -> [Self; 7] {
+        [
+            Self::All,
+            Self::Y2026,
+            Self::Y2025,
+            Self::Y2024,
+            Self::Y2023,
+            Self::Y2022,
+            Self::Earlier,
+        ]
+    }
+
+    #[must_use]
+    pub const fn seasonal_choices() -> [Self; 6] {
+        [
+            Self::Y2026,
+            Self::Y2025,
+            Self::Y2024,
+            Self::Y2023,
+            Self::Y2022,
+            Self::Earlier,
+        ]
     }
 
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Heat => "最多人气",
+            Self::All => "全部",
+            Self::Y2026 => "2026",
+            Self::Y2025 => "2025",
+            Self::Y2024 => "2024",
+            Self::Y2023 => "2023",
+            Self::Y2022 => "2022",
+            Self::Earlier => "更早",
+        }
+    }
+
+    #[must_use]
+    pub const fn numeric_year(self) -> Option<u16> {
+        match self {
+            Self::Y2026 => Some(2026),
+            Self::Y2025 => Some(2025),
+            Self::Y2024 => Some(2024),
+            Self::Y2023 => Some(2023),
+            Self::Y2022 => Some(2022),
+            Self::All | Self::Earlier => None,
+        }
+    }
+
+    #[must_use]
+    pub fn matches_air_date(self, air_date: &str) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        let Some(year) = parse_air_year(air_date) else {
+            return false;
+        };
+        match self {
+            Self::All => true,
+            Self::Y2026 => year == 2026,
+            Self::Y2025 => year == 2025,
+            Self::Y2024 => year == 2024,
+            Self::Y2023 => year == 2023,
+            Self::Y2022 => year == 2022,
+            Self::Earlier => year <= 2021,
+        }
+    }
+}
+
+/// Broadcast quarter filter for `找番 -> 按季度` and `分类索引`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverQuarter {
+    #[default]
+    All,
+    Winter,
+    Spring,
+    Summer,
+    Autumn,
+}
+
+impl DiscoverQuarter {
+    #[must_use]
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::All,
+            Self::Winter,
+            Self::Spring,
+            Self::Summer,
+            Self::Autumn,
+        ]
+    }
+
+    #[must_use]
+    pub const fn seasonal_choices() -> [Self; 5] {
+        [
+            Self::Autumn,
+            Self::Summer,
+            Self::Spring,
+            Self::Winter,
+            Self::All,
+        ]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Winter => "1月冬",
+            Self::Spring => "4月春",
+            Self::Summer => "7月夏",
+            Self::Autumn => "10月秋",
+        }
+    }
+
+    #[must_use]
+    pub const fn seasonal_label_zh(self) -> &'static str {
+        match self {
+            Self::All => "全年",
+            Self::Winter => "1月冬",
+            Self::Spring => "4月春",
+            Self::Summer => "7月夏",
+            Self::Autumn => "10月秋",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_zh(self) -> &'static str {
+        match self {
+            Self::All => "全年",
+            Self::Winter => "冬",
+            Self::Spring => "春",
+            Self::Summer => "夏",
+            Self::Autumn => "秋",
+        }
+    }
+
+    #[must_use]
+    pub const fn quarter_num(self) -> Option<u8> {
+        match self {
+            Self::Winter => Some(1),
+            Self::Spring => Some(2),
+            Self::Summer => Some(3),
+            Self::Autumn => Some(4),
+            Self::All => None,
+        }
+    }
+
+    #[must_use]
+    pub fn matches_air_date(self, air_date: &str) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        let Some(month) = parse_air_month(air_date) else {
+            return false;
+        };
+        match self {
+            Self::All => true,
+            Self::Winter => (1..=3).contains(&month),
+            Self::Spring => (4..=6).contains(&month),
+            Self::Summer => (7..=9).contains(&month),
+            Self::Autumn => (10..=12).contains(&month),
+        }
+    }
+}
+
+/// Sort ordering for `找番 -> 按季度` & `分类索引`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverSort {
+    #[default]
+    Recommended,
+    Score,
+    Rank,
+    Newest,
+}
+
+impl DiscoverSort {
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [Self::Recommended, Self::Score, Self::Rank, Self::Newest]
+    }
+
+    #[must_use]
+    pub const fn seasonal_choices() -> [Self; 3] {
+        [Self::Recommended, Self::Score, Self::Rank]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Recommended => "综合推荐",
             Self::Score => "最高评分",
             Self::Rank => "Bangumi 排名",
+            Self::Newest => "最新开播",
+        }
+    }
+
+    #[must_use]
+    pub const fn seasonal_label_zh(self) -> &'static str {
+        match self {
+            Self::Recommended => "热度",
+            Self::Score => "评分",
+            Self::Rank => "排名",
+            Self::Newest => "最新",
         }
     }
 
     #[must_use]
     pub const fn to_search_sort(self) -> SearchSort {
         match self {
-            Self::Heat => SearchSort::Heat,
+            Self::Recommended | Self::Newest => SearchSort::Heat,
             Self::Score => SearchSort::Score,
             Self::Rank => SearchSort::Rank,
         }
+    }
+}
+
+fn parse_air_year(air_date: &str) -> Option<u16> {
+    air_date.trim().get(0..4)?.parse::<u16>().ok()
+}
+
+fn parse_air_month(air_date: &str) -> Option<u8> {
+    air_date.trim().get(5..7)?.parse::<u8>().ok()
+}
+
+fn air_date_bounds_for_filter(year: DiscoverSeasonYear, quarter: DiscoverQuarter) -> Vec<String> {
+    match (year, quarter.quarter_num()) {
+        (DiscoverSeasonYear::Earlier, _) => vec!["<2022-01-01".to_owned()],
+        (y, Some(q)) if y.numeric_year().is_some() => {
+            season_air_date_bounds(y.numeric_year().unwrap_or(2026), q).unwrap_or_default()
+        }
+        (y, None) if y.numeric_year().is_some() => {
+            year_air_date_bounds(y.numeric_year().unwrap_or(2026))
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -272,6 +506,9 @@ pub struct BangumiHydrationPayload {
     pub schedule: Vec<ScheduleDay>,
     pub calendar_subjects: Vec<BangumiSubject>,
     pub trending_subjects: Vec<BangumiSubject>,
+    pub seasonal_subjects: Vec<BangumiSubject>,
+    pub top_ranked_subjects: Vec<BangumiSubject>,
+    pub genre_subjects: Vec<BangumiSubject>,
     pub detailed_subjects: Vec<BangumiSubject>,
 }
 
@@ -281,11 +518,15 @@ impl BangumiHydrationPayload {
         self.schedule.is_empty()
             && self.calendar_subjects.is_empty()
             && self.trending_subjects.is_empty()
+            && self.seasonal_subjects.is_empty()
+            && self.top_ranked_subjects.is_empty()
+            && self.genre_subjects.is_empty()
             && self.detailed_subjects.is_empty()
     }
 }
 
-/// Fetches live Bangumi calendar, trending subjects, and optional subject details concurrently.
+/// Fetches live Bangumi calendar, trending subjects, seasonal anime, top-ranked masterpieces,
+/// default genre showcase, and optional subject details concurrently.
 #[must_use]
 pub fn fetch_bangumi_hydration(
     services: &dyn AppServiceHooks,
@@ -294,6 +535,20 @@ pub fn fetch_bangumi_hydration(
     std::thread::scope(|s| {
         let cal_handle = s.spawn(|| services.fetch_live_calendar());
         let trend_handle = s.spawn(|| services.fetch_live_trending(25));
+        let autumn_handle = s.spawn(|| services.fetch_live_season(2026, 4, BangumiSort::Heat, 20));
+        let summer_handle = s.spawn(|| services.fetch_live_season(2026, 3, BangumiSort::Heat, 15));
+        let spring_handle = s.spawn(|| services.fetch_live_season(2026, 2, BangumiSort::Heat, 15));
+        let winter_handle = s.spawn(|| services.fetch_live_season(2026, 1, BangumiSort::Heat, 15));
+        let rank_handle = s.spawn(|| {
+            let req = SearchSubjectsRequest::anime("").with_sort(BangumiSort::Rank);
+            services.search_bangumi_request(&req, 20)
+        });
+        let genre_handle = s.spawn(|| {
+            let req = SearchSubjectsRequest::anime("")
+                .with_sort(BangumiSort::Heat)
+                .with_tag("奇幻");
+            services.search_bangumi_request(&req, 15)
+        });
         let detail_handles: Vec<_> = detail_ids
             .iter()
             .copied()
@@ -306,6 +561,15 @@ pub fn fetch_bangumi_hydration(
             .flatten()
             .unwrap_or_else(|| (Vec::new(), Vec::new()));
         let trending_subjects = trend_handle.join().ok().flatten().unwrap_or_default();
+
+        let mut seasonal_subjects = Vec::new();
+        for handle in [autumn_handle, summer_handle, spring_handle, winter_handle] {
+            if let Some(items) = handle.join().ok().flatten() {
+                seasonal_subjects.extend(items);
+            }
+        }
+        let top_ranked_subjects = rank_handle.join().ok().flatten().unwrap_or_default();
+        let genre_subjects = genre_handle.join().ok().flatten().unwrap_or_default();
         let detailed_subjects = detail_handles
             .into_iter()
             .filter_map(|h| h.join().ok().flatten())
@@ -315,6 +579,9 @@ pub fn fetch_bangumi_hydration(
             schedule,
             calendar_subjects,
             trending_subjects,
+            seasonal_subjects,
+            top_ranked_subjects,
+            genre_subjects,
             detailed_subjects,
         }
     })
@@ -437,12 +704,26 @@ pub enum AppAction {
     Navigate(Route),
     GoBack,
 
-    // 找番 (Discover: Schedule / Bangumi Hot / Search & Index)
+    // 找番 (Discover: Featured / Seasonal / Schedule / Index)
     SetDiscoverTab(DiscoverTab),
     SelectScheduleDay(AirDay),
     SearchBangumi(String),
-    SetDiscoverTag(Option<String>),
-    SetDiscoverYear(Option<String>),
+    SetDiscoverSeasonYear(DiscoverSeasonYear),
+    SetDiscoverQuarter(DiscoverQuarter),
+    SelectFeaturedSeason {
+        year: DiscoverSeasonYear,
+        quarter: DiscoverQuarter,
+    },
+    BrowseDiscoverSeason {
+        year: DiscoverSeasonYear,
+        quarter: DiscoverQuarter,
+    },
+    SetFeaturedGenre(String),
+    BrowseDiscoverGenre(String),
+    BrowseDiscoverTopRanked,
+    SetDiscoverGenre(Option<String>),
+    SetDiscoverIndexYear(DiscoverSeasonYear),
+    SetDiscoverIndexQuarter(DiscoverQuarter),
     SetDiscoverSort(DiscoverSort),
 
     // 我的追番 (Tracking)
@@ -559,15 +840,26 @@ pub struct AninekoApp {
     // Live Bangumi state
     pub bangumi_hydrated: bool,
     pub trending_subject_ids: Vec<SubjectId>,
+    pub top_ranked_subject_ids: Vec<SubjectId>,
 
     // 找番 (Discover) state
     pub discover_tab: DiscoverTab,
     pub discover_day: AirDay,
     pub discover_search_query: String,
-    pub discover_tag_filter: Option<String>,
-    pub discover_year_filter: Option<String>,
+    pub discover_season_year: DiscoverSeasonYear,
+    pub discover_quarter: DiscoverQuarter,
+    pub discover_index_year: DiscoverSeasonYear,
+    pub discover_index_quarter: DiscoverQuarter,
+    pub featured_genre: String,
+    pub discover_genre: Option<String>,
     pub discover_sort: DiscoverSort,
     pub discover_search_results: Option<Vec<SubjectId>>,
+    pub discover_season_results: Option<Vec<SubjectId>>,
+    pub discover_featured_genre_results: Option<Vec<SubjectId>>,
+    discover_query_seq: u64,
+    pending_season_query_id: Option<u64>,
+    pending_index_query_id: Option<u64>,
+    pending_genre_query_id: Option<u64>,
 
     // 我的追番 (Tracking) state
     pub selected_collection_tab: CollectionStatus,
@@ -643,7 +935,10 @@ impl AninekoApp {
         settings.bangumi.nickname = Some("Sena".into());
 
         let catalog = rich_demo_catalog();
-        let trending_subject_ids = catalog.subjects.iter().map(|s| s.id).collect();
+        let trending_subject_ids: Vec<SubjectId> = catalog.subjects.iter().map(|s| s.id).collect();
+        let mut top_ranked: Vec<&BangumiSubject> = catalog.subjects.iter().collect();
+        top_ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
+        let top_ranked_subject_ids = top_ranked.into_iter().map(|s| s.id).collect();
         let selected_download_id = catalog.downloads.first().map(|d| d.id.clone());
         let first_subject = &catalog.subjects[0];
         let default_ep = first_subject
@@ -682,13 +977,24 @@ impl AninekoApp {
             activity_heatmap: demo_activity_heatmap(),
             bangumi_hydrated: false,
             trending_subject_ids,
-            discover_tab: DiscoverTab::Hot,
+            top_ranked_subject_ids,
+            discover_tab: DiscoverTab::Featured,
             discover_day: AirDay::Friday,
             discover_search_query: String::new(),
-            discover_tag_filter: None,
-            discover_year_filter: None,
-            discover_sort: DiscoverSort::Heat,
+            discover_season_year: DiscoverSeasonYear::Y2026,
+            discover_quarter: DiscoverQuarter::Autumn,
+            discover_index_year: DiscoverSeasonYear::All,
+            discover_index_quarter: DiscoverQuarter::All,
+            featured_genre: "奇幻".to_owned(),
+            discover_genre: None,
+            discover_sort: DiscoverSort::Recommended,
             discover_search_results: None,
+            discover_season_results: None,
+            discover_featured_genre_results: None,
+            discover_query_seq: 0,
+            pending_season_query_id: None,
+            pending_index_query_id: None,
+            pending_genre_query_id: None,
             selected_collection_tab: CollectionStatus::Watching,
             tracking_view_mode: TrackingViewMode::PosterGrid,
             playback,
@@ -790,6 +1096,15 @@ impl AninekoApp {
                 }
                 if incoming.tags.is_empty() {
                     incoming.tags = prev.tags.clone();
+                } else {
+                    for tag in &prev.tags {
+                        if !incoming.tags.iter().any(|t| t == tag) && incoming.tags.len() < 16 {
+                            incoming.tags.push(tag.clone());
+                        }
+                    }
+                }
+                if incoming.air_date.trim().is_empty() && !prev.air_date.trim().is_empty() {
+                    incoming.air_date = prev.air_date.clone();
                 }
                 if !prev.episodes.is_empty() {
                     if incoming.episodes.is_empty() {
@@ -836,6 +1151,15 @@ impl AninekoApp {
                 }
                 if incoming.tags.is_empty() {
                     incoming.tags = existing.tags.clone();
+                } else {
+                    for tag in &existing.tags {
+                        if !incoming.tags.iter().any(|t| t == tag) && incoming.tags.len() < 16 {
+                            incoming.tags.push(tag.clone());
+                        }
+                    }
+                }
+                if incoming.air_date.trim().is_empty() && !existing.air_date.trim().is_empty() {
+                    incoming.air_date = existing.air_date.clone();
                 }
                 if incoming.collection.is_none() {
                     incoming.collection = existing.collection;
@@ -882,7 +1206,26 @@ impl AninekoApp {
             ingest(sub);
         }
 
-        // 3. Ingest live Bangumi 7-day calendar subjects.
+        // 3. Ingest live Bangumi seasonal subjects (2026 Autumn / Summer / Spring / Winter).
+        for sub in payload.seasonal_subjects {
+            ingest(sub);
+        }
+
+        // 4. Ingest live Bangumi top-ranked masterpieces and record rank order.
+        let mut top_ranked_ids = Vec::new();
+        for sub in payload.top_ranked_subjects {
+            if sub.images.poster_url.starts_with("http") {
+                top_ranked_ids.push(sub.id);
+            }
+            ingest(sub);
+        }
+
+        // 5. Ingest default featured genre showcase subjects.
+        for sub in payload.genre_subjects {
+            ingest(sub);
+        }
+
+        // 6. Ingest live Bangumi 7-day calendar subjects.
         for sub in payload.calendar_subjects {
             ingest(sub);
         }
@@ -963,6 +1306,13 @@ impl AninekoApp {
         if !trending_ids.is_empty() {
             self.trending_subject_ids = trending_ids;
         }
+        if !top_ranked_ids.is_empty() {
+            self.top_ranked_subject_ids = top_ranked_ids;
+        } else {
+            let mut ranked: Vec<&BangumiSubject> = self.catalog.subjects.iter().collect();
+            ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
+            self.top_ranked_subject_ids = ranked.into_iter().map(|s| s.id).collect();
+        }
         if !payload.schedule.is_empty() {
             // Select the busiest day or keep Friday if it has entries.
             self.catalog.schedule = payload.schedule;
@@ -971,6 +1321,26 @@ impl AninekoApp {
                     self.catalog.schedule.iter().find(|d| !d.items.is_empty())
             {
                 self.discover_day = first_non_empty.day;
+            }
+        }
+
+        // Ensure the default featured season starts on a rich populated 2026 quarter.
+        if self
+            .seasonal_subjects(self.discover_season_year, self.discover_quarter)
+            .len()
+            < 5
+        {
+            for q in [
+                DiscoverQuarter::Autumn,
+                DiscoverQuarter::Summer,
+                DiscoverQuarter::Spring,
+                DiscoverQuarter::Winter,
+            ] {
+                if self.seasonal_subjects(DiscoverSeasonYear::Y2026, q).len() >= 5 {
+                    self.discover_season_year = DiscoverSeasonYear::Y2026;
+                    self.discover_quarter = q;
+                    break;
+                }
             }
         }
 
@@ -1057,7 +1427,24 @@ impl AninekoApp {
             }
         }
 
+        // Poll completed asynchronous Bangumi Discover queries (seasonal / genre / index search).
+        let discover_responses = self.services.poll_discover_responses();
+        if !discover_responses.is_empty() {
+            for resp in discover_responses {
+                self.apply_discover_query_response(resp);
+            }
+            changed = true;
+        }
+
         changed
+    }
+
+    /// Returns true while any asynchronous Bangumi Discover query is still in flight.
+    #[must_use]
+    pub fn has_pending_discover_queries(&self) -> bool {
+        self.pending_season_query_id.is_some()
+            || self.pending_index_query_id.is_some()
+            || self.pending_genre_query_id.is_some()
     }
 
     /// Queries the live multi-source aggregator for a subject/episode and refreshes `catalog.sources`.
@@ -1110,32 +1497,127 @@ impl AninekoApp {
             }
             AppAction::SetDiscoverTab(tab) => {
                 self.discover_tab = tab;
+                match tab {
+                    DiscoverTab::Seasonal => {
+                        if self.discover_season_year == DiscoverSeasonYear::All {
+                            self.discover_season_year = DiscoverSeasonYear::Y2026;
+                        }
+                        if self.discover_season_results.is_none()
+                            && self
+                                .seasonal_subjects(self.discover_season_year, self.discover_quarter)
+                                .len()
+                                < 10
+                        {
+                            self.trigger_season_query();
+                        }
+                    }
+                    DiscoverTab::Index => {
+                        if self.discover_search_results.is_none()
+                            && (!self.discover_search_query.is_empty()
+                                || self.discover_genre.is_some()
+                                || self.discover_index_year != DiscoverSeasonYear::All)
+                        {
+                            self.trigger_index_query();
+                        }
+                    }
+                    DiscoverTab::Featured | DiscoverTab::Schedule => {}
+                }
             }
             AppAction::SelectScheduleDay(day) => {
                 self.discover_day = day;
             }
             AppAction::SearchBangumi(query) => {
                 let trimmed = query.trim().to_owned();
-                self.discover_search_query = trimmed.clone();
+                self.discover_search_query = trimmed;
                 self.route = Route::Discover;
                 self.discover_tab = DiscoverTab::Index;
-                self.run_discover_search();
+                self.trigger_index_query();
             }
-            AppAction::SetDiscoverTag(tag) => {
-                self.discover_tag_filter = tag;
-                if !self.discover_search_query.is_empty() || self.discover_tag_filter.is_some() {
-                    self.run_discover_search();
-                } else {
-                    self.discover_search_results = None;
+            AppAction::SetDiscoverSeasonYear(year) => {
+                self.discover_season_year = year;
+                self.discover_season_results = None;
+                self.trigger_season_query();
+            }
+            AppAction::SetDiscoverQuarter(quarter) => {
+                self.discover_quarter = quarter;
+                self.discover_season_results = None;
+                self.trigger_season_query();
+            }
+            AppAction::SelectFeaturedSeason { year, quarter } => {
+                self.discover_season_year = year;
+                self.discover_quarter = quarter;
+                self.discover_season_results = None;
+                self.trigger_season_query();
+            }
+            AppAction::BrowseDiscoverSeason { year, quarter } => {
+                self.discover_season_year = year;
+                self.discover_quarter = quarter;
+                self.discover_season_results = None;
+                self.route = Route::Discover;
+                self.discover_tab = DiscoverTab::Seasonal;
+                self.trigger_season_query();
+            }
+            AppAction::SetFeaturedGenre(genre) => {
+                let cleaned = genre.trim().to_owned();
+                if !cleaned.is_empty() {
+                    self.featured_genre = cleaned;
+                    self.discover_featured_genre_results = None;
+                    self.trigger_featured_genre_query();
                 }
             }
-            AppAction::SetDiscoverYear(year) => {
-                self.discover_year_filter = year;
+            AppAction::BrowseDiscoverGenre(genre) => {
+                let cleaned = genre.trim().to_owned();
+                self.discover_search_query.clear();
+                self.discover_genre = (!cleaned.is_empty()).then_some(cleaned);
+                self.discover_index_year = DiscoverSeasonYear::All;
+                self.discover_index_quarter = DiscoverQuarter::All;
+                self.discover_sort = DiscoverSort::Recommended;
+                self.discover_search_results = None;
+                self.route = Route::Discover;
+                self.discover_tab = DiscoverTab::Index;
+                self.trigger_index_query();
+            }
+            AppAction::BrowseDiscoverTopRanked => {
+                self.discover_search_query.clear();
+                self.discover_genre = None;
+                self.discover_index_year = DiscoverSeasonYear::All;
+                self.discover_index_quarter = DiscoverQuarter::All;
+                self.discover_sort = DiscoverSort::Rank;
+                self.discover_search_results = None;
+                self.route = Route::Discover;
+                self.discover_tab = DiscoverTab::Index;
+                self.trigger_index_query();
+            }
+            AppAction::SetDiscoverGenre(genre) => {
+                self.discover_genre = genre.and_then(|g| {
+                    let trimmed = g.trim().to_owned();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                });
+                self.discover_search_results = None;
+                self.trigger_index_query();
+            }
+            AppAction::SetDiscoverIndexYear(year) => {
+                self.discover_index_year = year;
+                self.discover_search_results = None;
+                self.trigger_index_query();
+            }
+            AppAction::SetDiscoverIndexQuarter(quarter) => {
+                self.discover_index_quarter = quarter;
+                self.discover_search_results = None;
+                self.trigger_index_query();
             }
             AppAction::SetDiscoverSort(sort) => {
                 self.discover_sort = sort;
-                if self.discover_search_results.is_some() {
-                    self.run_discover_search();
+                match self.discover_tab {
+                    DiscoverTab::Seasonal => {
+                        self.discover_season_results = None;
+                        self.trigger_season_query();
+                    }
+                    DiscoverTab::Index => {
+                        self.discover_search_results = None;
+                        self.trigger_index_query();
+                    }
+                    DiscoverTab::Featured | DiscoverTab::Schedule => {}
                 }
             }
             AppAction::SetCollectionTab(status) => {
@@ -1678,62 +2160,374 @@ impl AninekoApp {
         items
     }
 
-    /// Subjects displayed on `找番 -> 番剧检索` after applying search, tag, year, and sort filters.
+    /// Bangumi top-ranked anime masterpieces ordered by Bangumi rank / score.
     #[must_use]
-    pub fn discover_index_subjects(&self) -> Vec<&BangumiSubject> {
-        let mut items: Vec<&BangumiSubject> = if let Some(ids) = &self.discover_search_results {
-            ids.iter().filter_map(|&id| self.subject(id)).collect()
-        } else {
-            let needle = self.discover_search_query.trim().to_lowercase();
-            self.catalog
-                .subjects
-                .iter()
-                .filter(|s| {
-                    needle.is_empty()
-                        || s.name.to_lowercase().contains(&needle)
-                        || s.name_cn.to_lowercase().contains(&needle)
-                        || s.summary.to_lowercase().contains(&needle)
-                        || s.tags.iter().any(|t| t.to_lowercase().contains(&needle))
-                })
-                .collect()
-        };
-
-        if let Some(tag) = &self.discover_tag_filter {
-            let tag_lower = tag.to_lowercase();
-            let by_tag: Vec<&BangumiSubject> = items
-                .iter()
-                .copied()
-                .filter(|s| {
-                    s.tags.iter().any(|t| t.to_lowercase().contains(&tag_lower))
-                        || s.summary.to_lowercase().contains(&tag_lower)
-                })
-                .collect();
-            if !by_tag.is_empty() || self.discover_search_results.is_none() {
-                items = by_tag;
-            }
-        }
-
-        if let Some(year) = &self.discover_year_filter {
-            items.retain(|s| match year.as_str() {
-                "earlier" => s
-                    .air_date
-                    .get(0..4)
-                    .and_then(|y| y.parse::<u32>().ok())
-                    .is_some_and(|y| y <= 2022),
-                y => s.air_date.starts_with(y),
+    pub fn top_ranked_subjects(&self) -> Vec<&AnimeSubject> {
+        let mut items: Vec<&AnimeSubject> = self
+            .top_ranked_subject_ids
+            .iter()
+            .filter_map(|&id| self.subject(id))
+            .filter(|s| s.rank.is_some() || s.score > 0.0)
+            .collect();
+        if items.is_empty() {
+            items = self.catalog.subjects.iter().collect();
+            items.sort_by(|a, b| {
+                a.rank
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.rank.unwrap_or(u32::MAX))
+                    .then_with(|| b.score.total_cmp(&a.score))
             });
         }
+        items
+    }
 
-        match self.discover_sort {
-            DiscoverSort::Heat => {}
-            DiscoverSort::Score => {
-                items.sort_by(|a, b| b.score.total_cmp(&a.score));
-            }
-            DiscoverSort::Rank => {
-                items.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
+    /// Inspects the user's `Watching` / `Done` anime tags (e.g. *葬送的芙莉莲* → `奇幻 / 治愈 / 冒险`)
+    /// and ranks unwatched/other Bangumi subjects by shared tag overlap + Bangumi score.
+    ///
+    /// Returns `(reason_label, ranked_subjects)`.
+    #[must_use]
+    pub fn same_type_recommendations(&self) -> (String, Vec<&AnimeSubject>) {
+        let (reason, _tags, items) = self.same_type_recommendations_detailed();
+        (reason, items)
+    }
+
+    /// Detailed variant of [`Self::same_type_recommendations`] also returning the top matched genre tags.
+    #[must_use]
+    pub fn same_type_recommendations_detailed(&self) -> (String, Vec<String>, Vec<&AnimeSubject>) {
+        let mut watched_or_watching: Vec<&AnimeSubject> = self
+            .catalog
+            .subjects
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.collection,
+                    Some(CollectionStatus::Watching | CollectionStatus::Done)
+                )
+            })
+            .collect();
+
+        // Prioritize the user's currently active Watching anime (if it has genre tags),
+        // then Watching subjects with curated genre tags & highest Bangumi score.
+        let active_sid = self.playback.subject_id;
+        watched_or_watching.sort_by(|a, b| {
+            let a_active = a.id == active_sid && a.tags.iter().any(|t| is_curated_genre_tag(t));
+            let b_active = b.id == active_sid && b.tags.iter().any(|t| is_curated_genre_tag(t));
+            let a_watching = a.collection == Some(CollectionStatus::Watching);
+            let b_watching = b.collection == Some(CollectionStatus::Watching);
+            let a_has_curated = a.tags.iter().any(|t| is_curated_genre_tag(t));
+            let b_has_curated = b.tags.iter().any(|t| is_curated_genre_tag(t));
+            let a_has_tags = a.tags.iter().any(|t| is_meaningful_genre_tag(t));
+            let b_has_tags = b.tags.iter().any(|t| is_meaningful_genre_tag(t));
+            b_active
+                .cmp(&a_active)
+                .then_with(|| b_watching.cmp(&a_watching))
+                .then_with(|| b_has_curated.cmp(&a_has_curated))
+                .then_with(|| b_has_tags.cmp(&a_has_tags))
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+
+        let anchor = watched_or_watching.first().copied();
+        let watched_ids: HashSet<SubjectId> = watched_or_watching.iter().map(|s| s.id).collect();
+
+        let mut taste_weights: HashMap<String, f32> = HashMap::new();
+        for sub in &watched_or_watching {
+            let base = if sub.collection == Some(CollectionStatus::Watching) {
+                1.5
+            } else {
+                1.0
+            };
+            let anchor_boost = if anchor.is_some_and(|a| a.id == sub.id) {
+                1.8
+            } else {
+                0.0
+            };
+            for tag in sub.tags.iter().filter(|t| is_meaningful_genre_tag(t)) {
+                let genre_mult = if is_curated_genre_tag(tag) { 1.4 } else { 0.8 };
+                *taste_weights.entry(tag.to_lowercase()).or_insert(0.0) +=
+                    (base + anchor_boost) * genre_mult;
             }
         }
+
+        let mut anchor_tags: Vec<String> = anchor
+            .map(|a| {
+                let mut curated: Vec<String> = a
+                    .tags
+                    .iter()
+                    .filter(|t| is_curated_genre_tag(t))
+                    .take(3)
+                    .cloned()
+                    .collect();
+                if curated.len() < 3 {
+                    for t in a.tags.iter().filter(|t| is_meaningful_genre_tag(t)) {
+                        if !curated.iter().any(|existing| existing == t) {
+                            curated.push(t.clone());
+                            if curated.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                curated
+            })
+            .unwrap_or_default();
+
+        if anchor_tags.is_empty() {
+            let mut ranked_tags: Vec<(String, f32)> =
+                taste_weights.iter().map(|(k, &w)| (k.clone(), w)).collect();
+            ranked_tags.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            anchor_tags = ranked_tags.into_iter().take(3).map(|(k, _)| k).collect();
+        }
+
+        let score_candidate = |sub: &AnimeSubject| -> (usize, f32) {
+            let mut overlap_count = 0usize;
+            let mut overlap_weight = 0.0f32;
+            for tag in sub.tags.iter().filter(|t| is_meaningful_genre_tag(t)) {
+                if let Some(&w) = taste_weights.get(&tag.to_lowercase()) {
+                    overlap_count += 1;
+                    overlap_weight += w;
+                }
+            }
+            let cover_bonus = if sub.cover_url().starts_with("http") {
+                1.2
+            } else {
+                0.0
+            };
+            let total = overlap_weight * 3.0 + sub.score.max(0.0) * 0.55 + cover_bonus;
+            (overlap_count, total)
+        };
+
+        // Prefer unwatched / non-Watching / non-Done Bangumi subjects first.
+        let mut primary: Vec<(&AnimeSubject, usize, f32)> = self
+            .catalog
+            .subjects
+            .iter()
+            .filter(|s| !watched_ids.contains(&s.id))
+            .map(|s| {
+                let (cnt, sc) = score_candidate(s);
+                (s, cnt, sc)
+            })
+            .collect();
+        primary.sort_by(|a, b| {
+            (b.1 > 0)
+                .cmp(&(a.1 > 0))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.0.score.total_cmp(&a.0.score))
+        });
+
+        let mut ranked: Vec<&AnimeSubject> = primary.into_iter().map(|(s, _, _)| s).collect();
+
+        // If the offline catalog has fewer than 5 unwatched subjects, top up from other non-anchor subjects.
+        if ranked.len() < 5 {
+            let anchor_id = anchor.map(|a| a.id);
+            let mut existing_ids: HashSet<SubjectId> = ranked.iter().map(|s| s.id).collect();
+            let mut extras: Vec<(&AnimeSubject, usize, f32)> = self
+                .catalog
+                .subjects
+                .iter()
+                .filter(|s| Some(s.id) != anchor_id && !existing_ids.contains(&s.id))
+                .map(|s| {
+                    let (cnt, sc) = score_candidate(s);
+                    (s, cnt, sc)
+                })
+                .collect();
+            extras.sort_by(|a, b| {
+                (b.1 > 0)
+                    .cmp(&(a.1 > 0))
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| b.0.score.total_cmp(&a.0.score))
+            });
+            for (s, _, _) in extras {
+                if existing_ids.insert(s.id) {
+                    ranked.push(s);
+                }
+                if ranked.len() >= 10 {
+                    break;
+                }
+            }
+        }
+
+        let reason = match anchor {
+            Some(a) => format!("因为你在看《{}》", a.display_title()),
+            None => "为你精选高分人气动画".to_owned(),
+        };
+
+        (reason, anchor_tags, ranked)
+    }
+
+    /// Returns shared meaningful genre tags between `subject` and the user's `Watching`/`Done` profile.
+    #[must_use]
+    pub fn shared_tags_with_watching(&self, subject: &AnimeSubject) -> Vec<String> {
+        let profile_tags: HashSet<String> = self
+            .catalog
+            .subjects
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.collection,
+                    Some(CollectionStatus::Watching | CollectionStatus::Done)
+                )
+            })
+            .flat_map(|s| s.tags.iter())
+            .filter(|t| is_meaningful_genre_tag(t))
+            .map(|t| t.to_lowercase())
+            .collect();
+
+        subject
+            .tags
+            .iter()
+            .filter(|t| is_meaningful_genre_tag(t) && profile_tags.contains(&t.to_lowercase()))
+            .take(2)
+            .cloned()
+            .collect()
+    }
+
+    /// Seasonal Bangumi anime matching `(year, quarter)` — combines live Bangumi seasonal
+    /// results when matching the active selection with instant client-side filtering over all
+    /// hydrated Bangumi subjects!
+    #[must_use]
+    pub fn seasonal_subjects(
+        &self,
+        year: DiscoverSeasonYear,
+        quarter: DiscoverQuarter,
+    ) -> Vec<&AnimeSubject> {
+        let mut items: Vec<&AnimeSubject> = Vec::new();
+        let mut seen: HashSet<SubjectId> = HashSet::new();
+
+        if year == self.discover_season_year
+            && quarter == self.discover_quarter
+            && let Some(ids) = &self.discover_season_results
+        {
+            for &id in ids {
+                if let Some(sub) = self.subject(id)
+                    && year.matches_air_date(&sub.air_date)
+                    && quarter.matches_air_date(&sub.air_date)
+                    && seen.insert(id)
+                {
+                    items.push(sub);
+                }
+            }
+        }
+
+        for sub in &self.catalog.subjects {
+            if year.matches_air_date(&sub.air_date)
+                && quarter.matches_air_date(&sub.air_date)
+                && seen.insert(sub.id)
+            {
+                items.push(sub);
+            }
+        }
+
+        sort_discover_subjects(&mut items, self.discover_sort);
         items
+    }
+
+    /// Anime displayed on `精选推荐 -> 题材探索` for `self.featured_genre`.
+    #[must_use]
+    pub fn featured_genre_subjects(&self) -> Vec<&AnimeSubject> {
+        let genre_lower = self.featured_genre.trim().to_lowercase();
+        let mut items: Vec<&AnimeSubject> = Vec::new();
+        let mut seen: HashSet<SubjectId> = HashSet::new();
+
+        if let Some(ids) = &self.discover_featured_genre_results {
+            for &id in ids {
+                if let Some(sub) = self.subject(id)
+                    && seen.insert(id)
+                {
+                    items.push(sub);
+                }
+            }
+        }
+
+        for sub in &self.catalog.subjects {
+            if seen.contains(&sub.id) {
+                continue;
+            }
+            let matches = genre_lower.is_empty()
+                || sub
+                    .tags
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&genre_lower))
+                || sub.summary.to_lowercase().contains(&genre_lower);
+            if matches && seen.insert(sub.id) {
+                items.push(sub);
+            }
+        }
+
+        if self.discover_featured_genre_results.is_none() {
+            items.sort_by(|a, b| {
+                let a_http = a.cover_url().starts_with("http");
+                let b_http = b.cover_url().starts_with("http");
+                b_http
+                    .cmp(&a_http)
+                    .then_with(|| b.score.total_cmp(&a.score))
+            });
+        }
+        items
+    }
+
+    /// Multi-faceted streaming index subjects for `找番 -> 分类索引`, combining live Bangumi
+    /// search results with instant client-side filtering over all hydrated subjects.
+    #[must_use]
+    pub fn filtered_index_subjects(&self) -> Vec<&AnimeSubject> {
+        let needle = self.discover_search_query.trim().to_lowercase();
+        let genre_lower = self
+            .discover_genre
+            .as_deref()
+            .map(|g| g.trim().to_lowercase())
+            .filter(|g| !g.is_empty());
+
+        let matches_filters = |s: &BangumiSubject, require_genre: bool| -> bool {
+            let text_ok = needle.is_empty()
+                || s.name.to_lowercase().contains(&needle)
+                || s.name_cn.to_lowercase().contains(&needle)
+                || s.summary.to_lowercase().contains(&needle)
+                || s.tags.iter().any(|t| t.to_lowercase().contains(&needle));
+            let genre_ok = !require_genre
+                || genre_lower.as_ref().is_none_or(|gl| {
+                    s.tags.iter().any(|t| t.to_lowercase().contains(gl))
+                        || s.summary.to_lowercase().contains(gl)
+                });
+            let year_ok = self.discover_index_year.matches_air_date(&s.air_date);
+            let quarter_ok = self.discover_index_quarter.matches_air_date(&s.air_date);
+            text_ok && genre_ok && year_ok && quarter_ok
+        };
+
+        let mut items: Vec<&AnimeSubject> = Vec::new();
+        let mut seen: HashSet<SubjectId> = HashSet::new();
+
+        if let Some(ids) = &self.discover_search_results {
+            // Live Bangumi results already matched the server-side tag/keyword query; still honor
+            // year & quarter bounds strictly.
+            for &id in ids {
+                if let Some(sub) = self.subject(id)
+                    && self.discover_index_year.matches_air_date(&sub.air_date)
+                    && self.discover_index_quarter.matches_air_date(&sub.air_date)
+                    && seen.insert(id)
+                {
+                    items.push(sub);
+                }
+            }
+        }
+
+        // Also include matching hydrated local catalog subjects for instant responsive feedback.
+        for sub in &self.catalog.subjects {
+            if !seen.contains(&sub.id) && matches_filters(sub, true) && seen.insert(sub.id) {
+                items.push(sub);
+            }
+        }
+
+        // Only re-sort when explicit ordering or when no live server ordering is active.
+        if self.discover_search_results.is_none() || self.discover_sort != DiscoverSort::Recommended
+        {
+            sort_discover_subjects(&mut items, self.discover_sort);
+        }
+        items
+    }
+
+    /// Alias for [`Self::filtered_index_subjects`].
+    #[must_use]
+    pub fn discover_index_subjects(&self) -> Vec<&BangumiSubject> {
+        self.filtered_index_subjects()
     }
 
     /// Subjects matching a specific Bangumi 5-state collection bucket.
@@ -2057,38 +2851,157 @@ impl AninekoApp {
     // Internal Helpers
     // -------------------------------------------------------------------------
 
-    fn run_discover_search(&mut self) {
-        let query = self.discover_search_query.clone();
-        let tag = self.discover_tag_filter.as_deref();
-        let sort = self.discover_sort.to_search_sort();
+    fn trigger_season_query(&mut self) {
+        let bounds = air_date_bounds_for_filter(self.discover_season_year, self.discover_quarter);
+        let req = SearchSubjectsRequest::anime("")
+            .with_sort(self.discover_sort.to_search_sort())
+            .with_air_date_bounds(bounds);
+        self.dispatch_discover_query(DiscoverQueryTarget::Season, req, 25);
+    }
 
-        if let Some(found) = self.services.search_bangumi(&query, sort, tag, 25) {
-            let mut ids = Vec::with_capacity(found.len());
-            for mut sub in found {
-                if sub.episodes.is_empty() {
-                    let total = sub.total_episodes.clamp(12, 24);
-                    sub.episodes = synth_episodes_for_subject(&sub, total);
-                }
-                let id = sub.id;
-                if let Some(existing) = self.subject_mut(id) {
-                    if sub.images.poster_url.starts_with("http") {
-                        existing.images = sub.images;
-                    }
-                    if existing.summary.is_empty() {
-                        existing.summary = sub.summary;
-                    }
-                    if existing.tags.is_empty() {
-                        existing.tags = sub.tags;
-                    }
-                } else {
-                    self.catalog.subjects.push(sub);
-                }
-                ids.push(id);
-            }
-            self.discover_search_results = Some(ids);
-        } else {
-            self.discover_search_results = None;
+    fn trigger_index_query(&mut self) {
+        let mut req = SearchSubjectsRequest::anime(&self.discover_search_query)
+            .with_sort(self.discover_sort.to_search_sort());
+        if let Some(genre) = &self.discover_genre {
+            req = req.with_tag(genre);
         }
+        let bounds =
+            air_date_bounds_for_filter(self.discover_index_year, self.discover_index_quarter);
+        if !bounds.is_empty() {
+            req = req.with_air_date_bounds(bounds);
+        }
+        self.dispatch_discover_query(DiscoverQueryTarget::Index, req, 25);
+    }
+
+    fn trigger_featured_genre_query(&mut self) {
+        let req = SearchSubjectsRequest::anime("")
+            .with_sort(BangumiSort::Heat)
+            .with_tag(&self.featured_genre);
+        self.dispatch_discover_query(DiscoverQueryTarget::FeaturedGenre, req, 15);
+    }
+
+    fn dispatch_discover_query(
+        &mut self,
+        target: DiscoverQueryTarget,
+        request: SearchSubjectsRequest,
+        limit: usize,
+    ) {
+        self.discover_query_seq = self.discover_query_seq.saturating_add(1);
+        let request_id = self.discover_query_seq;
+
+        let submitted = self.services.submit_discover_query(DiscoverQueryRequest {
+            request_id,
+            target,
+            request: request.clone(),
+            limit,
+        });
+        if submitted {
+            match target {
+                DiscoverQueryTarget::Season => self.pending_season_query_id = Some(request_id),
+                DiscoverQueryTarget::Index => self.pending_index_query_id = Some(request_id),
+                DiscoverQueryTarget::FeaturedGenre => {
+                    self.pending_genre_query_id = Some(request_id);
+                }
+            }
+            return;
+        }
+
+        // Synchronous fallback for test / custom hooks that implement `search_bangumi_request` or
+        // `search_bangumi` without an async channel.
+        let found = self
+            .services
+            .search_bangumi_request(&request, limit)
+            .or_else(|| {
+                self.services.search_bangumi(
+                    &request.keyword,
+                    request.sort,
+                    request.filter.tag.first().map(String::as_str),
+                    limit,
+                )
+            });
+        if let Some(items) = found {
+            self.apply_discover_query_response(DiscoverQueryResponse {
+                request_id,
+                target,
+                items,
+            });
+        }
+    }
+
+    fn apply_discover_query_response(&mut self, response: DiscoverQueryResponse) {
+        let ids = self.merge_discovered_subjects(response.items);
+        match response.target {
+            DiscoverQueryTarget::Season => {
+                if self.pending_season_query_id.is_none()
+                    || self.pending_season_query_id == Some(response.request_id)
+                {
+                    self.pending_season_query_id = None;
+                    self.discover_season_results = Some(ids);
+                }
+            }
+            DiscoverQueryTarget::Index => {
+                if self.pending_index_query_id.is_none()
+                    || self.pending_index_query_id == Some(response.request_id)
+                {
+                    self.pending_index_query_id = None;
+                    self.discover_search_results = Some(ids);
+                }
+            }
+            DiscoverQueryTarget::FeaturedGenre => {
+                if self.pending_genre_query_id.is_none()
+                    || self.pending_genre_query_id == Some(response.request_id)
+                {
+                    self.pending_genre_query_id = None;
+                    self.discover_featured_genre_results = Some(ids);
+                }
+            }
+        }
+    }
+
+    fn merge_discovered_subjects(&mut self, found: Vec<BangumiSubject>) -> Vec<SubjectId> {
+        let mut ids = Vec::with_capacity(found.len());
+        for mut sub in found {
+            if sub.display_title().trim().is_empty() {
+                continue;
+            }
+            if sub.episodes.is_empty() {
+                let total = sub.total_episodes.clamp(12, 24);
+                sub.episodes = synth_episodes_for_subject(&sub, total);
+                if sub.total_episodes == 0 {
+                    sub.total_episodes = total;
+                }
+                if sub.aired_episodes == 0 {
+                    sub.aired_episodes = total;
+                }
+            }
+            let id = sub.id;
+            if let Some(existing) = self.subject_mut(id) {
+                if sub.images.poster_url.starts_with("http") {
+                    existing.images = sub.images;
+                }
+                if existing.summary.trim().is_empty() && !sub.summary.trim().is_empty() {
+                    existing.summary = sub.summary;
+                }
+                if existing.air_date.trim().is_empty() && !sub.air_date.trim().is_empty() {
+                    existing.air_date = sub.air_date;
+                }
+                if existing.score <= 0.0 && sub.score > 0.0 {
+                    existing.score = sub.score;
+                }
+                if existing.rank.is_none() {
+                    existing.rank = sub.rank;
+                }
+                for tag in sub.tags {
+                    if !existing.tags.iter().any(|t| t == &tag) && existing.tags.len() < 16 {
+                        existing.tags.push(tag);
+                    }
+                }
+            } else {
+                self.catalog.subjects.push(sub);
+            }
+            ids.push(id);
+        }
+        ids
     }
 
     fn mutate_episode_status(
@@ -2687,6 +3600,113 @@ impl AninekoApp {
             episodes,
         });
         synthetic_id
+    }
+}
+
+fn is_curated_genre_tag(tag: &str) -> bool {
+    matches!(
+        tag.trim(),
+        "奇幻"
+            | "冒险"
+            | "治愈"
+            | "日常"
+            | "校园"
+            | "恋爱"
+            | "搞笑"
+            | "喜剧"
+            | "科幻"
+            | "悬疑"
+            | "推理"
+            | "音乐"
+            | "战斗"
+            | "剧情"
+            | "催泪"
+            | "青春"
+            | "热血"
+            | "历史"
+            | "古风"
+            | "美食"
+            | "异世界"
+            | "魔法"
+            | "机战"
+            | "运动"
+            | "百合"
+            | "职场"
+            | "致郁"
+            | "励志"
+            | "温馨"
+            | "旅行"
+            | "动作"
+            | "智斗"
+            | "硬核"
+    )
+}
+
+fn is_meaningful_genre_tag(tag: &str) -> bool {
+    let t = tag.trim();
+    if t.is_empty() || t.chars().count() > 12 {
+        return false;
+    }
+    if t.starts_with("20") || t.starts_with("19") {
+        return false;
+    }
+    // Skip pure ASCII studio / franchise / format tags unless curated.
+    if t.is_ascii() {
+        return false;
+    }
+    !matches!(
+        t,
+        "日本"
+            | "日本动画"
+            | "漫改"
+            | "漫画改"
+            | "轻改"
+            | "轻小说改"
+            | "小说改"
+            | "游戏改"
+            | "原创"
+            | "剧场版"
+            | "续作"
+            | "本地添加"
+            | "东映动画"
+            | "京阿尼"
+            | "京都动画"
+            | "节操社"
+            | "骨头社"
+            | "飞碟社"
+            | "霸权社"
+            | "芳文社"
+            | "新房昭之"
+            | "冈田麿里"
+            | "麻枝准"
+    ) && !t.ends_with('改')
+}
+
+fn sort_discover_subjects(items: &mut Vec<&BangumiSubject>, sort: DiscoverSort) {
+    match sort {
+        DiscoverSort::Recommended => {}
+        DiscoverSort::Score => {
+            items.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.rank.unwrap_or(u32::MAX).cmp(&b.rank.unwrap_or(u32::MAX)))
+            });
+        }
+        DiscoverSort::Rank => {
+            items.sort_by(|a, b| {
+                a.rank
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.rank.unwrap_or(u32::MAX))
+                    .then_with(|| b.score.total_cmp(&a.score))
+            });
+        }
+        DiscoverSort::Newest => {
+            items.sort_by(|a, b| {
+                b.air_date
+                    .cmp(&a.air_date)
+                    .then_with(|| b.score.total_cmp(&a.score))
+            });
+        }
     }
 }
 
@@ -3356,5 +4376,276 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    fn test_subject(
+        id: SubjectId,
+        title: &str,
+        air_date: &str,
+        score: f32,
+        rank: Option<u32>,
+        tags: &[&str],
+        collection: Option<CollectionStatus>,
+    ) -> BangumiSubject {
+        BangumiSubject {
+            id,
+            name: title.into(),
+            name_cn: title.into(),
+            summary: format!("{title} synopsis"),
+            score,
+            rank,
+            air_date: air_date.into(),
+            air_day: None,
+            air_time: None,
+            total_episodes: 12,
+            aired_episodes: 12,
+            watched_episodes: 0,
+            season_number: 1,
+            studio: None,
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            images: SubjectImages {
+                poster_url: format!("https://lain.bgm.tv/pic/cover/l/{id}.jpg"),
+                backdrop_url: None,
+                thumbnail_url: None,
+            },
+            collection,
+            episodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn discover_seasonal_filtering_matches_year_and_quarter_accurately() {
+        let mut app = AninekoApp::default();
+        assert_eq!(app.discover_tab, DiscoverTab::Featured);
+
+        app.catalog.subjects.push(test_subject(
+            901_001,
+            "秋番测试A",
+            "2026-10-03",
+            8.8,
+            Some(22),
+            &["奇幻", "冒险"],
+            None,
+        ));
+        app.catalog.subjects.push(test_subject(
+            901_002,
+            "夏番测试B",
+            "2026-07-05",
+            8.1,
+            Some(120),
+            &["科幻"],
+            None,
+        ));
+        app.catalog.subjects.push(test_subject(
+            901_003,
+            "经典老番C",
+            "2019-04-07",
+            9.1,
+            Some(5),
+            &["奇幻", "治愈"],
+            None,
+        ));
+
+        let autumn_2026 = app.seasonal_subjects(DiscoverSeasonYear::Y2026, DiscoverQuarter::Autumn);
+        assert!(autumn_2026.iter().any(|s| s.id == 901_001));
+        assert!(!autumn_2026.iter().any(|s| s.id == 901_002));
+        assert!(!autumn_2026.iter().any(|s| s.id == 901_003));
+
+        let all_2026 = app.seasonal_subjects(DiscoverSeasonYear::Y2026, DiscoverQuarter::All);
+        assert!(all_2026.iter().any(|s| s.id == 901_001));
+        assert!(all_2026.iter().any(|s| s.id == 901_002));
+        assert!(!all_2026.iter().any(|s| s.id == 901_003));
+
+        let earlier = app.seasonal_subjects(DiscoverSeasonYear::Earlier, DiscoverQuarter::All);
+        assert!(earlier.iter().any(|s| s.id == 901_003));
+        assert!(!earlier.iter().any(|s| s.id == 901_001));
+    }
+
+    #[test]
+    fn same_type_recommendations_rank_unwatched_by_shared_tag_overlap_and_score() {
+        let mut app = AninekoApp::default();
+        // Reset catalog to a controlled fixture: Frieren (Watching) + 3 unwatched candidates.
+        app.catalog.subjects = vec![
+            test_subject(
+                400_602,
+                "葬送的芙莉莲",
+                "2023-09-29",
+                8.9,
+                Some(12),
+                &["TV", "2023年10月", "奇幻", "冒险", "治愈"],
+                Some(CollectionStatus::Watching),
+            ),
+            test_subject(
+                902_001,
+                "迷宫饭",
+                "2024-01-04",
+                8.5,
+                Some(42),
+                &["奇幻", "冒险", "美食"],
+                None,
+            ),
+            test_subject(
+                902_002,
+                "虫师",
+                "2005-10-22",
+                8.8,
+                Some(15),
+                &["奇幻", "治愈", "冒险"],
+                None,
+            ),
+            test_subject(
+                902_003,
+                "纯机战番",
+                "2024-04-01",
+                8.7,
+                Some(30),
+                &["机战", "硬核"],
+                None,
+            ),
+        ];
+
+        let (reason, tags, recs) = app.same_type_recommendations_detailed();
+        assert!(
+            reason.contains("葬送的芙莉莲"),
+            "expected anchor title in reason: {reason}"
+        );
+        assert_eq!(tags, vec!["奇幻", "冒险", "治愈"]);
+        // Unwatched candidate with 3 matching tags (虫师) ranks #1, 2 matching tags (迷宫饭) #2, 0 tags last!
+        assert!(!recs.iter().any(|s| s.id == 400_602));
+        assert_eq!(recs[0].id, 902_002);
+        assert_eq!(recs[1].id, 902_001);
+        assert_eq!(recs[2].id, 902_003);
+    }
+
+    #[test]
+    fn multi_faceted_index_filtering_combines_genre_year_quarter_and_sort() {
+        let mut app = AninekoApp::default();
+        app.catalog.subjects = vec![
+            test_subject(
+                903_001,
+                "奇幻秋番高分",
+                "2025-10-04",
+                8.9,
+                Some(18),
+                &["奇幻", "治愈"],
+                None,
+            ),
+            test_subject(
+                903_002,
+                "奇幻秋番新番",
+                "2025-10-18",
+                7.8,
+                Some(240),
+                &["奇幻", "冒险"],
+                None,
+            ),
+            test_subject(
+                903_003,
+                "科幻秋番",
+                "2025-10-06",
+                8.4,
+                Some(60),
+                &["科幻"],
+                None,
+            ),
+            test_subject(
+                903_004,
+                "奇幻春番",
+                "2025-04-02",
+                8.2,
+                Some(90),
+                &["奇幻"],
+                None,
+            ),
+        ];
+
+        app.dispatch(AppAction::SetDiscoverTab(DiscoverTab::Index));
+        app.dispatch(AppAction::SetDiscoverGenre(Some("奇幻".into())));
+        app.dispatch(AppAction::SetDiscoverIndexYear(DiscoverSeasonYear::Y2025));
+        app.dispatch(AppAction::SetDiscoverIndexQuarter(DiscoverQuarter::Autumn));
+
+        // Sort by Score -> 903_001 (8.9) before 903_002 (7.8).
+        app.dispatch(AppAction::SetDiscoverSort(DiscoverSort::Score));
+        let by_score = app.filtered_index_subjects();
+        assert_eq!(by_score.len(), 2);
+        assert_eq!(by_score[0].id, 903_001);
+        assert_eq!(by_score[1].id, 903_002);
+
+        // Sort by Newest -> 2025-10-18 (903_002) before 2025-10-04 (903_001).
+        app.dispatch(AppAction::SetDiscoverSort(DiscoverSort::Newest));
+        let by_newest = app.filtered_index_subjects();
+        assert_eq!(by_newest.len(), 2);
+        assert_eq!(by_newest[0].id, 903_002);
+        assert_eq!(by_newest[1].id, 903_001);
+    }
+
+    #[test]
+    fn async_discover_query_merges_live_results_and_ignores_stale_responses() {
+        struct AsyncDiscoverMock {
+            pending: std::sync::Mutex<Vec<DiscoverQueryRequest>>,
+            ready: std::sync::Mutex<Vec<DiscoverQueryResponse>>,
+        }
+
+        impl AppServiceHooks for AsyncDiscoverMock {
+            fn submit_discover_query(&self, query: DiscoverQueryRequest) -> bool {
+                self.pending.lock().unwrap().push(query);
+                true
+            }
+            fn poll_discover_responses(&self) -> Vec<DiscoverQueryResponse> {
+                std::mem::take(&mut *self.ready.lock().unwrap())
+            }
+        }
+
+        let hooks = Arc::new(AsyncDiscoverMock {
+            pending: std::sync::Mutex::new(Vec::new()),
+            ready: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut app = AninekoApp::new(temp_app_paths("async-discover"), hooks.clone());
+
+        app.dispatch(AppAction::BrowseDiscoverSeason {
+            year: DiscoverSeasonYear::Y2025,
+            quarter: DiscoverQuarter::Winter,
+        });
+        app.dispatch(AppAction::SetDiscoverQuarter(DiscoverQuarter::Spring));
+
+        let submitted = hooks.pending.lock().unwrap().clone();
+        assert_eq!(submitted.len(), 2);
+        let stale_req_id = submitted[0].request_id;
+        let fresh_req_id = submitted[1].request_id;
+        assert!(app.has_pending_discover_queries());
+
+        // Deliver stale response first, then fresh response.
+        hooks.ready.lock().unwrap().push(DiscoverQueryResponse {
+            request_id: stale_req_id,
+            target: DiscoverQueryTarget::Season,
+            items: vec![test_subject(
+                904_001,
+                "旧冬番",
+                "2025-01-12",
+                7.5,
+                Some(300),
+                &["日常"],
+                None,
+            )],
+        });
+        hooks.ready.lock().unwrap().push(DiscoverQueryResponse {
+            request_id: fresh_req_id,
+            target: DiscoverQueryTarget::Season,
+            items: vec![test_subject(
+                904_002,
+                "新春季热番",
+                "2025-04-06",
+                8.7,
+                Some(25),
+                &["奇幻"],
+                None,
+            )],
+        });
+
+        assert!(app.tick_live_services());
+        assert!(!app.has_pending_discover_queries());
+        let spring = app.seasonal_subjects(DiscoverSeasonYear::Y2025, DiscoverQuarter::Spring);
+        assert!(spring.iter().any(|s| s.id == 904_002));
+        assert!(!spring.iter().any(|s| s.id == 904_001));
     }
 }

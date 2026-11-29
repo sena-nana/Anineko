@@ -1,13 +1,14 @@
 //! Opt-in headless visual capture host (`--features visual-capture -- --visual-capture <dir>`).
 //!
-//! Hydrates live Bangumi online calendar & trending data and preloads real Bangumi cover
-//! artwork (with a bounded timeout and graceful offline fallback), applies Anineko's Clear Azure Blue
-//! `ThemeDefinition` in both Dark & Light modes, then renders 7 crisp 1440×900 desktop PNGs
-//! through `nana-ui-devtools` `OffscreenSnapshots`:
+//! Hydrates live Bangumi online calendar, seasonal, genre, top-ranked & trending data and
+//! preloads real Bangumi cover artwork (with a bounded timeout and graceful offline fallback),
+//! applies Anineko's Clear Azure Blue `ThemeDefinition` in both Dark & Light modes, then renders
+//! crisp 1440×900 desktop PNGs through `nana-ui-devtools` `OffscreenSnapshots`:
 //! - `tracking-dark.png`
 //! - `tracking-light.png`
-//! - `discover-dark.png`
-//! - `discover-light.png`
+//! - `discover-dark.png` (streaming `精选推荐` curated shelves)
+//! - `discover-light.png` (streaming `精选推荐` light theme)
+//! - `discover-season-dark.png` (`按季度` Year × Quarter filter strip + 5-column poster grid)
 //! - `watch-dark.png` (single-line List mode with status icons + top-right switcher)
 //! - `watch-grid-dark.png` (5-state pill Grid mode + top-right switcher)
 //! - `cache-dark.png`
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_app::{
-    AninekoApp, AppAction, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks,
+    AninekoApp, AppAction, DiscoverTab, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks,
     NoopServiceHooks, Route,
 };
 use anineko_core::{AppPaths, AppSettings, ThemePreference};
@@ -88,28 +89,49 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         .unwrap_or(400_602);
 
     let mut shell = AninekoShell::mount(app)?;
-    // Prioritize loading real Bangumi cover artwork for visible tracking, trending, and local library subjects (bounded 10s).
-    let mut cover_targets: Vec<_> = shell
-        .app
-        .catalog
-        .subjects
-        .iter()
-        .take(24)
-        .cloned()
-        .collect();
-    for item in &shell.app.local_media_items {
-        if let Some(sid) = item.subject_id
-            && !cover_targets.iter().any(|s| s.id == sid)
-            && let Some(sub) = shell.app.subject(sid)
+    // Prioritize loading real Bangumi cover artwork for all visible Tracking, Discover Featured
+    // shelves, Seasonal grid, and Local Library subjects (bounded 15s).
+    let mut cover_targets: Vec<_> = Vec::new();
+    let mut push_unique = |sub: &anineko_core::BangumiSubject| {
+        if !cover_targets
+            .iter()
+            .any(|s: &anineko_core::BangumiSubject| s.id == sub.id)
         {
             cover_targets.push(sub.clone());
+        }
+    };
+    for sub in shell.app.catalog.subjects.iter().take(15) {
+        push_unique(sub);
+    }
+    for sub in shell
+        .app
+        .seasonal_subjects(shell.app.discover_season_year, shell.app.discover_quarter)
+        .into_iter()
+        .take(15)
+    {
+        push_unique(sub);
+    }
+    for sub in shell.app.same_type_recommendations().1.into_iter().take(8) {
+        push_unique(sub);
+    }
+    for sub in shell.app.featured_genre_subjects().into_iter().take(8) {
+        push_unique(sub);
+    }
+    for sub in shell.app.top_ranked_subjects().into_iter().take(8) {
+        push_unique(sub);
+    }
+    for item in &shell.app.local_media_items {
+        if let Some(sid) = item.subject_id
+            && let Some(sub) = shell.app.subject(sid)
+        {
+            push_unique(sub);
         }
     }
     let loaded_covers = shell.textures.preload_covers_blocking(
         &gpu.gpu,
         &cover_targets,
         cover_targets.len(),
-        Duration::from_secs(10),
+        Duration::from_secs(15),
     );
     println!("Loaded {loaded_covers} real Bangumi cover textures");
     shell.sync_textures(&gpu.gpu);
@@ -121,6 +143,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     struct CaptureScenario {
         filename: &'static str,
         route: Route,
+        discover_tab: Option<DiscoverTab>,
         episode_mode: Option<EpisodeDisplayMode>,
         theme_pref: ThemePreference,
         clear: [f32; 4],
@@ -130,6 +153,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "tracking-dark.png",
             route: Route::Tracking,
+            discover_tab: None,
             episode_mode: None,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -137,6 +161,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "tracking-light.png",
             route: Route::Tracking,
+            discover_tab: None,
             episode_mode: None,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
@@ -144,6 +169,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "watch-dark.png",
             route: Route::Watch(watch_subject_id),
+            discover_tab: None,
             episode_mode: Some(EpisodeDisplayMode::List),
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -151,6 +177,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "watch-grid-dark.png",
             route: Route::Watch(watch_subject_id),
+            discover_tab: None,
             episode_mode: Some(EpisodeDisplayMode::Grid),
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -158,6 +185,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "discover-dark.png",
             route: Route::Discover,
+            discover_tab: Some(DiscoverTab::Featured),
             episode_mode: None,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -165,13 +193,23 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "discover-light.png",
             route: Route::Discover,
+            discover_tab: Some(DiscoverTab::Featured),
             episode_mode: None,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
         },
         CaptureScenario {
+            filename: "discover-season-dark.png",
+            route: Route::Discover,
+            discover_tab: Some(DiscoverTab::Seasonal),
+            episode_mode: None,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
             filename: "cache-dark.png",
             route: Route::Cache,
+            discover_tab: None,
             episode_mode: None,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -179,6 +217,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "library-dark.png",
             route: Route::Library,
+            discover_tab: None,
             episode_mode: None,
             theme_pref: ThemePreference::Dark,
             clear: dark_clear,
@@ -186,6 +225,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         CaptureScenario {
             filename: "library-light.png",
             route: Route::Library,
+            discover_tab: None,
             episode_mode: None,
             theme_pref: ThemePreference::Light,
             clear: light_clear,
@@ -195,6 +235,9 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let mut clock = Duration::ZERO;
     for scenario in scenarios {
         shell.apply_action(AppAction::SetTheme(scenario.theme_pref))?;
+        if let Some(tab) = scenario.discover_tab {
+            shell.apply_action(AppAction::SetDiscoverTab(tab))?;
+        }
         if let Some(mode) = scenario.episode_mode {
             shell.apply_action(AppAction::SetEpisodeDisplayMode(mode))?;
         }

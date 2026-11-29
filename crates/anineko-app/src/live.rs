@@ -4,7 +4,7 @@
 //! - [`anineko_download::DownloadManager`] (`librqbit` + HTTP/HLS + speed limiter + NTFS hardlink + local HTTP Range stream bridge)
 //! - [`anineko_media::MediaPlayer`] (dynamic `libmpv` + DX12/ANGLE zero-copy / CPU RGBA / simulated preview + [`VideoFrameSlot`])
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anineko_core::{
@@ -21,10 +21,11 @@ use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
 };
 use anineko_tracker::{
-    BangumiTracker, SearchSort, StoredToken, TrackerService, calendar_to_schedule_days,
+    BangumiSort, BangumiTracker, SearchSort, SearchSubjectsRequest, StoredToken, TrackerService,
+    calendar_to_schedule_days,
 };
 
-use crate::services::AppServiceHooks;
+use crate::services::{AppServiceHooks, DiscoverQueryRequest, DiscoverQueryResponse};
 
 /// Startup configuration for [`LiveServiceHooks`].
 #[derive(Debug, Clone)]
@@ -74,6 +75,8 @@ pub struct LiveServiceHooks {
     player: Mutex<MediaPlayer>,
     frame_slot: Arc<VideoFrameSlot>,
     last_player_tick: Mutex<Instant>,
+    discover_tx: mpsc::Sender<DiscoverQueryResponse>,
+    discover_rx: Mutex<mpsc::Receiver<DiscoverQueryResponse>>,
 }
 
 impl std::fmt::Debug for LiveServiceHooks {
@@ -149,6 +152,7 @@ impl LiveServiceHooks {
             MediaPlayer::new(player_cfg)
         };
         let frame_slot = player.frame_slot();
+        let (discover_tx, discover_rx) = mpsc::channel();
 
         Ok(Arc::new(Self {
             tokio_rt,
@@ -159,6 +163,8 @@ impl LiveServiceHooks {
             player: Mutex::new(player),
             frame_slot,
             last_player_tick: Mutex::new(Instant::now()),
+            discover_tx,
+            discover_rx: Mutex::new(discover_rx),
         }))
     }
 
@@ -268,6 +274,19 @@ impl AppServiceHooks for LiveServiceHooks {
             .filter(|items| !items.is_empty())
     }
 
+    fn fetch_live_season(
+        &self,
+        year: u16,
+        quarter: u8,
+        sort: BangumiSort,
+        limit: usize,
+    ) -> Option<Vec<BangumiSubject>> {
+        self.tracker
+            .fetch_season(year, quarter, sort, limit)
+            .ok()
+            .filter(|items| !items.is_empty())
+    }
+
     fn search_bangumi(
         &self,
         keyword: &str,
@@ -279,6 +298,43 @@ impl AppServiceHooks for LiveServiceHooks {
             .search_subjects_filtered(keyword, sort, tag, limit, 0)
             .ok()
             .map(|r| r.items)
+    }
+
+    fn search_bangumi_request(
+        &self,
+        request: &SearchSubjectsRequest,
+        limit: usize,
+    ) -> Option<Vec<BangumiSubject>> {
+        self.tracker
+            .search_subjects_request(request, limit, 0)
+            .ok()
+            .map(|r| r.items)
+    }
+
+    fn submit_discover_query(&self, query: DiscoverQueryRequest) -> bool {
+        let tracker = Arc::clone(&self.tracker);
+        let tx = self.discover_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            if let Ok(result) = tracker.search_subjects_request(&query.request, query.limit, 0) {
+                let _ = tx.send(DiscoverQueryResponse {
+                    request_id: query.request_id,
+                    target: query.target,
+                    items: result.items,
+                });
+            }
+        });
+        true
+    }
+
+    fn poll_discover_responses(&self) -> Vec<DiscoverQueryResponse> {
+        let Ok(rx) = self.discover_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(resp) = rx.try_recv() {
+            out.push(resp);
+        }
+        out
     }
 
     fn fetch_subject_detail(&self, subject_id: u64) -> Option<BangumiSubject> {

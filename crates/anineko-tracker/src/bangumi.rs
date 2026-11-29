@@ -98,13 +98,20 @@ pub enum SearchSort {
     Score,
 }
 
+/// Alias matching Bangumi search/seasonal sorting terminology.
+pub type BangumiSort = SearchSort;
+
 /// Filter options for `POST /v0/search/subjects`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchFilter {
     #[serde(rename = "type", skip_serializing_if = "Vec::is_empty", default)]
     pub subject_types: Vec<u8>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub meta_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tag: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub air_date: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nsfw: Option<bool>,
 }
@@ -113,10 +120,81 @@ impl Default for SearchFilter {
     fn default() -> Self {
         Self {
             subject_types: vec![BANGUMI_SUBJECT_TYPE_ANIME],
+            meta_tags: Vec::new(),
             tag: Vec::new(),
+            air_date: Vec::new(),
             nsfw: None,
         }
     }
+}
+
+/// Computes Bangumi `/v0/search/subjects` `filter.air_date` bounds for a specific year & quarter
+/// (`quarter`: `1` = Jan/Winter, `2` = Apr/Spring, `3` = Jul/Summer, `4` = Oct/Autumn).
+#[must_use]
+pub fn season_air_date_bounds(year: u16, quarter: u8) -> Option<Vec<String>> {
+    match quarter {
+        1 => Some(vec![
+            format!(">={year:04}-01-01"),
+            format!("<{year:04}-04-01"),
+        ]),
+        2 => Some(vec![
+            format!(">={year:04}-04-01"),
+            format!("<{year:04}-07-01"),
+        ]),
+        3 => Some(vec![
+            format!(">={year:04}-07-01"),
+            format!("<{year:04}-10-01"),
+        ]),
+        4 => Some(vec![
+            format!(">={year:04}-10-01"),
+            format!("<{:04}-01-01", year.saturating_add(1)),
+        ]),
+        _ => None,
+    }
+}
+
+/// Computes Bangumi `/v0/search/subjects` `filter.air_date` bounds for a full calendar year.
+#[must_use]
+pub fn year_air_date_bounds(year: u16) -> Vec<String> {
+    vec![
+        format!(">={year:04}-01-01"),
+        format!("<{:04}-01-01", year.saturating_add(1)),
+    ]
+}
+
+/// Evaluates whether an ISO `air_date` string (e.g. `"2026-10-02"`) satisfies all Bangumi
+/// `filter.air_date` bound expressions (`>=YYYY-MM-DD`, `<=YYYY-MM-DD`, `>YYYY-MM-DD`, `<YYYY-MM-DD`).
+#[must_use]
+pub fn matches_air_date_bounds(air_date: &str, bounds: &[String]) -> bool {
+    if bounds.is_empty() {
+        return true;
+    }
+    let date = air_date.trim();
+    if date.len() < 4 {
+        return false;
+    }
+    // Pad partial dates like "2026-10" or "2026" for reliable lexicographical comparison.
+    let normalized = match date.len() {
+        4 => format!("{date}-01-01"),
+        7 => format!("{date}-01"),
+        _ => date.get(0..10).unwrap_or(date).to_owned(),
+    };
+    bounds.iter().all(|expr| {
+        let trimmed = expr.trim();
+        if let Some(bound) = trimmed.strip_prefix(">=") {
+            normalized.as_str() >= bound.trim()
+        } else if let Some(bound) = trimmed.strip_prefix("<=") {
+            normalized.as_str() <= bound.trim()
+        } else if let Some(bound) = trimmed.strip_prefix('>') {
+            normalized.as_str() > bound.trim()
+        } else if let Some(bound) = trimmed.strip_prefix('<') {
+            normalized.as_str() < bound.trim()
+        } else if trimmed.is_empty() {
+            true
+        } else {
+            normalized.starts_with(trimmed)
+        }
+    })
 }
 
 /// Request body for `POST /v0/search/subjects`.
@@ -138,6 +216,16 @@ impl SearchSubjectsRequest {
         }
     }
 
+    /// Creates a seasonal anime query for `(year, quarter)` (`quarter`: `1..=4`) with `sort`.
+    #[must_use]
+    pub fn for_season(year: u16, quarter: u8, sort: BangumiSort) -> Self {
+        let mut req = Self::anime("").with_sort(sort);
+        if let Some(bounds) = season_air_date_bounds(year, quarter) {
+            req.filter.air_date = bounds;
+        }
+        req
+    }
+
     #[must_use]
     pub fn with_sort(mut self, sort: SearchSort) -> Self {
         self.sort = sort;
@@ -150,6 +238,58 @@ impl SearchSubjectsRequest {
         if !tag.trim().is_empty() {
             self.filter.tag.push(tag);
         }
+        self
+    }
+
+    #[must_use]
+    pub fn with_tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for tag in tags {
+            let tag = tag.into();
+            if !tag.trim().is_empty() {
+                self.filter.tag.push(tag);
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_meta_tags<I, S>(mut self, meta_tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for tag in meta_tags {
+            let tag = tag.into();
+            if !tag.trim().is_empty() {
+                self.filter.meta_tags.push(tag);
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_air_date_bounds(mut self, bounds: Vec<String>) -> Self {
+        self.filter.air_date = bounds
+            .into_iter()
+            .filter(|b| !b.trim().is_empty())
+            .collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_air_date_range(
+        mut self,
+        start_inclusive: impl Into<String>,
+        end_exclusive: impl Into<String>,
+    ) -> Self {
+        self.filter.air_date = vec![
+            format!(">={}", start_inclusive.into().trim()),
+            format!("<{}", end_exclusive.into().trim()),
+        ];
         self
     }
 }
@@ -386,6 +526,19 @@ impl BangumiClient {
     /// `POST /v0/search/subjects` sorted by `heat` — fetches popular/trending Bangumi anime.
     pub fn fetch_trending(&self, limit: usize) -> Result<Vec<BangumiSubject>, TrackerError> {
         let req = SearchSubjectsRequest::anime("").with_sort(SearchSort::Heat);
+        Ok(self.search_subjects(&req, limit, 0)?.items)
+    }
+
+    /// `POST /v0/search/subjects` with `filter.air_date` bounds — fetches anime airing in a
+    /// specific `(year, quarter)` (`1` = Jan, `2` = Apr, `3` = Jul, `4` = Oct).
+    pub fn fetch_season(
+        &self,
+        year: u16,
+        quarter: u8,
+        sort: BangumiSort,
+        limit: usize,
+    ) -> Result<Vec<BangumiSubject>, TrackerError> {
+        let req = SearchSubjectsRequest::for_season(year, quarter, sort);
         Ok(self.search_subjects(&req, limit, 0)?.items)
     }
 
@@ -922,6 +1075,8 @@ struct RawSubject {
     #[serde(default)]
     tags: Vec<RawTag>,
     #[serde(default)]
+    meta_tags: Vec<String>,
+    #[serde(default)]
     infobox: Vec<RawInfoboxItem>,
 }
 
@@ -942,7 +1097,11 @@ impl RawSubject {
             .or_else(|| self.rating.as_ref().and_then(|r| r.rank))
             .filter(|&r| r > 0);
 
-        let air_date = self.date.or(self.air_date).unwrap_or_default();
+        let air_date = self
+            .date
+            .or(self.air_date)
+            .map(|d| d.trim().to_owned())
+            .unwrap_or_default();
         let air_day = default_air_day
             .or_else(|| self.air_weekday.and_then(AirDay::from_iso_weekday))
             .or_else(|| extract_air_day_from_infobox(&self.infobox));
@@ -957,7 +1116,25 @@ impl RawSubject {
 
         let mut tags = self.tags;
         tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-        let tag_names: Vec<String> = tags.into_iter().take(8).map(|t| t.name).collect();
+        let mut tag_names: Vec<String> = Vec::with_capacity(14);
+        for t in tags {
+            let trimmed = t.name.trim();
+            if !trimmed.is_empty() && !tag_names.iter().any(|existing| existing == trimmed) {
+                tag_names.push(trimmed.to_owned());
+                if tag_names.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        for mt in self.meta_tags {
+            let trimmed = mt.trim();
+            if !trimmed.is_empty() && !tag_names.iter().any(|existing| existing == trimmed) {
+                tag_names.push(trimmed.to_owned());
+                if tag_names.len() >= 16 {
+                    break;
+                }
+            }
+        }
 
         let images = self.images.unwrap_or_default().into_domain(self.image);
 

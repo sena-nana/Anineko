@@ -14,8 +14,9 @@ use anineko_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::bangumi::{
-    BangumiClient, CollectionUpdateRequest, EpisodeCollectionType, SearchResult, SearchSort,
-    SearchSubjectsRequest, calendar_to_schedule_days, recalculate_subject_episode_counts,
+    BangumiClient, BangumiSort, CollectionUpdateRequest, EpisodeCollectionType, SearchResult,
+    SearchSort, SearchSubjectsRequest, calendar_to_schedule_days, matches_air_date_bounds,
+    recalculate_subject_episode_counts,
 };
 use crate::token_store::{DefaultTokenStore, MemoryTokenStore, StoredToken, TokenStore};
 use crate::{BangumiTracker, TrackerError};
@@ -329,6 +330,19 @@ impl TrackerService {
         self.search_subjects_filtered(keyword, SearchSort::Match, None, limit, offset)
     }
 
+    /// Fetches seasonal anime (`POST /v0/search/subjects` with `filter.air_date` bounds) for a
+    /// specific `(year, quarter)` (`quarter`: `1` = Jan, `2` = Apr, `3` = Jul, `4` = Oct).
+    pub fn fetch_season(
+        &self,
+        year: u16,
+        quarter: u8,
+        sort: BangumiSort,
+        limit: usize,
+    ) -> Result<Vec<BangumiSubject>, TrackerError> {
+        let req = SearchSubjectsRequest::for_season(year, quarter, sort);
+        Ok(self.search_subjects_request(&req, limit, 0)?.items)
+    }
+
     /// Searches Bangumi subjects with explicit sort order and optional tag filter.
     pub fn search_subjects_filtered(
         &self,
@@ -338,29 +352,45 @@ impl TrackerService {
         limit: usize,
         offset: usize,
     ) -> Result<SearchResult, TrackerError> {
+        let mut req = SearchSubjectsRequest::anime(keyword).with_sort(sort);
+        if let Some(t) = tag {
+            req = req.with_tag(t);
+        }
+        self.search_subjects_request(&req, limit, offset)
+    }
+
+    /// Searches Bangumi subjects using a full [`SearchSubjectsRequest`] (keyword, tags,
+    /// `meta_tags`, `air_date` bounds, and sort), with automatic caching and offline fallback.
+    pub fn search_subjects_request(
+        &self,
+        request: &SearchSubjectsRequest,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchResult, TrackerError> {
         let (client, offline) = self.client_and_mode()?;
-        if !offline {
-            let mut req = SearchSubjectsRequest::anime(keyword).with_sort(sort);
-            if let Some(t) = tag {
-                req = req.with_tag(t);
-            }
-            if let Ok(result) = client.search_subjects(&req, limit, offset) {
-                {
-                    let mut guard = self
-                        .state
-                        .write()
-                        .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
-                    for sub in &result.items {
-                        upsert_subject_preserving_local(&mut guard.cache.subjects, sub.clone());
-                    }
+        if !offline && let Ok(result) = client.search_subjects(request, limit, offset) {
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                for sub in &result.items {
+                    upsert_subject_preserving_local(&mut guard.cache.subjects, sub.clone());
                 }
-                let _ = self.save_cache();
-                return Ok(result);
             }
+            let _ = self.save_cache();
+            return Ok(result);
         }
 
-        let needle = keyword.trim().to_ascii_lowercase();
-        let tag_needle = tag.map(|t| t.trim().to_ascii_lowercase());
+        let needle = request.keyword.trim().to_ascii_lowercase();
+        let tag_needles: Vec<String> = request
+            .filter
+            .tag
+            .iter()
+            .chain(request.filter.meta_tags.iter())
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
         let guard = self
             .state
             .read()
@@ -387,14 +417,16 @@ impl TrackerService {
                         .tags
                         .iter()
                         .any(|t| t.to_ascii_lowercase().contains(&needle));
-                let tag_ok = tag_needle.as_ref().is_none_or(|tn| {
-                    tn.is_empty() || sub.tags.iter().any(|t| t.to_ascii_lowercase().contains(tn))
+                let tags_ok = tag_needles.iter().all(|tn| {
+                    sub.tags.iter().any(|t| t.to_ascii_lowercase().contains(tn))
+                        || sub.summary.to_ascii_lowercase().contains(tn)
                 });
-                text_ok && tag_ok
+                let date_ok = matches_air_date_bounds(&sub.air_date, &request.filter.air_date);
+                text_ok && tags_ok && date_ok
             })
             .collect();
 
-        match sort {
+        match request.sort {
             SearchSort::Score | SearchSort::Heat => {
                 matched.sort_by(|a, b| b.score.total_cmp(&a.score));
             }
@@ -715,6 +747,9 @@ fn upsert_subject_preserving_local(
         }
         if incoming.tags.is_empty() && !existing.tags.is_empty() {
             incoming.tags = existing.tags.clone();
+        }
+        if incoming.air_date.trim().is_empty() && !existing.air_date.trim().is_empty() {
+            incoming.air_date = existing.air_date.clone();
         }
         if incoming.images.poster_url.trim().is_empty()
             && !existing.images.poster_url.trim().is_empty()

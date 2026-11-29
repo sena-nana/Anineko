@@ -790,18 +790,21 @@ impl RuntimeProgram for AninekoShell {
             }
         }
 
-        // 2. Poll live DownloadManager & MediaPlayer snapshots.
+        // 2. Poll live DownloadManager, MediaPlayer & async Bangumi Discover query responses.
         if self.app.tick_live_services() {
             let _ = self.remount_chrome();
-            if matches!(self.app.route, Route::Cache | Route::Watch(_)) {
+            if matches!(
+                self.app.route,
+                Route::Cache | Route::Watch(_) | Route::Discover
+            ) {
                 let _ = self.remount_active_page();
             }
             let _ = self.document.context_mut().flush_reactive();
             needs_redraw = true;
         }
 
-        // 3. Keep redrawing while real Bangumi cover textures finish decoding.
-        if self.textures.has_pending_covers() {
+        // 3. Keep redrawing while real Bangumi cover textures finish decoding or Discover queries finish.
+        if self.textures.has_pending_covers() || self.app.has_pending_discover_queries() {
             needs_redraw = true;
         }
 

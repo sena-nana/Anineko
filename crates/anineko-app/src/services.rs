@@ -15,7 +15,32 @@ use anineko_core::{
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{PlaybackSnapshot, VideoFrameSlot};
 use anineko_source::SourceQuery;
-use anineko_tracker::SearchSort;
+use anineko_tracker::{BangumiSort, SearchSort, SearchSubjectsRequest};
+
+/// Which Discover surface triggered an asynchronous Bangumi query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiscoverQueryTarget {
+    Season,
+    Index,
+    FeaturedGenre,
+}
+
+/// Asynchronous Bangumi catalog query dispatched off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoverQueryRequest {
+    pub request_id: u64,
+    pub target: DiscoverQueryTarget,
+    pub request: SearchSubjectsRequest,
+    pub limit: usize,
+}
+
+/// Completed asynchronous Bangumi catalog query returned to [`crate::AninekoApp`].
+#[derive(Debug, Clone)]
+pub struct DiscoverQueryResponse {
+    pub request_id: u64,
+    pub target: DiscoverQueryTarget,
+    pub items: Vec<BangumiSubject>,
+}
 
 /// Clean service integration boundary connecting all 4 real backend crates
 /// (`TrackerService`, `SourceAggregator`, `DownloadManager`, `MediaPlayer`)
@@ -55,6 +80,17 @@ pub trait AppServiceHooks: Send + Sync {
         None
     }
 
+    /// Fetches live seasonal Bangumi anime (`POST /v0/search/subjects`, `filter.air_date`).
+    fn fetch_live_season(
+        &self,
+        _year: u16,
+        _quarter: u8,
+        _sort: BangumiSort,
+        _limit: usize,
+    ) -> Option<Vec<BangumiSubject>> {
+        None
+    }
+
     /// Searches Bangumi subjects (`POST /v0/search/subjects`) with sort & optional tag filter.
     fn search_bangumi(
         &self,
@@ -64,6 +100,25 @@ pub trait AppServiceHooks: Send + Sync {
         _limit: usize,
     ) -> Option<Vec<BangumiSubject>> {
         None
+    }
+
+    /// Searches Bangumi subjects using a full [`SearchSubjectsRequest`] (`air_date`, `tag`, `sort`).
+    fn search_bangumi_request(
+        &self,
+        _request: &SearchSubjectsRequest,
+        _limit: usize,
+    ) -> Option<Vec<BangumiSubject>> {
+        None
+    }
+
+    /// Submits a non-blocking background Bangumi Discover query (returns `true` if queued async).
+    fn submit_discover_query(&self, _query: DiscoverQueryRequest) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed asynchronous Bangumi Discover query responses.
+    fn poll_discover_responses(&self) -> Vec<DiscoverQueryResponse> {
+        Vec::new()
     }
 
     /// Fetches full Bangumi subject metadata + episodes (`GET /v0/subjects/{id}` + `/v0/episodes`).
