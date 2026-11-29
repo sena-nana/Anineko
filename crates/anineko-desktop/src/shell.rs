@@ -25,10 +25,11 @@ use anineko_core::{AppPaths, StorageIntent, ThemePreference, WindowMaterialPrefe
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
-    ControlSize, Dialog, DocumentId, Entity, FrameworkError, IconButton, IconGlyph, JustifySpec,
-    LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost, PanelInsets, PointerEventsSpec,
-    PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument, SemanticColorRole, StableNodeId,
-    Stack, TextInput, TextSubmitted, Toast, ToastDismissed, ToastStack, ToastTone, WhiteSpaceSpec,
+    ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
+    JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost, PanelInsets,
+    PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
+    SemanticColorRole, StableNodeId, Stack, TextInput, TextSubmitted, Toast, ToastDismissed,
+    ToastStack, ToastTone, View, WhiteSpaceSpec,
 };
 use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{
@@ -438,10 +439,7 @@ impl AninekoShell {
         }
 
         if self.app.command_palette_open != prev_palette {
-            self.sync_overlay(
-                self.palette_entity.stable_id(),
-                self.app.command_palette_open,
-            )?;
+            self.sync_overlay(self.palette_entity, self.app.command_palette_open)?;
         }
         if self.app.command_palette_open {
             let items = build_palette_items(&self.app, &self.app.command_query);
@@ -453,17 +451,11 @@ impl AninekoShell {
         }
 
         if self.app.new_download_dialog_open != prev_dialog {
-            self.sync_overlay(
-                self.new_dl_dialog.stable_id(),
-                self.app.new_download_dialog_open,
-            )?;
+            self.sync_overlay(self.new_dl_dialog, self.app.new_download_dialog_open)?;
         }
 
         if self.app.add_library_dialog_open != prev_add_lib_dialog {
-            self.sync_overlay(
-                self.add_lib_dialog.stable_id(),
-                self.app.add_library_dialog_open,
-            )?;
+            self.sync_overlay(self.add_lib_dialog, self.app.add_library_dialog_open)?;
         }
 
         self.sync_toasts()?;
@@ -524,16 +516,22 @@ impl AninekoShell {
         Ok(())
     }
 
-    fn sync_overlay(
+    fn sync_overlay<O: View>(
         &mut self,
-        overlay_node: StableNodeId,
+        overlay: Entity<O>,
         open: bool,
     ) -> Result<(), FrameworkError> {
         let host = self.overlay_host;
+        let overlay_node = overlay.stable_id();
         let cx = self.document.context_mut();
         if open {
-            cx.activate_overlay(host, Entity::<Stack>::from_stable_id(overlay_node))?;
-        } else {
+            cx.activate_overlay(host, overlay)?;
+        } else if cx
+            .world()
+            .overlay_host(host.stable_id())
+            .and_then(|state| state.active)
+            == Some(overlay_node)
+        {
             cx.dismiss_overlay(host)?;
         }
         Ok(())
@@ -740,6 +738,89 @@ impl AninekoShell {
             ..RuntimeProgramUpdate::redraw_all()
         }
     }
+
+    fn handle_window_event(&mut self, event: WindowEvent) -> RuntimeProgramUpdate {
+        match event {
+            WindowEvent::CloseRequested {
+                id: WindowId::PRIMARY,
+            } => {
+                return RuntimeProgramUpdate::exit();
+            }
+            WindowEvent::CloseRequested { id } => {
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::Close(id)],
+                    ..RuntimeProgramUpdate::default()
+                };
+            }
+            WindowEvent::Ready {
+                id: WindowId::PRIMARY,
+                geometry,
+            } => {
+                self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
+                self.last_window_geometry = Some(geometry);
+                if matches!(
+                    self.applied_viewport_mode,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
+                self.place_toast_stack();
+                return RuntimeProgramUpdate::redraw_all();
+            }
+            WindowEvent::Resized {
+                id: WindowId::PRIMARY,
+                geometry,
+            } => {
+                self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
+                self.last_window_geometry = Some(geometry);
+                if matches!(
+                    self.applied_viewport_mode,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
+                self.place_toast_stack();
+                return RuntimeProgramUpdate::redraw_all();
+            }
+            WindowEvent::Moved {
+                id: WindowId::PRIMARY,
+                geometry,
+            } => {
+                self.last_window_geometry = Some(geometry);
+                if matches!(
+                    self.applied_viewport_mode,
+                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
+                ) {
+                    self.snapshot_normal_window_bounds();
+                }
+            }
+            WindowEvent::PointerPresenceChanged {
+                id: WindowId::PRIMARY,
+                inside: false,
+            } => {
+                if self.app.watch_stage_hovered {
+                    if let Err(err) = self.apply_action(AppAction::SetWatchStageHovered(false)) {
+                        eprintln!("Anineko pointer presence reset error: {err}");
+                    }
+                    return self.redraw_with_viewport_sync();
+                }
+            }
+            WindowEvent::FileDialogCompleted {
+                id: WindowId::PRIMARY,
+                result,
+            } => {
+                if let Some(picked) = result.paths.into_iter().next() {
+                    let path_str = picked.to_string_lossy().into_owned();
+                    if let Err(err) = self.apply_action(AppAction::AddUserLibraryPath(path_str)) {
+                        eprintln!("Anineko local library folder pick error: {err}");
+                    }
+                    return self.redraw_with_viewport_sync();
+                }
+            }
+            _ => {}
+        }
+        RuntimeProgramUpdate::default()
+    }
 }
 
 impl RuntimeProgram for AninekoShell {
@@ -940,75 +1021,7 @@ impl RuntimeProgram for AninekoShell {
         event: WindowEvent,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        match event {
-            WindowEvent::Ready {
-                id: WindowId::PRIMARY,
-                geometry,
-            } => {
-                self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
-                self.last_window_geometry = Some(geometry);
-                if matches!(
-                    self.applied_viewport_mode,
-                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
-                ) {
-                    self.snapshot_normal_window_bounds();
-                }
-                self.place_toast_stack();
-                return RuntimeProgramUpdate::redraw_all();
-            }
-            WindowEvent::Resized {
-                id: WindowId::PRIMARY,
-                geometry,
-            } => {
-                self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
-                self.last_window_geometry = Some(geometry);
-                if matches!(
-                    self.applied_viewport_mode,
-                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
-                ) {
-                    self.snapshot_normal_window_bounds();
-                }
-                self.place_toast_stack();
-                return RuntimeProgramUpdate::redraw_all();
-            }
-            WindowEvent::Moved {
-                id: WindowId::PRIMARY,
-                geometry,
-            } => {
-                self.last_window_geometry = Some(geometry);
-                if matches!(
-                    self.applied_viewport_mode,
-                    WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
-                ) {
-                    self.snapshot_normal_window_bounds();
-                }
-            }
-            WindowEvent::PointerPresenceChanged {
-                id: WindowId::PRIMARY,
-                inside: false,
-            } => {
-                if self.app.watch_stage_hovered {
-                    if let Err(err) = self.apply_action(AppAction::SetWatchStageHovered(false)) {
-                        eprintln!("Anineko pointer presence reset error: {err}");
-                    }
-                    return self.redraw_with_viewport_sync();
-                }
-            }
-            WindowEvent::FileDialogCompleted {
-                id: WindowId::PRIMARY,
-                result,
-            } => {
-                if let Some(picked) = result.paths.into_iter().next() {
-                    let path_str = picked.to_string_lossy().into_owned();
-                    if let Err(err) = self.apply_action(AppAction::AddUserLibraryPath(path_str)) {
-                        eprintln!("Anineko local library folder pick error: {err}");
-                    }
-                    return self.redraw_with_viewport_sync();
-                }
-            }
-            _ => {}
-        }
-        RuntimeProgramUpdate::default()
+        self.handle_window_event(event)
     }
 
     fn host_textures(&self, id: WindowId) -> Option<HostTextureRegistry> {
@@ -1335,6 +1348,11 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
         .entity_ref(dialog_ref)
         .body(body)
         .footer(footer)
+        .on_cx::<DialogToggled>(|_, ev, cx| {
+            if !ev.open {
+                send_action(cx, AppAction::CloseNewDownloadDialog);
+            }
+        })
         .into_any()
 }
 
@@ -1403,6 +1421,11 @@ fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVie
         .entity_ref(dialog_ref)
         .body(body)
         .footer(footer)
+        .on_cx::<DialogToggled>(|_, ev, cx| {
+            if !ev.open {
+                send_action(cx, AppAction::CloseAddLibraryDialog);
+            }
+        })
         .into_any()
 }
 
@@ -1427,5 +1450,51 @@ pub(crate) fn resolve_theme(pref: ThemePreference) -> ThemeAppearance {
     match pref {
         ThemePreference::Light => ThemeAppearance::Light,
         ThemePreference::Dark | ThemePreference::System => ThemeAppearance::Dark,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_close_requested_exits_runtime() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let update = shell.handle_window_event(WindowEvent::CloseRequested {
+            id: WindowId::PRIMARY,
+        });
+        assert_eq!(update, RuntimeProgramUpdate::exit());
+    }
+
+    #[test]
+    fn secondary_close_requested_closes_that_window() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let secondary = WindowId(2);
+        let update = shell.handle_window_event(WindowEvent::CloseRequested { id: secondary });
+        assert!(!update.exit);
+        assert_eq!(update.window_commands, vec![WindowCommand::Close(secondary)]);
+    }
+
+    #[test]
+    fn sync_overlay_dismiss_ignores_inactive_overlay() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        shell
+            .apply_action(AppAction::OpenAddLibraryDialog)
+            .expect("open add library dialog");
+
+        let active = |shell: &AninekoShell| {
+            shell
+                .document
+                .context()
+                .world()
+                .overlay_host(shell.overlay_host.stable_id())
+                .and_then(|state| state.active)
+        };
+        assert_eq!(active(&shell), Some(shell.add_lib_dialog.stable_id()));
+
+        shell
+            .sync_overlay(shell.new_dl_dialog, false)
+            .expect("dismiss inactive overlay should be a no-op");
+        assert_eq!(active(&shell), Some(shell.add_lib_dialog.stable_id()));
     }
 }
