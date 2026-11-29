@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, DetailTab, NewDownloadDraft, Route, format_bytes, format_ep,
+    format_episode_heading,
 };
 use anineko_core::{CollectionStatus, EpisodeInfo, EpisodeStatus, SourceProtocol, StorageIntent};
 use nana_ui::ButtonKind;
@@ -346,7 +347,6 @@ fn build_episodes_and_sources(app: &AninekoApp) -> view::AnyView {
     let sources_panel: view::AnyView = if let Some(ep) = selected_ep {
         let ep_id = ep.id;
         let ep_num = ep.number;
-        let ep_num_str = format_ep(ep_num);
         let is_watched = ep.status == EpisodeStatus::Watched;
         let next_status = if is_watched {
             EpisodeStatus::Unwatched
@@ -391,7 +391,7 @@ fn build_episodes_and_sources(app: &AninekoApp) -> view::AnyView {
                 ));
 
         let src_header = section_header(
-            &format!("第 {ep_num_str} 话 · {}", ep.display_title()),
+            &format_episode_heading(ep_num, ep.display_title()),
             &format!(
                 "当前状态：{} · 放送日 {} · 按偏好字幕组与清晰度综合打分排序",
                 ep.status.label_zh(),

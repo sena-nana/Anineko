@@ -3,8 +3,12 @@
 //! `RuntimeProgram` implementation for Anineko.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anineko_app::{AninekoApp, AppAction, NewDownloadDraft, Route, ToastSeverity, format_speed};
+use anineko_app::{
+    AninekoApp, AppAction, LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState,
+    Route, ToastSeverity, format_speed,
+};
 use anineko_core::{
     AppPaths, CollectionStatus, SpeedLimitMode, StorageIntent, ThemePreference,
     WindowMaterialPreference,
@@ -15,9 +19,8 @@ use nana_ui::runtime::{
     ControlSize, DesktopShell, Dialog, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
     JustifySpec, LayoutBox, LengthSpec, List, MountedView, NodeStyle, OverlayHost, PanelInsets,
     Popover, PopoverAlignment, PopoverPlacement, PositionSpec, RadiusTier, RuntimeDocument,
-    SemanticColorRole, SidebarFooter, SidebarFooterButton, SidebarFrame, SidebarRow,
-    SidebarRowIcon, SidebarRowState, SidebarSection, StableNodeId, Stack, StatusBar, Toast,
-    ToastDismissed, ToastStack, ToastTone,
+    SemanticColorRole, SidebarFooter, SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState,
+    SidebarSection, StableNodeId, Stack, StatusBar, Toast, ToastDismissed, ToastStack, ToastTone,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 use nana_ui::{
@@ -99,6 +102,8 @@ pub(crate) struct AninekoShell {
     toast_stack: Entity<ToastStack>,
     last_toast_id: u64,
     viewport_size: (f32, f32),
+    live_polling: bool,
+    next_service_tick: Instant,
 }
 
 impl AninekoShell {
@@ -319,10 +324,18 @@ impl AninekoShell {
             toast_stack: toast_entity,
             last_toast_id: 0,
             viewport_size: (1440.0, 900.0),
+            live_polling: false,
+            next_service_tick: Instant::now() + Duration::from_millis(250),
         };
         shell.remount_active_page()?;
         shell.place_toast_stack();
         Ok(shell)
+    }
+
+    /// Enables throttled background polling (`DownloadManager` + `MediaPlayer`) for live windows.
+    pub(crate) fn enable_live_polling(&mut self) {
+        self.live_polling = true;
+        self.next_service_tick = Instant::now() + Duration::from_millis(250);
     }
 
     /// Applies an [`AppAction`], refreshes chrome signals, remounts the active page view,
@@ -383,12 +396,15 @@ impl AninekoShell {
         Ok(())
     }
 
-    /// Uploads procedural catalog artwork & active BT Piece Map onto `gpu`.
+    /// Uploads procedural catalog artwork, active BT Piece Map, and live media frames onto `gpu`.
     pub(crate) fn sync_textures(&mut self, gpu: &GpuContext) {
         self.textures
             .ensure_catalog_textures(gpu, &self.app.catalog.subjects);
         if let Some(task) = self.app.selected_download() {
             self.textures.sync_piece_map(gpu, &task.piece_states);
+        }
+        if let Some(slot) = self.app.video_frame_slot() {
+            self.textures.sync_video_frame(gpu, &slot);
         }
     }
 
@@ -498,9 +514,18 @@ impl RuntimeProgram for AninekoShell {
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> Result<(Self, Vec<Self::Message>), Self::Error> {
         let paths = AppPaths::resolve();
-        let app = AninekoApp::load_or_default(paths, Arc::new(anineko_app::NoopServiceHooks))
-            .unwrap_or_default();
-        let shell = Self::mount(app)?;
+        let loaded_settings = anineko_app::load_settings(&paths).unwrap_or_default();
+        let services: Arc<dyn anineko_app::AppServiceHooks> =
+            match LiveServiceHooks::start_default(paths.clone(), loaded_settings) {
+                Ok(live) => live,
+                Err(err) => {
+                    eprintln!("Anineko live backend startup fallback: {err}");
+                    Arc::new(NoopServiceHooks)
+                }
+            };
+        let app = AninekoApp::load_or_default(paths, services).unwrap_or_default();
+        let mut shell = Self::mount(app)?;
+        shell.enable_live_polling();
         Ok((shell, Vec::new()))
     }
 
@@ -615,6 +640,38 @@ impl RuntimeProgram for AninekoShell {
         self.textures.reset_for_device_loss();
     }
 
+    fn next_wakeup(&self) -> Option<Instant> {
+        self.live_polling.then_some(self.next_service_tick)
+    }
+
+    fn wake(
+        &mut self,
+        now: Instant,
+        _context: &RuntimeProgramContext<Self::Message>,
+    ) -> RuntimeProgramUpdate {
+        if !self.live_polling {
+            return RuntimeProgramUpdate::default();
+        }
+        let cadence = if self.app.route == Route::Player
+            && self.app.playback.state == PlaybackState::Playing
+        {
+            Duration::from_millis(66)
+        } else {
+            Duration::from_millis(250)
+        };
+        self.next_service_tick = now + cadence;
+        let changed = self.app.tick_live_services();
+        if changed {
+            self.chrome.sync(&self.app);
+            if matches!(self.app.route, Route::Downloads | Route::Player) {
+                let _ = self.remount_active_page();
+            }
+            let _ = self.document.context_mut().flush_reactive();
+            return RuntimeProgramUpdate::redraw_all();
+        }
+        RuntimeProgramUpdate::default()
+    }
+
     fn theme_mode(&self) -> ThemeAppearance {
         resolve_theme(self.app.settings.theme)
     }
@@ -671,13 +728,13 @@ fn build_sidebar(chrome: ChromeSignals) -> view::AnyView {
 
     let footer = view::widget(SidebarFooter::new())
         .key("footer")
-        .children((
-            view::widget(SidebarFooterButton::new("设置", SETTINGS_ICON))
-                .key("settings")
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::Navigate(Route::Settings));
-                }),
-        ));
+        .children((sidebar_row(
+            chrome.route,
+            "settings",
+            "设置",
+            SETTINGS_ICON,
+            Route::Settings,
+        ),));
 
     let mut list_style = NodeStyle::default();
     {

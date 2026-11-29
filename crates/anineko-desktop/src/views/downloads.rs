@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, DownloadFilter, DownloadInspectorTab, Route, backend_short_label,
-    file_priority_label, format_bytes, format_eta, format_speed,
+    compact_display_path, file_priority_label, format_bytes, format_eta, format_speed,
 };
 use anineko_core::{DownloadState, DownloadTaskSnapshot, SpeedLimitMode, StorageIntent};
 use nana_ui::SplitAxis;
@@ -589,6 +589,8 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
         .as_deref()
         .map_or("HTTP/HLS 无 InfoHash", |h| &h[..h.len().min(16)]);
 
+    let save_dir_display = compact_display_path(&task.save_dir, 26);
+
     let prop_grid = view::widget(
         PropertyGrid::new([PropertySection::new(
             "task",
@@ -601,18 +603,18 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
                 PropertyRow::new("save", "保存目录"),
             ],
         )])
-        .label_width(72.0),
+        .label_width(68.0),
     )
     .children((
         view::widget(body_text(backend_short_label(task.backend))).key("engine"),
         view::widget(body_text(intent_str)).key("intent"),
         view::widget(body_text(hash_short)).key("hash"),
         view::widget(body_text(format!("{:.2}", task.ratio))).key("ratio"),
-        view::widget(muted_text(&task.save_dir)).key("save"),
+        view::widget(body_text(save_dir_display)).key("save"),
     ));
 
     let prop_col = view::widget(Stack::column(4.0).with_layout(|l| {
-        l.flex_grow = Some(3.0);
+        l.flex_grow = Some(3.4);
         l.flex_basis = Some(LengthSpec::Px(0.0));
         l.min_width = Some(LengthSpec::Px(0.0));
         l.align_items = AlignSpec::Stretch;

@@ -23,6 +23,7 @@ use crate::shell::AninekoShell;
 pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let out_dir = option_value(&args, "--output-dir")
+        .or_else(|| option_value(&args, "--visual-capture"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("visual-captures"));
     let copy_dir = option_value(&args, "--copy-to").map(PathBuf::from);

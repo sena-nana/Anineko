@@ -540,11 +540,11 @@ pub fn rich_demo_catalog() -> DemoCatalog {
         },
     ]);
 
-    // Enrich danmaku stream for the immersive player viewport.
+    // Enrich danmaku stream for the immersive player viewport (cruising across lanes at t=412.5s).
     catalog.danmaku.extend([
         DanmakuComment {
             id: "dmk-3".into(),
-            time_secs: 405.0,
+            time_secs: 408.2,
             mode: DanmakuMode::Scroll,
             color_rgb: 0xFF_FF_FF,
             font_size: 24,
@@ -554,7 +554,7 @@ pub fn rich_demo_catalog() -> DemoCatalog {
         },
         DanmakuComment {
             id: "dmk-4".into(),
-            time_secs: 410.5,
+            time_secs: 409.4,
             mode: DanmakuMode::Scroll,
             color_rgb: 0x67_E8_F9,
             font_size: 24,
@@ -564,7 +564,7 @@ pub fn rich_demo_catalog() -> DemoCatalog {
         },
         DanmakuComment {
             id: "dmk-5".into(),
-            time_secs: 413.0,
+            time_secs: 410.2,
             mode: DanmakuMode::Top,
             color_rgb: 0xFD_E0_47,
             font_size: 25,
@@ -574,7 +574,7 @@ pub fn rich_demo_catalog() -> DemoCatalog {
         },
         DanmakuComment {
             id: "dmk-6".into(),
-            time_secs: 416.2,
+            time_secs: 411.1,
             mode: DanmakuMode::Scroll,
             color_rgb: 0xFF_FF_FF,
             font_size: 24,
@@ -584,7 +584,7 @@ pub fn rich_demo_catalog() -> DemoCatalog {
         },
         DanmakuComment {
             id: "dmk-7".into(),
-            time_secs: 419.8,
+            time_secs: 411.8,
             mode: DanmakuMode::Scroll,
             color_rgb: 0xF9_A8_D4,
             font_size: 24,
@@ -631,6 +631,20 @@ fn build_episodes(
     cached_ep: Option<u32>,
     cn_prefix: &str,
 ) -> Vec<EpisodeInfo> {
+    const CHAPTER_SUBTITLES: [&str; 12] = [
+        "序章与邂逅",
+        "微风起于彼岸",
+        "夏夜的回响",
+        "失落与重逢",
+        "星光下的誓言",
+        "未竟的约定",
+        "雨后晴空",
+        "转折之刻",
+        "各自的答卷",
+        "前行之路",
+        "拂晓之前",
+        "新的旅程",
+    ];
     (1..=total)
         .map(|ep| {
             let status = if ep <= watched {
@@ -642,13 +656,14 @@ fn build_episodes(
             } else {
                 EpisodeStatus::Unaired
             };
+            let subtitle = CHAPTER_SUBTITLES[((ep - 1) as usize) % CHAPTER_SUBTITLES.len()];
             EpisodeInfo {
                 id: subject_id * 100 + u64::from(ep),
                 subject_id,
                 number: ep as f32,
                 sort_order: ep,
                 name: format!("Episode {ep:02}"),
-                name_cn: format!("第 {ep} 话 {cn_prefix}"),
+                name_cn: subtitle.into(),
                 air_date: Some(format!("2025-10-{:02}", ((ep * 2) % 28).max(1))),
                 duration_secs: Some(1440),
                 thumbnail_url: None,

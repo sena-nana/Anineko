@@ -755,6 +755,20 @@ pub struct DemoCatalog {
 /// Generates realistic, deterministic Bangumi + download + danmaku demo fixtures.
 #[must_use]
 pub fn demo_catalog() -> DemoCatalog {
+    const FRIEREN_TITLES: [&str; 12] = [
+        "冒险的终点",
+        "就算不是魔法也没关系",
+        "杀人魔法",
+        "灵魂长眠之地",
+        "死者的幻影",
+        "村庄的英雄",
+        "宛如童话一般",
+        "葬送的芙莉莲",
+        "断头台阿乌拉",
+        "强大的魔法使",
+        "北方诸国的冬天",
+        "真正的勇者",
+    ];
     let frieren_episodes = (1..=12u32)
         .map(|ep| {
             let status = match ep {
@@ -770,7 +784,7 @@ pub fn demo_catalog() -> DemoCatalog {
                 number: ep as f32,
                 sort_order: ep,
                 name: format!("Episode {ep:02}"),
-                name_cn: format!("第 {ep} 话 旅途的彼端"),
+                name_cn: FRIEREN_TITLES[(ep - 1) as usize].into(),
                 air_date: Some(format!("2025-10-{:02}", (ep * 2).min(28))),
                 duration_secs: Some(1440),
                 thumbnail_url: None,
@@ -786,6 +800,20 @@ pub fn demo_catalog() -> DemoCatalog {
         })
         .collect();
 
+    const DUNGEON_TITLES: [&str; 12] = [
+        "水煮走地鸡与果酱馅饼",
+        "烤蛇鸡与煎蛋卷",
+        "活盔甲全餐",
+        "煮白菜与兽人料理",
+        "点心与宝藏虫",
+        "宫廷料理与水栖马",
+        "水煮海怪",
+        "木莓与烧烤",
+        "触手与温蒂妮",
+        "巨蛙与地上料理",
+        "炎龙决战",
+        "炎龙烧肉",
+    ];
     let dungeon_episodes = (1..=12u32)
         .map(|ep| {
             let status = match ep {
@@ -800,7 +828,7 @@ pub fn demo_catalog() -> DemoCatalog {
                 number: ep as f32,
                 sort_order: ep,
                 name: format!("Episode {ep:02}"),
-                name_cn: format!("第 {ep} 话 迷宫料理"),
+                name_cn: DUNGEON_TITLES[(ep - 1) as usize].into(),
                 air_date: Some(format!("2025-10-{:02}", (ep * 2 + 1).min(28))),
                 duration_secs: Some(1470),
                 thumbnail_url: None,
@@ -813,6 +841,20 @@ pub fn demo_catalog() -> DemoCatalog {
         })
         .collect();
 
+    const MAKEINE_TITLES: [&str; 12] = [
+        "专业青梅竹马八奈见杏菜的惨败",
+        "为你献上败北的契约",
+        "还没战斗就输了",
+        "当你凝视败犬女主时",
+        "惑乱的暑假与部室",
+        "没被甩过的人才能丢石头",
+        "幸福结局的另一侧",
+        "如有烦恼请找顾问",
+        "老师以为我是天花板的污渍",
+        "现在说再见还太早",
+        "结果责任由谁来承担",
+        "难道我是最终回的配角？",
+    ];
     let makeine_episodes = (1..=12u32)
         .map(|ep| {
             let status = if ep <= 12 {
@@ -826,7 +868,7 @@ pub fn demo_catalog() -> DemoCatalog {
                 number: ep as f32,
                 sort_order: ep,
                 name: format!("Episode {ep:02}"),
-                name_cn: format!("第 {ep} 话 败犬女主的夏日"),
+                name_cn: MAKEINE_TITLES[(ep - 1) as usize].into(),
                 air_date: Some(format!("2024-07-{:02}", (ep * 2).min(28))),
                 duration_secs: Some(1420),
                 thumbnail_url: None,

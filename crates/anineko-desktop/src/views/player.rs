@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, PlaybackState, PlayerSideTab, Route, VideoBackendKind, format_bytes,
-    format_clock, format_ep, format_speed,
+    format_clock, format_ep, format_episode_heading, format_speed,
 };
 use anineko_core::{DanmakuMode, EpisodeStatus, StorageIntent};
 use nana_ui::ButtonKind;
@@ -60,6 +60,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             l.align_items = AlignSpec::Center;
             l.flex_grow = Some(1.0);
             l.min_width = Some(LengthSpec::Px(0.0));
+            l.overflow_x = OverflowSpec::Hidden;
         }))
         .children((
             view::widget(ghost_button("详情", ControlSize::Small).icon(BACK_ICON))
@@ -73,7 +74,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 None,
                 Some(1),
             )),
-            view::widget(muted_text("LoliHouse · 1080p HEVC")),
+            view::widget(muted_text(&pb.source_label)),
         )),
         view::widget(Stack::row(10.0).with_layout(|l| {
             l.align_items = AlignSpec::Center;
@@ -285,7 +286,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
-    let comments = app.visible_danmaku();
+    let positioned = app.positioned_danmaku();
+    let fallback_comments = if positioned.is_empty() {
+        app.visible_danmaku()
+    } else {
+        Vec::new()
+    };
     let layer = Stack::column(0.0)
         .width(LengthSpec::Fill)
         .height(LengthSpec::Fill)
@@ -308,32 +314,72 @@ fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
 
     view::widget(layer)
         .with(|container| {
-            for (idx, comment) in comments.iter().take(6).enumerate() {
-                let (top_px, left_px) = match comment.mode {
-                    DanmakuMode::Top => (114.0, 270.0),
-                    _ => LANE_OFFSETS[idx % LANE_OFFSETS.len()],
-                };
-                let pill = view::widget(
-                    Stack::row(0.0)
-                        .radius(RadiusTier::Sm)
-                        .surface(SemanticColorRole::ModalScrim)
-                        .with_layout(move |l| {
-                            l.position = PositionSpec::Absolute;
-                            l.offset_top = Some(LengthSpec::Px(top_px));
-                            l.offset_left = Some(LengthSpec::Px(left_px));
-                            l.padding_left = Some(LengthSpec::Px(10.0));
-                            l.padding_right = Some(LengthSpec::Px(10.0));
-                            l.padding_top = Some(LengthSpec::Px(3.0));
-                            l.padding_bottom = Some(LengthSpec::Px(3.0));
-                        }),
-                )
-                .children((view::widget(on_media_text(
-                    &comment.text,
-                    TypeRole::Body,
-                    TextWeight::Semibold,
-                    Some(1),
-                )),));
-                container.add(pill);
+            if !positioned.is_empty() {
+                for item in positioned.iter().take(8) {
+                    let (top_px, left_px) = match item.mode {
+                        DanmakuMode::Top => (
+                            22.0 + (item.lane as f32) * 40.0,
+                            (item.x_norm * 860.0).clamp(160.0, 420.0),
+                        ),
+                        DanmakuMode::Bottom => (
+                            (400.0 - (item.lane as f32) * 40.0).max(260.0),
+                            (item.x_norm * 860.0).clamp(160.0, 420.0),
+                        ),
+                        DanmakuMode::Scroll => (
+                            76.0 + (item.lane as f32) * 44.0,
+                            (item.x_norm * 860.0).clamp(16.0, 620.0),
+                        ),
+                    };
+                    let pill = view::widget(
+                        Stack::row(0.0)
+                            .radius(RadiusTier::Sm)
+                            .surface(SemanticColorRole::ModalScrim)
+                            .with_layout(move |l| {
+                                l.position = PositionSpec::Absolute;
+                                l.offset_top = Some(LengthSpec::Px(top_px));
+                                l.offset_left = Some(LengthSpec::Px(left_px));
+                                l.padding_left = Some(LengthSpec::Px(10.0));
+                                l.padding_right = Some(LengthSpec::Px(10.0));
+                                l.padding_top = Some(LengthSpec::Px(3.0));
+                                l.padding_bottom = Some(LengthSpec::Px(3.0));
+                            }),
+                    )
+                    .children((view::widget(on_media_text(
+                        &item.text,
+                        TypeRole::Body,
+                        TextWeight::Semibold,
+                        Some(1),
+                    )),));
+                    container.add(pill);
+                }
+            } else {
+                for (idx, comment) in fallback_comments.iter().take(6).enumerate() {
+                    let (top_px, left_px) = match comment.mode {
+                        DanmakuMode::Top => (114.0, 270.0),
+                        _ => LANE_OFFSETS[idx % LANE_OFFSETS.len()],
+                    };
+                    let pill = view::widget(
+                        Stack::row(0.0)
+                            .radius(RadiusTier::Sm)
+                            .surface(SemanticColorRole::ModalScrim)
+                            .with_layout(move |l| {
+                                l.position = PositionSpec::Absolute;
+                                l.offset_top = Some(LengthSpec::Px(top_px));
+                                l.offset_left = Some(LengthSpec::Px(left_px));
+                                l.padding_left = Some(LengthSpec::Px(10.0));
+                                l.padding_right = Some(LengthSpec::Px(10.0));
+                                l.padding_top = Some(LengthSpec::Px(3.0));
+                                l.padding_bottom = Some(LengthSpec::Px(3.0));
+                            }),
+                    )
+                    .children((view::widget(on_media_text(
+                        &comment.text,
+                        TypeRole::Body,
+                        TextWeight::Semibold,
+                        Some(1),
+                    )),));
+                    container.add(pill);
+                }
             }
         })
         .into_any()
@@ -470,10 +516,9 @@ fn build_drawer_episodes(app: &AninekoApp) -> view::AnyView {
                 .children((
                     view::widget(styled_text(
                         format!(
-                            "{}第 {} 话 · {}",
+                            "{}{}",
                             if active { "▶ " } else { "" },
-                            format_ep(ep.number),
-                            ep.display_title()
+                            format_episode_heading(ep.number, ep.display_title())
                         ),
                         TypeRole::Meta,
                         if active {

@@ -40,6 +40,7 @@ pub(crate) struct TextureStore {
     owned: HashMap<String, nana_gpu::wgpu::Texture>,
     uploaded_catalog: bool,
     last_piece_sig: u64,
+    last_video_gen: u64,
 }
 
 impl Default for TextureStore {
@@ -56,6 +57,7 @@ impl TextureStore {
             owned: HashMap::new(),
             uploaded_catalog: false,
             last_piece_sig: 0,
+            last_video_gen: 0,
         }
     }
 
@@ -69,6 +71,7 @@ impl TextureStore {
         self.owned.clear();
         self.uploaded_catalog = false;
         self.last_piece_sig = 0;
+        self.last_video_gen = 0;
     }
 
     /// Uploads all procedural anime posters, 16:9 thumbnails, Hero backdrops, and the player frame
@@ -109,6 +112,22 @@ impl TextureStore {
         let (w, h, rgba) = render_piece_map(512, 104, pieces);
         self.upload_rgba(gpu, PIECE_MAP_SLOT, w, h, &rgba);
         self.last_piece_sig = sig;
+    }
+
+    /// Uploads any newly published frame from `anineko-media`'s [`VideoFrameSlot`] onto
+    /// `PLAYER_FRAME_SLOT` (`HostTexture`) without blocking playback.
+    pub(crate) fn sync_video_frame(
+        &mut self,
+        gpu: &GpuContext,
+        slot: &anineko_app::VideoFrameSlot,
+    ) {
+        if let Some(frame) = slot.take_if_newer(&mut self.last_video_gen)
+            && frame.width > 0
+            && frame.height > 0
+            && let Some(rgba) = frame.to_tightly_packed_rgba()
+        {
+            self.upload_rgba(gpu, PLAYER_FRAME_SLOT, frame.width, frame.height, &rgba);
+        }
     }
 
     fn upload_rgba(&mut self, gpu: &GpuContext, slot: &str, width: u32, height: u32, rgba: &[u8]) {

@@ -1,6 +1,7 @@
 //! Application state machine, navigation model, action dispatcher, command palette search,
 //! toast queue, pluggable Wave 3 service hooks, and atomic settings persistence for Anineko.
 
+pub mod live;
 pub mod persistence;
 pub mod seed;
 pub mod services;
@@ -15,10 +16,14 @@ use anineko_core::{
     ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent, ThemePreference,
     WindowMaterialPreference, format_jellyfin_episode_path,
 };
+use anineko_danmaku::{DanmakuLayoutConfig, DanmakuLayoutEngine, DanmakuMatchQuery};
 use anineko_download::AddDownloadRequest;
+use anineko_source::SourceQuery;
 use serde::{Deserialize, Serialize};
 
-pub use anineko_media::{PlaybackState, VideoBackendKind};
+pub use anineko_danmaku::PositionedDanmaku;
+pub use anineko_media::{PlaybackState, VideoBackendKind, VideoFrameSlot};
+pub use live::{LiveRuntimeConfig, LiveServiceHooks};
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
 pub use services::{AppServiceHooks, NoopServiceHooks};
@@ -368,6 +373,14 @@ pub enum AppAction {
 
     // Local Media Library
     ClearStreamCache,
+    HardlinkDownload(DownloadId),
+
+    // Bangumi Account
+    ConnectBangumiToken {
+        access_token: String,
+        username: Option<String>,
+    },
+    DisconnectBangumi,
 
     // Overlays, Command Palette & Toasts
     ToggleCommandPalette,
@@ -492,7 +505,7 @@ impl AninekoApp {
                 || "第 9 话 旅途的彼端".into(),
                 |e| e.display_title().to_owned(),
             ),
-            source_label: "LoliHouse · 1080p HEVC 10-bit · 简繁内封".into(),
+            source_label: "LoliHouse · 1080p HEVC".into(),
             stream_uri: "http://127.0.0.1:18920/stream/dl-frieren-ep09/0".into(),
             download_id: selected_download_id.clone(),
             state: PlaybackState::Playing,
@@ -558,6 +571,129 @@ impl AninekoApp {
     /// Replaces the service hooks implementation (used during Wave 3 wiring).
     pub fn set_services(&mut self, services: Arc<dyn AppServiceHooks>) {
         self.services = services;
+    }
+
+    /// Exposes the lock-free [`VideoFrameSlot`] from the active media player backend when available.
+    #[must_use]
+    pub fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
+        self.services.video_frame_slot()
+    }
+
+    /// Polls live backend snapshots (`DownloadManager` + `MediaPlayer`) on a throttled cadence
+    /// and merges updates into UI state without blocking the UI thread.
+    ///
+    /// Returns `true` if any visible application state changed and warrants a redraw.
+    pub fn tick_live_services(&mut self) -> bool {
+        let mut changed = false;
+
+        if let Some(dl_snap) = self.services.poll_download_manager_snapshot() {
+            if dl_snap.dht_nodes > 0 && self.dht_nodes != dl_snap.dht_nodes {
+                self.dht_nodes = dl_snap.dht_nodes;
+                changed = true;
+            }
+            if !dl_snap.tasks.is_empty() {
+                for live_task in dl_snap.tasks {
+                    if let Some(existing) = self
+                        .catalog
+                        .downloads
+                        .iter_mut()
+                        .find(|t| t.id == live_task.id)
+                    {
+                        if *existing != live_task {
+                            *existing = live_task;
+                            changed = true;
+                        }
+                    } else {
+                        self.catalog.downloads.insert(0, live_task);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if self.playback.state == PlaybackState::Playing
+            && let Some(pb_snap) = self.services.poll_playback_snapshot()
+            && pb_snap.source.is_some()
+        {
+            if (self.playback.position_secs - pb_snap.position_secs).abs() > 0.05 {
+                self.playback.position_secs = pb_snap.position_secs;
+                changed = true;
+            }
+            if pb_snap.duration_secs > 0.0
+                && (self.playback.duration_secs - pb_snap.duration_secs).abs() > 0.5
+            {
+                self.playback.duration_secs = pb_snap.duration_secs;
+                changed = true;
+            }
+            if pb_snap.buffered_until_secs > 0.0 {
+                self.playback.buffered_until_secs = pb_snap.buffered_until_secs;
+            }
+            if let Some(backend) = pb_snap.backend
+                && self.playback.backend != backend
+            {
+                self.playback.backend = backend;
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    /// Queries the live multi-source aggregator for a subject/episode and refreshes `catalog.sources`
+    /// if live ranked candidates are returned.
+    pub fn refresh_episode_sources(
+        &mut self,
+        subject_id: SubjectId,
+        episode: Option<f32>,
+    ) -> usize {
+        let Some(subject) = self.subject(subject_id) else {
+            return 0;
+        };
+        let mut query = SourceQuery::new(subject.display_title()).with_subject(subject_id);
+        if let Some(ep) = episode {
+            query = query.with_episode(ep);
+        }
+        if let Some(items) = self.services.query_sources(&query) {
+            let count = items.len();
+            self.catalog.sources = items;
+            count
+        } else {
+            0
+        }
+    }
+
+    /// Computes collision-free positioned danmaku items at the current playback timestamp using
+    /// the live [`DanmakuLayoutEngine`] when attached, or a deterministic engine pass over the
+    /// loaded comment pool in offline / `--visual-capture` mode.
+    #[must_use]
+    pub fn positioned_danmaku(&self) -> Vec<PositionedDanmaku> {
+        if !self.playback.danmaku_enabled {
+            return Vec::new();
+        }
+        if let Some(live) = self.services.layout_danmaku_at(self.playback.position_secs)
+            && !live.is_empty()
+        {
+            return live;
+        }
+        let mut engine = DanmakuLayoutEngine::new(DanmakuLayoutConfig {
+            opacity: self.playback.danmaku_opacity,
+            density: self.settings.player.danmaku_density,
+            lane_height_norm: 0.085,
+            horizontal_gap_norm: 0.12,
+            reference_viewport_width_px: 760.0,
+            ..DanmakuLayoutConfig::default()
+        });
+        engine.load_comments(self.catalog.danmaku.clone());
+        let target = self.playback.position_secs;
+        engine.seek((target - 5.0).max(0.0));
+        let mut items = Vec::new();
+        for step in 0..=10 {
+            let t = ((target - 5.0).max(0.0)) + f64::from(step) * 0.5;
+            if t <= target + 0.01 {
+                items = engine.layout_at(t);
+            }
+        }
+        items
     }
 
     /// Convenience helper for direct navigation.
@@ -818,6 +954,7 @@ impl AninekoApp {
                 }
             }
             AppAction::PauseAllDownloads => {
+                self.services.on_pause_all_downloads();
                 for task in &mut self.catalog.downloads {
                     if matches!(
                         task.state,
@@ -827,12 +964,12 @@ impl AninekoApp {
                         task.download_bps = 0;
                         task.upload_bps = 0;
                         task.eta_secs = None;
-                        self.services.on_download_paused(&task.id);
                     }
                 }
                 self.push_toast("已暂停全部活跃任务", None, ToastSeverity::Info);
             }
             AppAction::ResumeAllDownloads => {
+                self.services.on_resume_all_downloads();
                 for task in &mut self.catalog.downloads {
                     if task.state == DownloadState::Paused {
                         let done = task.progress >= 0.999;
@@ -845,7 +982,6 @@ impl AninekoApp {
                             task.download_bps = 4_800_000;
                             task.upload_bps = 350_000;
                         }
-                        self.services.on_download_resumed(&task.id);
                     }
                 }
                 self.push_toast("已恢复全部已暂停任务", None, ToastSeverity::Success);
@@ -926,6 +1062,7 @@ impl AninekoApp {
                 self.batch_cache_unwatched(subject_id);
             }
             AppAction::ClearStreamCache => {
+                self.services.on_evict_stream_cache();
                 let before = self.catalog.library.len();
                 self.catalog
                     .library
@@ -936,6 +1073,52 @@ impl AninekoApp {
                     Some("永久媒体库硬链接文件不受影响".into()),
                     ToastSeverity::Success,
                 );
+            }
+            AppAction::HardlinkDownload(id) => {
+                if let Some(task) = self.catalog.downloads.iter().find(|d| d.id == id).cloned() {
+                    let (title, season) = task
+                        .subject_id
+                        .and_then(|sid| self.subject(sid))
+                        .map_or((task.name.clone(), 1), |s| {
+                            (s.display_title().to_owned(), s.season_number.max(1))
+                        });
+                    self.services.on_hardlink_to_library(
+                        &id,
+                        0,
+                        &title,
+                        season,
+                        task.episode_number.unwrap_or(1.0),
+                        Some("LoliHouse"),
+                    );
+                    self.push_toast(
+                        "已触发 Windows NTFS 硬链接归档",
+                        Some(title),
+                        ToastSeverity::Success,
+                    );
+                }
+            }
+            AppAction::ConnectBangumiToken {
+                access_token,
+                username,
+            } => {
+                if let Some(account) = self
+                    .services
+                    .on_bangumi_connect(&access_token, username.as_deref())
+                {
+                    self.settings.bangumi = account;
+                    self.push_toast("已连接 Bangumi 账号", None, ToastSeverity::Success);
+                } else {
+                    self.settings.bangumi.connected = true;
+                    if username.is_some() {
+                        self.settings.bangumi.username = username;
+                    }
+                    self.push_toast("Bangumi 令牌已配置", None, ToastSeverity::Info);
+                }
+            }
+            AppAction::DisconnectBangumi => {
+                self.services.on_bangumi_disconnect();
+                self.settings.bangumi = Default::default();
+                self.push_toast("已断开 Bangumi 账号连接", None, ToastSeverity::Info);
             }
             AppAction::ToggleCommandPalette => {
                 self.command_palette_open = !self.command_palette_open;
@@ -1473,13 +1656,18 @@ impl AninekoApp {
             .find(|d| d.subject_id == Some(subject_id))
             .map(|d| d.id.clone());
 
+        let effective_uri = matching_dl
+            .as_ref()
+            .and_then(|dl_id| self.services.on_start_streaming(dl_id, 0))
+            .unwrap_or(stream_uri);
+
         self.playback = PlaybackSession {
             subject_id,
             episode_id: ep_id,
             episode_number: ep_num,
             episode_title: ep_title,
             source_label,
-            stream_uri: stream_uri.clone(),
+            stream_uri: effective_uri.clone(),
             download_id: matching_dl,
             state: PlaybackState::Playing,
             position_secs: resume_pos,
@@ -1498,7 +1686,17 @@ impl AninekoApp {
         };
         self.route = Route::Player;
         self.services
-            .on_playback_open(&stream_uri, subject_id, ep_id);
+            .on_playback_open(&effective_uri, subject_id, ep_id);
+        if let Some(comments) = self.services.query_danmaku(&DanmakuMatchQuery {
+            file_name: effective_uri.clone(),
+            file_size_bytes: None,
+            head_16mb_md5: None,
+            subject_id: Some(subject_id),
+            episode: Some(ep_num),
+        }) && !comments.is_empty()
+        {
+            self.catalog.danmaku = comments;
+        }
         self.push_toast(
             format!(
                 "正在播放《{}》第 {} 话",
@@ -1829,6 +2027,65 @@ pub fn file_priority_label(priority: FilePriority) -> &'static str {
     }
 }
 
+/// Formats an episode heading (`第 8 话 · 葬送的芙莉莲`) while stripping any redundant
+/// leading `第 N 话` / `第 N 集` prefix that may arrive from external APIs.
+#[must_use]
+pub fn format_episode_heading(episode_number: f32, raw_title: &str) -> String {
+    let ep_str = format_ep(episode_number);
+    let cleaned = strip_leading_episode_prefix(raw_title);
+    if cleaned.is_empty() {
+        format!("第 {ep_str} 话")
+    } else {
+        format!("第 {ep_str} 话 · {cleaned}")
+    }
+}
+
+fn strip_leading_episode_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_di) = trimmed.strip_prefix('第') {
+        let rest = after_di.trim_start();
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_end > 0 {
+            let after_num = rest[num_end..].trim_start();
+            for suffix in ['话', '話', '集'] {
+                if let Some(tail) = after_num.strip_prefix(suffix) {
+                    return tail.trim_start_matches([' ', '·', '-', ':', '：']);
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+/// Shortens long Windows or POSIX paths into a crisp tail-preserving display string
+/// (using forward slashes so single-line `PropertyGrid` cells never break at `C:\`).
+#[must_use]
+pub fn compact_display_path(path: &str, max_chars: usize) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        let tail2 = format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if tail2.chars().count() <= max_chars {
+            return tail2;
+        }
+    }
+    if let Some(last) = parts.last() {
+        let tail1 = format!("…/{last}");
+        if tail1.chars().count() <= max_chars {
+            return tail1;
+        }
+    }
+    let keep = max_chars.saturating_sub(1);
+    let chars: Vec<char> = normalized.chars().collect();
+    let start = chars.len().saturating_sub(keep);
+    format!("…{}", chars[start..].iter().collect::<String>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2024,5 +2281,89 @@ mod tests {
 
         app.dispatch(AppAction::ExecuteCommand("subject:395490".into()));
         assert_eq!(app.route, Route::Detail(395_490));
+    }
+
+    #[test]
+    fn episode_heading_deduplicates_prefix_and_compact_path_stays_readable() {
+        assert_eq!(
+            format_episode_heading(8.0, "葬送的芙莉莲"),
+            "第 8 话 · 葬送的芙莉莲"
+        );
+        assert_eq!(
+            format_episode_heading(8.0, "第 8 话 葬送的芙莉莲"),
+            "第 8 话 · 葬送的芙莉莲"
+        );
+        assert_eq!(format_episode_heading(1.0, "第1话"), "第 1 话");
+
+        let compact = compact_display_path(r"C:\Users\Demo\AppData\Local\Anineko\stream_cache", 28);
+        assert_eq!(compact, "…/Anineko/stream_cache");
+        assert!(!compact.ends_with(":\\"));
+    }
+
+    #[test]
+    fn live_service_hooks_wires_all_five_backend_crates_end_to_end() {
+        let paths = temp_app_paths("live-wiring");
+        let settings = AppSettings::default();
+        let hooks = LiveServiceHooks::start(LiveRuntimeConfig::offline_for_tests(
+            paths.clone(),
+            settings,
+        ))
+        .expect("start offline live runtime");
+
+        let mut app = AninekoApp::new(paths.clone(), hooks.clone());
+
+        // 1. Bangumi TrackerService: connect token, update collection & episode check-in.
+        app.dispatch(AppAction::ConnectBangumiToken {
+            access_token: "test-pat-123".into(),
+            username: Some("sena".into()),
+        });
+        assert!(app.settings.bangumi.connected);
+        assert!(hooks.tracker().is_authenticated());
+        app.dispatch(AppAction::SetSubjectCollection {
+            subject_id: 400_602,
+            status: CollectionStatus::Watching,
+        });
+        app.dispatch(AppAction::QuickCheckInNext(400_602));
+
+        // 2. SourceAggregator: query and rank sources via MockHlsAdapter.
+        let found_sources = app.refresh_episode_sources(400_602, Some(8.0));
+        assert!(found_sources > 0);
+        assert!(!app.catalog.sources.is_empty());
+
+        // 3. DownloadManager: poll snapshot & forward speed limit / pause / resume / evict commands.
+        let dl_snap = hooks.downloads().latest_snapshot();
+        assert!(dl_snap.stream_bridge_base_url.is_some());
+        app.dispatch(AppAction::SetSpeedLimitMode(SpeedLimitMode::Manual));
+        app.dispatch(AppAction::PauseAllDownloads);
+        app.dispatch(AppAction::ResumeAllDownloads);
+        app.dispatch(AppAction::ClearStreamCache);
+
+        // 4. MediaPlayer + VideoFrameSlot + 5. DanmakuLayoutEngine: open playback, seek, send live comment, render frame.
+        app.dispatch(AppAction::PlayEpisode {
+            subject_id: 400_602,
+            episode_id: Some(1_200_008),
+            source_id: None,
+        });
+        app.dispatch(AppAction::SeekPlayback(12.0));
+        app.dispatch(AppAction::SendDanmaku("实时弹幕测试！".into()));
+
+        let slot = app.video_frame_slot().expect("live VideoFrameSlot exposed");
+        let _ = app.tick_live_services();
+        assert!(
+            slot.generation() > 0,
+            "live MediaPlayer must publish frames into VideoFrameSlot"
+        );
+        let positioned = app.positioned_danmaku();
+        assert!(
+            positioned.iter().any(|d| d.text == "实时弹幕测试！"),
+            "live DanmakuLayoutEngine must emit user-posted live comment"
+        );
+
+        app.dispatch(AppAction::DisconnectBangumi);
+        assert!(!app.settings.bangumi.connected);
+        assert!(!hooks.tracker().is_authenticated());
+
+        hooks.shutdown();
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }
