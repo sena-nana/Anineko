@@ -16,16 +16,15 @@ use std::sync::Arc;
 
 use anineko_app::{AninekoApp, AppAction, Route};
 use anineko_core::BangumiSubject;
-use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, ControlSize, Entity, LengthSpec, OverflowSpec,
+    Activate, AlignSpec, Button, ContentFit, Entity, LengthSpec, OverflowSpec, PointerEventsSpec,
     PositionSpec, RadiusTier, SemanticColorRole, Stack, Thumbnail, Toast, ViewContext,
     WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, SemanticColorMix, TextWeight, TypeRole};
 
-use crate::design::{muted_text, styled_text};
+use crate::design::{muted_text, overlay_hit_button, styled_text};
 use crate::textures::poster_slot;
 use crate::theme::paint_rgba;
 
@@ -58,6 +57,32 @@ pub(crate) fn build_page(app: &AninekoApp) -> view::AnyView {
         Route::Library => library::view(app),
         Route::Settings => settings::view(app),
     }
+}
+
+/// Transparent full-poster hit target with subtle azure tint + border on hover/press so the
+/// artwork is never covered by an opaque solid fill.
+pub(crate) fn poster_hit_button() -> Button {
+    overlay_hit_button(Some(RadiusTier::Lg), |s| {
+        s.interaction.hovered.background_mix =
+            Some(SemanticColorMix::alpha(SemanticColorRole::Accent, 0.08));
+        s.interaction.hovered.border = Some(SemanticColorRole::Accent);
+        s.interaction.pressed.background_mix =
+            Some(SemanticColorMix::alpha(SemanticColorRole::Accent, 0.14));
+        s.interaction.pressed.border = Some(SemanticColorRole::AccentStrong);
+        let l = Arc::make_mut(&mut s.layout);
+        l.theme.border_width = None;
+        l.border_width = Some(2.0);
+    })
+}
+
+/// Transparent title-area hit target placed behind caption text with subtle azure hover wash.
+pub(crate) fn poster_title_hit_button() -> Button {
+    overlay_hit_button(Some(RadiusTier::Sm), |s| {
+        s.interaction.hovered.background_mix =
+            Some(SemanticColorMix::alpha(SemanticColorRole::Accent, 0.08));
+        s.interaction.pressed.background_mix =
+            Some(SemanticColorMix::alpha(SemanticColorRole::Accent, 0.14));
+    })
 }
 
 /// Clean 2:3 Bangumi anime poster tile with `RadiusTier::Lg` (`15px`) corners,
@@ -99,19 +124,7 @@ pub(crate) fn poster_tile(
     }
 
     // Transparent full-poster hit target so clicking the artwork enters Watch directly.
-    let mut poster_hit = Button::new("")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    {
-        let l = Arc::make_mut(&mut poster_hit.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        poster_hit.style.control_padding_x = None;
-        poster_hit.style.radius = Some(RadiusTier::Lg);
-    }
+    let poster_hit = poster_hit_button();
 
     let unwatched = subject.unwatched_aired_count();
     let art_box = view::widget(
@@ -183,18 +196,17 @@ pub(crate) fn poster_tile(
         }));
     });
 
-    let mut title_hit = Button::new("")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    {
-        let l = Arc::make_mut(&mut title_hit.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        title_hit.style.control_padding_x = None;
-    }
+    let title_hit = poster_title_hit_button();
+    let mut title_text = styled_text(
+        subject.display_title(),
+        TypeRole::Body,
+        TextWeight::Semibold,
+        None,
+        Some(1),
+    );
+    Arc::make_mut(&mut title_text.style.layout).pointer_events = Some(PointerEventsSpec::None);
+    let mut sub_text = muted_text(sub_line);
+    Arc::make_mut(&mut sub_text.style.layout).pointer_events = Some(PointerEventsSpec::None);
 
     let meta_block = view::widget(Stack::column(2.0).width(LengthSpec::Fill).with_layout(|l| {
         l.position = PositionSpec::Relative;
@@ -205,17 +217,11 @@ pub(crate) fn poster_tile(
         l.padding_top = Some(LengthSpec::Px(2.0));
     }))
     .children((
-        view::widget(styled_text(
-            subject.display_title(),
-            TypeRole::Body,
-            TextWeight::Semibold,
-            None,
-            Some(1),
-        )),
-        view::widget(muted_text(sub_line)),
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::Navigate(Route::Watch(subject_id)));
         }),
+        view::widget(title_text),
+        view::widget(sub_text),
     ));
 
     view::widget(Stack::column(7.0).with_layout(|l| {

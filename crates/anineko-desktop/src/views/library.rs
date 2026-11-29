@@ -20,9 +20,9 @@ use anineko_app::{
 };
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, ControlSize, IconButton, IconGlyph, JustifySpec,
-    LengthSpec, NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
+    Activate, AlignSpec, ContentFit, ControlSize, IconButton, IconGlyph, JustifySpec, LengthSpec,
+    NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
+    SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 use nana_ui::{ButtonKind, ThemeAppearance};
@@ -39,7 +39,7 @@ use crate::design::{
 use crate::shell::resolve_theme;
 use crate::textures::poster_slot;
 use crate::theme::paint_rgba;
-use crate::views::{poster_rows, send_action};
+use crate::views::{poster_hit_button, poster_rows, poster_title_hit_button, send_action};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let is_dark = resolve_theme(app.settings.theme) == ThemeAppearance::Dark;
@@ -461,19 +461,7 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
     }))
     .children((view::widget(bottom_text),));
 
-    let mut poster_hit = Button::new("")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    {
-        let l = Arc::make_mut(&mut poster_hit.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        poster_hit.style.control_padding_x = None;
-        poster_hit.style.radius = Some(RadiusTier::Lg);
-    }
+    let poster_hit = poster_hit_button();
 
     let play_title_art = play_title.clone();
     let play_path_art = play_path.clone();
@@ -508,20 +496,20 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
         }),
     ));
 
-    let mut title_hit = Button::new("")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    {
-        let l = Arc::make_mut(&mut title_hit.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        title_hit.style.control_padding_x = None;
-    }
+    let title_hit = poster_title_hit_button();
 
     let sub_line = format!("{} · 点击本地播放", group.origin.label_zh());
+    let mut title_text = styled_text(
+        &group.title,
+        TypeRole::Body,
+        TextWeight::Semibold,
+        None,
+        Some(1),
+    );
+    Arc::make_mut(&mut title_text.style.layout).pointer_events = Some(PointerEventsSpec::None);
+    let mut sub_text = muted_text(sub_line);
+    Arc::make_mut(&mut sub_text.style.layout).pointer_events = Some(PointerEventsSpec::None);
+
     let meta_block = view::widget(Stack::column(2.0).width(LengthSpec::Fill).with_layout(|l| {
         l.position = PositionSpec::Relative;
         l.align_items = AlignSpec::Stretch;
@@ -531,14 +519,6 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
         l.padding_top = Some(LengthSpec::Px(2.0));
     }))
     .children((
-        view::widget(styled_text(
-            &group.title,
-            TypeRole::Body,
-            TextWeight::Semibold,
-            None,
-            Some(1),
-        )),
-        view::widget(muted_text(sub_line)),
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
             send_action(
                 cx,
@@ -550,6 +530,8 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
                 },
             );
         }),
+        view::widget(title_text),
+        view::widget(sub_text),
     ));
 
     view::widget(Stack::column(7.0).with_layout(|l| {

@@ -7,7 +7,8 @@ use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
     AlignSpec, Button, ControlSize, Divider, JustifySpec, LengthSpec, MediaTransportIcons,
-    RadiusTier, SemanticColorRole, Stack, Text, WhiteSpaceSpec, WordBreakSpec,
+    NodeStyle, PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, Text,
+    WhiteSpaceSpec, WordBreakSpec,
 };
 use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
@@ -190,6 +191,41 @@ pub(crate) fn secondary_button(label: impl Into<String>, size: ControlSize) -> B
     Button::new(label.into())
         .kind(ButtonKind::Subtle)
         .size(size)
+}
+
+/// Builds a full-bleed `Absolute` overlay [`Button`] hit target opted into
+/// [`Button::colors_from_style`] so NanaUI's `ButtonKind::Ghost` recipe does
+/// not overwrite custom hover/press/focus backgrounds during projection.
+pub(crate) fn overlay_hit_button(
+    radius: Option<RadiusTier>,
+    configure: impl FnOnce(&mut NodeStyle),
+) -> Button {
+    let mut btn = Button::new("")
+        .kind(ButtonKind::Ghost)
+        .size(ControlSize::Small)
+        .colors_from_style();
+    btn.style.shape = None;
+    btn.style.radius = radius;
+    btn.style.control_padding_x = None;
+    btn.style.control_height = None;
+    btn.style.background = None;
+    btn.style.border = None;
+    btn.style.interaction.hovered = SemanticPaint::default();
+    btn.style.interaction.pressed = SemanticPaint::default();
+    btn.style.interaction.focused = SemanticPaint::FOCUS_BORDER;
+    {
+        let l = Arc::make_mut(&mut btn.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+        if radius == Some(RadiusTier::Full) {
+            l.paint.border_radii = Some(crate::capsule::full_pill_radii());
+        }
+    }
+    configure(&mut btn.style);
+    btn
 }
 
 pub(crate) fn transport_icons() -> MediaTransportIcons {

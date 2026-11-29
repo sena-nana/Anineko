@@ -26,7 +26,7 @@ use nana_ui::{ButtonKind, Icon};
 
 use crate::design::{
     CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, SETTINGS_ICON,
-    styled_text,
+    overlay_hit_button, styled_text,
 };
 use crate::views::send_action;
 
@@ -435,27 +435,12 @@ fn nav_sidebar_item(
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let mut hit_btn = Button::new("")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    hit_btn.style.radius = Some(RadiusTier::Full);
-    hit_btn.style.control_padding_x = None;
-    if active {
-        hit_btn.style.interaction.hovered.background = None;
-        hit_btn.style.interaction.pressed.background = None;
-    } else {
-        hit_btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
-        hit_btn.style.interaction.pressed.background = Some(SemanticColorRole::Active);
-    }
-    {
-        let l = Arc::make_mut(&mut hit_btn.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        l.paint.border_radii = Some(full_pill_radii());
-    }
+    let hit_btn = overlay_hit_button(Some(RadiusTier::Full), |s| {
+        if !active {
+            s.interaction.hovered.background = Some(SemanticColorRole::Hover);
+            s.interaction.pressed.background = Some(SemanticColorRole::Active);
+        }
+    });
 
     let mut pill_row = Stack::row(10.0)
         .width(LengthSpec::Fill)

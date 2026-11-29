@@ -27,10 +27,10 @@ use anineko_core::{
 };
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
-    Activate, AlignSpec, AppTitleBar, Button, CommandPalette, CommandPaletteEvent,
-    CommandPaletteItem, ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError,
-    IconButton, IconGlyph, JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost,
-    PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
+    Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
+    ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
+    JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost, PanelInsets,
+    PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
     SemanticColorRole, StableNodeId, Stack, TextChanged, TextInput, TextSubmitted, Toast,
     ToastDismissed, ToastStack, ToastTone, View, WhiteSpaceSpec,
 };
@@ -53,7 +53,7 @@ use crate::capsule::{
 use crate::design::{
     BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON, MOON_ICON, REFRESH_ICON, SEARCH_ICON,
     SPARKLES_ICON, SUN_ICON, VIDEO_ICON, body_text, ghost_button, meta_text, muted_text,
-    primary_button, quiet_badge, secondary_button, styled_text,
+    overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::textures::TextureStore;
 use crate::theme::{self, compile_anineko_theme, paint_rgba};
@@ -1587,30 +1587,18 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let mut account_hit = Button::new("")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    account_hit.style.radius = Some(RadiusTier::Full);
-    account_hit.style.control_padding_x = None;
-    account_hit.style.interaction.hovered.background = Some(if connected {
-        SemanticColorRole::SelectedHover
-    } else {
-        SemanticColorRole::Hover
+    let account_hit = overlay_hit_button(Some(RadiusTier::Full), |s| {
+        s.interaction.hovered.background = Some(if connected {
+            SemanticColorRole::SelectedHover
+        } else {
+            SemanticColorRole::Hover
+        });
+        s.interaction.pressed.background = Some(if connected {
+            SemanticColorRole::SelectedPressed
+        } else {
+            SemanticColorRole::Active
+        });
     });
-    account_hit.style.interaction.pressed.background = Some(if connected {
-        SemanticColorRole::SelectedPressed
-    } else {
-        SemanticColorRole::Active
-    });
-    {
-        let l = Arc::make_mut(&mut account_hit.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        l.paint.border_radii = Some(full_pill_radii());
-    }
 
     let dot = view::widget(
         Stack::row(0.0)
@@ -2618,6 +2606,145 @@ mod tests {
         app.discover_tab = DiscoverTab::Featured;
         let feat_vis = collect_visible_subjects(&app);
         assert!(feat_vis.len() <= 20);
+    }
+
+    #[test]
+    fn overlay_hit_buttons_do_not_cover_covers_or_active_sidebar_with_opaque_hover() {
+        let mut app = AninekoApp::default();
+        app.settings.bangumi.connected = true;
+        let mut shell = AninekoShell::mount(app).expect("mount shell");
+
+        let is_button_kind = |kind: &nana_ui::runtime::NodeKind| {
+            matches!(kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "button")
+        };
+
+        // 1. Sidebar active & inactive overlay hit buttons:
+        //    Active pill_row has background == Accent; its child hit_btn must NOT paint an opaque hover fill.
+        {
+            let world = shell.document.context().world();
+            let nodes = world.extract_document(shell.document.document());
+            let mut active_sidebar_hits = 0usize;
+            let mut inactive_sidebar_hits = 0usize;
+            for node in &nodes {
+                if !is_button_kind(&node.kind) {
+                    continue;
+                }
+                let Some(style) = world.node_style(node.id) else {
+                    continue;
+                };
+                if style.layout.position != PositionSpec::Absolute
+                    || style.radius != Some(RadiusTier::Full)
+                {
+                    continue;
+                }
+                let Some(parent_id) = node.parent else {
+                    continue;
+                };
+                let Some(parent_style) = world.node_style(parent_id) else {
+                    continue;
+                };
+                if parent_style.layout.height != Some(LengthSpec::Px(38.0)) {
+                    continue;
+                }
+                if parent_style.background == Some(SemanticColorRole::Accent) {
+                    active_sidebar_hits += 1;
+                    assert!(
+                        style.interaction.hovered.background.is_none(),
+                        "active sidebar hit_btn must not paint opaque hover background"
+                    );
+                    assert!(style.interaction.hovered.background_mix.is_none());
+                    assert!(style.interaction.pressed.background.is_none());
+                    assert!(style.interaction.focused.background.is_none());
+                } else {
+                    inactive_sidebar_hits += 1;
+                    assert_eq!(
+                        style.interaction.hovered.background,
+                        Some(SemanticColorRole::Hover)
+                    );
+                }
+            }
+            assert_eq!(active_sidebar_hits, 1);
+            assert!(inactive_sidebar_hits >= 3);
+        }
+
+        // 2. Poster cover & title hit buttons (Tracking when populated, and Discover).
+        let check_posters = |shell: &AninekoShell, label: &str| {
+            let world = shell.document.context().world();
+            let nodes = world.extract_document(shell.document.document());
+            let mut poster_hits = 0usize;
+            let mut title_hits = 0usize;
+            for node in &nodes {
+                if !is_button_kind(&node.kind) {
+                    continue;
+                }
+                let Some(style) = world.node_style(node.id) else {
+                    continue;
+                };
+                if style.layout.position != PositionSpec::Absolute {
+                    continue;
+                }
+                match style.radius {
+                    Some(RadiusTier::Lg) => {
+                        poster_hits += 1;
+                        assert!(
+                            style.interaction.hovered.background.is_none(),
+                            "{label}: poster_hit must not paint solid hovered.background"
+                        );
+                        assert!(style.interaction.pressed.background.is_none());
+                        assert!(style.interaction.focused.background.is_none());
+                        assert!(style.interaction.hovered.background_mix.is_some());
+                        assert_eq!(
+                            style.interaction.hovered.border,
+                            Some(SemanticColorRole::Accent)
+                        );
+                    }
+                    Some(RadiusTier::Sm) => {
+                        title_hits += 1;
+                        assert!(
+                            style.interaction.hovered.background.is_none(),
+                            "{label}: title_hit must not paint solid hovered.background"
+                        );
+                        assert!(style.interaction.pressed.background.is_none());
+                        assert!(style.interaction.focused.background.is_none());
+                    }
+                    _ => {}
+                }
+            }
+            assert!(poster_hits > 0, "{label}: expected at least one poster_hit");
+            assert!(title_hits > 0, "{label}: expected at least one title_hit");
+        };
+
+        if !collect_visible_subjects(&shell.app).is_empty() {
+            check_posters(&shell, "Tracking");
+        }
+        shell
+            .apply_action(AppAction::Navigate(Route::Discover))
+            .expect("navigate to discover");
+        check_posters(&shell, "Discover");
+
+        // 3. Episode row hit buttons in Watch view.
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+        let world = shell.document.context().world();
+        let nodes = world.extract_document(shell.document.document());
+        let mut episode_hits = 0usize;
+        for node in &nodes {
+            if !is_button_kind(&node.kind) {
+                continue;
+            }
+            let Some(style) = world.node_style(node.id) else {
+                continue;
+            };
+            if style.layout.position == PositionSpec::Absolute && style.radius.is_none() {
+                episode_hits += 1;
+                assert!(style.interaction.hovered.background.is_none());
+                assert!(style.interaction.pressed.background.is_none());
+                assert!(style.interaction.focused.background.is_none());
+            }
+        }
+        assert!(episode_hits > 0, "Watch: expected episode row hit_btn");
     }
 
     #[test]

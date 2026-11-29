@@ -44,7 +44,8 @@ use crate::design::{
     CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON,
     LAYOUT_GRID_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAYLIST_ICON,
     SERVER_ICON, VSR_ICON, body_text, hairline_divider, meta_text, muted_text, on_media_text,
-    primary_button, quiet_badge, secondary_button, styled_text, transport_icons,
+    overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
+    transport_icons,
 };
 use crate::shell::resolve_theme;
 use crate::textures::{PLAYER_FRAME_SLOT, poster_slot};
@@ -1335,20 +1336,7 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
     }))
     .with(|slot| {
         if !is_unaired {
-            let mut hit_btn = Button::new("")
-                .kind(ButtonKind::Ghost)
-                .size(ControlSize::Small);
-            hit_btn.style.control_padding_x = None;
-            hit_btn.style.interaction.hovered.background = None;
-            hit_btn.style.interaction.pressed.background = None;
-            {
-                let l = Arc::make_mut(&mut hit_btn.style.layout);
-                l.position = PositionSpec::Absolute;
-                l.offset_left = Some(LengthSpec::Px(0.0));
-                l.offset_top = Some(LengthSpec::Px(0.0));
-                l.width = Some(LengthSpec::Percent(100.0));
-                l.height = Some(LengthSpec::Percent(100.0));
-            }
+            let hit_btn = overlay_hit_button(None, |_| {});
             slot.add(view::widget(hit_btn).on_cx::<Activate>(move |_, _, cx| {
                 send_action(
                     cx,
