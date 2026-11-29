@@ -1,10 +1,34 @@
 //! Bangumi OAuth2, seasonal recommendations, airing schedule, subject metadata,
 //! and 5-state collection / episode check-in synchronization.
 
+pub mod bangumi;
+pub mod service;
+pub mod token_store;
+
 use anineko_core::{
     BangumiSubject, CollectionStatus, DemoCatalog, EpisodeStatus, ScheduleDay, demo_catalog,
 };
 use thiserror::Error;
+
+/// Alias for [`BangumiSubject`] matching Bangumi anime tracking terminology.
+pub type AnimeSubject = BangumiSubject;
+
+pub use bangumi::{
+    BANGUMI_SUBJECT_TYPE_ANIME, BangumiClient, BangumiClientConfig, BangumiUserProfile,
+    CollectionUpdateRequest, DEFAULT_API_BASE, DEFAULT_OAUTH_BASE, DEFAULT_USER_AGENT,
+    EpisodeCollectionType, EpisodeCollectionUpdateRequest, OAuthConfig, SearchFilter, SearchResult,
+    SearchSort, SearchSubjectsRequest, UserEpisodeCollection, apply_user_episode_collections,
+    calendar_to_schedule_days, parse_calendar_json, parse_episodes_json,
+    parse_search_response_json, parse_subject_json, parse_user_collections_json,
+    parse_user_episodes_json, parse_user_profile_json, recalculate_subject_episode_counts,
+};
+pub use service::{TRACKER_CACHE_SCHEMA_VERSION, TrackerCache, TrackerService};
+#[cfg(windows)]
+pub use token_store::WindowsCredentialStore;
+pub use token_store::{
+    DEFAULT_CREDENTIAL_TARGET, DefaultTokenStore, FileTokenStore, MemoryTokenStore, StoredToken,
+    TokenStore,
+};
 
 /// Errors returned by Bangumi tracker operations.
 #[derive(Debug, Error)]
@@ -15,8 +39,14 @@ pub enum TrackerError {
     Unauthorized,
     #[error("subject {0} not found")]
     NotFound(u64),
+    #[error("episode {0} not found")]
+    EpisodeNotFound(u64),
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
     #[error("invalid response payload: {0}")]
     InvalidResponse(String),
+    #[error("local storage error: {0}")]
+    Storage(String),
 }
 
 /// Abstract Bangumi tracker contract implemented by live HTTP and offline demo backends.

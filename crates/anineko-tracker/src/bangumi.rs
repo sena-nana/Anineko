@@ -1,0 +1,1166 @@
+//! Typed Bangumi (`api.bgm.tv`) HTTP client and JSON payload mappers.
+//!
+//! Uses `ureq` (`=3.4.2`) with the required `User-Agent` header and optional OAuth2 /
+//! Personal Access Token (`Authorization: Bearer <token>`).
+
+use std::time::Duration;
+
+use anineko_core::{
+    AirDay, BangumiAccountConfig, BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus,
+    ScheduleDay, ScheduleEntry, SubjectImages,
+};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::TrackerError;
+
+/// Default Bangumi REST API base URL.
+pub const DEFAULT_API_BASE: &str = "https://api.bgm.tv";
+
+/// Default Bangumi OAuth2 web origin.
+pub const DEFAULT_OAUTH_BASE: &str = "https://bgm.tv";
+
+/// Required User-Agent string per Bangumi API guidelines.
+pub const DEFAULT_USER_AGENT: &str = "Anineko/0.1 (Windows; https://github.com/sena-nana/Anineko)";
+
+/// Bangumi anime subject type identifier (`2 = Anime`).
+pub const BANGUMI_SUBJECT_TYPE_ANIME: u8 = 2;
+
+/// Configuration for [`BangumiClient`].
+#[derive(Debug, Clone)]
+pub struct BangumiClientConfig {
+    pub api_base: String,
+    pub user_agent: String,
+    pub access_token: Option<String>,
+    pub timeout: Duration,
+}
+
+impl Default for BangumiClientConfig {
+    fn default() -> Self {
+        Self {
+            api_base: DEFAULT_API_BASE.to_owned(),
+            user_agent: DEFAULT_USER_AGENT.to_owned(),
+            access_token: None,
+            timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Bangumi OAuth2 application configuration for constructing authorization URLs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthConfig {
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub oauth_base: String,
+}
+
+impl OAuthConfig {
+    #[must_use]
+    pub fn new(client_id: impl Into<String>, redirect_uri: impl Into<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            redirect_uri: redirect_uri.into(),
+            oauth_base: DEFAULT_OAUTH_BASE.to_owned(),
+        }
+    }
+
+    /// Builds the browser authorization URL for Bangumi OAuth2 login.
+    pub fn authorize_url(&self, state: Option<&str>) -> Result<String, TrackerError> {
+        let mut url = Url::parse(&format!(
+            "{}/oauth/authorize",
+            self.oauth_base.trim_end_matches('/')
+        ))
+        .map_err(|err| TrackerError::InvalidRequest(err.to_string()))?;
+
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("client_id", &self.client_id);
+            pairs.append_pair("response_type", "code");
+            pairs.append_pair("redirect_uri", &self.redirect_uri);
+            if let Some(s) = state
+                && !s.is_empty()
+            {
+                pairs.append_pair("state", s);
+            }
+        }
+        Ok(url.into())
+    }
+}
+
+/// Sort ordering for `POST /v0/search/subjects`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSort {
+    #[default]
+    Match,
+    Heat,
+    Rank,
+    Score,
+}
+
+/// Filter options for `POST /v0/search/subjects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    #[serde(rename = "type", skip_serializing_if = "Vec::is_empty", default)]
+    pub subject_types: Vec<u8>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub tag: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nsfw: Option<bool>,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        Self {
+            subject_types: vec![BANGUMI_SUBJECT_TYPE_ANIME],
+            tag: Vec::new(),
+            nsfw: None,
+        }
+    }
+}
+
+/// Request body for `POST /v0/search/subjects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchSubjectsRequest {
+    pub keyword: String,
+    pub sort: SearchSort,
+    pub filter: SearchFilter,
+}
+
+impl SearchSubjectsRequest {
+    /// Creates an anime-only search request matching `keyword`.
+    #[must_use]
+    pub fn anime(keyword: impl Into<String>) -> Self {
+        Self {
+            keyword: keyword.into(),
+            sort: SearchSort::Match,
+            filter: SearchFilter::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_sort(mut self, sort: SearchSort) -> Self {
+        self.sort = sort;
+        self
+    }
+}
+
+/// Paginated subject search response mapped into domain subjects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub items: Vec<BangumiSubject>,
+    pub total: u32,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+/// Payload for `PUT /v0/users/-/collections/{subject_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionUpdateRequest {
+    #[serde(rename = "type")]
+    pub collection_type: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
+}
+
+impl CollectionUpdateRequest {
+    #[must_use]
+    pub const fn status(status: CollectionStatus) -> Self {
+        Self {
+            collection_type: status.bangumi_type_id(),
+            rate: None,
+            comment: None,
+            private: None,
+        }
+    }
+}
+
+/// Bangumi v0 episode collection type (`0=Unwatched, 1=Wish, 2=Watched, 3=Dropped`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum EpisodeCollectionType {
+    Unwatched = 0,
+    Wish = 1,
+    Watched = 2,
+    Dropped = 3,
+}
+
+impl EpisodeCollectionType {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Unwatched),
+            1 => Some(Self::Wish),
+            2 => Some(Self::Watched),
+            3 => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_episode_status(status: EpisodeStatus) -> Self {
+        match status {
+            EpisodeStatus::Watched => Self::Watched,
+            EpisodeStatus::Cached
+            | EpisodeStatus::Downloading
+            | EpisodeStatus::Unwatched
+            | EpisodeStatus::Unaired => Self::Unwatched,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_episode_status(self) -> EpisodeStatus {
+        match self {
+            Self::Watched => EpisodeStatus::Watched,
+            Self::Unwatched | Self::Wish | Self::Dropped => EpisodeStatus::Unwatched,
+        }
+    }
+}
+
+/// Payload for `PUT /v0/users/-/collections/-/episodes/{episode_id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeCollectionUpdateRequest {
+    #[serde(rename = "type")]
+    pub collection_type: u8,
+}
+
+impl EpisodeCollectionUpdateRequest {
+    #[must_use]
+    pub const fn new(ep_type: EpisodeCollectionType) -> Self {
+        Self {
+            collection_type: ep_type.as_u8(),
+        }
+    }
+}
+
+/// Episode progress entry returned by `GET /v0/users/-/collections/{subject_id}/episodes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserEpisodeCollection {
+    pub episode: EpisodeInfo,
+    pub collection_type: EpisodeCollectionType,
+}
+
+/// Authenticated user profile returned by `GET /v0/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BangumiUserProfile {
+    pub id: u64,
+    pub username: String,
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+}
+
+impl From<&BangumiUserProfile> for BangumiAccountConfig {
+    fn from(profile: &BangumiUserProfile) -> Self {
+        Self {
+            user_id: Some(profile.id),
+            username: Some(profile.username.clone()),
+            nickname: Some(profile.nickname.clone()),
+            avatar_url: profile.avatar_url.clone(),
+            connected: true,
+        }
+    }
+}
+
+/// Blocking HTTP client for Bangumi REST API (`api.bgm.tv`).
+#[derive(Clone)]
+pub struct BangumiClient {
+    agent: ureq::Agent,
+    api_base: String,
+    user_agent: String,
+    access_token: Option<String>,
+}
+
+impl std::fmt::Debug for BangumiClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BangumiClient")
+            .field("api_base", &self.api_base)
+            .field("user_agent", &self.user_agent)
+            .field("has_token", &self.access_token.is_some())
+            .finish()
+    }
+}
+
+impl Default for BangumiClient {
+    fn default() -> Self {
+        Self::new(BangumiClientConfig::default())
+    }
+}
+
+impl BangumiClient {
+    /// Constructs a new [`BangumiClient`] from explicit configuration.
+    #[must_use]
+    pub fn new(config: BangumiClientConfig) -> Self {
+        let agent_config = ureq::Agent::config_builder()
+            .timeout_global(Some(config.timeout))
+            .build();
+        let agent = ureq::Agent::new_with_config(agent_config);
+        Self {
+            agent,
+            api_base: config.api_base.trim_end_matches('/').to_owned(),
+            user_agent: config.user_agent,
+            access_token: config.access_token,
+        }
+    }
+
+    /// Creates a client with default settings and an optional Bearer token.
+    #[must_use]
+    pub fn with_token(access_token: Option<String>) -> Self {
+        Self::new(BangumiClientConfig {
+            access_token,
+            ..BangumiClientConfig::default()
+        })
+    }
+
+    /// Returns a cloned client with an updated Bearer token.
+    #[must_use]
+    pub fn with_updated_token(&self, access_token: Option<String>) -> Self {
+        let mut cloned = self.clone();
+        cloned.access_token = access_token;
+        cloned
+    }
+
+    /// Updates the Bearer token in place.
+    pub fn set_access_token(&mut self, access_token: Option<String>) {
+        self.access_token = access_token;
+    }
+
+    #[must_use]
+    pub fn has_token(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    }
+
+    #[must_use]
+    pub fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    #[must_use]
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    /// `GET /calendar` — fetches the 7-day airing calendar grouped by [`AirDay`].
+    pub fn fetch_calendar(&self) -> Result<Vec<(AirDay, Vec<BangumiSubject>)>, TrackerError> {
+        let url = format!("{}/calendar", self.api_base);
+        let body = self.get_text(&url, None)?;
+        parse_calendar_json(&body)
+    }
+
+    /// `POST /v0/search/subjects` — searches anime subjects with pagination.
+    pub fn search_subjects(
+        &self,
+        request: &SearchSubjectsRequest,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchResult, TrackerError> {
+        let url = format!(
+            "{}/v0/search/subjects?limit={}&offset={}",
+            self.api_base,
+            limit.clamp(1, 50),
+            offset
+        );
+        let body = self.post_json_text(&url, request)?;
+        parse_search_response_json(&body)
+    }
+
+    /// `GET /v0/subjects/{id}` — fetches full metadata for a single Bangumi subject.
+    pub fn fetch_subject(&self, subject_id: u64) -> Result<BangumiSubject, TrackerError> {
+        let url = format!("{}/v0/subjects/{subject_id}", self.api_base);
+        let body = self.get_text(&url, Some(subject_id))?;
+        parse_subject_json(&body)
+    }
+
+    /// `GET /v0/episodes?subject_id={id}` — fetches main-story episodes for a subject.
+    pub fn fetch_episodes(
+        &self,
+        subject_id: u64,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<EpisodeInfo>, TrackerError> {
+        let url = format!(
+            "{}/v0/episodes?subject_id={subject_id}&type=0&limit={}&offset={offset}",
+            self.api_base,
+            limit.clamp(1, 200)
+        );
+        let body = self.get_text(&url, Some(subject_id))?;
+        parse_episodes_json(&body)
+    }
+
+    /// Fetches a subject's detail along with its episode list (and user episode progress if authenticated).
+    pub fn fetch_subject_with_episodes(
+        &self,
+        subject_id: u64,
+    ) -> Result<BangumiSubject, TrackerError> {
+        let mut subject = self.fetch_subject(subject_id)?;
+        let mut episodes = self.fetch_episodes(subject_id, 100, 0)?;
+
+        if self.has_token()
+            && let Ok(user_eps) = self.fetch_user_episode_collections(subject_id)
+        {
+            apply_user_episode_collections(&mut episodes, &user_eps);
+        }
+
+        recalculate_subject_episode_counts(&mut subject, &episodes);
+        subject.episodes = episodes;
+        Ok(subject)
+    }
+
+    /// `GET /v0/users/{username}/collections` — lists a user's anime collections.
+    pub fn fetch_user_collections(
+        &self,
+        username: &str,
+        status: Option<CollectionStatus>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<BangumiSubject>, TrackerError> {
+        let mut url = Url::parse(&format!("{}/v0/users", self.api_base))
+            .map_err(|err| TrackerError::InvalidRequest(err.to_string()))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| TrackerError::InvalidRequest("invalid api_base URL".into()))?;
+            segs.pop_if_empty();
+            segs.push(username);
+            segs.push("collections");
+        }
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("subject_type", &BANGUMI_SUBJECT_TYPE_ANIME.to_string());
+            if let Some(st) = status {
+                pairs.append_pair("type", &st.bangumi_type_id().to_string());
+            }
+            pairs.append_pair("limit", &limit.clamp(1, 100).to_string());
+            pairs.append_pair("offset", &offset.to_string());
+        }
+
+        let body = self.get_text(url.as_str(), None)?;
+        parse_user_collections_json(&body)
+    }
+
+    /// `GET /v0/users/-/collections/{subject_id}/episodes` — fetches authenticated user's episode states.
+    pub fn fetch_user_episode_collections(
+        &self,
+        subject_id: u64,
+    ) -> Result<Vec<UserEpisodeCollection>, TrackerError> {
+        self.require_token()?;
+        let url = format!(
+            "{}/v0/users/-/collections/{subject_id}/episodes?limit=100&offset=0",
+            self.api_base
+        );
+        let body = self.get_text(&url, Some(subject_id))?;
+        parse_user_episodes_json(&body)
+    }
+
+    /// `PUT /v0/users/-/collections/{subject_id}` — creates or updates a subject's collection status.
+    pub fn update_collection(
+        &self,
+        subject_id: u64,
+        request: &CollectionUpdateRequest,
+    ) -> Result<(), TrackerError> {
+        self.require_token()?;
+        let url = format!("{}/v0/users/-/collections/{subject_id}", self.api_base);
+        self.put_json(&url, request, Some(subject_id))
+    }
+
+    /// `PUT /v0/users/-/collections/-/episodes/{episode_id}` — checks in or updates a single episode.
+    pub fn update_episode_collection(
+        &self,
+        episode_id: u64,
+        ep_type: EpisodeCollectionType,
+    ) -> Result<(), TrackerError> {
+        self.require_token()?;
+        let url = format!(
+            "{}/v0/users/-/collections/-/episodes/{episode_id}",
+            self.api_base
+        );
+        let req = EpisodeCollectionUpdateRequest::new(ep_type);
+        self.put_json(&url, &req, None)
+    }
+
+    /// `GET /v0/me` — returns the authenticated Bangumi user's profile.
+    pub fn fetch_me(&self) -> Result<BangumiUserProfile, TrackerError> {
+        self.require_token()?;
+        let url = format!("{}/v0/me", self.api_base);
+        let body = self.get_text(&url, None)?;
+        parse_user_profile_json(&body)
+    }
+
+    fn require_token(&self) -> Result<&str, TrackerError> {
+        self.access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or(TrackerError::Unauthorized)
+    }
+
+    fn get_text(&self, url: &str, subject_id: Option<u64>) -> Result<String, TrackerError> {
+        let mut req = self
+            .agent
+            .get(url)
+            .header("User-Agent", &self.user_agent)
+            .header("Accept", "application/json");
+        if let Some(token) = self
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+
+        let mut resp = req.call().map_err(|err| map_ureq_error(err, subject_id))?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|err| TrackerError::Network(err.to_string()))
+    }
+
+    fn post_json_text<T: Serialize>(&self, url: &str, payload: &T) -> Result<String, TrackerError> {
+        let body_bytes = serde_json::to_vec(payload)
+            .map_err(|err| TrackerError::InvalidRequest(err.to_string()))?;
+        let mut req = self
+            .agent
+            .post(url)
+            .header("User-Agent", &self.user_agent)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some(token) = self
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+
+        let mut resp = req
+            .send(body_bytes.as_slice())
+            .map_err(|err| map_ureq_error(err, None))?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|err| TrackerError::Network(err.to_string()))
+    }
+
+    fn put_json<T: Serialize>(
+        &self,
+        url: &str,
+        payload: &T,
+        subject_id: Option<u64>,
+    ) -> Result<(), TrackerError> {
+        let body_bytes = serde_json::to_vec(payload)
+            .map_err(|err| TrackerError::InvalidRequest(err.to_string()))?;
+        let mut req = self
+            .agent
+            .put(url)
+            .header("User-Agent", &self.user_agent)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some(token) = self
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+
+        let _resp = req
+            .send(body_bytes.as_slice())
+            .map_err(|err| map_ureq_error(err, subject_id))?;
+        Ok(())
+    }
+}
+
+fn map_ureq_error(err: ureq::Error, subject_id: Option<u64>) -> TrackerError {
+    match err {
+        ureq::Error::StatusCode(401 | 403) => TrackerError::Unauthorized,
+        ureq::Error::StatusCode(404) => match subject_id {
+            Some(id) => TrackerError::NotFound(id),
+            None => TrackerError::Network("HTTP 404 Not Found".into()),
+        },
+        other => TrackerError::Network(other.to_string()),
+    }
+}
+
+/// Converts a grouped airing calendar into UI-ready [`ScheduleDay`] buckets.
+#[must_use]
+pub fn calendar_to_schedule_days(calendar: &[(AirDay, Vec<BangumiSubject>)]) -> Vec<ScheduleDay> {
+    calendar
+        .iter()
+        .map(|(day, subjects)| ScheduleDay {
+            day: *day,
+            items: subjects
+                .iter()
+                .map(|sub| ScheduleEntry {
+                    subject_id: sub.id,
+                    title: sub.name.clone(),
+                    title_cn: sub.name_cn.clone(),
+                    poster_url: sub.images.poster_url.clone(),
+                    air_time: sub.air_time.clone().unwrap_or_else(|| "23:00".to_owned()),
+                    latest_episode: sub.aired_episodes.max(1),
+                    score: sub.score,
+                    has_source: false,
+                    best_fansub: None,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Merges authenticated episode collection progress into a subject's episode list.
+pub fn apply_user_episode_collections(
+    episodes: &mut [EpisodeInfo],
+    user_eps: &[UserEpisodeCollection],
+) {
+    for ep in episodes {
+        if let Some(found) = user_eps.iter().find(|u| u.episode.id == ep.id) {
+            if found.collection_type == EpisodeCollectionType::Watched {
+                ep.status = EpisodeStatus::Watched;
+            } else if ep.status == EpisodeStatus::Watched {
+                ep.status = EpisodeStatus::Unwatched;
+            }
+        }
+    }
+}
+
+/// Recalculates `total_episodes`, `aired_episodes`, and `watched_episodes` from `episodes`.
+pub fn recalculate_subject_episode_counts(subject: &mut BangumiSubject, episodes: &[EpisodeInfo]) {
+    if episodes.is_empty() {
+        return;
+    }
+    if subject.total_episodes == 0 {
+        subject.total_episodes = episodes.len() as u32;
+    }
+    let watched = episodes
+        .iter()
+        .filter(|e| e.status == EpisodeStatus::Watched)
+        .count() as u32;
+    let aired = episodes
+        .iter()
+        .filter(|e| e.status != EpisodeStatus::Unaired)
+        .count() as u32;
+    subject.watched_episodes = watched;
+    subject.aired_episodes = aired.max(watched);
+}
+
+// ============================================================================
+// Pure JSON Parsers (unit-testable with realistic Bangumi v0 fixtures)
+// ============================================================================
+
+/// Parses the JSON payload of `GET /calendar`.
+pub fn parse_calendar_json(json: &str) -> Result<Vec<(AirDay, Vec<BangumiSubject>)>, TrackerError> {
+    let raw: Vec<RawCalendarDay> =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+
+    let mut days = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some(air_day) = AirDay::from_iso_weekday(entry.weekday.id) else {
+            continue;
+        };
+        let subjects = entry
+            .items
+            .into_iter()
+            .map(|item| item.into_domain(Some(air_day)))
+            .collect();
+        days.push((air_day, subjects));
+    }
+    days.sort_by_key(|(day, _)| day.iso_weekday());
+    Ok(days)
+}
+
+/// Parses the JSON payload of `POST /v0/search/subjects`.
+pub fn parse_search_response_json(json: &str) -> Result<SearchResult, TrackerError> {
+    let raw: RawPaginated<RawSubject> =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    Ok(SearchResult {
+        items: raw
+            .data
+            .into_iter()
+            .map(|item| item.into_domain(None))
+            .collect(),
+        total: raw.total,
+        limit: raw.limit,
+        offset: raw.offset,
+    })
+}
+
+/// Parses the JSON payload of `GET /v0/subjects/{id}`.
+pub fn parse_subject_json(json: &str) -> Result<BangumiSubject, TrackerError> {
+    let raw: RawSubject =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    Ok(raw.into_domain(None))
+}
+
+/// Parses the JSON payload of `GET /v0/episodes?subject_id={id}`.
+pub fn parse_episodes_json(json: &str) -> Result<Vec<EpisodeInfo>, TrackerError> {
+    let raw: RawPaginated<RawEpisode> =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    let mut episodes: Vec<EpisodeInfo> = raw
+        .data
+        .into_iter()
+        .enumerate()
+        .map(|(idx, ep)| ep.into_domain(idx as u32 + 1))
+        .collect();
+    episodes.sort_by(|a, b| {
+        a.sort_order
+            .cmp(&b.sort_order)
+            .then_with(|| a.number.total_cmp(&b.number))
+    });
+    Ok(episodes)
+}
+
+/// Parses the JSON payload of `GET /v0/users/{username}/collections`.
+pub fn parse_user_collections_json(json: &str) -> Result<Vec<BangumiSubject>, TrackerError> {
+    let raw: RawPaginated<RawUserCollection> =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    Ok(raw
+        .data
+        .into_iter()
+        .filter_map(RawUserCollection::into_domain)
+        .collect())
+}
+
+/// Parses the JSON payload of `GET /v0/users/-/collections/{subject_id}/episodes`.
+pub fn parse_user_episodes_json(json: &str) -> Result<Vec<UserEpisodeCollection>, TrackerError> {
+    let raw: RawPaginated<RawUserEpisodeCollection> =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    Ok(raw
+        .data
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let collection_type = EpisodeCollectionType::from_u8(item.collection_type)
+                .unwrap_or(EpisodeCollectionType::Unwatched);
+            let mut ep = item.episode.into_domain(idx as u32 + 1);
+            ep.status = collection_type.to_episode_status();
+            UserEpisodeCollection {
+                episode: ep,
+                collection_type,
+            }
+        })
+        .collect())
+}
+
+/// Parses the JSON payload of `GET /v0/me`.
+pub fn parse_user_profile_json(json: &str) -> Result<BangumiUserProfile, TrackerError> {
+    let raw: RawUserProfile =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    Ok(BangumiUserProfile {
+        id: raw.id,
+        username: raw.username,
+        nickname: raw.nickname,
+        avatar_url: raw
+            .avatar
+            .and_then(|a| a.large.or(a.medium).or(a.small))
+            .filter(|s| !s.is_empty()),
+    })
+}
+
+// ============================================================================
+// Raw Bangumi Wire DTOs
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct RawPaginated<T> {
+    #[serde(default = "Vec::new")]
+    data: Vec<T>,
+    #[serde(default)]
+    total: u32,
+    #[serde(default)]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCalendarDay {
+    weekday: RawWeekday,
+    #[serde(default)]
+    items: Vec<RawSubject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWeekday {
+    id: u8,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawImages {
+    #[serde(default)]
+    large: Option<String>,
+    #[serde(default)]
+    common: Option<String>,
+    #[serde(default)]
+    medium: Option<String>,
+    #[serde(default)]
+    small: Option<String>,
+    #[serde(default)]
+    grid: Option<String>,
+}
+
+impl RawImages {
+    fn into_domain(self, fallback_image: Option<String>) -> SubjectImages {
+        let poster_url = self
+            .large
+            .clone()
+            .or(self.common.clone())
+            .or(self.medium.clone())
+            .or(fallback_image)
+            .or(self.small.clone())
+            .or(self.grid)
+            .unwrap_or_default();
+        let thumbnail_url = self.medium.or(self.small).or(self.common);
+        SubjectImages {
+            poster_url,
+            backdrop_url: self.large,
+            thumbnail_url,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawRating {
+    #[serde(default)]
+    score: Option<f32>,
+    #[serde(default)]
+    rank: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTag {
+    name: String,
+    #[serde(default)]
+    count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawInfoboxItem {
+    key: String,
+    value: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSubject {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_cn: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    short_summary: String,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    air_date: Option<String>,
+    #[serde(default)]
+    air_weekday: Option<u8>,
+    #[serde(default)]
+    eps: Option<u32>,
+    #[serde(default)]
+    eps_count: Option<u32>,
+    #[serde(default)]
+    total_episodes: Option<u32>,
+    #[serde(default)]
+    score: Option<f32>,
+    #[serde(default)]
+    rank: Option<u32>,
+    #[serde(default)]
+    rating: Option<RawRating>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    images: Option<RawImages>,
+    #[serde(default)]
+    tags: Vec<RawTag>,
+    #[serde(default)]
+    infobox: Vec<RawInfoboxItem>,
+}
+
+impl RawSubject {
+    fn into_domain(self, default_air_day: Option<AirDay>) -> BangumiSubject {
+        let summary = if !self.summary.trim().is_empty() {
+            self.summary
+        } else {
+            self.short_summary
+        };
+
+        let score = self
+            .score
+            .or_else(|| self.rating.as_ref().and_then(|r| r.score))
+            .unwrap_or(0.0);
+        let rank = self
+            .rank
+            .or_else(|| self.rating.as_ref().and_then(|r| r.rank))
+            .filter(|&r| r > 0);
+
+        let air_date = self.date.or(self.air_date).unwrap_or_default();
+        let air_day = default_air_day
+            .or_else(|| self.air_weekday.and_then(AirDay::from_iso_weekday))
+            .or_else(|| extract_air_day_from_infobox(&self.infobox));
+        let studio = extract_studio_from_infobox(&self.infobox);
+
+        let total_episodes = self
+            .total_episodes
+            .filter(|&n| n > 0)
+            .or_else(|| self.eps.filter(|&n| n > 0))
+            .or(self.eps_count)
+            .unwrap_or(0);
+
+        let mut tags = self.tags;
+        tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+        let tag_names: Vec<String> = tags.into_iter().take(8).map(|t| t.name).collect();
+
+        let images = self.images.unwrap_or_default().into_domain(self.image);
+
+        BangumiSubject {
+            id: self.id,
+            name: self.name,
+            name_cn: self.name_cn,
+            summary,
+            score,
+            rank,
+            air_date,
+            air_day,
+            air_time: None,
+            total_episodes,
+            aired_episodes: total_episodes,
+            watched_episodes: 0,
+            season_number: 1,
+            studio,
+            tags: tag_names,
+            images,
+            collection: None,
+            episodes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawEpisode {
+    id: u64,
+    #[serde(default)]
+    subject_id: u64,
+    #[serde(default)]
+    ep: Option<f32>,
+    #[serde(default)]
+    sort: Option<f32>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_cn: String,
+    #[serde(default)]
+    airdate: String,
+    #[serde(default)]
+    duration: String,
+    #[serde(default)]
+    duration_seconds: Option<u32>,
+}
+
+impl RawEpisode {
+    fn into_domain(self, fallback_order: u32) -> EpisodeInfo {
+        let number = self
+            .ep
+            .filter(|&n| n > 0.0)
+            .or(self.sort)
+            .unwrap_or(fallback_order as f32);
+        let sort_order = self
+            .sort
+            .filter(|&s| s >= 0.0)
+            .map(|s| s.round() as u32)
+            .filter(|&s| s > 0)
+            .unwrap_or(fallback_order);
+
+        let duration_secs = self
+            .duration_seconds
+            .filter(|&s| s > 0)
+            .or_else(|| parse_duration_secs(&self.duration));
+
+        let air_date = (!self.airdate.trim().is_empty()).then_some(self.airdate);
+
+        EpisodeInfo {
+            id: self.id,
+            subject_id: self.subject_id,
+            number,
+            sort_order,
+            name: self.name,
+            name_cn: self.name_cn,
+            air_date,
+            duration_secs,
+            thumbnail_url: None,
+            status: EpisodeStatus::Unwatched,
+            download_progress: None,
+            local_path: None,
+            resume_position_secs: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUserCollection {
+    subject_id: u64,
+    #[serde(rename = "type")]
+    collection_type: u8,
+    #[serde(default)]
+    ep_status: u32,
+    #[serde(default)]
+    subject: Option<RawSubject>,
+}
+
+impl RawUserCollection {
+    fn into_domain(self) -> Option<BangumiSubject> {
+        let status = CollectionStatus::from_bangumi_type_id(self.collection_type)?;
+        let mut subject = match self.subject {
+            Some(raw) => raw.into_domain(None),
+            None => BangumiSubject {
+                id: self.subject_id,
+                name: format!("Subject #{}", self.subject_id),
+                name_cn: String::new(),
+                summary: String::new(),
+                score: 0.0,
+                rank: None,
+                air_date: String::new(),
+                air_day: None,
+                air_time: None,
+                total_episodes: 0,
+                aired_episodes: self.ep_status,
+                watched_episodes: self.ep_status,
+                season_number: 1,
+                studio: None,
+                tags: Vec::new(),
+                images: SubjectImages::default(),
+                collection: Some(status),
+                episodes: Vec::new(),
+            },
+        };
+        subject.id = self.subject_id;
+        subject.collection = Some(status);
+        subject.watched_episodes = self.ep_status;
+        if subject.aired_episodes < self.ep_status {
+            subject.aired_episodes = self.ep_status;
+        }
+        Some(subject)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUserEpisodeCollection {
+    episode: RawEpisode,
+    #[serde(rename = "type")]
+    collection_type: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUserProfile {
+    id: u64,
+    username: String,
+    #[serde(default)]
+    nickname: String,
+    #[serde(default)]
+    avatar: Option<RawImages>,
+}
+
+fn extract_studio_from_infobox(infobox: &[RawInfoboxItem]) -> Option<String> {
+    const STUDIO_KEYS: &[&str] = &["动画制作", "動畫製作", "制作", "Studio"];
+    for key in STUDIO_KEYS {
+        if let Some(item) = infobox.iter().find(|i| i.key == *key)
+            && let Some(val) = infobox_value_to_string(&item.value)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_air_day_from_infobox(infobox: &[RawInfoboxItem]) -> Option<AirDay> {
+    let item = infobox
+        .iter()
+        .find(|i| matches!(i.key.as_str(), "放送星期" | "播放星期" | "Weekday"))?;
+    let text = infobox_value_to_string(&item.value)?;
+    if text.contains("一") || text.eq_ignore_ascii_case("monday") {
+        Some(AirDay::Monday)
+    } else if text.contains("二") || text.eq_ignore_ascii_case("tuesday") {
+        Some(AirDay::Tuesday)
+    } else if text.contains("三") || text.eq_ignore_ascii_case("wednesday") {
+        Some(AirDay::Wednesday)
+    } else if text.contains("四") || text.eq_ignore_ascii_case("thursday") {
+        Some(AirDay::Thursday)
+    } else if text.contains("五") || text.eq_ignore_ascii_case("friday") {
+        Some(AirDay::Friday)
+    } else if text.contains("六") || text.eq_ignore_ascii_case("saturday") {
+        Some(AirDay::Saturday)
+    } else if text.contains("日") || text.contains("天") || text.eq_ignore_ascii_case("sunday") {
+        Some(AirDay::Sunday)
+    } else {
+        None
+    }
+}
+
+fn infobox_value_to_string(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Array(arr) => {
+            let joined: Vec<String> = arr
+                .iter()
+                .filter_map(|elem| match elem {
+                    serde_json::Value::String(s) => Some(s.trim().to_owned()),
+                    serde_json::Value::Object(map) => map
+                        .get("v")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|s| s.trim().to_owned()),
+                    _ => None,
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!joined.is_empty()).then(|| joined.join(" / "))
+        }
+        _ => None,
+    }
+}
+
+fn parse_duration_secs(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        let parts: Vec<u32> = trimmed
+            .split(':')
+            .filter_map(|p| p.trim().parse::<u32>().ok())
+            .collect();
+        return match parts.as_slice() {
+            [h, m, s] => Some(h * 3600 + m * 60 + s),
+            [m, s] => Some(m * 60 + s),
+            _ => None,
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(mins) = lower
+        .strip_suffix("min")
+        .or_else(|| lower.strip_suffix('m'))
+        .and_then(|n| n.trim().parse::<u32>().ok())
+    {
+        return Some(mins * 60);
+    }
+    if let Some(secs) = lower
+        .strip_suffix('s')
+        .and_then(|n| n.trim().parse::<u32>().ok())
+    {
+        return Some(secs);
+    }
+    None
+}
