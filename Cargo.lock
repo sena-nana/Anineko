@@ -175,6 +175,7 @@ dependencies = [
  "nana-ui-platform",
  "serde",
  "serde_json",
+ "ureq",
  "windows",
 ]
 

@@ -14,7 +14,7 @@ use anineko_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::bangumi::{
-    BangumiClient, CollectionUpdateRequest, EpisodeCollectionType, SearchResult,
+    BangumiClient, CollectionUpdateRequest, EpisodeCollectionType, SearchResult, SearchSort,
     SearchSubjectsRequest, calendar_to_schedule_days, recalculate_subject_episode_counts,
 };
 use crate::token_store::{DefaultTokenStore, MemoryTokenStore, StoredToken, TokenStore};
@@ -283,6 +283,41 @@ impl TrackerService {
         Ok(demo_calendar(&self.demo))
     }
 
+    /// Fetches popular/trending Bangumi anime (`POST /v0/search/subjects` with `sort = heat`),
+    /// falling back to local cached & demo subjects when offline.
+    pub fn fetch_trending(&self, limit: usize) -> Result<Vec<BangumiSubject>, TrackerError> {
+        let (client, offline) = self.client_and_mode()?;
+        if !offline
+            && let Ok(items) = client.fetch_trending(limit)
+            && !items.is_empty()
+        {
+            {
+                let mut guard = self
+                    .state
+                    .write()
+                    .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+                for sub in &items {
+                    upsert_subject_preserving_local(&mut guard.cache.subjects, sub.clone());
+                }
+            }
+            let _ = self.save_cache();
+            return Ok(items);
+        }
+
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+        let mut items: Vec<BangumiSubject> = if !guard.cache.subjects.is_empty() {
+            guard.cache.subjects.values().cloned().collect()
+        } else {
+            self.demo.subjects.clone()
+        };
+        items.sort_by(|a, b| b.score.total_cmp(&a.score));
+        items.truncate(limit);
+        Ok(items)
+    }
+
     /// Searches Bangumi subjects (`POST /v0/search/subjects`), falling back to local cached &
     /// demo subjects when offline.
     pub fn search_subjects(
@@ -291,9 +326,24 @@ impl TrackerService {
         limit: usize,
         offset: usize,
     ) -> Result<SearchResult, TrackerError> {
+        self.search_subjects_filtered(keyword, SearchSort::Match, None, limit, offset)
+    }
+
+    /// Searches Bangumi subjects with explicit sort order and optional tag filter.
+    pub fn search_subjects_filtered(
+        &self,
+        keyword: &str,
+        sort: SearchSort,
+        tag: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchResult, TrackerError> {
         let (client, offline) = self.client_and_mode()?;
         if !offline {
-            let req = SearchSubjectsRequest::anime(keyword);
+            let mut req = SearchSubjectsRequest::anime(keyword).with_sort(sort);
+            if let Some(t) = tag {
+                req = req.with_tag(t);
+            }
             if let Ok(result) = client.search_subjects(&req, limit, offset) {
                 {
                     let mut guard = self
@@ -310,6 +360,7 @@ impl TrackerService {
         }
 
         let needle = keyword.trim().to_ascii_lowercase();
+        let tag_needle = tag.map(|t| t.trim().to_ascii_lowercase());
         let guard = self
             .state
             .read()
@@ -325,19 +376,33 @@ impl TrackerService {
             pool.insert(*id, sub.clone());
         }
 
-        let matched: Vec<BangumiSubject> = pool
+        let mut matched: Vec<BangumiSubject> = pool
             .into_values()
             .filter(|sub| {
-                needle.is_empty()
+                let text_ok = needle.is_empty()
                     || sub.name.to_ascii_lowercase().contains(&needle)
                     || sub.name_cn.to_ascii_lowercase().contains(&needle)
                     || sub.summary.to_ascii_lowercase().contains(&needle)
                     || sub
                         .tags
                         .iter()
-                        .any(|t| t.to_ascii_lowercase().contains(&needle))
+                        .any(|t| t.to_ascii_lowercase().contains(&needle));
+                let tag_ok = tag_needle.as_ref().is_none_or(|tn| {
+                    tn.is_empty() || sub.tags.iter().any(|t| t.to_ascii_lowercase().contains(tn))
+                });
+                text_ok && tag_ok
             })
             .collect();
+
+        match sort {
+            SearchSort::Score | SearchSort::Heat => {
+                matched.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+            SearchSort::Rank => {
+                matched.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
+            }
+            SearchSort::Match => {}
+        }
 
         let total = matched.len() as u32;
         let items: Vec<BangumiSubject> = matched.into_iter().skip(offset).take(limit).collect();
@@ -641,6 +706,20 @@ fn upsert_subject_preserving_local(
     if let Some(existing) = map.get(&incoming.id) {
         if incoming.collection.is_none() {
             incoming.collection = existing.collection;
+        }
+        if incoming.summary.trim().is_empty() && !existing.summary.trim().is_empty() {
+            incoming.summary = existing.summary.clone();
+        }
+        if incoming.studio.is_none() {
+            incoming.studio = existing.studio.clone();
+        }
+        if incoming.tags.is_empty() && !existing.tags.is_empty() {
+            incoming.tags = existing.tags.clone();
+        }
+        if incoming.images.poster_url.trim().is_empty()
+            && !existing.images.poster_url.trim().is_empty()
+        {
+            incoming.images = existing.images.clone();
         }
         if incoming.episodes.is_empty() && !existing.episodes.is_empty() {
             incoming.episodes = existing.episodes.clone();

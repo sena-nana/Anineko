@@ -274,6 +274,12 @@ impl BangumiSubject {
         }
     }
 
+    /// Returns the primary Bangumi cover poster URL (`images.large` / `images.common`).
+    #[must_use]
+    pub fn cover_url(&self) -> &str {
+        &self.images.poster_url
+    }
+
     /// Number of aired episodes not yet marked watched.
     #[must_use]
     pub fn unwatched_aired_count(&self) -> u32 {

@@ -1,24 +1,28 @@
-//! Application state machine, navigation model, action dispatcher, command palette search,
-//! toast queue, pluggable Wave 3 service hooks, and atomic settings persistence for Anineko.
+//! Application state machine, authentic Animeko 4-entry navigation model, unified Watch page
+//! state, action dispatcher, command palette search, toast queue, live Bangumi hydration,
+//! pluggable service hooks, and atomic settings persistence for Anineko.
 
 pub mod live;
 pub mod persistence;
 pub mod seed;
 pub mod services;
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use anineko_core::{
-    AirDay, AppPaths, AppSettings, BangumiSubject, CollectionStatus, DanmakuComment, DanmakuMode,
-    DemoCatalog, DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState,
-    DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, MediaSourceItem, PieceState,
-    ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent, ThemePreference,
-    WindowMaterialPreference, format_jellyfin_episode_path,
+    AirDay, AppPaths, AppSettings, BangumiSubject, CollectionStatus, DanmakuComment,
+    DanmakuFilterKind, DanmakuFilterRule, DanmakuMode, DemoCatalog, DownloadBackendKind,
+    DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus,
+    FilePriority, MediaSourceItem, PieceState, ScheduleDay, ScheduleEntry, SpeedLimitMode,
+    StorageError, StorageIntent, ThemePreference, WindowMaterialPreference,
+    format_jellyfin_episode_path,
 };
 use anineko_danmaku::{DanmakuLayoutConfig, DanmakuLayoutEngine, DanmakuMatchQuery};
 use anineko_download::AddDownloadRequest;
 use anineko_source::SourceQuery;
+use anineko_tracker::SearchSort;
 use serde::{Deserialize, Serialize};
 
 pub use anineko_danmaku::PositionedDanmaku;
@@ -31,52 +35,126 @@ pub use services::{AppServiceHooks, NoopServiceHooks};
 /// Strongly-typed Bangumi subject identifier.
 pub type SubjectId = u64;
 
-/// Top-level application routes matching the Anineko PC information architecture.
+/// Top-level application routes matching the authentic Animeko 4-entry desktop layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
-    /// Default startup screen: Edge-to-edge Hero spotlight, 16:9 Continue Watching,
-    /// flat hairline Today's Airing timeline, and 2:3 Bangumi poster wall.
+    /// Default landing screen: 我的追番 (Bangumi 5-state collections + poster grid / flat rows).
     #[default]
-    Home,
-    /// Central anime detail hub for a specific Bangumi subject.
-    Detail(SubjectId),
-    /// Bangumi 5-state collection with Poster Wall / Animeko Flat List toggle + heatmap.
     Tracking,
-    /// Weekly Mon–Sun broadcast schedule & seasonal discovery poster wall.
+    /// 找番 (Daily Schedule + Bangumi Hot + Search/Index poster grid).
     Discover,
-    /// Immersive cinema player with danmaku overlay, dual buffer bar, and side drawer.
-    Player,
-    /// Pure-Rust `librqbit` + HTTP/HLS download manager & 4-tab split inspector.
-    Downloads,
-    /// Local permanent NTFS hardlink library & LRU stream cache management.
-    Library,
-    /// Appearance, Windows material, Bangumi account, download engine, and player settings.
+    /// Unified Watch page merging Video Player + Episodes + Sources + Danmaku + Metadata/Synopsis.
+    Watch(SubjectId),
+    /// 缓存 (Pro PC Download Manager, Piece Map, Speed Chart & Local NTFS Hardlink Library).
+    Cache,
+    /// 设置 (Appearance, Windows material, Bangumi account, download engine, and player settings).
     Settings,
 }
 
-/// Legacy alias retained for M0 compatibility.
+/// Legacy alias retained for compatibility.
 pub type NavRoute = Route;
 
-/// View density toggle on the My Tracking screen.
+/// View density toggle on `我的追番`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackingViewMode {
     #[default]
-    PosterWall,
-    FlatList,
+    PosterGrid,
+    TrackingRows,
 }
 
-/// Sub-tabs on the Anime Detail Hub.
+/// Sub-tabs on `找番`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DetailTab {
+pub enum DiscoverTab {
+    /// 每日放送 (Mon–Sun schedule pills + poster grid).
+    Schedule,
+    /// Bangumi 热门 (real Bangumi trending anime poster wall).
     #[default]
-    EpisodesAndSources,
-    Overview,
+    Hot,
+    /// 番剧检索 (inline filter chips + live Bangumi search).
+    Index,
 }
 
-/// Download status filter tabs in the Download Manager.
+impl DiscoverTab {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Schedule, Self::Hot, Self::Index]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Schedule => "每日放送",
+            Self::Hot => "Bangumi 热门",
+            Self::Index => "番剧检索",
+        }
+    }
+}
+
+/// Sort ordering for `找番 -> 番剧检索`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverSort {
+    #[default]
+    Heat,
+    Score,
+    Rank,
+}
+
+impl DiscoverSort {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Heat, Self::Score, Self::Rank]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Heat => "最多人气",
+            Self::Score => "最高评分",
+            Self::Rank => "Bangumi 排名",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_search_sort(self) -> SearchSort {
+        match self {
+            Self::Heat => SearchSort::Heat,
+            Self::Score => SearchSort::Score,
+            Self::Rank => SearchSort::Rank,
+        }
+    }
+}
+
+/// Right 3-tab panel on the unified Watch page (`Route::Watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchSideTab {
+    #[default]
+    Episodes,
+    Sources,
+    Danmaku,
+}
+
+impl WatchSideTab {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Episodes, Self::Sources, Self::Danmaku]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Episodes => "选集",
+            Self::Sources => "数据源",
+            Self::Danmaku => "弹幕",
+        }
+    }
+}
+
+/// Download & local library status tabs inside `缓存`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadFilter {
@@ -87,11 +165,12 @@ pub enum DownloadFilter {
     StreamCache,
     Completed,
     Paused,
+    ArchivedLibrary,
 }
 
 impl DownloadFilter {
     #[must_use]
-    pub const fn all() -> [Self; 6] {
+    pub const fn all() -> [Self; 7] {
         [
             Self::All,
             Self::Downloading,
@@ -99,6 +178,7 @@ impl DownloadFilter {
             Self::StreamCache,
             Self::Completed,
             Self::Paused,
+            Self::ArchivedLibrary,
         ]
     }
 
@@ -111,6 +191,7 @@ impl DownloadFilter {
             Self::StreamCache => "流缓存",
             Self::Completed => "已完成",
             Self::Paused => "已暂停",
+            Self::ArchivedLibrary => "已归档媒体库",
         }
     }
 
@@ -129,11 +210,12 @@ impl DownloadFilter {
             Self::StreamCache => task.intent == StorageIntent::StreamCache,
             Self::Completed => task.state == DownloadState::Completed,
             Self::Paused => task.state == DownloadState::Paused,
+            Self::ArchivedLibrary => task.hardlink_target.is_some(),
         }
     }
 }
 
-/// Bottom 4-tab Inspector in the Download Manager.
+/// Bottom 4-tab Inspector in `缓存`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadInspectorTab {
@@ -161,37 +243,58 @@ impl DownloadInspectorTab {
     }
 }
 
-/// Right hairline side drawer tabs on the Immersive Player view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlayerSideTab {
-    #[default]
-    Episodes,
-    Sources,
-    Danmaku,
-    StreamCache,
+/// Payload fetched asynchronously from live Bangumi APIs for catalog hydration.
+#[derive(Debug, Clone, Default)]
+pub struct BangumiHydrationPayload {
+    pub schedule: Vec<ScheduleDay>,
+    pub calendar_subjects: Vec<BangumiSubject>,
+    pub trending_subjects: Vec<BangumiSubject>,
+    pub detailed_subjects: Vec<BangumiSubject>,
 }
 
-impl PlayerSideTab {
+impl BangumiHydrationPayload {
     #[must_use]
-    pub const fn all() -> [Self; 4] {
-        [
-            Self::Episodes,
-            Self::Sources,
-            Self::Danmaku,
-            Self::StreamCache,
-        ]
+    pub fn is_empty(&self) -> bool {
+        self.schedule.is_empty()
+            && self.calendar_subjects.is_empty()
+            && self.trending_subjects.is_empty()
+            && self.detailed_subjects.is_empty()
     }
+}
 
-    #[must_use]
-    pub const fn label_zh(self) -> &'static str {
-        match self {
-            Self::Episodes => "选集",
-            Self::Sources => "双源",
-            Self::Danmaku => "弹幕",
-            Self::StreamCache => "流缓存",
+/// Fetches live Bangumi calendar, trending subjects, and optional subject details concurrently.
+#[must_use]
+pub fn fetch_bangumi_hydration(
+    services: &dyn AppServiceHooks,
+    detail_ids: &[SubjectId],
+) -> BangumiHydrationPayload {
+    std::thread::scope(|s| {
+        let cal_handle = s.spawn(|| services.fetch_live_calendar());
+        let trend_handle = s.spawn(|| services.fetch_live_trending(25));
+        let detail_handles: Vec<_> = detail_ids
+            .iter()
+            .copied()
+            .map(|id| s.spawn(move || services.fetch_subject_detail(id)))
+            .collect();
+
+        let (schedule, calendar_subjects) = cal_handle
+            .join()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| (Vec::new(), Vec::new()));
+        let trending_subjects = trend_handle.join().ok().flatten().unwrap_or_default();
+        let detailed_subjects = detail_handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect();
+
+        BangumiHydrationPayload {
+            schedule,
+            calendar_subjects,
+            trending_subjects,
+            detailed_subjects,
         }
-    }
+    })
 }
 
 /// Severity level for transient toast notifications.
@@ -256,7 +359,7 @@ impl Default for NewDownloadDraft {
     }
 }
 
-/// Active cinema playback session state shown in the Immersive Player.
+/// Active playback session state rendered inside the unified Watch page (`Route::Watch`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackSession {
     pub subject_id: SubjectId,
@@ -309,21 +412,25 @@ impl PlaybackSession {
 /// All user and system actions dispatched through [`AninekoApp::dispatch`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppAction {
-    // Navigation & Discovery
+    // Navigation
     Navigate(Route),
-    SelectHero(usize),
-    SelectHomeTag(Option<String>),
-    SelectScheduleDay(AirDay),
+    GoBack,
 
-    // Bangumi Tracking & Detail Hub
+    // 找番 (Discover: Schedule / Bangumi Hot / Search & Index)
+    SetDiscoverTab(DiscoverTab),
+    SelectScheduleDay(AirDay),
+    SearchBangumi(String),
+    SetDiscoverTag(Option<String>),
+    SetDiscoverYear(Option<String>),
+    SetDiscoverSort(DiscoverSort),
+
+    // 我的追番 (Tracking)
     SetCollectionTab(CollectionStatus),
     SetTrackingViewMode(TrackingViewMode),
     SetSubjectCollection {
         subject_id: SubjectId,
         status: CollectionStatus,
     },
-    SelectDetailTab(DetailTab),
-    SelectDetailEpisode(u64),
     SetEpisodeStatus {
         subject_id: SubjectId,
         episode_id: u64,
@@ -331,7 +438,7 @@ pub enum AppAction {
     },
     QuickCheckInNext(SubjectId),
 
-    // Immersive Cinema Player & Danmaku
+    // Unified Watch Page & Danmaku
     PlayEpisode {
         subject_id: SubjectId,
         episode_id: Option<u64>,
@@ -344,15 +451,23 @@ pub enum AppAction {
     ToggleDanmaku,
     SetDanmakuOpacity(f32),
     SendDanmaku(String),
-    SelectPlayerSideTab(PlayerSideTab),
+    AddDanmakuFilter(String),
+    ToggleDanmakuFilter(String),
+    RemoveDanmakuFilter(String),
+    SelectWatchSideTab(WatchSideTab),
     MarkCurrentEpisodeWatched,
     PromoteActiveStreamToPermanent,
+    CacheSingleEpisode {
+        subject_id: SubjectId,
+        episode_id: u64,
+    },
 
-    // Pure-Rust Download Manager
+    // 缓存 (Pro PC Download Manager & Local Media Library)
     SelectDownload(DownloadId),
     SetDownloadFilter(DownloadFilter),
     SetDownloadSearch(String),
     SelectDownloadInspectorTab(DownloadInspectorTab),
+    ToggleCacheInspector,
     PauseDownload(DownloadId),
     ResumeDownload(DownloadId),
     PauseAllDownloads,
@@ -370,8 +485,6 @@ pub enum AppAction {
     SetSpeedLimitMode(SpeedLimitMode),
     EnqueueDownload(NewDownloadDraft),
     BatchCacheUnwatched(SubjectId),
-
-    // Local Media Library
     ClearStreamCache,
     HardlinkDownload(DownloadId),
 
@@ -389,7 +502,6 @@ pub enum AppAction {
     ExecuteCommand(String),
     OpenNewDownloadDialog(Option<String>),
     CloseNewDownloadDialog,
-    ToggleDownloadPopover,
     DismissToast(u64),
 
     // Settings & Persistence
@@ -406,33 +518,39 @@ pub enum AppAction {
 /// Complete UI-independent application state machine for Anineko.
 pub struct AninekoApp {
     pub route: Route,
+    pub previous_route: Route,
     pub settings: AppSettings,
     pub paths: AppPaths,
     pub catalog: DemoCatalog,
     pub activity_heatmap: Vec<ActivityDay>,
 
-    // Home & Discover state
-    pub hero_index: usize,
-    pub home_selected_tag: Option<String>,
+    // Live Bangumi state
+    pub bangumi_hydrated: bool,
+    pub trending_subject_ids: Vec<SubjectId>,
+
+    // 找番 (Discover) state
+    pub discover_tab: DiscoverTab,
     pub discover_day: AirDay,
+    pub discover_search_query: String,
+    pub discover_tag_filter: Option<String>,
+    pub discover_year_filter: Option<String>,
+    pub discover_sort: DiscoverSort,
+    pub discover_search_results: Option<Vec<SubjectId>>,
 
-    // Detail Hub state
-    pub detail_tab: DetailTab,
-    pub selected_detail_episode_id: Option<u64>,
-
-    // My Tracking state
+    // 我的追番 (Tracking) state
     pub selected_collection_tab: CollectionStatus,
     pub tracking_view_mode: TrackingViewMode,
 
-    // Player state
+    // Unified Watch page state
     pub playback: PlaybackSession,
-    pub player_side_tab: PlayerSideTab,
+    pub watch_side_tab: WatchSideTab,
 
-    // Download Manager state
+    // 缓存 (Downloads & Local Library) state
     pub selected_download_id: Option<DownloadId>,
     pub download_filter: DownloadFilter,
     pub download_search: String,
     pub download_inspector_tab: DownloadInspectorTab,
+    pub cache_inspector_open: bool,
     pub dht_nodes: u32,
     pub free_disk_gib: f32,
 
@@ -441,16 +559,15 @@ pub struct AninekoApp {
     pub command_query: String,
     pub new_download_dialog_open: bool,
     pub new_download_draft: NewDownloadDraft,
-    pub download_popover_open: bool,
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
     next_task_seq: u64,
 
-    // Pluggable Wave 3 service integration hooks
+    // Pluggable live service integration hooks
     services: Arc<dyn AppServiceHooks>,
 }
 
-/// Legacy alias retained for M0 compatibility.
+/// Legacy alias retained for compatibility.
 pub type AppState = AninekoApp;
 
 impl std::fmt::Debug for AninekoApp {
@@ -459,6 +576,7 @@ impl std::fmt::Debug for AninekoApp {
             .field("route", &self.route)
             .field("subjects", &self.catalog.subjects.len())
             .field("downloads", &self.catalog.downloads.len())
+            .field("bangumi_hydrated", &self.bangumi_hydrated)
             .field("toasts", &self.toasts.len())
             .finish()
     }
@@ -471,7 +589,7 @@ impl Default for AninekoApp {
 }
 
 impl AninekoApp {
-    /// Constructs a new `AninekoApp` with deterministic offline fixtures and pluggable service hooks.
+    /// Constructs a new `AninekoApp` defaulting to `Route::Tracking` (`我的追番`).
     #[must_use]
     pub fn new(paths: AppPaths, services: Arc<dyn AppServiceHooks>) -> Self {
         let mut settings = AppSettings::default();
@@ -481,11 +599,30 @@ impl AninekoApp {
         if settings.download.stream_cache_dir.is_empty() {
             settings.download.stream_cache_dir = r"%LOCALAPPDATA%\Anineko\stream_cache".into();
         }
+        if settings.danmaku_filters.is_empty() {
+            settings.danmaku_filters = vec![
+                DanmakuFilterRule {
+                    id: "flt-1".into(),
+                    enabled: true,
+                    kind: DanmakuFilterKind::Keyword,
+                    pattern: "剧透".into(),
+                    case_sensitive: false,
+                },
+                DanmakuFilterRule {
+                    id: "flt-2".into(),
+                    enabled: false,
+                    kind: DanmakuFilterKind::Keyword,
+                    pattern: "刷屏".into(),
+                    case_sensitive: false,
+                },
+            ];
+        }
         settings.bangumi.connected = true;
         settings.bangumi.username = Some("sena".into());
         settings.bangumi.nickname = Some("Sena".into());
 
         let catalog = rich_demo_catalog();
+        let trending_subject_ids = catalog.subjects.iter().map(|s| s.id).collect();
         let selected_download_id = catalog.downloads.first().map(|d| d.id.clone());
         let first_subject = &catalog.subjects[0];
         let default_ep = first_subject
@@ -495,16 +632,13 @@ impl AninekoApp {
                 ep.status == EpisodeStatus::Downloading || ep.status == EpisodeStatus::Cached
             })
             .or_else(|| first_subject.episodes.first());
-        let selected_detail_episode_id = default_ep.map(|ep| ep.id);
 
         let playback = PlaybackSession {
             subject_id: first_subject.id,
             episode_id: default_ep.map_or(1_200_009, |e| e.id),
             episode_number: default_ep.map_or(9.0, |e| e.number),
-            episode_title: default_ep.map_or_else(
-                || "第 9 话 旅途的彼端".into(),
-                |e| e.display_title().to_owned(),
-            ),
+            episode_title: default_ep
+                .map_or_else(|| "断头台阿乌拉".into(), |e| e.display_title().to_owned()),
             source_label: "LoliHouse · 1080p HEVC".into(),
             stream_uri: "http://127.0.0.1:18920/stream/dl-frieren-ep09/0".into(),
             download_id: selected_download_id.clone(),
@@ -521,31 +655,36 @@ impl AninekoApp {
         };
 
         Self {
-            route: Route::Home,
+            route: Route::Tracking,
+            previous_route: Route::Tracking,
             settings,
             paths,
             catalog,
             activity_heatmap: demo_activity_heatmap(),
-            hero_index: 0,
-            home_selected_tag: None,
+            bangumi_hydrated: false,
+            trending_subject_ids,
+            discover_tab: DiscoverTab::Hot,
             discover_day: AirDay::Friday,
-            detail_tab: DetailTab::EpisodesAndSources,
-            selected_detail_episode_id,
+            discover_search_query: String::new(),
+            discover_tag_filter: None,
+            discover_year_filter: None,
+            discover_sort: DiscoverSort::Heat,
+            discover_search_results: None,
             selected_collection_tab: CollectionStatus::Watching,
-            tracking_view_mode: TrackingViewMode::PosterWall,
+            tracking_view_mode: TrackingViewMode::PosterGrid,
             playback,
-            player_side_tab: PlayerSideTab::Episodes,
+            watch_side_tab: WatchSideTab::Episodes,
             selected_download_id,
             download_filter: DownloadFilter::All,
             download_search: String::new(),
             download_inspector_tab: DownloadInspectorTab::Overview,
+            cache_inspector_open: true,
             dht_nodes: 342,
             free_disk_gib: 412.6,
             command_palette_open: false,
             command_query: String::new(),
             new_download_dialog_open: false,
             new_download_draft: NewDownloadDraft::default(),
-            download_popover_open: false,
             toasts: Vec::new(),
             next_toast_id: 1,
             next_task_seq: 100,
@@ -568,9 +707,266 @@ impl AninekoApp {
         Ok(app)
     }
 
-    /// Replaces the service hooks implementation (used during Wave 3 wiring).
+    /// Replaces the service hooks implementation.
     pub fn set_services(&mut self, services: Arc<dyn AppServiceHooks>) {
         self.services = services;
+    }
+
+    /// Returns a cloned handle to the active service hooks (for async background hydration).
+    #[must_use]
+    pub fn services(&self) -> Arc<dyn AppServiceHooks> {
+        Arc::clone(&self.services)
+    }
+
+    /// Synchronously fetches and merges live Bangumi calendar, trending subjects, and key
+    /// subject details. Used by `--visual-capture` (and tests) with graceful offline fallback.
+    pub fn hydrate_from_live_bangumi(&mut self) -> bool {
+        let detail_ids = [400_602, 464_376, 467_461, 328_609, 431_767];
+        let payload = fetch_bangumi_hydration(self.services.as_ref(), &detail_ids);
+        self.apply_bangumi_hydration(payload)
+    }
+
+    /// Merges an asynchronously fetched [`BangumiHydrationPayload`] into `self.catalog`.
+    ///
+    /// Returns `true` when real Bangumi online data was merged.
+    pub fn apply_bangumi_hydration(&mut self, payload: BangumiHydrationPayload) -> bool {
+        if payload.is_empty() {
+            return false;
+        }
+
+        // Preserve any local subjects that have real Bangumi IDs & rich local episode progress
+        // (e.g. Frieren 400602, Bocchi 328609, Makeine 464376, Dandadan 467461, GBC 431767).
+        let prev_map: BTreeMap<SubjectId, BangumiSubject> = self
+            .catalog
+            .subjects
+            .iter()
+            .cloned()
+            .map(|s| (s.id, s))
+            .collect();
+
+        let mut merged_map: BTreeMap<SubjectId, BangumiSubject> = BTreeMap::new();
+        let mut ordered_ids: Vec<SubjectId> = Vec::new();
+        let mut seen: HashSet<SubjectId> = HashSet::new();
+
+        let mut ingest = |mut incoming: BangumiSubject| {
+            // Skip subjects that lack a usable title or HTTP cover when we already have live data.
+            if incoming.display_title().trim().is_empty() {
+                return;
+            }
+            if let Some(prev) = prev_map.get(&incoming.id) {
+                if incoming.collection.is_none() {
+                    incoming.collection = prev.collection;
+                }
+                if incoming.summary.trim().is_empty() && !prev.summary.trim().is_empty() {
+                    incoming.summary = prev.summary.clone();
+                }
+                if incoming.studio.is_none() {
+                    incoming.studio = prev.studio.clone();
+                }
+                if incoming.tags.is_empty() {
+                    incoming.tags = prev.tags.clone();
+                }
+                if !prev.episodes.is_empty() {
+                    if incoming.episodes.is_empty() {
+                        incoming.episodes = prev.episodes.clone();
+                        incoming.watched_episodes = prev.watched_episodes;
+                    } else {
+                        for ep in &mut incoming.episodes {
+                            if let Some(old) = prev
+                                .episodes
+                                .iter()
+                                .find(|e| (e.number - ep.number).abs() < 0.05)
+                            {
+                                ep.status = old.status;
+                                ep.download_progress = old.download_progress;
+                                ep.local_path = old.local_path.clone();
+                                ep.resume_position_secs = old.resume_position_secs;
+                            }
+                        }
+                        incoming.watched_episodes = incoming
+                            .episodes
+                            .iter()
+                            .filter(|e| e.status == EpisodeStatus::Watched)
+                            .count() as u32;
+                    }
+                }
+            }
+            if incoming.episodes.is_empty() {
+                let total = incoming.total_episodes.clamp(12, 24);
+                incoming.episodes = synth_episodes_for_subject(&incoming, total);
+                if incoming.total_episodes == 0 {
+                    incoming.total_episodes = total;
+                }
+                if incoming.aired_episodes == 0 {
+                    incoming.aired_episodes = total;
+                }
+            }
+            if let Some(existing) = merged_map.get_mut(&incoming.id) {
+                // Keep richer metadata (summary, studio, tags, episodes, collection) when merging.
+                if incoming.summary.trim().is_empty() {
+                    incoming.summary = existing.summary.clone();
+                }
+                if incoming.studio.is_none() {
+                    incoming.studio = existing.studio.clone();
+                }
+                if incoming.tags.is_empty() {
+                    incoming.tags = existing.tags.clone();
+                }
+                if incoming.collection.is_none() {
+                    incoming.collection = existing.collection;
+                }
+                if incoming.air_day.is_none() {
+                    incoming.air_day = existing.air_day;
+                }
+                if incoming.score <= 0.0 && existing.score > 0.0 {
+                    incoming.score = existing.score;
+                }
+                if incoming.rank.is_none() {
+                    incoming.rank = existing.rank;
+                }
+                if !incoming.images.poster_url.starts_with("http")
+                    && existing.images.poster_url.starts_with("http")
+                {
+                    incoming.images = existing.images.clone();
+                }
+                if existing.episodes.len() > incoming.episodes.len() {
+                    incoming.episodes = existing.episodes.clone();
+                    incoming.watched_episodes = existing.watched_episodes;
+                }
+                *existing = incoming;
+            } else {
+                let id = incoming.id;
+                merged_map.insert(id, incoming);
+                if seen.insert(id) {
+                    ordered_ids.push(id);
+                }
+            }
+        };
+
+        // 1. Ingest detailed known subjects first so Frieren/Bocchi/etc. retain rich episodes.
+        for sub in payload.detailed_subjects {
+            ingest(sub);
+        }
+
+        // 2. Ingest live Bangumi trending subjects and record their exact heat order.
+        let mut trending_ids = Vec::new();
+        for sub in payload.trending_subjects {
+            if sub.images.poster_url.starts_with("http") {
+                trending_ids.push(sub.id);
+            }
+            ingest(sub);
+        }
+
+        // 3. Ingest live Bangumi 7-day calendar subjects.
+        for sub in payload.calendar_subjects {
+            ingest(sub);
+        }
+
+        if merged_map.is_empty() {
+            return false;
+        }
+
+        // Ensure "在看" has 10 lush real Bangumi anime (2 full 5-column poster rows),
+        // plus populated "想看" / "看过" / "搁置" tabs for an authentic Animeko experience.
+        let mut watching_count = merged_map
+            .values()
+            .filter(|s| s.collection == Some(CollectionStatus::Watching))
+            .count();
+        let mut wish_count = merged_map
+            .values()
+            .filter(|s| s.collection == Some(CollectionStatus::Wish))
+            .count();
+        let mut done_count = merged_map
+            .values()
+            .filter(|s| s.collection == Some(CollectionStatus::Done))
+            .count();
+
+        for &id in &trending_ids {
+            if let Some(sub) = merged_map.get_mut(&id)
+                && sub.collection.is_none()
+                && sub.images.poster_url.starts_with("http")
+            {
+                if watching_count < 10 && sub.total_episodes > 1 {
+                    sub.collection = Some(CollectionStatus::Watching);
+                    let total = sub.total_episodes;
+                    let watched = (total / 2).clamp(1, total.saturating_sub(1).max(1));
+                    sub.watched_episodes = watched;
+                    for ep in &mut sub.episodes {
+                        if (ep.number.round() as u32) <= watched {
+                            ep.status = EpisodeStatus::Watched;
+                        }
+                    }
+                    watching_count += 1;
+                } else if wish_count < 5 {
+                    sub.collection = Some(CollectionStatus::Wish);
+                    wish_count += 1;
+                } else if done_count < 5 {
+                    sub.collection = Some(CollectionStatus::Done);
+                    sub.watched_episodes = sub.total_episodes.max(1);
+                    for ep in &mut sub.episodes {
+                        ep.status = EpisodeStatus::Watched;
+                    }
+                    done_count += 1;
+                }
+            }
+        }
+
+        // Rebuild catalog.subjects in deterministic priority order: Frieren first if present,
+        // then trending order, then remaining calendar subjects.
+        let mut final_subjects = Vec::with_capacity(merged_map.len());
+        let mut emitted = HashSet::new();
+        if let Some(frieren) = merged_map.get(&400_602) {
+            final_subjects.push(frieren.clone());
+            emitted.insert(400_602);
+        }
+        for &id in &trending_ids {
+            if emitted.insert(id)
+                && let Some(sub) = merged_map.get(&id)
+            {
+                final_subjects.push(sub.clone());
+            }
+        }
+        for id in ordered_ids {
+            if emitted.insert(id)
+                && let Some(sub) = merged_map.get(&id)
+            {
+                final_subjects.push(sub.clone());
+            }
+        }
+
+        self.catalog.subjects = final_subjects;
+        if !trending_ids.is_empty() {
+            self.trending_subject_ids = trending_ids;
+        }
+        if !payload.schedule.is_empty() {
+            // Select the busiest day or keep Friday if it has entries.
+            self.catalog.schedule = payload.schedule;
+            if self.schedule_for_day(self.discover_day).is_empty()
+                && let Some(first_non_empty) =
+                    self.catalog.schedule.iter().find(|d| !d.items.is_empty())
+            {
+                self.discover_day = first_non_empty.day;
+            }
+        }
+
+        self.bangumi_hydrated = true;
+
+        // Re-sync active playback episode metadata with hydrated live Bangumi episodes.
+        if let Some(sub) = self.subject(self.playback.subject_id).cloned()
+            && let Some(ep) = sub
+                .episodes
+                .iter()
+                .find(|e| (e.number - self.playback.episode_number).abs() < 0.05)
+                .or_else(|| sub.episodes.first())
+        {
+            self.playback.episode_id = ep.id;
+            self.playback.episode_number = ep.number;
+            if !ep.display_title().is_empty() {
+                self.playback.episode_title = ep.display_title().to_owned();
+            }
+        }
+
+        true
     }
 
     /// Exposes the lock-free [`VideoFrameSlot`] from the active media player backend when available.
@@ -581,8 +977,6 @@ impl AninekoApp {
 
     /// Polls live backend snapshots (`DownloadManager` + `MediaPlayer`) on a throttled cadence
     /// and merges updates into UI state without blocking the UI thread.
-    ///
-    /// Returns `true` if any visible application state changed and warrants a redraw.
     pub fn tick_live_services(&mut self) -> bool {
         let mut changed = false;
 
@@ -639,8 +1033,7 @@ impl AninekoApp {
         changed
     }
 
-    /// Queries the live multi-source aggregator for a subject/episode and refreshes `catalog.sources`
-    /// if live ranked candidates are returned.
+    /// Queries the live multi-source aggregator for a subject/episode and refreshes `catalog.sources`.
     pub fn refresh_episode_sources(
         &mut self,
         subject_id: SubjectId,
@@ -662,9 +1055,7 @@ impl AninekoApp {
         }
     }
 
-    /// Computes collision-free positioned danmaku items at the current playback timestamp using
-    /// the live [`DanmakuLayoutEngine`] when attached, or a deterministic engine pass over the
-    /// loaded comment pool in offline / `--visual-capture` mode.
+    /// Computes collision-free positioned danmaku items at the current playback timestamp.
     #[must_use]
     pub fn positioned_danmaku(&self) -> Vec<PositionedDanmaku> {
         if !self.playback.danmaku_enabled {
@@ -673,8 +1064,15 @@ impl AninekoApp {
         if let Some(live) = self.services.layout_danmaku_at(self.playback.position_secs)
             && !live.is_empty()
         {
-            return live;
+            return self.filter_positioned_danmaku(live);
         }
+        let filtered_comments: Vec<DanmakuComment> = self
+            .catalog
+            .danmaku
+            .iter()
+            .filter(|c| !self.is_danmaku_blocked(&c.text))
+            .cloned()
+            .collect();
         let mut engine = DanmakuLayoutEngine::new(DanmakuLayoutConfig {
             opacity: self.playback.danmaku_opacity,
             density: self.settings.player.danmaku_density,
@@ -683,7 +1081,7 @@ impl AninekoApp {
             reference_viewport_width_px: 760.0,
             ..DanmakuLayoutConfig::default()
         });
-        engine.load_comments(self.catalog.danmaku.clone());
+        engine.load_comments(filtered_comments);
         let target = self.playback.position_secs;
         engine.seek((target - 5.0).max(0.0));
         let mut items = Vec::new();
@@ -696,6 +1094,26 @@ impl AninekoApp {
         items
     }
 
+    fn is_danmaku_blocked(&self, text: &str) -> bool {
+        let lower = text.to_lowercase();
+        self.settings.danmaku_filters.iter().any(|rule| {
+            rule.enabled
+                && !rule.pattern.trim().is_empty()
+                && if rule.case_sensitive {
+                    text.contains(rule.pattern.trim())
+                } else {
+                    lower.contains(&rule.pattern.trim().to_lowercase())
+                }
+        })
+    }
+
+    fn filter_positioned_danmaku(&self, items: Vec<PositionedDanmaku>) -> Vec<PositionedDanmaku> {
+        items
+            .into_iter()
+            .filter(|d| !self.is_danmaku_blocked(&d.text))
+            .collect()
+    }
+
     /// Convenience helper for direct navigation.
     pub fn navigate(&mut self, route: Route) {
         self.dispatch(AppAction::Navigate(route));
@@ -705,38 +1123,52 @@ impl AninekoApp {
     pub fn dispatch(&mut self, action: AppAction) {
         match action {
             AppAction::Navigate(route) => {
+                if !matches!(self.route, Route::Watch(_)) && matches!(route, Route::Watch(_)) {
+                    self.previous_route = self.route;
+                }
                 self.route = route;
-                self.download_popover_open = false;
-                if let Route::Detail(subject_id) = route {
-                    self.detail_tab = DetailTab::EpisodesAndSources;
-                    if let Some(subject) = self.subject(subject_id) {
-                        self.selected_detail_episode_id = subject
-                            .episodes
-                            .iter()
-                            .find(|ep| {
-                                matches!(
-                                    ep.status,
-                                    EpisodeStatus::Cached
-                                        | EpisodeStatus::Downloading
-                                        | EpisodeStatus::Unwatched
-                                )
-                            })
-                            .or_else(|| subject.episodes.first())
-                            .map(|ep| ep.id);
-                    }
+                if let Route::Watch(subject_id) = route
+                    && self.playback.subject_id != subject_id
+                {
+                    self.activate_watch_subject(subject_id, None, None, false);
                 }
             }
-            AppAction::SelectHero(idx) => {
-                let count = self.hero_subjects().len();
-                if count > 0 {
-                    self.hero_index = idx % count;
-                }
+            AppAction::GoBack => {
+                let target = match self.previous_route {
+                    Route::Watch(_) => Route::Tracking,
+                    other => other,
+                };
+                self.route = target;
             }
-            AppAction::SelectHomeTag(tag) => {
-                self.home_selected_tag = tag;
+            AppAction::SetDiscoverTab(tab) => {
+                self.discover_tab = tab;
             }
             AppAction::SelectScheduleDay(day) => {
                 self.discover_day = day;
+            }
+            AppAction::SearchBangumi(query) => {
+                let trimmed = query.trim().to_owned();
+                self.discover_search_query = trimmed.clone();
+                self.route = Route::Discover;
+                self.discover_tab = DiscoverTab::Index;
+                self.run_discover_search();
+            }
+            AppAction::SetDiscoverTag(tag) => {
+                self.discover_tag_filter = tag;
+                if !self.discover_search_query.is_empty() || self.discover_tag_filter.is_some() {
+                    self.run_discover_search();
+                } else {
+                    self.discover_search_results = None;
+                }
+            }
+            AppAction::SetDiscoverYear(year) => {
+                self.discover_year_filter = year;
+            }
+            AppAction::SetDiscoverSort(sort) => {
+                self.discover_sort = sort;
+                if self.discover_search_results.is_some() {
+                    self.run_discover_search();
+                }
             }
             AppAction::SetCollectionTab(status) => {
                 self.selected_collection_tab = status;
@@ -759,12 +1191,6 @@ impl AninekoApp {
                         ToastSeverity::Success,
                     );
                 }
-            }
-            AppAction::SelectDetailTab(tab) => {
-                self.detail_tab = tab;
-            }
-            AppAction::SelectDetailEpisode(ep_id) => {
-                self.selected_detail_episode_id = Some(ep_id);
             }
             AppAction::SetEpisodeStatus {
                 subject_id,
@@ -811,7 +1237,11 @@ impl AninekoApp {
                 episode_id,
                 source_id,
             } => {
-                self.start_playback(subject_id, episode_id, source_id.as_deref());
+                if !matches!(self.route, Route::Watch(_)) {
+                    self.previous_route = self.route;
+                }
+                self.activate_watch_subject(subject_id, episode_id, source_id.as_deref(), true);
+                self.route = Route::Watch(subject_id);
             }
             AppAction::TogglePlayback => {
                 self.playback.state = match self.playback.state {
@@ -877,8 +1307,39 @@ impl AninekoApp {
                     self.push_toast("弹幕已发送", Some(trimmed.to_owned()), ToastSeverity::Info);
                 }
             }
-            AppAction::SelectPlayerSideTab(tab) => {
-                self.player_side_tab = tab;
+            AppAction::AddDanmakuFilter(pattern) => {
+                let trimmed = pattern.trim();
+                if !trimmed.is_empty() {
+                    let id = format!("flt-{}", self.settings.danmaku_filters.len() + 1);
+                    self.settings.danmaku_filters.push(DanmakuFilterRule {
+                        id,
+                        enabled: true,
+                        kind: DanmakuFilterKind::Keyword,
+                        pattern: trimmed.to_owned(),
+                        case_sensitive: false,
+                    });
+                    self.push_toast(
+                        "已添加弹幕屏蔽词",
+                        Some(trimmed.to_owned()),
+                        ToastSeverity::Info,
+                    );
+                }
+            }
+            AppAction::ToggleDanmakuFilter(id) => {
+                if let Some(rule) = self
+                    .settings
+                    .danmaku_filters
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                {
+                    rule.enabled = !rule.enabled;
+                }
+            }
+            AppAction::RemoveDanmakuFilter(id) => {
+                self.settings.danmaku_filters.retain(|r| r.id != id);
+            }
+            AppAction::SelectWatchSideTab(tab) => {
+                self.watch_side_tab = tab;
             }
             AppAction::MarkCurrentEpisodeWatched => {
                 let subject_id = self.playback.subject_id;
@@ -896,6 +1357,34 @@ impl AninekoApp {
                     self.push_toast("当前播放已是本地永久媒体库文件", None, ToastSeverity::Info);
                 }
             }
+            AppAction::CacheSingleEpisode {
+                subject_id,
+                episode_id,
+            } => {
+                let Some(subject) = self.subject(subject_id).cloned() else {
+                    return;
+                };
+                if let Some(ep) = subject.episodes.iter().find(|e| e.id == episode_id) {
+                    let ep_num = ep.number.round() as u32;
+                    self.enqueue_download(NewDownloadDraft {
+                        uri: format!("magnet:?xt=urn:btih:{:016x}{:024x}", subject.id, ep.id),
+                        title_hint: format!(
+                            "[LoliHouse] {} - {:02} [1080p HEVC]",
+                            subject.display_title(),
+                            ep_num
+                        ),
+                        subject_id: Some(subject.id),
+                        episode_number: Some(ep_num),
+                        intent: StorageIntent::PermanentLibrary,
+                        start_paused: false,
+                    });
+                    let _ = self.mutate_episode_status(
+                        subject_id,
+                        episode_id,
+                        EpisodeStatus::Downloading,
+                    );
+                }
+            }
             AppAction::SelectDownload(id) => {
                 if self.catalog.downloads.iter().any(|d| d.id == id) {
                     self.selected_download_id = Some(id);
@@ -903,18 +1392,19 @@ impl AninekoApp {
             }
             AppAction::SetDownloadFilter(filter) => {
                 self.download_filter = filter;
-                // Keep selection valid within filtered view when possible.
-                let visible_ids: Vec<DownloadId> = self
-                    .filtered_downloads()
-                    .into_iter()
-                    .map(|t| t.id.clone())
-                    .collect();
-                if let Some(selected) = &self.selected_download_id {
-                    if !visible_ids.contains(selected) {
+                if filter != DownloadFilter::ArchivedLibrary {
+                    let visible_ids: Vec<DownloadId> = self
+                        .filtered_downloads()
+                        .into_iter()
+                        .map(|t| t.id.clone())
+                        .collect();
+                    if let Some(selected) = &self.selected_download_id {
+                        if !visible_ids.contains(selected) {
+                            self.selected_download_id = visible_ids.into_iter().next();
+                        }
+                    } else {
                         self.selected_download_id = visible_ids.into_iter().next();
                     }
-                } else {
-                    self.selected_download_id = visible_ids.into_iter().next();
                 }
             }
             AppAction::SetDownloadSearch(query) => {
@@ -922,6 +1412,9 @@ impl AninekoApp {
             }
             AppAction::SelectDownloadInspectorTab(tab) => {
                 self.download_inspector_tab = tab;
+            }
+            AppAction::ToggleCacheInspector => {
+                self.cache_inspector_open = !self.cache_inspector_open;
             }
             AppAction::PauseDownload(id) => {
                 if let Some(task) = self.catalog.downloads.iter_mut().find(|t| t.id == id) {
@@ -1069,7 +1562,7 @@ impl AninekoApp {
                     .retain(|entry| entry.intent != StorageIntent::StreamCache);
                 let removed = before.saturating_sub(self.catalog.library.len());
                 self.push_toast(
-                    format!("已清理 {removed} 项边下边播临时缓存"),
+                    format!("已清理 {removed} 项临时流缓存"),
                     Some("永久媒体库硬链接文件不受影响".into()),
                     ToastSeverity::Success,
                 );
@@ -1124,7 +1617,6 @@ impl AninekoApp {
                 self.command_palette_open = !self.command_palette_open;
                 if self.command_palette_open {
                     self.command_query.clear();
-                    self.download_popover_open = false;
                 }
             }
             AppAction::CloseCommandPalette => {
@@ -1139,16 +1631,12 @@ impl AninekoApp {
             }
             AppAction::OpenNewDownloadDialog(uri) => {
                 self.new_download_dialog_open = true;
-                self.download_popover_open = false;
                 if let Some(u) = uri {
                     self.new_download_draft.uri = u;
                 }
             }
             AppAction::CloseNewDownloadDialog => {
                 self.new_download_dialog_open = false;
-            }
-            AppAction::ToggleDownloadPopover => {
-                self.download_popover_open = !self.download_popover_open;
             }
             AppAction::DismissToast(id) => {
                 self.toasts.retain(|t| t.id != id);
@@ -1216,36 +1704,6 @@ impl AninekoApp {
             .find(|s| s.id == subject_id)
     }
 
-    /// Top featured subjects for the full-bleed Home Hero spotlight.
-    #[must_use]
-    pub fn hero_subjects(&self) -> Vec<&BangumiSubject> {
-        self.catalog.subjects.iter().take(4).collect()
-    }
-
-    /// Currently active Hero spotlight subject.
-    #[must_use]
-    pub fn active_hero(&self) -> &BangumiSubject {
-        let heroes = self.hero_subjects();
-        let idx = self.hero_index.min(heroes.len().saturating_sub(1));
-        heroes[idx]
-    }
-
-    /// Subjects currently in the user's Bangumi "Watching" list for Continue Watching strip.
-    #[must_use]
-    pub fn continue_watching_subjects(&self) -> Vec<&BangumiSubject> {
-        self.catalog
-            .subjects
-            .iter()
-            .filter(|s| s.collection == Some(CollectionStatus::Watching))
-            .collect()
-    }
-
-    /// Today's airing timeline entries (defaults to Friday in offline fixtures).
-    #[must_use]
-    pub fn today_airing_entries(&self) -> &[ScheduleEntry] {
-        self.schedule_for_day(AirDay::Friday)
-    }
-
     /// Broadcast schedule entries for a specific weekday.
     #[must_use]
     pub fn schedule_for_day(&self, day: AirDay) -> &[ScheduleEntry] {
@@ -1256,33 +1714,76 @@ impl AninekoApp {
             .map_or(&[], |d| d.items.as_slice())
     }
 
-    /// All distinct tags available for filtering the Home seasonal 2:3 poster wall.
+    /// Bangumi trending / popular anime in live heat order.
     #[must_use]
-    pub fn available_home_tags(&self) -> Vec<String> {
-        let mut tags = Vec::new();
-        for subject in &self.catalog.subjects {
-            for tag in &subject.tags {
-                if !tags.contains(tag) {
-                    tags.push(tag.clone());
-                }
-            }
+    pub fn trending_subjects(&self) -> Vec<&BangumiSubject> {
+        let mut items: Vec<&BangumiSubject> = self
+            .trending_subject_ids
+            .iter()
+            .filter_map(|&id| self.subject(id))
+            .collect();
+        if items.is_empty() {
+            items = self.catalog.subjects.iter().collect();
         }
-        tags.truncate(7);
-        tags
+        items
     }
 
-    /// Seasonal subjects filtered by `home_selected_tag`.
+    /// Subjects displayed on `找番 -> 番剧检索` after applying search, tag, year, and sort filters.
     #[must_use]
-    pub fn filtered_home_subjects(&self) -> Vec<&BangumiSubject> {
-        match &self.home_selected_tag {
-            None => self.catalog.subjects.iter().collect(),
-            Some(tag) => self
-                .catalog
+    pub fn discover_index_subjects(&self) -> Vec<&BangumiSubject> {
+        let mut items: Vec<&BangumiSubject> = if let Some(ids) = &self.discover_search_results {
+            ids.iter().filter_map(|&id| self.subject(id)).collect()
+        } else {
+            let needle = self.discover_search_query.trim().to_lowercase();
+            self.catalog
                 .subjects
                 .iter()
-                .filter(|s| s.tags.iter().any(|t| t == tag))
-                .collect(),
+                .filter(|s| {
+                    needle.is_empty()
+                        || s.name.to_lowercase().contains(&needle)
+                        || s.name_cn.to_lowercase().contains(&needle)
+                        || s.summary.to_lowercase().contains(&needle)
+                        || s.tags.iter().any(|t| t.to_lowercase().contains(&needle))
+                })
+                .collect()
+        };
+
+        if let Some(tag) = &self.discover_tag_filter {
+            let tag_lower = tag.to_lowercase();
+            let by_tag: Vec<&BangumiSubject> = items
+                .iter()
+                .copied()
+                .filter(|s| {
+                    s.tags.iter().any(|t| t.to_lowercase().contains(&tag_lower))
+                        || s.summary.to_lowercase().contains(&tag_lower)
+                })
+                .collect();
+            if !by_tag.is_empty() || self.discover_search_results.is_none() {
+                items = by_tag;
+            }
         }
+
+        if let Some(year) = &self.discover_year_filter {
+            items.retain(|s| match year.as_str() {
+                "earlier" => s
+                    .air_date
+                    .get(0..4)
+                    .and_then(|y| y.parse::<u32>().ok())
+                    .is_some_and(|y| y <= 2022),
+                y => s.air_date.starts_with(y),
+            });
+        }
+
+        match self.discover_sort {
+            DiscoverSort::Heat => {}
+            DiscoverSort::Score => {
+                items.sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+            DiscoverSort::Rank => {
+                items.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
+            }
+        }
+        items
     }
 
     /// Subjects matching a specific Bangumi 5-state collection bucket.
@@ -1295,23 +1796,14 @@ impl AninekoApp {
             .collect()
     }
 
-    /// Active detail subject (falls back to the first subject if not on `Route::Detail`).
+    /// Active Watch page subject (falls back to playback subject or first catalog subject).
     #[must_use]
-    pub fn active_detail_subject(&self) -> &BangumiSubject {
+    pub fn active_watch_subject(&self) -> &BangumiSubject {
         let id = match self.route {
-            Route::Detail(id) => id,
-            _ => self.catalog.subjects[0].id,
+            Route::Watch(id) => id,
+            _ => self.playback.subject_id,
         };
         self.subject(id).unwrap_or(&self.catalog.subjects[0])
-    }
-
-    /// Selected episode inside the Anime Detail Hub.
-    #[must_use]
-    pub fn active_detail_episode(&self) -> Option<&EpisodeInfo> {
-        let subject = self.active_detail_subject();
-        self.selected_detail_episode_id
-            .and_then(|id| subject.episodes.iter().find(|e| e.id == id))
-            .or_else(|| subject.episodes.first())
     }
 
     /// Ranked media sources for a given subject & optional episode number.
@@ -1340,7 +1832,7 @@ impl AninekoApp {
         items
     }
 
-    /// Selected download task snapshot for the 4-tab Inspector.
+    /// Selected download task snapshot for the 4-tab Inspector in `缓存`.
     #[must_use]
     pub fn selected_download(&self) -> Option<&DownloadTaskSnapshot> {
         let id = self.selected_download_id.as_ref()?;
@@ -1363,9 +1855,12 @@ impl AninekoApp {
             .collect()
     }
 
-    /// Count of tasks matching a given `DownloadFilter`.
+    /// Count of items matching a given `DownloadFilter` tab in `缓存`.
     #[must_use]
     pub fn download_count(&self, filter: DownloadFilter) -> usize {
+        if filter == DownloadFilter::ArchivedLibrary {
+            return self.catalog.library.len();
+        }
         self.catalog
             .downloads
             .iter()
@@ -1397,7 +1892,7 @@ impl AninekoApp {
             })
     }
 
-    /// Storage summary `(permanent_bytes, stream_cache_bytes)` for the Local Media Library.
+    /// Storage summary `(permanent_bytes, stream_cache_bytes)` for `缓存`.
     #[must_use]
     pub fn library_storage_usage(&self) -> (u64, u64) {
         self.catalog
@@ -1414,7 +1909,7 @@ impl AninekoApp {
     pub fn search_commands(&self, query: &str) -> Vec<CommandEntry> {
         let mut all = Vec::new();
 
-        // 1. Anime subjects
+        // 1. Anime subjects -> opens unified Watch page directly!
         for subject in &self.catalog.subjects {
             all.push(CommandEntry {
                 id: format!("subject:{}", subject.id),
@@ -1423,54 +1918,36 @@ impl AninekoApp {
                     "{} · ★ {:.1} · {}/{} 话",
                     subject.name, subject.score, subject.watched_episodes, subject.total_episodes
                 ),
-                category: "番剧详情",
+                category: "观看番剧",
                 shortcut: None,
                 kind: CommandKind::Anime,
             });
         }
 
-        // 2. Views / Routes
+        // 2. 4-entry Animeko routes
         let routes = [
-            (
-                "route:home",
-                "前往 首页推荐",
-                "Hero 焦点、继续追番、今日放送与海报墙",
-                Some("Alt+1"),
-            ),
             (
                 "route:tracking",
                 "前往 我的追番",
-                "Bangumi 五态收藏、点格子热力图与清单",
-                Some("Alt+2"),
+                "Bangumi 五态收藏、海报网格与追番条",
+                Some("Alt+1"),
             ),
             (
                 "route:discover",
-                "前往 放送表",
-                "周一至周日新番更新与高分发现",
+                "前往 找番",
+                "每日放送、Bangumi 热门与番剧检索",
+                Some("Alt+2"),
+            ),
+            (
+                "route:cache",
+                "前往 缓存",
+                "纯 Rust librqbit 下载管理、Piece Map 与本地媒体库",
                 Some("Alt+3"),
-            ),
-            (
-                "route:player",
-                "前往 正在播放",
-                "边下边播影院视口与多源弹幕",
-                Some("Alt+4"),
-            ),
-            (
-                "route:downloads",
-                "前往 下载管理中心",
-                "纯 Rust librqbit 任务表与 Piece Map",
-                Some("Alt+5"),
-            ),
-            (
-                "route:library",
-                "前往 本地媒体库",
-                "NTFS 硬链接归档与流缓存 LRU 配额",
-                Some("Alt+6"),
             ),
             (
                 "route:settings",
                 "前往 设置",
-                "Windows Mica 材质、Bangumi 与引擎配置",
+                "Windows Mica 材质、Bangumi 同步与引擎配置",
                 Some("Ctrl+,"),
             ),
         ];
@@ -1489,19 +1966,19 @@ impl AninekoApp {
         let actions = [
             (
                 "action:new_download",
-                "新建下载任务",
+                "新建缓存任务",
                 "粘贴磁力链 / HTTP / HLS 并预解析",
                 Some("Ctrl+N"),
             ),
             (
                 "action:pause_all",
-                "暂停全部下载任务",
+                "暂停全部缓存任务",
                 "立即暂停所有活跃 BT/HTTP 任务",
                 None,
             ),
             (
                 "action:resume_all",
-                "恢复全部下载任务",
+                "恢复全部缓存任务",
                 "恢复所有已暂停的下载队列",
                 None,
             ),
@@ -1542,7 +2019,7 @@ impl AninekoApp {
             .collect()
     }
 
-    /// Returns danmaku comments visible near the current playback timestamp (for overlay rendering).
+    /// Returns danmaku comments visible near the current playback timestamp.
     #[must_use]
     pub fn visible_danmaku(&self) -> Vec<&DanmakuComment> {
         if !self.playback.danmaku_enabled {
@@ -1553,18 +2030,58 @@ impl AninekoApp {
             .catalog
             .danmaku
             .iter()
+            .filter(|c| !self.is_danmaku_blocked(&c.text))
             .filter(|c| (c.time_secs - now).abs() <= 20.0)
             .collect();
         if near.is_empty() {
-            self.catalog.danmaku.iter().take(5).collect()
+            self.catalog
+                .danmaku
+                .iter()
+                .filter(|c| !self.is_danmaku_blocked(&c.text))
+                .take(5)
+                .collect()
         } else {
             near
         }
     }
 
     // -------------------------------------------------------------------------
-    // Internal Mutation Helpers
+    // Internal Helpers
     // -------------------------------------------------------------------------
+
+    fn run_discover_search(&mut self) {
+        let query = self.discover_search_query.clone();
+        let tag = self.discover_tag_filter.as_deref();
+        let sort = self.discover_sort.to_search_sort();
+
+        if let Some(found) = self.services.search_bangumi(&query, sort, tag, 25) {
+            let mut ids = Vec::with_capacity(found.len());
+            for mut sub in found {
+                if sub.episodes.is_empty() {
+                    let total = sub.total_episodes.clamp(12, 24);
+                    sub.episodes = synth_episodes_for_subject(&sub, total);
+                }
+                let id = sub.id;
+                if let Some(existing) = self.subject_mut(id) {
+                    if sub.images.poster_url.starts_with("http") {
+                        existing.images = sub.images;
+                    }
+                    if existing.summary.is_empty() {
+                        existing.summary = sub.summary;
+                    }
+                    if existing.tags.is_empty() {
+                        existing.tags = sub.tags;
+                    }
+                } else {
+                    self.catalog.subjects.push(sub);
+                }
+                ids.push(id);
+            }
+            self.discover_search_results = Some(ids);
+        } else {
+            self.discover_search_results = None;
+        }
+    }
 
     fn mutate_episode_status(
         &mut self,
@@ -1590,11 +2107,12 @@ impl AninekoApp {
         Some((subject.display_title().to_owned(), ep_num))
     }
 
-    fn start_playback(
+    fn activate_watch_subject(
         &mut self,
         subject_id: SubjectId,
         episode_id: Option<u64>,
         source_id: Option<&str>,
+        emit_toast: bool,
     ) {
         let Some(subject) = self.subject(subject_id).cloned() else {
             return;
@@ -1684,11 +2202,10 @@ impl AninekoApp {
             danmaku_enabled: self.settings.player.danmaku_enabled,
             danmaku_opacity: self.settings.player.danmaku_opacity,
         };
-        self.route = Route::Player;
         self.services
             .on_playback_open(&effective_uri, subject_id, ep_id);
         if let Some(comments) = self.services.query_danmaku(&DanmakuMatchQuery {
-            file_name: effective_uri.clone(),
+            file_name: effective_uri,
             file_size_bytes: None,
             head_16mb_md5: None,
             subject_id: Some(subject_id),
@@ -1697,15 +2214,17 @@ impl AninekoApp {
         {
             self.catalog.danmaku = comments;
         }
-        self.push_toast(
-            format!(
-                "正在播放《{}》第 {} 话",
-                subject.display_title(),
-                format_ep(ep_num)
-            ),
-            Some("librqbit 顺序滑窗边下边播已就绪".into()),
-            ToastSeverity::Info,
-        );
+        if emit_toast {
+            self.push_toast(
+                format!(
+                    "正在播放《{}》第 {} 话",
+                    subject.display_title(),
+                    format_ep(ep_num)
+                ),
+                Some("边下边播流媒体已就绪".into()),
+                ToastSeverity::Info,
+            );
+        }
     }
 
     fn enqueue_download(&mut self, draft: NewDownloadDraft) {
@@ -1755,7 +2274,7 @@ impl AninekoApp {
                     ep
                 )
             } else {
-                format!("下载任务 #{seq}")
+                format!("缓存任务 #{seq}")
             };
             let hardlink_target = draft.subject_id.and_then(|sid| {
                 let sub = self.subject(sid)?;
@@ -1831,7 +2350,7 @@ impl AninekoApp {
         self.new_download_draft.uri.clear();
         self.new_download_draft.title_hint.clear();
         self.push_toast(
-            "已加入纯 Rust 下载队列",
+            "已加入纯 Rust 缓存队列",
             Some(task_name),
             ToastSeverity::Success,
         );
@@ -1886,16 +2405,13 @@ impl AninekoApp {
         if let Some(id_str) = cmd_id.strip_prefix("subject:")
             && let Ok(subject_id) = id_str.parse::<SubjectId>()
         {
-            self.dispatch(AppAction::Navigate(Route::Detail(subject_id)));
+            self.dispatch(AppAction::Navigate(Route::Watch(subject_id)));
             return;
         }
         match cmd_id {
-            "route:home" => self.dispatch(AppAction::Navigate(Route::Home)),
             "route:tracking" => self.dispatch(AppAction::Navigate(Route::Tracking)),
             "route:discover" => self.dispatch(AppAction::Navigate(Route::Discover)),
-            "route:player" => self.dispatch(AppAction::Navigate(Route::Player)),
-            "route:downloads" => self.dispatch(AppAction::Navigate(Route::Downloads)),
-            "route:library" => self.dispatch(AppAction::Navigate(Route::Library)),
+            "route:cache" => self.dispatch(AppAction::Navigate(Route::Cache)),
             "route:settings" => self.dispatch(AppAction::Navigate(Route::Settings)),
             "action:new_download" => self.dispatch(AppAction::OpenNewDownloadDialog(None)),
             "action:pause_all" => self.dispatch(AppAction::PauseAllDownloads),
@@ -1932,6 +2448,30 @@ impl AninekoApp {
             self.toasts.drain(0..overflow);
         }
     }
+}
+
+fn synth_episodes_for_subject(subject: &BangumiSubject, total: u32) -> Vec<EpisodeInfo> {
+    (1..=total)
+        .map(|ep| EpisodeInfo {
+            id: subject.id.saturating_mul(1000) + u64::from(ep),
+            subject_id: subject.id,
+            number: ep as f32,
+            sort_order: ep,
+            name: format!("Episode {ep:02}"),
+            name_cn: String::new(),
+            air_date: (!subject.air_date.is_empty()).then(|| subject.air_date.clone()),
+            duration_secs: Some(1440),
+            thumbnail_url: None,
+            status: if ep <= subject.watched_episodes {
+                EpisodeStatus::Watched
+            } else {
+                EpisodeStatus::Unwatched
+            },
+            download_progress: None,
+            local_path: None,
+            resume_position_secs: None,
+        })
+        .collect()
 }
 
 // -----------------------------------------------------------------------------
@@ -2059,8 +2599,7 @@ fn strip_leading_episode_prefix(raw: &str) -> &str {
     trimmed
 }
 
-/// Shortens long Windows or POSIX paths into a crisp tail-preserving display string
-/// (using forward slashes so single-line `PropertyGrid` cells never break at `C:\`).
+/// Shortens long Windows or POSIX paths into a crisp tail-preserving display string.
 #[must_use]
 pub fn compact_display_path(path: &str, max_chars: usize) -> String {
     let normalized = path.trim().replace('\\', "/");
@@ -2143,18 +2682,24 @@ mod tests {
     }
 
     #[test]
-    fn routing_and_detail_selection_work() {
+    fn default_route_is_tracking_and_watch_navigation_remembers_back() {
         let mut app = AninekoApp::default();
-        assert_eq!(app.route, Route::Home);
+        assert_eq!(app.route, Route::Tracking);
         assert!(app.catalog.subjects.len() >= 8);
 
-        app.dispatch(AppAction::Navigate(Route::Detail(400_602)));
-        assert_eq!(app.route, Route::Detail(400_602));
-        assert_eq!(app.active_detail_subject().id, 400_602);
-        assert!(app.active_detail_episode().is_some());
+        app.dispatch(AppAction::Navigate(Route::Discover));
+        assert_eq!(app.route, Route::Discover);
 
-        app.dispatch(AppAction::Navigate(Route::Downloads));
-        assert_eq!(app.route, Route::Downloads);
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+        assert_eq!(app.route, Route::Watch(400_602));
+        assert_eq!(app.active_watch_subject().id, 400_602);
+        assert_eq!(app.previous_route, Route::Discover);
+
+        app.dispatch(AppAction::GoBack);
+        assert_eq!(app.route, Route::Discover);
+
+        app.dispatch(AppAction::Navigate(Route::Cache));
+        assert_eq!(app.route, Route::Cache);
         assert!(app.selected_download().is_some());
     }
 
@@ -2273,14 +2818,31 @@ mod tests {
         let anime_hits = app.search_commands("芙莉莲");
         assert!(anime_hits.iter().any(|c| c.id == "subject:400602"));
 
-        let route_hits = app.search_commands("下载管理");
-        assert!(route_hits.iter().any(|c| c.id == "route:downloads"));
+        let route_hits = app.search_commands("缓存");
+        assert!(route_hits.iter().any(|c| c.id == "route:cache"));
 
         let action_hits = app.search_commands("暂停全部");
         assert!(action_hits.iter().any(|c| c.id == "action:pause_all"));
 
-        app.dispatch(AppAction::ExecuteCommand("subject:395490".into()));
-        assert_eq!(app.route, Route::Detail(395_490));
+        app.dispatch(AppAction::ExecuteCommand("subject:400602".into()));
+        assert_eq!(app.route, Route::Watch(400_602));
+    }
+
+    #[test]
+    fn discover_search_and_danmaku_filters_work() {
+        let mut app = AninekoApp::default();
+        app.dispatch(AppAction::SearchBangumi("芙莉莲".into()));
+        assert_eq!(app.route, Route::Discover);
+        assert_eq!(app.discover_tab, DiscoverTab::Index);
+        assert!(
+            app.discover_index_subjects()
+                .iter()
+                .any(|s| s.id == 400_602)
+        );
+
+        let before = app.settings.danmaku_filters.len();
+        app.dispatch(AppAction::AddDanmakuFilter("测试屏蔽".into()));
+        assert_eq!(app.settings.danmaku_filters.len(), before + 1);
     }
 
     #[test]
@@ -2312,7 +2874,6 @@ mod tests {
 
         let mut app = AninekoApp::new(paths.clone(), hooks.clone());
 
-        // 1. Bangumi TrackerService: connect token, update collection & episode check-in.
         app.dispatch(AppAction::ConnectBangumiToken {
             access_token: "test-pat-123".into(),
             username: Some("sena".into()),
@@ -2325,12 +2886,10 @@ mod tests {
         });
         app.dispatch(AppAction::QuickCheckInNext(400_602));
 
-        // 2. SourceAggregator: query and rank sources via MockHlsAdapter.
         let found_sources = app.refresh_episode_sources(400_602, Some(8.0));
         assert!(found_sources > 0);
         assert!(!app.catalog.sources.is_empty());
 
-        // 3. DownloadManager: poll snapshot & forward speed limit / pause / resume / evict commands.
         let dl_snap = hooks.downloads().latest_snapshot();
         assert!(dl_snap.stream_bridge_base_url.is_some());
         app.dispatch(AppAction::SetSpeedLimitMode(SpeedLimitMode::Manual));
@@ -2338,12 +2897,12 @@ mod tests {
         app.dispatch(AppAction::ResumeAllDownloads);
         app.dispatch(AppAction::ClearStreamCache);
 
-        // 4. MediaPlayer + VideoFrameSlot + 5. DanmakuLayoutEngine: open playback, seek, send live comment, render frame.
         app.dispatch(AppAction::PlayEpisode {
             subject_id: 400_602,
             episode_id: Some(1_200_008),
             source_id: None,
         });
+        assert_eq!(app.route, Route::Watch(400_602));
         app.dispatch(AppAction::SeekPlayback(12.0));
         app.dispatch(AppAction::SendDanmaku("实时弹幕测试！".into()));
 

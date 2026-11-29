@@ -1,4 +1,9 @@
-//! View 3: 我的追番 (5-state Bangumi Collection + CalendarHeatmap + PosterWall / Animeko FlatList).
+//! Default Landing View: 我的追番.
+//!
+//! Opens immediately above the fold with Bangumi 5-state collection tabs
+//! (`在看` / `想看` / `看过` / `搁置` / `抛弃`) + a subtle `海报网格` / `追番条` toggle
+//! and full-screen breathable 2:3 real Bangumi posters. Clicking any anime enters the
+//! unified Watch page (`Route::Watch`) directly.
 
 use std::sync::Arc;
 
@@ -6,9 +11,9 @@ use anineko_app::{AninekoApp, AppAction, Route, TrackingViewMode, format_ep};
 use anineko_core::{BangumiSubject, CollectionStatus, EpisodeStatus};
 use nana_ui::runtime::view::{self, IntoView, progress, segmented_option};
 use nana_ui::runtime::{
-    Activate, AlignSpec, CalendarHeatmap, CalendarHeatmapDatum, ContentFit, ControlSize,
-    JustifySpec, LengthSpec, RadiusTier, ScrollAxes, ScrollView, SegmentedControl,
-    SegmentedOptionChosen, SemanticColorRole, Stack, TabOption, Tabs, TabsEvent, Thumbnail,
+    Activate, AlignSpec, ContentFit, ControlSize, JustifySpec, LengthSpec, RadiusTier, ScrollAxes,
+    ScrollView, SegmentedControl, SegmentedOptionChosen, SemanticColorRole, Stack, TabOption, Tabs,
+    TabsEvent, Thumbnail,
 };
 use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
@@ -44,20 +49,20 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .size(ControlSize::Small),
     )
     .children((
-        segmented_option("海报墙")
-            .selected(app.tracking_view_mode == TrackingViewMode::PosterWall)
+        segmented_option("海报网格")
+            .selected(app.tracking_view_mode == TrackingViewMode::PosterGrid)
             .on_cx::<SegmentedOptionChosen>(|_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::SetTrackingViewMode(TrackingViewMode::PosterWall),
+                    AppAction::SetTrackingViewMode(TrackingViewMode::PosterGrid),
                 );
             }),
-        segmented_option("追番清单")
-            .selected(app.tracking_view_mode == TrackingViewMode::FlatList)
+        segmented_option("追番条")
+            .selected(app.tracking_view_mode == TrackingViewMode::TrackingRows)
             .on_cx::<SegmentedOptionChosen>(|_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::SetTrackingViewMode(TrackingViewMode::FlatList),
+                    AppAction::SetTrackingViewMode(TrackingViewMode::TrackingRows),
                 );
             }),
     ));
@@ -69,8 +74,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .with_layout(|l| {
                 l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(32.0));
-                l.padding_right = Some(LengthSpec::Px(32.0));
+                l.padding_left = Some(LengthSpec::Px(28.0));
+                l.padding_right = Some(LengthSpec::Px(28.0));
                 l.padding_top = Some(LengthSpec::Px(10.0));
                 l.padding_bottom = Some(LengthSpec::Px(10.0));
                 l.flex_shrink = Some(0.0);
@@ -83,93 +88,58 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     )
     .children((tabs, mode_toggle));
 
-    let heatmap_data: Vec<CalendarHeatmapDatum> = app
-        .activity_heatmap
-        .iter()
-        .map(|d| CalendarHeatmapDatum::new(d.date.clone(), d.episodes_watched))
-        .collect();
-    let heatmap = view::widget(
-        CalendarHeatmap::new(heatmap_data)
-            .week_starts_on(1)
-            .label("近 10 周追番点格子活跃度"),
-    );
-
-    let total_watched: u32 = app
-        .catalog
-        .subjects
-        .iter()
-        .map(|s| s.watched_episodes)
-        .sum();
-    let heatmap_strip = view::widget(flat_hairline_row(20.0, 12.0)).children((
-        view::widget(Stack::column(3.0).with_layout(|l| l.flex_shrink = Some(0.0))).children((
-            view::widget(styled_text(
-                "追番点格子热力",
-                TypeRole::Body,
-                TextWeight::Semibold,
-                None,
-                Some(1),
-            )),
-            view::widget(muted_text(format!(
-                "近 10 周累计点格子 {total_watched} 话 · Bangumi 实时同步"
-            ))),
-        )),
-        heatmap,
-    ));
-
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
     let content: view::AnyView = if subjects.is_empty() {
-        view::widget(Stack::column(8.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.padding_top = Some(LengthSpec::Px(48.0));
-            l.align_items = AlignSpec::Center;
-        }))
+        view::widget(
+            Stack::column(10.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.padding_top = Some(LengthSpec::Px(72.0));
+                    l.align_items = AlignSpec::Center;
+                }),
+        )
         .children((
             view::widget(styled_text(
-                format!("「{}」分组暂无番剧", app.selected_collection_tab.label_zh()),
+                format!("「{}」暂无番剧", app.selected_collection_tab.label_zh()),
                 TypeRole::Section,
                 TextWeight::Medium,
                 Some(SemanticColorRole::Muted),
                 Some(1),
             )),
-            view::widget(ghost_button("去首页发现新番 →", ControlSize::Small))
-                .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Home))),
+            view::widget(ghost_button("前往找番发现新番 →", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| send_action(cx, AppAction::Navigate(Route::Discover)),
+            ),
         ))
         .into_any()
     } else {
         match app.tracking_view_mode {
-            TrackingViewMode::PosterWall => {
+            TrackingViewMode::PosterGrid => {
                 let tiles = subjects
                     .iter()
                     .map(|s| {
-                        poster_tile(
-                            s,
-                            Some(format!(
-                                "进度 {}/{} 话 · 剩 {} 未看",
-                                s.watched_episodes,
-                                s.total_episodes,
-                                s.unwatched_aired_count()
-                            )),
-                        )
+                        let sub_line = if s.total_episodes > 0 {
+                            format!("看到 {}/{} 话", s.watched_episodes, s.total_episodes)
+                        } else {
+                            format!("已看 {} 话", s.watched_episodes)
+                        };
+                        poster_tile(s, Some(sub_line), true)
                     })
                     .collect();
-                poster_rows(tiles, 4, 20.0, 22.0)
+                poster_rows(tiles, 5, 18.0, 22.0)
             }
-            TrackingViewMode::FlatList => build_animeko_list(&subjects),
+            TrackingViewMode::TrackingRows => build_tracking_rows(&subjects),
         }
     };
 
-    let body = view::widget(
-        Stack::column(20.0)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.padding_left = Some(LengthSpec::Px(32.0));
-                l.padding_right = Some(LengthSpec::Px(32.0));
-                l.padding_top = Some(LengthSpec::Px(12.0));
-                l.padding_bottom = Some(LengthSpec::Px(32.0));
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((heatmap_strip, content));
+    let body = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Stretch;
+        l.padding_left = Some(LengthSpec::Px(28.0));
+        l.padding_right = Some(LengthSpec::Px(28.0));
+        l.padding_top = Some(LengthSpec::Px(18.0));
+        l.padding_bottom = Some(LengthSpec::Px(28.0));
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
+    .children((content,));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("我的追番列表");
     {
@@ -196,7 +166,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
-fn build_animeko_list(subjects: &[&BangumiSubject]) -> view::AnyView {
+fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
     view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
         l.align_items = AlignSpec::Stretch;
         l.min_width = Some(LengthSpec::Px(0.0));
@@ -210,8 +180,8 @@ fn build_animeko_list(subjects: &[&BangumiSubject]) -> view::AnyView {
                 .find(|e| e.status != EpisodeStatus::Watched && e.status != EpisodeStatus::Unaired);
             let next_ep_id = next_ep.map(|e| e.id);
             let next_str = next_ep.map_or_else(
-                || "已追平最新".into(),
-                |e| format!("继续第 {} 话", format_ep(e.number)),
+                || "打开观看".into(),
+                |e| format!("续播第 {} 话", format_ep(e.number)),
             );
 
             let mut thumb = Thumbnail::new(poster_slot(subject.id))
@@ -244,7 +214,9 @@ fn build_animeko_list(subjects: &[&BangumiSubject]) -> view::AnyView {
                             format!("★ {:.1}", subject.score),
                             SemanticColorRole::Warning,
                         )),
-                        view::widget(muted_text(subject.studio.as_deref().unwrap_or("TV 动画"))),
+                        view::widget(muted_text(
+                            subject.studio.as_deref().unwrap_or(&subject.name),
+                        )),
                     )),
                 view::widget(muted_text(format!(
                     "已看 {}/{} 话 · 已放送 {} 话 · 剩 {} 话未看",
@@ -279,11 +251,8 @@ fn build_animeko_list(subjects: &[&BangumiSubject]) -> view::AnyView {
                             },
                         );
                     }),
-                    view::widget(ghost_button("+1 点格子", ControlSize::Small)).on_cx::<Activate>(
+                    view::widget(ghost_button("+1 看过", ControlSize::Small)).on_cx::<Activate>(
                         move |_, _, cx| send_action(cx, AppAction::QuickCheckInNext(sid)),
-                    ),
-                    view::widget(ghost_button("详情", ControlSize::Small)).on_cx::<Activate>(
-                        move |_, _, cx| send_action(cx, AppAction::Navigate(Route::Detail(sid))),
                     ),
                 )),
             ));

@@ -1,90 +1,83 @@
-//! Production NanaUI `DesktopShell` host, reactive chrome (`AppTitleBar`, `SidebarFrame`,
-//! `StatusBar`, `Popover`), `CommandPalette`, New Download `Dialog`, `ToastStack`, and
-//! `RuntimeProgram` implementation for Anineko.
+//! Production NanaUI `DesktopShell` host with authentic Animeko 4-entry `SidebarFrame`,
+//! clutter-free `AppTitleBar`, ZERO global bottom BT status bar, `CommandPalette`,
+//! New Download `Dialog`, `ToastStack`, and background live Bangumi hydration.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anineko_app::{
-    AninekoApp, AppAction, LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState,
-    Route, ToastSeverity, format_speed,
+    AninekoApp, AppAction, BangumiHydrationPayload, LiveServiceHooks, NewDownloadDraft,
+    NoopServiceHooks, PlaybackState, Route, ToastSeverity, fetch_bangumi_hydration,
 };
-use anineko_core::{
-    AppPaths, CollectionStatus, SpeedLimitMode, StorageIntent, ThemePreference,
-    WindowMaterialPreference,
-};
+use anineko_core::{AppPaths, StorageIntent, ThemePreference, WindowMaterialPreference};
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
-    ControlSize, DesktopShell, Dialog, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
+    Activate, AlignSpec, CommandPalette, CommandPaletteEvent, CommandPaletteItem, ControlSize,
+    DesktopShell, Dialog, DisplaySpec, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
     JustifySpec, LayoutBox, LengthSpec, List, MountedView, NodeStyle, OverlayHost, PanelInsets,
-    Popover, PopoverAlignment, PopoverPlacement, PositionSpec, RadiusTier, RuntimeDocument,
-    SemanticColorRole, SidebarFooter, SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState,
-    SidebarSection, StableNodeId, Stack, StatusBar, Toast, ToastDismissed, ToastStack, ToastTone,
+    PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument, SemanticColorRole, SidebarFooter,
+    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, StableNodeId, Stack, TextSubmitted,
+    Toast, ToastDismissed, ToastStack, ToastTone,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 use nana_ui::{
-    ButtonKind, DialogSize, GpuContext, HostTextureRegistry, MaterialEffect, RoutedInput,
-    RuntimeProgram, RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
+    DialogSize, GpuContext, HostTextureRegistry, MaterialEffect, RoutedInput, RuntimeProgram,
+    RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
 };
 use nana_ui_platform::{InputPayload, KeyState, WindowEvent, WindowId};
 
 use crate::design::{
-    CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_ICON, HOME_ICON, MOON_ICON, PLAY_ICON,
-    SEARCH_ICON, SETTINGS_ICON, SPARKLES_ICON, SUN_ICON, ghost_button, meta_text, muted_text,
-    primary_button, quiet_badge, secondary_button, spacing, styled_text,
+    BACK_ICON, CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, MOON_ICON, SETTINGS_ICON,
+    SPARKLES_ICON, SUN_ICON, ghost_button, meta_text, muted_text, primary_button, secondary_button,
+    spacing, styled_text,
 };
 use crate::textures::TextureStore;
 use crate::views::{self, UiMsg, send_action};
 
-/// Reactive signals driving persistent shell chrome (`SidebarFrame`, `AppTitleBar`, `StatusBar`).
+/// Reactive signals driving the minimal Animeko shell chrome (`SidebarFrame`, `AppTitleBar`).
 #[derive(Clone, Copy)]
 struct ChromeSignals {
     route: Signal<Route>,
-    watching_count: Signal<usize>,
+    previous_route: Signal<Route>,
     active_dl_count: Signal<usize>,
-    dl_speed: Signal<String>,
-    ul_speed: Signal<String>,
-    speed_limit_label: Signal<String>,
-    dht_nodes: Signal<u32>,
-    free_disk: Signal<String>,
+    bangumi_badge: Signal<String>,
     is_dark: Signal<bool>,
 }
 
 impl ChromeSignals {
     fn from_app(app: &AninekoApp) -> Self {
-        let (dl, ul) = app.global_transfer_rates();
         Self {
             route: signal(app.route),
-            watching_count: signal(app.subjects_in_collection(CollectionStatus::Watching).len()),
+            previous_route: signal(app.previous_route),
             active_dl_count: signal(app.active_download_count()),
-            dl_speed: signal(format!("↓ {}", format_speed(dl))),
-            ul_speed: signal(format!("↑ {}", format_speed(ul))),
-            speed_limit_label: signal(speed_limit_text(app.settings.download.speed_limit_mode)),
-            dht_nodes: signal(app.dht_nodes),
-            free_disk: signal(format!("D: 剩余 {:.1} GiB", app.free_disk_gib)),
+            bangumi_badge: signal(bangumi_badge_label(app)),
             is_dark: signal(app.settings.theme != ThemePreference::Light),
         }
     }
 
     fn sync(&self, app: &AninekoApp) {
-        let (dl, ul) = app.global_transfer_rates();
         self.route.set_if_changed(app.route);
-        self.watching_count
-            .set_if_changed(app.subjects_in_collection(CollectionStatus::Watching).len());
+        self.previous_route.set_if_changed(app.previous_route);
         self.active_dl_count
             .set_if_changed(app.active_download_count());
-        self.dl_speed
-            .set_if_changed(format!("↓ {}", format_speed(dl)));
-        self.ul_speed
-            .set_if_changed(format!("↑ {}", format_speed(ul)));
-        self.speed_limit_label
-            .set_if_changed(speed_limit_text(app.settings.download.speed_limit_mode));
-        self.dht_nodes.set_if_changed(app.dht_nodes);
-        self.free_disk
-            .set_if_changed(format!("D: 剩余 {:.1} GiB", app.free_disk_gib));
+        self.bangumi_badge.set_if_changed(bangumi_badge_label(app));
         self.is_dark
             .set_if_changed(app.settings.theme != ThemePreference::Light);
+    }
+}
+
+fn bangumi_badge_label(app: &AninekoApp) -> String {
+    if app.settings.bangumi.connected {
+        let name = app
+            .settings
+            .bangumi
+            .nickname
+            .as_deref()
+            .or(app.settings.bangumi.username.as_deref())
+            .unwrap_or("Bangumi");
+        format!("● Bangumi · {name}")
+    } else {
+        "Bangumi 未登录".into()
     }
 }
 
@@ -104,11 +97,12 @@ pub(crate) struct AninekoShell {
     viewport_size: (f32, f32),
     live_polling: bool,
     next_service_tick: Instant,
+    hydration_rx: Option<mpsc::Receiver<BangumiHydrationPayload>>,
 }
 
 impl AninekoShell {
     /// Creates a mounted `AninekoShell` suitable for both live windowed execution and
-    /// deterministic `--visual-capture` offscreen rendering.
+    /// `--visual-capture` offscreen rendering.
     pub(crate) fn mount(app: AninekoApp) -> Result<Self, FrameworkError> {
         let doc_id = DocumentId::new(1).expect("non-zero document id");
         let mut document = RuntimeDocument::new(doc_id);
@@ -117,7 +111,6 @@ impl AninekoShell {
 
         let chrome_slot = std::cell::Cell::new(None);
         let initial_commands = build_palette_items(&app, "");
-        let initial_downloads = app.catalog.downloads.clone();
 
         let (_, (shell_entity, primary_host_ref, palette_entity, dialog_entity, toast_entity)) =
             document.context_mut().mount_view_root(doc_id, || {
@@ -130,7 +123,27 @@ impl AninekoShell {
                 let dialog_ref = view::entity_ref::<Dialog>();
                 let toast_ref = view::entity_ref::<ToastStack>();
 
-                let title_leading = view::widget(Stack::row(8.0).with_layout(|l| {
+                // Optional `← 返回` button — ONLY visible when inside the unified Watch page!
+                let back_wrap = view::widget(Stack::row(0.0).with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.display = Some(DisplaySpec::None);
+                }))
+                .bind(move |s| {
+                    let show = matches!(chrome.route.get(), Route::Watch(_));
+                    s.layout_mut().display = Some(if show {
+                        DisplaySpec::Flex
+                    } else {
+                        DisplaySpec::None
+                    });
+                })
+                .children((view::widget(
+                    ghost_button("返回", ControlSize::Small).icon(BACK_ICON),
+                )
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::GoBack);
+                }),));
+
+                let brand = view::widget(Stack::row(8.0).with_layout(|l| {
                     l.align_items = AlignSpec::Center;
                 }))
                 .children((
@@ -155,44 +168,33 @@ impl AninekoShell {
                     )),
                 ));
 
-                let mut search_btn = Button::new("搜索番剧、点格子或快捷命令…   Ctrl+K")
-                    .icon(SEARCH_ICON)
-                    .kind(ButtonKind::Subtle)
-                    .size(ControlSize::Small);
-                {
-                    let l = Arc::make_mut(&mut search_btn.style.layout);
-                    l.width = Some(LengthSpec::Px(340.0));
-                    l.border_radius = Some(999.0);
-                    l.justify_content = JustifySpec::SpaceBetween;
-                }
-                let title_center = view::widget(search_btn).on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::ToggleCommandPalette);
-                });
+                let title_leading = view::widget(Stack::row(10.0).with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((back_wrap, brand));
 
-                let popover_trigger = view::widget(
-                    Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                // Clean top search input: typing & pressing Enter jumps to `找番` and queries Bangumi!
+                let search_sig = signal(String::new());
+                let title_center = view::widget(
+                    Stack::row(6.0)
+                        .width(LengthSpec::Px(360.0))
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                        }),
                 )
-                .children((
-                    view::widget(meta_text("", SemanticColorRole::Accent)).bind(move |t| {
-                        t.value = chrome.dl_speed.get();
-                    }),
-                    view::widget(muted_text("|")),
-                    view::widget(meta_text("", SemanticColorRole::Success)).bind(move |t| {
-                        t.value = chrome.ul_speed.get();
-                    }),
-                ));
-
-                let dl_popover = view::widget(
-                    Popover::new()
-                        .trigger("全局下载速率")
-                        .placement(PopoverPlacement::Bottom)
-                        .alignment(PopoverAlignment::End)
-                        .width(340.0)
-                        .padding(12.0)
-                        .gap(8.0),
-                )
-                .trigger(popover_trigger)
-                .children((build_quick_download_popover(&initial_downloads),));
+                .children((view::widget(Stack::row(0.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }))
+                .children((text_input()
+                    .placeholder("搜索 Bangumi 番剧… (Enter 搜索 / Ctrl+K)")
+                    .model(search_sig)
+                    .on_cx::<TextSubmitted>(|_, ev, cx| {
+                        let q = ev.value.trim().to_owned();
+                        if !q.is_empty() {
+                            send_action(cx, AppAction::SearchBangumi(q));
+                        }
+                    }),)),));
 
                 let theme_toggle = view::widget(
                     IconButton::new(SUN_ICON, "切换深浅色主题")
@@ -210,24 +212,39 @@ impl AninekoShell {
                     cx.dispatch_program_all(UiMsg::ToggleThemeQuick);
                 });
 
+                let bangumi_pill = view::widget(
+                    Stack::row(4.0)
+                        .radius(RadiusTier::Sm)
+                        .surface(SemanticColorRole::Subtle)
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                            l.padding_left = Some(LengthSpec::Px(8.0));
+                            l.padding_right = Some(LengthSpec::Px(8.0));
+                            l.padding_top = Some(LengthSpec::Px(3.0));
+                            l.padding_bottom = Some(LengthSpec::Px(3.0));
+                        }),
+                )
+                .children((view::widget(meta_text(
+                    "",
+                    SemanticColorRole::Success,
+                ))
+                .bind(move |t| {
+                    t.value = chrome.bangumi_badge.get();
+                }),));
+
+                // Clean trailing chrome: Bangumi account badge + dark/light toggle ONLY (no global BT speed readout).
                 let title_trailing = view::widget(
                     Stack::row(10.0).with_layout(|l| l.align_items = AlignSpec::Center),
                 )
-                .children((
-                    quiet_badge(
-                        "● Bangumi · Sena",
-                        SemanticColorRole::Subtle,
-                        SemanticColorRole::Success,
-                    ),
-                    dl_popover,
-                    theme_toggle,
-                ));
+                .children((bangumi_pill, theme_toggle));
 
                 let sidebar = build_sidebar(chrome);
 
+                // Clean full-height primary workspace with ZERO global bottom StatusBar!
                 let primary_body = view::widget(
                     Stack::column(0.0)
                         .width(LengthSpec::Fill)
+                        .height(LengthSpec::Fill)
                         .surface(SemanticColorRole::Background)
                         .with_layout(|l| {
                             l.flex_grow = Some(1.0);
@@ -237,21 +254,6 @@ impl AninekoShell {
                         }),
                 )
                 .node_ref(primary_ref);
-
-                let status_bar = build_status_bar(chrome);
-
-                let primary_shell = view::widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Fill)
-                        .height(LengthSpec::Fill)
-                        .surface(SemanticColorRole::Background)
-                        .with_layout(|l| {
-                            l.align_items = AlignSpec::Stretch;
-                            l.min_width = Some(LengthSpec::Px(0.0));
-                            l.min_height = Some(LengthSpec::Px(0.0));
-                        }),
-                )
-                .children((primary_body, status_bar));
 
                 let palette_view = view::widget(
                     CommandPalette::new("Anineko 命令面板", initial_commands)
@@ -285,7 +287,7 @@ impl AninekoShell {
                 .title_center(title_center)
                 .title_trailing(title_trailing)
                 .navigation(sidebar)
-                .primary(primary_shell)
+                .primary(primary_body)
                 .overlay(palette_view)
                 .overlay(new_dl_view);
 
@@ -326,16 +328,31 @@ impl AninekoShell {
             viewport_size: (1440.0, 900.0),
             live_polling: false,
             next_service_tick: Instant::now() + Duration::from_millis(250),
+            hydration_rx: None,
         };
         shell.remount_active_page()?;
         shell.place_toast_stack();
         Ok(shell)
     }
 
-    /// Enables throttled background polling (`DownloadManager` + `MediaPlayer`) for live windows.
+    /// Enables throttled background polling (`DownloadManager`, `MediaPlayer`, async cover uploads)
+    /// and starts asynchronous live Bangumi calendar/trending hydration off the UI thread.
     pub(crate) fn enable_live_polling(&mut self) {
         self.live_polling = true;
-        self.next_service_tick = Instant::now() + Duration::from_millis(250);
+        self.next_service_tick = Instant::now() + Duration::from_millis(200);
+
+        let services = self.app.services();
+        let (tx, rx) = mpsc::channel();
+        self.hydration_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("anineko-bangumi-hydrate".into())
+            .spawn(move || {
+                let payload = fetch_bangumi_hydration(
+                    services.as_ref(),
+                    &[400_602, 464_376, 467_461, 328_609, 431_767],
+                );
+                let _ = tx.send(payload);
+            });
     }
 
     /// Applies an [`AppAction`], refreshes chrome signals, remounts the active page view,
@@ -352,7 +369,6 @@ impl AninekoShell {
                 | AppAction::SetCommandQuery(_)
                 | AppAction::OpenNewDownloadDialog(_)
                 | AppAction::CloseNewDownloadDialog
-                | AppAction::ToggleDownloadPopover
                 | AppAction::DismissToast(_)
         );
 
@@ -396,7 +412,8 @@ impl AninekoShell {
         Ok(())
     }
 
-    /// Uploads procedural catalog artwork, active BT Piece Map, and live media frames onto `gpu`.
+    /// Uploads Bangumi cover textures (placeholder + newly decoded real covers),
+    /// active BT Piece Map, and live media frames onto `gpu`.
     pub(crate) fn sync_textures(&mut self, gpu: &GpuContext) {
         self.textures
             .ensure_catalog_textures(gpu, &self.app.catalog.subjects);
@@ -494,7 +511,7 @@ impl AninekoShell {
         let insets = PanelInsets {
             top: 48.0,
             right: 18.0,
-            bottom: 36.0,
+            bottom: 24.0,
             left: 18.0,
         };
         let _ = self
@@ -652,7 +669,7 @@ impl RuntimeProgram for AninekoShell {
         if !self.live_polling {
             return RuntimeProgramUpdate::default();
         }
-        let cadence = if self.app.route == Route::Player
+        let cadence = if matches!(self.app.route, Route::Watch(_))
             && self.app.playback.state == PlaybackState::Playing
         {
             Duration::from_millis(66)
@@ -660,16 +677,42 @@ impl RuntimeProgram for AninekoShell {
             Duration::from_millis(250)
         };
         self.next_service_tick = now + cadence;
-        let changed = self.app.tick_live_services();
-        if changed {
+
+        let mut needs_redraw = false;
+
+        // 1. Check if background live Bangumi hydration completed.
+        if let Some(rx) = &self.hydration_rx
+            && let Ok(payload) = rx.try_recv()
+        {
+            self.hydration_rx = None;
+            if self.app.apply_bangumi_hydration(payload) {
+                self.chrome.sync(&self.app);
+                let _ = self.remount_active_page();
+                let _ = self.document.context_mut().flush_reactive();
+                needs_redraw = true;
+            }
+        }
+
+        // 2. Poll live DownloadManager & MediaPlayer snapshots.
+        if self.app.tick_live_services() {
             self.chrome.sync(&self.app);
-            if matches!(self.app.route, Route::Downloads | Route::Player) {
+            if matches!(self.app.route, Route::Cache | Route::Watch(_)) {
                 let _ = self.remount_active_page();
             }
             let _ = self.document.context_mut().flush_reactive();
-            return RuntimeProgramUpdate::redraw_all();
+            needs_redraw = true;
         }
-        RuntimeProgramUpdate::default()
+
+        // 3. Keep redrawing while real Bangumi cover textures finish decoding.
+        if self.textures.has_pending_covers() {
+            needs_redraw = true;
+        }
+
+        if needs_redraw {
+            RuntimeProgramUpdate::redraw_all()
+        } else {
+            RuntimeProgramUpdate::default()
+        }
     }
 
     fn theme_mode(&self) -> ThemeAppearance {
@@ -685,51 +728,61 @@ impl RuntimeProgram for AninekoShell {
     }
 }
 
+/// Authentic Animeko 4-entry desktop sidebar:
+/// 1. 我的追番 (default)
+/// 2. 找番
+/// 3. 缓存 (with subtle active-count indicator when tasks are active)
+/// 4. Footer: 设置
 fn build_sidebar(chrome: ChromeSignals) -> view::AnyView {
-    let tracking_section = view::widget(SidebarSection::new("追番体验"))
-        .key("anime")
-        .children((
-            sidebar_row(chrome.route, "home", "首页推荐", HOME_ICON, Route::Home),
-            sidebar_row(
-                chrome.route,
-                "tracking",
-                "我的追番",
-                CALENDAR_ICON,
-                Route::Tracking,
-            ),
-            sidebar_row(
-                chrome.route,
-                "discover",
-                "放送表",
-                DISCOVER_ICON,
-                Route::Discover,
-            ),
-            sidebar_row(chrome.route, "player", "正在播放", PLAY_ICON, Route::Player),
-        ));
+    let active_badge = view::widget(
+        Stack::row(0.0)
+            .radius(RadiusTier::Sm)
+            .surface(SemanticColorRole::AccentSoft)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.padding_left = Some(LengthSpec::Px(6.0));
+                l.padding_right = Some(LengthSpec::Px(6.0));
+                l.padding_top = Some(LengthSpec::Px(1.0));
+                l.padding_bottom = Some(LengthSpec::Px(1.0));
+            }),
+    )
+    .bind(move |s| {
+        let count = chrome.active_dl_count.get();
+        s.layout_mut().display = Some(if count > 0 {
+            DisplaySpec::Flex
+        } else {
+            DisplaySpec::None
+        });
+    })
+    .children((
+        view::widget(meta_text("", SemanticColorRole::Accent)).bind(move |t| {
+            t.value = chrome.active_dl_count.get().to_string();
+        }),
+    ));
 
-    let logistics_section = view::widget(SidebarSection::new("下载与媒体库"))
-        .key("logistics")
-        .children((
-            sidebar_row(
-                chrome.route,
-                "downloads",
-                "下载管理",
-                DOWNLOAD_ICON,
-                Route::Downloads,
-            ),
-            sidebar_row(
-                chrome.route,
-                "library",
-                "本地媒体库",
-                FOLDER_ICON,
-                Route::Library,
-            ),
-        ));
+    let cache_row = view::widget(SidebarRow::new("缓存").size(ControlSize::Medium))
+        .key("cache")
+        .leading(view::widget(SidebarRowIcon::new(DOWNLOAD_ICON)))
+        .trailing(active_badge)
+        .bind(move |row| {
+            let current = chrome.route.get();
+            let prev = chrome.previous_route.get();
+            let is_active = current == Route::Cache
+                || (matches!(current, Route::Watch(_)) && prev == Route::Cache);
+            row.state = if is_active {
+                SidebarRowState::Active
+            } else {
+                SidebarRowState::Idle
+            };
+        })
+        .on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::Navigate(Route::Cache));
+        });
 
     let footer = view::widget(SidebarFooter::new())
         .key("footer")
         .children((sidebar_row(
-            chrome.route,
+            chrome,
             "settings",
             "设置",
             SETTINGS_ICON,
@@ -741,22 +794,33 @@ fn build_sidebar(chrome: ChromeSignals) -> view::AnyView {
         let l = Arc::make_mut(&mut list_style.layout);
         l.width = Some(LengthSpec::Fill);
         l.align_items = AlignSpec::Stretch;
-        l.theme.gap = Some(spacing(SpacingStep::Sm));
+        l.padding_top = Some(LengthSpec::Px(8.0));
+        l.theme.gap = Some(spacing(SpacingStep::Xs));
     }
 
     view::widget(SidebarFrame::new())
         .key("sidebar")
         .body(
             view::widget(List::new().style(list_style))
-                .key("sections")
-                .children((tracking_section, logistics_section)),
+                .key("nav")
+                .children((
+                    sidebar_row(
+                        chrome,
+                        "tracking",
+                        "我的追番",
+                        CALENDAR_ICON,
+                        Route::Tracking,
+                    ),
+                    sidebar_row(chrome, "discover", "找番", DISCOVER_ICON, Route::Discover),
+                    cache_row,
+                )),
         )
         .footer(footer)
         .into_any()
 }
 
 fn sidebar_row(
-    active_route: Signal<Route>,
+    chrome: ChromeSignals,
     key: &'static str,
     label: &'static str,
     icon: nana_ui::Icon,
@@ -766,11 +830,10 @@ fn sidebar_row(
         .key(key)
         .leading(view::widget(SidebarRowIcon::new(icon)))
         .bind(move |row| {
-            let current = active_route.get();
-            let is_active = match (current, target) {
-                (Route::Detail(_), Route::Home) => true,
-                _ => current == target,
-            };
+            let current = chrome.route.get();
+            let prev = chrome.previous_route.get();
+            let is_active =
+                current == target || (matches!(current, Route::Watch(_)) && prev == target);
             row.state = if is_active {
                 SidebarRowState::Active
             } else {
@@ -780,102 +843,6 @@ fn sidebar_row(
         .on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::Navigate(target));
         })
-}
-
-fn build_status_bar(chrome: ChromeSignals) -> view::AnyView {
-    view::widget(StatusBar::new().label("Anineko 引擎状态栏"))
-        .children((
-            view::widget(Stack::row(14.0).width(LengthSpec::Fill).with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
-            }))
-            .children((
-                view::widget(Stack::row(14.0).with_layout(|l| l.align_items = AlignSpec::Center))
-                    .children((
-                        view::widget(meta_text(
-                            "● 纯 Rust librqbit + HTTP/HLS",
-                            SemanticColorRole::Success,
-                        )),
-                        view::widget(muted_text("")).bind(move |t| {
-                            t.value = format!("DHT: {}", chrome.dht_nodes.get());
-                        }),
-                        view::widget(muted_text("")).bind(move |t| {
-                            t.value = format!(
-                                "在看: {} · 活跃任务: {}",
-                                chrome.watching_count.get(),
-                                chrome.active_dl_count.get()
-                            );
-                        }),
-                        view::widget(muted_text("")).bind(move |t| {
-                            t.value = chrome.speed_limit_label.get();
-                        }),
-                    )),
-                view::widget(Stack::row(14.0).with_layout(|l| l.align_items = AlignSpec::Center))
-                    .children((
-                        view::widget(meta_text("", SemanticColorRole::Accent)).bind(move |t| {
-                            t.value = chrome.dl_speed.get();
-                        }),
-                        view::widget(meta_text("", SemanticColorRole::Success)).bind(move |t| {
-                            t.value = chrome.ul_speed.get();
-                        }),
-                        view::widget(muted_text("")).bind(move |t| {
-                            t.value = chrome.free_disk.get();
-                        }),
-                    )),
-            )),
-        ))
-        .into_any()
-}
-
-fn build_quick_download_popover(tasks: &[anineko_core::DownloadTaskSnapshot]) -> view::AnyView {
-    view::widget(
-        Stack::column(8.0)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .with(|col| {
-        col.add(
-            view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
-            }))
-            .children((
-                view::widget(styled_text(
-                    "快捷下载进度",
-                    TypeRole::Body,
-                    TextWeight::Semibold,
-                    None,
-                    Some(1),
-                )),
-                view::widget(ghost_button("管理中心 →", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| send_action(cx, AppAction::Navigate(Route::Downloads)),
-                ),
-            )),
-        );
-        for task in tasks.iter().take(3) {
-            col.add(
-                view::widget(Stack::column(3.0).width(LengthSpec::Fill).with_layout(|l| {
-                    l.align_items = AlignSpec::Stretch;
-                }))
-                .children((
-                    view::widget(styled_text(
-                        &task.name,
-                        TypeRole::Meta,
-                        TextWeight::Medium,
-                        None,
-                        Some(1),
-                    )),
-                    view::widget(muted_text(format!(
-                        "{} · {:.0}% · ↓ {}",
-                        task.state.label_zh(),
-                        task.progress * 100.0,
-                        format_speed(task.download_bps)
-                    ))),
-                )),
-            );
-        }
-    })
-    .into_any()
 }
 
 fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyView {
@@ -917,7 +884,7 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, AppAction::CloseNewDownloadDialog);
         }),
-        view::widget(primary_button("开始下载", ControlSize::Small)).on_cx::<Activate>(
+        view::widget(primary_button("开始缓存", ControlSize::Small)).on_cx::<Activate>(
             move |_, _, cx| {
                 let uri = uri_sig.get_untracked();
                 let title_hint = title_sig.get_untracked();
@@ -938,7 +905,7 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
         ),
     ));
 
-    view::widget(Dialog::new("新建纯 Rust 下载任务").size(DialogSize::Medium))
+    view::widget(Dialog::new("新建纯 Rust 缓存任务").size(DialogSize::Medium))
         .entity_ref(dialog_ref)
         .body(body)
         .footer(footer)
@@ -966,13 +933,5 @@ pub(crate) fn resolve_theme(pref: ThemePreference) -> ThemeAppearance {
     match pref {
         ThemePreference::Light => ThemeAppearance::Light,
         ThemePreference::Dark | ThemePreference::System => ThemeAppearance::Dark,
-    }
-}
-
-fn speed_limit_text(mode: SpeedLimitMode) -> String {
-    match mode {
-        SpeedLimitMode::Unlimited => "限速: 全速".into(),
-        SpeedLimitMode::Manual => "限速: 4 MB/s".into(),
-        SpeedLimitMode::Scheduled => "限速: 定时计划".into(),
     }
 }

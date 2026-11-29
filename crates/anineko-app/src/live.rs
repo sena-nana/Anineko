@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anineko_core::{
-    AppPaths, AppSettings, BangumiAccountConfig, CollectionStatus, DanmakuComment, DownloadId,
-    DownloadTaskSnapshot, EpisodeStatus, FilePriority, MediaSourceItem, SpeedLimitMode,
-    StorageIntent,
+    AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DanmakuComment,
+    DownloadId, DownloadTaskSnapshot, EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay,
+    SpeedLimitMode, StorageIntent,
 };
 use anineko_danmaku::{
     DandanplayClient, DanmakuFilter, DanmakuLayoutConfig, DanmakuLayoutEngine, DanmakuMatchQuery,
@@ -25,7 +25,9 @@ use anineko_media::{MediaPlayer, MediaPlayerConfig, PlaybackSnapshot, VideoFrame
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
 };
-use anineko_tracker::{BangumiTracker, StoredToken, TrackerService};
+use anineko_tracker::{
+    BangumiTracker, SearchSort, StoredToken, TrackerService, calendar_to_schedule_days,
+};
 
 use crate::services::AppServiceHooks;
 
@@ -271,6 +273,50 @@ impl AppServiceHooks for LiveServiceHooks {
         self.tokio_rt.spawn_blocking(move || {
             let _ = tracker.set_episode_status(subject_id, episode_id, status);
         });
+    }
+
+    fn fetch_live_calendar(&self) -> Option<(Vec<ScheduleDay>, Vec<BangumiSubject>)> {
+        let calendar = self.tracker.fetch_calendar().ok()?;
+        if calendar.is_empty() {
+            return None;
+        }
+        let schedule = calendar_to_schedule_days(&calendar);
+        let mut subjects = Vec::new();
+        for (_, items) in calendar {
+            for sub in items {
+                if !subjects
+                    .iter()
+                    .any(|existing: &BangumiSubject| existing.id == sub.id)
+                {
+                    subjects.push(sub);
+                }
+            }
+        }
+        Some((schedule, subjects))
+    }
+
+    fn fetch_live_trending(&self, limit: usize) -> Option<Vec<BangumiSubject>> {
+        self.tracker
+            .fetch_trending(limit)
+            .ok()
+            .filter(|items| !items.is_empty())
+    }
+
+    fn search_bangumi(
+        &self,
+        keyword: &str,
+        sort: SearchSort,
+        tag: Option<&str>,
+        limit: usize,
+    ) -> Option<Vec<BangumiSubject>> {
+        self.tracker
+            .search_subjects_filtered(keyword, sort, tag, limit, 0)
+            .ok()
+            .map(|r| r.items)
+    }
+
+    fn fetch_subject_detail(&self, subject_id: u64) -> Option<BangumiSubject> {
+        self.tracker.fetch_subject(subject_id).ok()
     }
 
     fn query_sources(&self, query: &SourceQuery) -> Option<Vec<MediaSourceItem>> {

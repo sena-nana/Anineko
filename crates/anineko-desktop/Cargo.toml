@@ -36,6 +36,7 @@ nana-ui-devtools = { workspace = true, optional = true }
 nana-ui-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 
 [build-dependencies]
 nana-app-icon.workspace = true

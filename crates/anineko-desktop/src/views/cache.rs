@@ -1,27 +1,32 @@
-//! View 6: 下载管理中心 (Flat Pro Table + 4-Tab SplitPane Inspector).
+//! View 3: 缓存 (Pro PC Download Manager, Local Media Library & View-Local StatusBar).
+//!
+//! All pure-Rust `librqbit` + HTTP/HLS transfer controls, Piece Map, Speed Chart,
+//! NTFS Hardlink archiving, LRU stream cache quota management, AND the bottom transfer
+//! status bar live cleanly inside this view — never cluttering `我的追番`, `找番`, or `Watch`.
 
 use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, DownloadFilter, DownloadInspectorTab, Route, backend_short_label,
-    compact_display_path, file_priority_label, format_bytes, format_eta, format_speed,
+    compact_display_path, file_priority_label, format_bytes, format_ep, format_eta, format_speed,
 };
 use anineko_core::{DownloadState, DownloadTaskSnapshot, SpeedLimitMode, StorageIntent};
 use nana_ui::SplitAxis;
 use nana_ui::runtime::chart::{Animation, Axis, ChartOption, Legend, LineSeries};
-use nana_ui::runtime::view::{self, IntoView, select, signal, switch, text_input};
+use nana_ui::runtime::view::{self, IntoView, progress, select, signal, switch, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView,
     JustifySpec, LengthSpec, NodeStyle, PropertyGrid, PropertyRow, PropertySection, ScrollAxes,
     ScrollView, SelectChanged, SelectOption, SemanticColorRole, SplitPane, SplitPaneModel, Stack,
-    TabOption, Table, TableCell, TableRow, Tabs, TabsEvent, TextChanged, ToggleChanged, Toolbar,
+    StatusBar, TabOption, Table, TableCell, TableRow, Tabs, TabsEvent, TextChanged, ToggleChanged,
+    Toolbar,
 };
 use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
 use crate::design::{
-    HAIRLINE, PAUSE_ICON, PLAY_ICON, PLUS_ICON, body_text, flat_hairline_row, ghost_button,
-    hairline_divider, meta_text, muted_text, primary_button, quiet_badge, secondary_button,
-    styled_text,
+    HAIRLINE, PAUSE_ICON, PLAY_ICON, PLUS_ICON, TRASH_ICON, body_text, flat_hairline_row,
+    ghost_button, hairline_divider, meta_text, muted_text, primary_button, quiet_badge,
+    secondary_button, section_header, styled_text,
 };
 use crate::textures::PIECE_MAP_SLOT;
 use crate::views::send_action;
@@ -30,21 +35,36 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let toolbar = build_toolbar(app);
     let filter_bar = build_filter_tabs(app);
 
-    let table_pane = build_task_table(app);
-    let inspector_pane = build_inspector(app);
+    let main_area: view::AnyView = if app.download_filter == DownloadFilter::ArchivedLibrary {
+        build_archived_library_body(app)
+    } else if app.cache_inspector_open {
+        let table_pane = build_task_table(app);
+        let inspector_pane = build_inspector(app);
+        let split_model = SplitPaneModel::new(SplitAxis::Vertical, 320.0, 180.0, 560.0);
+        let split =
+            view::widget(SplitPane::new(&split_model).surface(SemanticColorRole::Background))
+                .first(table_pane)
+                .second(inspector_pane);
+        view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.flex_grow = Some(1.0);
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.min_height = Some(LengthSpec::Px(0.0));
+            l.align_items = AlignSpec::Stretch;
+        }))
+        .children((split,))
+        .into_any()
+    } else {
+        view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.flex_grow = Some(1.0);
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.min_height = Some(LengthSpec::Px(0.0));
+            l.align_items = AlignSpec::Stretch;
+        }))
+        .children((build_task_table(app),))
+        .into_any()
+    };
 
-    let split_model = SplitPaneModel::new(SplitAxis::Vertical, 330.0, 180.0, 560.0);
-    let split = view::widget(SplitPane::new(&split_model).surface(SemanticColorRole::Background))
-        .first(table_pane)
-        .second(inspector_pane);
-
-    let split_wrap = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.flex_grow = Some(1.0);
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(0.0));
-        l.align_items = AlignSpec::Stretch;
-    }))
-    .children((split,));
+    let status_bar = build_view_local_status_bar(app);
 
     view::widget(
         Stack::column(0.0)
@@ -57,11 +77,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.min_height = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((toolbar, filter_bar, split_wrap))
+    .children((toolbar, filter_bar, main_area, status_bar))
     .into_any()
 }
 
 fn build_toolbar(app: &AninekoApp) -> view::AnyView {
+    let (_, cache_bytes) = app.library_storage_usage();
+    let quota_gib = app.settings.download.stream_cache_quota_gib;
+
     let speed_value: Arc<str> = match app.settings.download.speed_limit_mode {
         SpeedLimitMode::Unlimited => "unlimited".into(),
         SpeedLimitMode::Manual => "manual".into(),
@@ -73,7 +96,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
         .fit_options(true)
         .options(vec![
             SelectOption::new("unlimited", "限速: 全速"),
-            SelectOption::new("manual", "限速: 4 MB/s (办公)"),
+            SelectOption::new("manual", "限速: 4 MB/s"),
             SelectOption::new("scheduled", "限速: 定时计划"),
         ])
         .model(speed_sig)
@@ -88,7 +111,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
 
     let search_sig = signal(app.download_search.clone());
     let search_box =
-        view::widget(Stack::row(6.0).width(LengthSpec::Px(220.0))).children((text_input()
+        view::widget(Stack::row(6.0).width(LengthSpec::Px(190.0))).children((text_input()
             .placeholder("过滤任务名 / 字幕组…")
             .model(search_sig)
             .on_cx::<TextChanged>(|_, ev, cx| {
@@ -98,7 +121,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
                 );
             }),));
 
-    view::widget(Toolbar::new().label("下载管理操作栏"))
+    view::widget(Toolbar::new().label("缓存管理操作栏"))
         .children((
             view::widget(primary_button("新建任务", ControlSize::Small).icon(PLUS_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
@@ -109,7 +132,13 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             view::widget(secondary_button("全部暂停", ControlSize::Small).icon(PAUSE_ICON))
                 .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::PauseAllDownloads)),
             speed_select,
-            view::widget(muted_text("引擎: 纯 Rust librqbit + HTTP/HLS")),
+            view::widget(ghost_button("清理临时流缓存", ControlSize::Small).icon(TRASH_ICON))
+                .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ClearStreamCache)),
+            quiet_badge(
+                format!("流缓存 {} / {} GiB", format_bytes(cache_bytes), quota_gib),
+                SemanticColorRole::Subtle,
+                SemanticColorRole::Warning,
+            ),
             view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))),
             search_box,
         ))
@@ -119,7 +148,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
 fn build_filter_tabs(app: &AninekoApp) -> view::AnyView {
     let tabs = view::widget(
         Tabs::new(filter_key(app.download_filter))
-            .label("下载状态筛选")
+            .label("缓存状态筛选")
             .size(ControlSize::Small)
             .options(DownloadFilter::all().map(|f| {
                 let cnt = app.download_count(f);
@@ -133,6 +162,12 @@ fn build_filter_tabs(app: &AninekoApp) -> view::AnyView {
             send_action(cx, AppAction::SetDownloadFilter(filter));
         }
     });
+
+    let toggle_label = if app.cache_inspector_open {
+        "收起底部检视器"
+    } else {
+        "展开底部检视器"
+    };
 
     view::widget(
         Stack::row(12.0)
@@ -155,9 +190,183 @@ fn build_filter_tabs(app: &AninekoApp) -> view::AnyView {
     )
     .children((
         tabs,
-        view::widget(muted_text("选中任意任务查看底部 4 标签专业检视器")),
+        view::widget(ghost_button(toggle_label, ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleCacheInspector)),
     ))
     .into_any()
+}
+
+fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
+    let (perm_bytes, cache_bytes) = app.library_storage_usage();
+    let quota_bytes = u64::from(app.settings.download.stream_cache_quota_gib) * 1024 * 1024 * 1024;
+    let cache_ratio = (cache_bytes as f64 / quota_bytes.max(1) as f64).clamp(0.0, 1.0);
+
+    let storage_strip = view::widget(Stack::row(32.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::End;
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
+    .children((
+        view::widget(Stack::column(6.0).with_layout(|l| {
+            l.flex_grow = Some(1.0);
+            l.flex_basis = Some(LengthSpec::Px(0.0));
+            l.align_items = AlignSpec::Stretch;
+        }))
+        .children((
+            view::widget(muted_text("永久媒体库 (Windows NTFS Hardlink)")),
+            view::widget(styled_text(
+                format!("{} · 同卷零冗余保做种", format_bytes(perm_bytes)),
+                TypeRole::Section,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            progress(1.0)
+                .value(0.58)
+                .thickness(5.0)
+                .track(SemanticColorRole::Subtle)
+                .fill(SemanticColorRole::Success),
+        )),
+        view::widget(Stack::column(6.0).with_layout(|l| {
+            l.flex_grow = Some(1.0);
+            l.flex_basis = Some(LengthSpec::Px(0.0));
+            l.align_items = AlignSpec::Stretch;
+        }))
+        .children((
+            view::widget(muted_text(format!(
+                "边下边播临时流缓存 (LRU 配额 {} GiB)",
+                app.settings.download.stream_cache_quota_gib
+            ))),
+            view::widget(styled_text(
+                format!(
+                    "{} / {} GiB",
+                    format_bytes(cache_bytes),
+                    app.settings.download.stream_cache_quota_gib
+                ),
+                TypeRole::Section,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            progress(1.0)
+                .value(cache_ratio.max(0.06))
+                .thickness(5.0)
+                .track(SemanticColorRole::Subtle)
+                .fill(SemanticColorRole::Warning),
+        )),
+    ));
+
+    let list_header = section_header(
+        "已归档媒体库与本地缓存索引",
+        "Jellyfin / Plex 规范命名，点击播放直达统一观看页",
+        view::widget(muted_text(format!(
+            "共 {} 个本地媒体文件",
+            app.catalog.library.len()
+        ))),
+    );
+
+    let rows = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .with(|col| {
+        for entry in &app.catalog.library {
+            let sid = entry.subject_id;
+            let ep_label = entry.episode.map_or_else(
+                || "合集".into(),
+                |e| format!("S{:02}E{}", entry.season, format_ep(e)),
+            );
+            let mode_badge = if entry.is_hardlinked {
+                quiet_badge(
+                    "NTFS 硬链接",
+                    SemanticColorRole::Subtle,
+                    SemanticColorRole::Success,
+                )
+            } else if entry.intent == StorageIntent::StreamCache {
+                quiet_badge(
+                    "流缓存 (LRU)",
+                    SemanticColorRole::WarningSoft,
+                    SemanticColorRole::Warning,
+                )
+            } else {
+                quiet_badge(
+                    "本地文件",
+                    SemanticColorRole::Subtle,
+                    SemanticColorRole::Muted,
+                )
+            };
+
+            let row = view::widget(flat_hairline_row(14.0, 10.0)).children((
+                view::widget(Stack::column(2.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.align_items = AlignSpec::Stretch;
+                }))
+                .children((
+                    view::widget(
+                        Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                    )
+                    .children((
+                        view::widget(styled_text(
+                            format!("{} · {ep_label}", entry.subject_title),
+                            TypeRole::Body,
+                            TextWeight::Semibold,
+                            None,
+                            Some(1),
+                        )),
+                        view::widget(muted_text(
+                            entry.fansub_group.as_deref().unwrap_or("未标注字幕组"),
+                        )),
+                    )),
+                    view::widget(muted_text(&entry.file_path)),
+                )),
+                mode_badge,
+                view::widget(meta_text(
+                    format_bytes(entry.size_bytes),
+                    SemanticColorRole::Muted,
+                )),
+                view::widget(primary_button("播放", ControlSize::Small).icon(PLAY_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        if let Some(subject_id) = sid {
+                            send_action(
+                                cx,
+                                AppAction::PlayEpisode {
+                                    subject_id,
+                                    episode_id: None,
+                                    source_id: None,
+                                },
+                            );
+                        }
+                    }),
+            ));
+            col.add(row);
+        }
+    });
+
+    let body = view::widget(
+        Stack::column(20.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.padding_left = Some(LengthSpec::Px(24.0));
+                l.padding_right = Some(LengthSpec::Px(24.0));
+                l.padding_top = Some(LengthSpec::Px(18.0));
+                l.padding_bottom = Some(LengthSpec::Px(28.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((storage_strip, hairline_divider(), list_header, rows));
+
+    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("已归档媒体库");
+    {
+        let l = Arc::make_mut(&mut scroll.style.layout);
+        l.width = Some(LengthSpec::Fill);
+        l.height = Some(LengthSpec::Fill);
+        l.flex_grow = Some(1.0);
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.min_height = Some(LengthSpec::Px(0.0));
+    }
+    view::widget(scroll).children((body,)).into_any()
 }
 
 fn table_row_style(is_header: bool) -> NodeStyle {
@@ -191,17 +400,18 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
 
     let header_row = view::widget(TableRow::new().style(table_row_style(true))).children((
         table_header_cell("任务名称 / 字幕组 / 存储域", None),
-        table_header_cell("协议", Some(54.0)),
-        table_header_cell("状态", Some(72.0)),
-        table_header_cell("进度", Some(62.0)),
-        table_header_cell("大小", Some(82.0)),
-        table_header_cell("下载速率", Some(88.0)),
-        table_header_cell("上传速率", Some(84.0)),
-        table_header_cell("Peers", Some(60.0)),
-        table_header_cell("ETA", Some(68.0)),
+        table_header_cell("协议", Some(50.0)),
+        table_header_cell("状态", Some(68.0)),
+        table_header_cell("进度", Some(58.0)),
+        table_header_cell("大小", Some(78.0)),
+        table_header_cell("下载速率", Some(84.0)),
+        table_header_cell("上传速率", Some(80.0)),
+        table_header_cell("Peers", Some(56.0)),
+        table_header_cell("ETA", Some(62.0)),
+        table_header_cell("操作", Some(60.0)),
     ));
 
-    let mut table_widget = Table::new().label("下载任务队列");
+    let mut table_widget = Table::new().label("缓存任务队列");
     {
         let l = Arc::make_mut(&mut table_widget.style.layout);
         l.display = Some(DisplaySpec::Flex);
@@ -215,6 +425,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         tbl.add(header_row);
         for task in tasks {
             let tid = task.id.clone();
+            let sid = task.subject_id;
             let selected = selected_id == Some(&task.id);
             let intent_tag = match task.intent {
                 StorageIntent::StreamCache => " [流缓存]",
@@ -225,6 +436,20 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             let peers = format!("{}/{}", task.connected_peers, task.connected_seeds);
 
             let tid_click = tid.clone();
+            let play_wrap = view::widget(Stack::row(0.0).width(LengthSpec::Px(60.0)).with_layout(
+                |l| {
+                    l.flex_shrink = Some(0.0);
+                    l.align_items = AlignSpec::Center;
+                },
+            ))
+            .children((view::widget(
+                ghost_button("播放", ControlSize::Small).icon(PLAY_ICON),
+            )
+            .on_cx::<Activate>(move |_, _, cx| {
+                let target_id = sid.unwrap_or(400_602);
+                send_action(cx, AppAction::Navigate(Route::Watch(target_id)));
+            }),));
+
             let row = view::widget(
                 TableRow::new()
                     .selected(selected)
@@ -234,30 +459,31 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 table_body_cell(name_display, None, tid_click.clone()),
                 table_body_cell(
                     backend_short_label(task.backend),
-                    Some(54.0),
+                    Some(50.0),
                     tid_click.clone(),
                 ),
-                table_body_cell(task.state.label_zh(), Some(72.0), tid_click.clone()),
-                table_body_cell(pct, Some(62.0), tid_click.clone()),
+                table_body_cell(task.state.label_zh(), Some(68.0), tid_click.clone()),
+                table_body_cell(pct, Some(58.0), tid_click.clone()),
                 table_body_cell(
                     format_bytes(task.total_bytes),
-                    Some(82.0),
+                    Some(78.0),
                     tid_click.clone(),
                 ),
                 table_body_cell(
                     format_speed(task.download_bps),
-                    Some(88.0),
+                    Some(84.0),
                     tid_click.clone(),
                 ),
-                table_body_cell(format_speed(task.upload_bps), Some(84.0), tid_click.clone()),
-                table_body_cell(peers, Some(60.0), tid_click.clone()),
-                table_body_cell(format_eta(task.eta_secs), Some(68.0), tid_click),
+                table_body_cell(format_speed(task.upload_bps), Some(80.0), tid_click.clone()),
+                table_body_cell(peers, Some(56.0), tid_click.clone()),
+                table_body_cell(format_eta(task.eta_secs), Some(62.0), tid_click),
+                play_wrap,
             ));
             tbl.add(row);
         }
     });
 
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("下载任务列表");
+    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("缓存任务列表");
     {
         let l = Arc::make_mut(&mut scroll.style.layout);
         l.width = Some(LengthSpec::Fill);
@@ -278,7 +504,7 @@ fn table_header_cell(label: &str, width_px: Option<f32>) -> view::El<TableCell> 
     } else {
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(220.0));
+        l.min_width = Some(LengthSpec::Px(210.0));
     }
     view::widget(cell)
 }
@@ -296,7 +522,7 @@ fn table_body_cell(
     } else {
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(220.0));
+        l.min_width = Some(LengthSpec::Px(210.0));
     }
     view::widget(cell).on_cx::<Activate>(move |_, _, cx| {
         send_action(cx, AppAction::SelectDownload(task_id.clone()));
@@ -309,7 +535,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
 
     let insp_tabs = view::widget(
         Tabs::new(inspector_key(app.download_inspector_tab))
-            .label("下载检视器页签")
+            .label("缓存检视器页签")
             .size(ControlSize::Small)
             .options(
                 DownloadInspectorTab::all()
@@ -344,10 +570,10 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
                     send_action(cx, AppAction::PauseDownload(tid.clone()));
                 }
             }),
-            view::widget(ghost_button("番剧详情", ControlSize::Small)).on_cx::<Activate>(
+            view::widget(ghost_button("立即观看", ControlSize::Small)).on_cx::<Activate>(
                 move |_, _, cx| {
                     if let Some(sid) = sub_id {
-                        send_action(cx, AppAction::Navigate(Route::Detail(sid)));
+                        send_action(cx, AppAction::Navigate(Route::Watch(sid)));
                     }
                 },
             ),
@@ -480,7 +706,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
     {
         let l = Arc::make_mut(&mut chart.style.layout);
         l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Px(188.0));
+        l.height = Some(LengthSpec::Px(180.0));
     }
 
     let chart_col = view::widget(
@@ -514,7 +740,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
     {
         let l = Arc::make_mut(&mut piece_view.style.layout);
         l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Px(116.0));
+        l.height = Some(LengthSpec::Px(112.0));
         piece_view.corner_radius = 6.0;
     }
 
@@ -588,7 +814,6 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
         .info_hash
         .as_deref()
         .map_or("HTTP/HLS 无 InfoHash", |h| &h[..h.len().min(16)]);
-
     let save_dir_display = compact_display_path(&task.save_dir, 26);
 
     let prop_grid = view::widget(
@@ -801,12 +1026,12 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot) -> view::AnyView {
             None,
             Some(1),
         )),
-        hairline_divider(),
-        switch("启用顺序高优滑窗（边下边播 48 MiB 前瞻）")
+        switch("顺序下载模式（边下边播优先头尾分片）")
             .model(seq_sig)
             .on_cx::<ToggleChanged>(|_, _, _| {}),
+        hairline_divider(),
         view::widget(muted_text(
-            "原始做种文件保持原位，归档仅在同卷生成 NTFS 硬链接，100% 校验保做种。",
+            "完成后继续做种直至分享率达到 2.0，硬链接归档不移动原文件。",
         )),
     ));
 
@@ -819,31 +1044,79 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot) -> view::AnyView {
     .into_any()
 }
 
-fn filter_key(filter: DownloadFilter) -> &'static str {
-    match filter {
+/// View-local transfer status bar rendered EXCLUSIVELY at the bottom of `缓存`.
+fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
+    let (dl, ul) = app.global_transfer_rates();
+    let speed_label = match app.settings.download.speed_limit_mode {
+        SpeedLimitMode::Unlimited => "限速: 全速",
+        SpeedLimitMode::Manual => "限速: 4 MB/s",
+        SpeedLimitMode::Scheduled => "限速: 定时计划",
+    };
+
+    view::widget(StatusBar::new().label("缓存引擎状态栏"))
+        .children((
+            view::widget(Stack::row(14.0).width(LengthSpec::Fill).with_layout(|l| {
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.align_items = AlignSpec::Center;
+            }))
+            .children((
+                view::widget(Stack::row(14.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                    .children((
+                        view::widget(meta_text(
+                            "● 纯 Rust librqbit + HTTP/HLS",
+                            SemanticColorRole::Success,
+                        )),
+                        view::widget(muted_text(format!("DHT: {}", app.dht_nodes))),
+                        view::widget(muted_text(format!(
+                            "活跃任务: {}",
+                            app.active_download_count()
+                        ))),
+                        view::widget(muted_text(speed_label)),
+                    )),
+                view::widget(Stack::row(14.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                    .children((
+                        view::widget(meta_text(
+                            format!("↓ {}", format_speed(dl)),
+                            SemanticColorRole::Accent,
+                        )),
+                        view::widget(meta_text(
+                            format!("↑ {}", format_speed(ul)),
+                            SemanticColorRole::Success,
+                        )),
+                        view::widget(muted_text(format!("磁盘剩余 {:.1} GiB", app.free_disk_gib))),
+                    )),
+            )),
+        ))
+        .into_any()
+}
+
+fn filter_key(f: DownloadFilter) -> &'static str {
+    match f {
         DownloadFilter::All => "all",
         DownloadFilter::Downloading => "downloading",
         DownloadFilter::Seeding => "seeding",
         DownloadFilter::StreamCache => "stream_cache",
         DownloadFilter::Completed => "completed",
         DownloadFilter::Paused => "paused",
+        DownloadFilter::ArchivedLibrary => "archived",
     }
 }
 
-fn key_to_filter(key: &str) -> Option<DownloadFilter> {
-    match key {
+fn key_to_filter(k: &str) -> Option<DownloadFilter> {
+    match k {
         "all" => Some(DownloadFilter::All),
         "downloading" => Some(DownloadFilter::Downloading),
         "seeding" => Some(DownloadFilter::Seeding),
         "stream_cache" => Some(DownloadFilter::StreamCache),
         "completed" => Some(DownloadFilter::Completed),
         "paused" => Some(DownloadFilter::Paused),
+        "archived" => Some(DownloadFilter::ArchivedLibrary),
         _ => None,
     }
 }
 
-fn inspector_key(tab: DownloadInspectorTab) -> &'static str {
-    match tab {
+fn inspector_key(t: DownloadInspectorTab) -> &'static str {
+    match t {
         DownloadInspectorTab::Overview => "overview",
         DownloadInspectorTab::Files => "files",
         DownloadInspectorTab::Peers => "peers",
@@ -851,8 +1124,8 @@ fn inspector_key(tab: DownloadInspectorTab) -> &'static str {
     }
 }
 
-fn key_to_inspector(key: &str) -> Option<DownloadInspectorTab> {
-    match key {
+fn key_to_inspector(k: &str) -> Option<DownloadInspectorTab> {
+    match k {
         "overview" => Some(DownloadInspectorTab::Overview),
         "files" => Some(DownloadInspectorTab::Files),
         "peers" => Some(DownloadInspectorTab::Peers),

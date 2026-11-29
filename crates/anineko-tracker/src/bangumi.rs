@@ -143,6 +143,15 @@ impl SearchSubjectsRequest {
         self.sort = sort;
         self
     }
+
+    #[must_use]
+    pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
+        let tag = tag.into();
+        if !tag.trim().is_empty() {
+            self.filter.tag.push(tag);
+        }
+        self
+    }
 }
 
 /// Paginated subject search response mapped into domain subjects.
@@ -372,6 +381,12 @@ impl BangumiClient {
         );
         let body = self.post_json_text(&url, request)?;
         parse_search_response_json(&body)
+    }
+
+    /// `POST /v0/search/subjects` sorted by `heat` — fetches popular/trending Bangumi anime.
+    pub fn fetch_trending(&self, limit: usize) -> Result<Vec<BangumiSubject>, TrackerError> {
+        let req = SearchSubjectsRequest::anime("").with_sort(SearchSort::Heat);
+        Ok(self.search_subjects(&req, limit, 0)?.items)
     }
 
     /// `GET /v0/subjects/{id}` — fetches full metadata for a single Bangumi subject.
@@ -810,21 +825,43 @@ struct RawImages {
 
 impl RawImages {
     fn into_domain(self, fallback_image: Option<String>) -> SubjectImages {
-        let poster_url = self
-            .large
-            .clone()
-            .or(self.common.clone())
-            .or(self.medium.clone())
-            .or(fallback_image)
-            .or(self.small.clone())
-            .or(self.grid)
+        let large = self.large.map(normalize_bgm_cover_url);
+        let common = self.common.map(normalize_bgm_cover_url);
+        let medium = self.medium.map(normalize_bgm_cover_url);
+        let small = self.small.map(normalize_bgm_cover_url);
+        let grid = self.grid.map(normalize_bgm_cover_url);
+        let fallback = fallback_image.map(normalize_bgm_cover_url);
+
+        // On Bangumi v0 search API, `common` is `/r/400/pic/cover/l/...` (fast & crisp 400px),
+        // whereas on `/calendar`, `large` is full-res `/pic/cover/l/...` and `common` is 150px.
+        let fast_hd_common = common.as_ref().filter(|u| u.contains("/r/400/")).cloned();
+
+        let poster_url = fast_hd_common
+            .or_else(|| large.clone())
+            .or_else(|| common.clone())
+            .or_else(|| medium.clone())
+            .or(fallback)
+            .or_else(|| small.clone())
+            .or(grid)
             .unwrap_or_default();
-        let thumbnail_url = self.medium.or(self.small).or(self.common);
+        let thumbnail_url = medium.or(small).or(common);
         SubjectImages {
             poster_url,
-            backdrop_url: self.large,
+            backdrop_url: large,
             thumbnail_url,
         }
+    }
+}
+
+fn normalize_bgm_cover_url(url: String) -> String {
+    if let Some(rest) = url.strip_prefix("http://lain.bgm.tv/") {
+        format!("https://lain.bgm.tv/{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://")
+        && rest.starts_with("bgm.tv/")
+    {
+        format!("https://{rest}")
+    } else {
+        url
     }
 }
 

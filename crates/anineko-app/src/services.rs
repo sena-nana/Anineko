@@ -9,13 +9,15 @@
 use std::sync::Arc;
 
 use anineko_core::{
-    BangumiAccountConfig, CollectionStatus, DanmakuComment, DownloadId, DownloadTaskSnapshot,
-    EpisodeStatus, FilePriority, MediaSourceItem, SpeedLimitMode, StorageIntent,
+    BangumiAccountConfig, BangumiSubject, CollectionStatus, DanmakuComment, DownloadId,
+    DownloadTaskSnapshot, EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay,
+    SpeedLimitMode, StorageIntent,
 };
 use anineko_danmaku::{DanmakuMatchQuery, PositionedDanmaku};
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{PlaybackSnapshot, VideoFrameSlot};
 use anineko_source::SourceQuery;
+use anineko_tracker::SearchSort;
 
 /// Clean service integration boundary connecting all 5 real backend crates
 /// (`TrackerService`, `SourceAggregator`, `DownloadManager`, `MediaPlayer`,
@@ -43,6 +45,32 @@ pub trait AppServiceHooks: Send + Sync {
         _episode_id: u64,
         _status: EpisodeStatus,
     ) {
+    }
+
+    /// Fetches the live 7-day Bangumi airing calendar (`GET /calendar`) and flattened subjects.
+    fn fetch_live_calendar(&self) -> Option<(Vec<ScheduleDay>, Vec<BangumiSubject>)> {
+        None
+    }
+
+    /// Fetches live popular/trending Bangumi anime (`POST /v0/search/subjects`, `sort = heat`).
+    fn fetch_live_trending(&self, _limit: usize) -> Option<Vec<BangumiSubject>> {
+        None
+    }
+
+    /// Searches Bangumi subjects (`POST /v0/search/subjects`) with sort & optional tag filter.
+    fn search_bangumi(
+        &self,
+        _keyword: &str,
+        _sort: SearchSort,
+        _tag: Option<&str>,
+        _limit: usize,
+    ) -> Option<Vec<BangumiSubject>> {
+        None
+    }
+
+    /// Fetches full Bangumi subject metadata + episodes (`GET /v0/subjects/{id}` + `/v0/episodes`).
+    fn fetch_subject_detail(&self, _subject_id: u64) -> Option<BangumiSubject> {
+        None
     }
 
     /// Queries aggregated media sources (Mikan / DMHY / online HLS) ranked `0..=100`.

@@ -1,13 +1,15 @@
-//! Declarative anti-cardified NanaUI views for all 8 Anineko screens.
+//! Authentic Animeko desktop views:
+//! - `tracking`: 我的追番 (default landing)
+//! - `discover`: 找番 (Daily Schedule / Bangumi Hot / Search & Index)
+//! - `watch`: Unified Watch Page (Player + Episodes + Sources + Danmaku + Metadata)
+//! - `cache`: 缓存 (Pro PC Download Manager, Inspector, Local Media Library & view-local StatusBar)
+//! - `settings`: 设置
 
-pub(crate) mod detail;
+pub(crate) mod cache;
 pub(crate) mod discover;
-pub(crate) mod downloads;
-pub(crate) mod home;
-pub(crate) mod library;
-pub(crate) mod player;
 pub(crate) mod settings;
 pub(crate) mod tracking;
+pub(crate) mod watch;
 
 use std::sync::Arc;
 
@@ -16,13 +18,12 @@ use anineko_core::BangumiSubject;
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, ControlSize, Entity, JustifySpec, LengthSpec,
-    OverflowSpec, PositionSpec, RadiusTier, SemanticColorRole, Stack, Thumbnail, Toast,
-    ViewContext,
+    Activate, AlignSpec, Button, ContentFit, ControlSize, Entity, LengthSpec, OverflowSpec,
+    PositionSpec, RadiusTier, SemanticColorRole, Stack, Thumbnail, Toast, ViewContext,
 };
 use nana_ui::theme::{TextWeight, TypeRole};
 
-use crate::design::{muted_text, on_media_text};
+use crate::design::{muted_text, on_media_text, styled_text};
 use crate::textures::poster_slot;
 
 /// Program message dispatched from NanaUI view handlers to [`crate::shell::AninekoShell`].
@@ -44,28 +45,36 @@ pub(crate) fn send_action<C: nana_ui::runtime::View>(
 /// Builds the active page view for `app.route`.
 pub(crate) fn build_page(app: &AninekoApp) -> view::AnyView {
     match app.route {
-        Route::Home => home::view(app),
-        Route::Detail(_) => detail::view(app),
         Route::Tracking => tracking::view(app),
         Route::Discover => discover::view(app),
-        Route::Player => player::view(app),
-        Route::Downloads => downloads::view(app),
-        Route::Library => library::view(app),
+        Route::Watch(_) => watch::view(app),
+        Route::Cache => cache::view(app),
         Route::Settings => settings::view(app),
     }
 }
 
-/// Borderless 2:3 vertical anime poster tile (anti-cardified: no outer border/box!).
-/// Clicking on the title navigates to `Route::Detail(subject.id)`.
+/// Clean, borderless 2:3 Bangumi anime poster tile.
+/// Clicking anywhere on the poster or title opens the unified Watch page (`Route::Watch`).
 pub(crate) fn poster_tile(
     subject: &BangumiSubject,
     subtitle_override: Option<String>,
+    show_tracking_badge: bool,
 ) -> view::AnyView {
     let subject_id = subject.id;
-    let score_text = format!("★ {:.1}", subject.score);
     let sub_line = subtitle_override.unwrap_or_else(|| {
-        let studio = subject.studio.as_deref().unwrap_or("TV 动画");
-        format!("{} · 全 {} 话", studio, subject.total_episodes)
+        let ep_part = if subject.total_episodes > 0 {
+            format!("全 {} 话", subject.total_episodes)
+        } else {
+            "连载中".into()
+        };
+        if !subject.air_date.is_empty() {
+            let ym = subject.air_date.get(0..7).unwrap_or(&subject.air_date);
+            format!("{ep_part} · {ym}")
+        } else if let Some(studio) = &subject.studio {
+            format!("{ep_part} · {studio}")
+        } else {
+            ep_part
+        }
     });
 
     let mut thumb = Thumbnail::new(poster_slot(subject.id))
@@ -80,32 +89,25 @@ pub(crate) fn poster_tile(
         thumb.style.radius = Some(RadiusTier::Md);
     }
 
-    let score_pill = view::widget(
-        Stack::row(0.0)
-            .radius(RadiusTier::Sm)
-            .surface(SemanticColorRole::ModalScrim)
-            .with_layout(|l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_top = Some(LengthSpec::Px(8.0));
-                l.offset_right = Some(LengthSpec::Px(8.0));
-                l.padding_left = Some(LengthSpec::Px(6.0));
-                l.padding_right = Some(LengthSpec::Px(6.0));
-                l.padding_top = Some(LengthSpec::Px(2.0));
-                l.padding_bottom = Some(LengthSpec::Px(2.0));
-            }),
-    )
-    .children((view::widget(on_media_text(
-        score_text,
-        TypeRole::Meta,
-        TextWeight::Semibold,
-        Some(1),
-    )),));
+    // Transparent full-poster hit target so clicking the artwork itself enters Watch directly.
+    let mut poster_hit = Button::new("")
+        .kind(ButtonKind::Ghost)
+        .size(ControlSize::Small);
+    {
+        let l = Arc::make_mut(&mut poster_hit.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+        poster_hit.style.control_padding_x = None;
+    }
 
     let unwatched = subject.unwatched_aired_count();
     let art_box = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(246.0))
+            .height(LengthSpec::Px(292.0))
             .radius(RadiusTier::Md)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
@@ -116,16 +118,15 @@ pub(crate) fn poster_tile(
     )
     .with(|box_el| {
         box_el.add(view::widget(thumb));
-        box_el.add(score_pill);
-        if unwatched > 0 && subject.collection.is_some() {
-            let badge = view::widget(
+        if subject.score > 0.0 {
+            let score_pill = view::widget(
                 Stack::row(0.0)
                     .radius(RadiusTier::Sm)
-                    .surface(SemanticColorRole::Accent)
+                    .surface(SemanticColorRole::ModalScrim)
                     .with_layout(|l| {
                         l.position = PositionSpec::Absolute;
-                        l.offset_bottom = Some(LengthSpec::Px(8.0));
-                        l.offset_left = Some(LengthSpec::Px(8.0));
+                        l.offset_top = Some(LengthSpec::Px(7.0));
+                        l.offset_right = Some(LengthSpec::Px(7.0));
                         l.padding_left = Some(LengthSpec::Px(6.0));
                         l.padding_right = Some(LengthSpec::Px(6.0));
                         l.padding_top = Some(LengthSpec::Px(2.0));
@@ -133,28 +134,73 @@ pub(crate) fn poster_tile(
                     }),
             )
             .children((view::widget(on_media_text(
-                format!("更新至 {} 话 · 剩 {unwatched}", subject.aired_episodes),
+                format!("★ {:.1}", subject.score),
+                TypeRole::Meta,
+                TextWeight::Semibold,
+                Some(1),
+            )),));
+            box_el.add(score_pill);
+        }
+        if show_tracking_badge && unwatched > 0 {
+            let badge = view::widget(
+                Stack::row(0.0)
+                    .radius(RadiusTier::Sm)
+                    .surface(SemanticColorRole::Accent)
+                    .with_layout(|l| {
+                        l.position = PositionSpec::Absolute;
+                        l.offset_bottom = Some(LengthSpec::Px(7.0));
+                        l.offset_left = Some(LengthSpec::Px(7.0));
+                        l.padding_left = Some(LengthSpec::Px(6.0));
+                        l.padding_right = Some(LengthSpec::Px(6.0));
+                        l.padding_top = Some(LengthSpec::Px(2.0));
+                        l.padding_bottom = Some(LengthSpec::Px(2.0));
+                    }),
+            )
+            .children((view::widget(on_media_text(
+                format!("剩 {unwatched} 话"),
                 TypeRole::Meta,
                 TextWeight::Medium,
                 Some(1),
             )),));
             box_el.add(badge);
         }
+        box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, AppAction::Navigate(Route::Watch(subject_id)));
+        }));
     });
 
-    let mut title_btn = Button::new(subject.display_title())
+    let mut title_hit = Button::new("")
         .kind(ButtonKind::Ghost)
         .size(ControlSize::Small);
     {
-        let layout = Arc::make_mut(&mut title_btn.style.layout);
-        layout.width = Some(LengthSpec::Fill);
-        layout.padding_left = Some(LengthSpec::Px(0.0));
-        layout.padding_right = Some(LengthSpec::Px(0.0));
-        layout.padding_top = Some(LengthSpec::Px(2.0));
-        layout.padding_bottom = Some(LengthSpec::Px(0.0));
-        layout.justify_content = JustifySpec::Start;
-        title_btn.style.control_padding_x = None;
+        let l = Arc::make_mut(&mut title_hit.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+        title_hit.style.control_padding_x = None;
     }
+
+    let meta_block = view::widget(Stack::column(2.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.position = PositionSpec::Relative;
+        l.align_items = AlignSpec::Stretch;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.padding_top = Some(LengthSpec::Px(2.0));
+    }))
+    .children((
+        view::widget(styled_text(
+            subject.display_title(),
+            TypeRole::Body,
+            TextWeight::Semibold,
+            None,
+            Some(1),
+        )),
+        view::widget(muted_text(sub_line)),
+        view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, AppAction::Navigate(Route::Watch(subject_id)));
+        }),
+    ));
 
     view::widget(Stack::column(6.0).with_layout(|l| {
         l.flex_grow = Some(1.0);
@@ -162,19 +208,7 @@ pub(crate) fn poster_tile(
         l.min_width = Some(LengthSpec::Px(0.0));
         l.align_items = AlignSpec::Stretch;
     }))
-    .children((
-        art_box,
-        view::widget(Stack::column(2.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.align_items = AlignSpec::Stretch;
-            l.min_width = Some(LengthSpec::Px(0.0));
-        }))
-        .children((
-            view::widget(title_btn).on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::Navigate(Route::Detail(subject_id)));
-            }),
-            view::widget(muted_text(sub_line)),
-        )),
-    ))
+    .children((art_box, meta_block))
     .into_any()
 }
 
@@ -188,7 +222,7 @@ pub(crate) fn grid_filler() -> view::AnyView {
     .into_any()
 }
 
-/// Renders a slice of items into fixed-column rows without wrapping them in boxed cards.
+/// Renders poster tiles into fixed-column rows without wrapping them in boxed cards.
 pub(crate) fn poster_rows(
     items: Vec<view::AnyView>,
     cols: usize,
@@ -231,5 +265,47 @@ pub(crate) fn poster_rows(
             col.add(r);
         }
     })
+    .into_any()
+}
+
+/// Clean filter pill button used in `找番` (Mon–Sun / Tag / Year / Sort inline chips).
+pub(crate) fn filter_chip(
+    label: impl Into<String>,
+    selected: bool,
+    on_click: impl Fn(&mut ViewContext<'_, Button>) + Send + 'static,
+) -> view::AnyView {
+    let mut btn = Button::new(label.into())
+        .kind(if selected {
+            ButtonKind::Subtle
+        } else {
+            ButtonKind::Ghost
+        })
+        .size(ControlSize::Small);
+    if selected {
+        btn.style.background = Some(SemanticColorRole::AccentSoft);
+        btn.style.foreground = Some(SemanticColorRole::Accent);
+    }
+    view::widget(btn)
+        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
+        .into_any()
+}
+
+/// Small muted row label for inline filter strips (`题材`, `年份`, `排序`).
+pub(crate) fn filter_row_label(label: &str) -> view::AnyView {
+    view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(42.0))
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((view::widget(styled_text(
+        label,
+        TypeRole::Meta,
+        TextWeight::Medium,
+        Some(SemanticColorRole::Muted),
+        Some(1),
+    )),))
     .into_any()
 }

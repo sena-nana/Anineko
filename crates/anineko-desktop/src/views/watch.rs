@@ -1,0 +1,1111 @@
+//! Unified Animeko Watch Page (`Route::Watch(SubjectId)`):
+//! Merges Video Player + Episodes + Sources + Danmaku + Metadata/Synopsis into ONE cohesive screen.
+//!
+//! Layout:
+//! - Left primary column (~68%, scrollable):
+//!   - 16:9 cinema video viewport (`HostTexture` + scrolling danmaku overlay)
+//!   - Dual BT buffer + playhead bar + `MediaTransportBar` + compact danmaku input strip
+//!   - Editorial anime info below player: poster thumbnail, titles, Bangumi score/rank/studio,
+//!     Bangumi 5-state collection switcher, `⬇ 批量缓存未看集`, `转永久保留`, synopsis & tags.
+//! - Right panel (~32%, fixed height fill with internal scroll):
+//!   - 3 clean Animeko tabs: `选集` / `数据源` / `弹幕`.
+
+use std::sync::Arc;
+
+use anineko_app::{
+    AninekoApp, AppAction, NewDownloadDraft, PlaybackState, WatchSideTab, format_bytes,
+    format_clock, format_episode_heading, format_speed,
+};
+use anineko_core::{
+    CollectionStatus, DanmakuMode, EpisodeInfo, EpisodeStatus, SourceProtocol, StorageIntent,
+};
+use nana_ui::ButtonKind;
+use nana_ui::runtime::view::{self, IntoView, progress, segmented_option, signal, text_input};
+use nana_ui::runtime::{
+    Activate, AlignSpec, Button, ContentFit, ControlSize, GpuTextureView, JustifySpec, LengthSpec,
+    MediaTransportBar, MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement,
+    OverflowSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView, SegmentedControl,
+    SegmentedOptionChosen, SemanticColorRole, Stack, TabOption, Tabs, TabsEvent, TextSubmitted,
+    Thumbnail,
+};
+use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
+
+use crate::design::{
+    CHECK_ICON, DANMAKU_ICON, DOWNLOAD_ICON, HAIRLINE, SEND_ICON, body_text, flat_hairline_row,
+    ghost_button, hairline_divider, meta_text, muted_text, on_media_text, primary_button,
+    quiet_badge, secondary_button, styled_text, transport_icons,
+};
+use crate::textures::{PLAYER_FRAME_SLOT, poster_slot};
+use crate::views::{filter_chip, send_action};
+
+pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
+    let left_col = build_left_column(app);
+    let right_panel = build_right_panel(app);
+
+    view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Fill)
+            .surface(SemanticColorRole::Background)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.min_height = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((left_col, right_panel))
+    .into_any()
+}
+
+fn build_left_column(app: &AninekoApp) -> view::AnyView {
+    let pb = &app.playback;
+    let subject = app.active_watch_subject();
+    let subject_id = subject.id;
+
+    // 1. 16:9 Cinema Video Viewport
+    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT);
+    {
+        let l = Arc::make_mut(&mut video_tex.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+    }
+
+    let danmaku_layer = build_danmaku_overlay(app);
+
+    let playing_overlay = view::widget(
+        Stack::row(8.0)
+            .radius(RadiusTier::Sm)
+            .surface(SemanticColorRole::ModalScrim)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_top = Some(LengthSpec::Px(12.0));
+                l.offset_left = Some(LengthSpec::Px(14.0));
+                l.padding_left = Some(LengthSpec::Px(10.0));
+                l.padding_right = Some(LengthSpec::Px(10.0));
+                l.padding_top = Some(LengthSpec::Px(4.0));
+                l.padding_bottom = Some(LengthSpec::Px(4.0));
+                l.align_items = AlignSpec::Center;
+            }),
+    )
+    .children((
+        view::widget(on_media_text(
+            format!(
+                "{} · {}",
+                subject.display_title(),
+                format_episode_heading(pb.episode_number, &pb.episode_title)
+            ),
+            TypeRole::Meta,
+            TextWeight::Semibold,
+            Some(1),
+        )),
+        view::widget(on_media_text(
+            format!(
+                "缓冲 +{}s (↓ {})",
+                pb.buffer_ahead_secs(),
+                format_speed(pb.buffer_speed_bps)
+            ),
+            TypeRole::Meta,
+            TextWeight::Regular,
+            Some(1),
+        )),
+    ));
+
+    let video_stage = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Px(446.0))
+            .with_layout(|l| {
+                l.position = PositionSpec::Relative;
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((view::widget(video_tex), danmaku_layer, playing_overlay));
+
+    // 2. Dual BT Buffer + Playhead Bar
+    let dual_buffer_bar = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Px(5.0))
+            .surface(SemanticColorRole::Subtle)
+            .with_layout(|l| {
+                l.position = PositionSpec::Relative;
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((
+        view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_left = Some(LengthSpec::Px(0.0));
+            l.offset_right = Some(LengthSpec::Px(0.0));
+            l.offset_top = Some(LengthSpec::Px(0.0));
+        }))
+        .children((progress(1.0)
+            .value(pb.buffer_ratio())
+            .thickness(5.0)
+            .track(SemanticColorRole::Subtle)
+            .fill(SemanticColorRole::AccentSoft),)),
+        view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_left = Some(LengthSpec::Px(0.0));
+            l.offset_right = Some(LengthSpec::Px(0.0));
+            l.offset_top = Some(LengthSpec::Px(0.0));
+        }))
+        .children((progress(1.0)
+            .value(pb.progress_ratio())
+            .thickness(5.0)
+            .fill(SemanticColorRole::Accent),)),
+    ));
+
+    // 3. MediaTransportBar + Live Danmaku Input Strip
+    let mut bar = MediaTransportBar::new()
+        .density(MediaTransportDensity::Stacked)
+        .placement(MediaTransportPlacement::Inline)
+        .icons(transport_icons())
+        .show_play(true)
+        .show_fullscreen(true);
+    bar.playing = pb.state == PlaybackState::Playing;
+    bar.position = pb.position_secs;
+    bar.duration = pb.duration_secs;
+    bar.volume = f64::from(pb.volume) * 100.0;
+    bar.muted = pb.muted;
+    bar.seekable = true;
+
+    let transport = view::widget(bar).on_cx::<MediaTransportEvent>(|_, ev, cx| match ev {
+        MediaTransportEvent::PlayPause => send_action(cx, AppAction::TogglePlayback),
+        MediaTransportEvent::Seek(pos) => send_action(cx, AppAction::SeekPlayback(*pos)),
+        MediaTransportEvent::Volume(v) => {
+            send_action(cx, AppAction::SetVolume((*v as f32) / 100.0));
+        }
+        MediaTransportEvent::Mute(_) => send_action(cx, AppAction::ToggleMute),
+        _ => {}
+    });
+
+    let draft_danmaku = signal(String::new());
+    let danmaku_toggle_label = if pb.danmaku_enabled {
+        "弹幕: 开"
+    } else {
+        "弹幕: 关"
+    };
+
+    let danmaku_bar = view::widget(
+        Stack::row(10.0)
+            .width(LengthSpec::Fill)
+            .surface(SemanticColorRole::Surface)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.padding_left = Some(LengthSpec::Px(14.0));
+                l.padding_right = Some(LengthSpec::Px(14.0));
+                l.padding_top = Some(LengthSpec::Px(6.0));
+                l.padding_bottom = Some(LengthSpec::Px(8.0));
+                l.flex_shrink = Some(0.0);
+                l.border_sides.top_width = Some(0.0);
+                l.border_sides.left_width = Some(0.0);
+                l.border_sides.right_width = Some(0.0);
+                l.theme.border_bottom_width =
+                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
+            }),
+    )
+    .children((
+        view::widget(
+            Button::new(danmaku_toggle_label)
+                .icon(DANMAKU_ICON)
+                .kind(if pb.danmaku_enabled {
+                    ButtonKind::Subtle
+                } else {
+                    ButtonKind::Ghost
+                })
+                .size(ControlSize::Small),
+        )
+        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleDanmaku)),
+        view::widget(muted_text(&pb.source_label)),
+        view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))),
+        view::widget(
+            Stack::row(6.0)
+                .width(LengthSpec::Px(310.0))
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }),
+        )
+        .children((
+            view::widget(Stack::row(0.0).with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }))
+            .children((text_input()
+                .placeholder("发送实时弹幕…")
+                .model(draft_danmaku)
+                .on_cx::<TextSubmitted>(move |_, ev, cx| {
+                    let msg = ev.value.trim().to_owned();
+                    if !msg.is_empty() {
+                        draft_danmaku.set(String::new());
+                        send_action(cx, AppAction::SendDanmaku(msg));
+                    }
+                }),)),
+            view::widget(secondary_button("发送", ControlSize::Small).icon(SEND_ICON))
+                .on_cx::<Activate>(move |_, _, cx| {
+                    let msg = draft_danmaku.get_untracked();
+                    if !msg.trim().is_empty() {
+                        draft_danmaku.set(String::new());
+                        send_action(cx, AppAction::SendDanmaku(msg));
+                    }
+                }),
+        )),
+    ));
+
+    let transport_dock = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .surface(SemanticColorRole::Surface)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((dual_buffer_bar, transport, danmaku_bar));
+
+    // 4. Below Player: Natural Flow Anime Metadata, Collection Switcher, Actions & Synopsis
+    let metadata_section = build_below_player_info(app, subject_id);
+
+    let flow = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Stretch;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.padding_bottom = Some(LengthSpec::Px(32.0));
+    }))
+    .children((video_stage, transport_dock, metadata_section));
+
+    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("播放与番剧信息");
+    {
+        let l = Arc::make_mut(&mut scroll.style.layout);
+        l.flex_grow = Some(1.0);
+        l.flex_basis = Some(LengthSpec::Px(0.0));
+        l.height = Some(LengthSpec::Fill);
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.min_height = Some(LengthSpec::Px(0.0));
+    }
+    view::widget(scroll).children((flow,)).into_any()
+}
+
+fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
+    let subject = app.active_watch_subject();
+    let unwatched = subject.unwatched_aired_count();
+
+    let linked_is_stream_cache = app
+        .playback
+        .download_id
+        .as_ref()
+        .and_then(|id| app.catalog.downloads.iter().find(|d| &d.id == id))
+        .is_some_and(|t| t.intent == StorageIntent::StreamCache);
+
+    let mut poster = Thumbnail::new(poster_slot(subject.id))
+        .fit(ContentFit::Cover)
+        .label(subject.display_title());
+    {
+        let l = Arc::make_mut(&mut poster.style.layout);
+        l.width = Some(LengthSpec::Px(96.0));
+        l.height = Some(LengthSpec::Px(142.0));
+        l.flex_shrink = Some(0.0);
+        poster.style.radius = Some(RadiusTier::Md);
+    }
+
+    let rank_part = subject
+        .rank
+        .map_or_else(String::new, |r| format!("  ·  Bangumi #{r}"));
+    let studio_part = subject
+        .studio
+        .as_deref()
+        .map_or_else(String::new, |st| format!("  ·  {st}"));
+    let date_part = if subject.air_date.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  {}", subject.air_date)
+    };
+    let meta_line = format!(
+        "★ {:.1}{rank_part}{studio_part}{date_part}  ·  进度 {}/{} 话",
+        subject.score, subject.watched_episodes, subject.total_episodes
+    );
+
+    let current_collection = subject.collection;
+    let collection_switcher = view::widget(
+        SegmentedControl::new()
+            .label("Bangumi 收藏状态")
+            .size(ControlSize::Small),
+    )
+    .children((
+        collection_opt(subject_id, CollectionStatus::Wish, current_collection),
+        collection_opt(subject_id, CollectionStatus::Watching, current_collection),
+        collection_opt(subject_id, CollectionStatus::Done, current_collection),
+        collection_opt(subject_id, CollectionStatus::OnHold, current_collection),
+        collection_opt(subject_id, CollectionStatus::Dropped, current_collection),
+    ));
+
+    let action_row = view::widget(Stack::row(8.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+    }))
+    .with(|row| {
+        row.add(
+            view::widget(
+                secondary_button(format!("批量缓存未看集 ({unwatched})"), ControlSize::Small)
+                    .icon(DOWNLOAD_ICON),
+            )
+            .on_cx::<Activate>(move |_, _, cx| {
+                send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
+            }),
+        );
+        if linked_is_stream_cache {
+            row.add(
+                view::widget(primary_button("转永久保留", ControlSize::Small)).on_cx::<Activate>(
+                    |_, _, cx| {
+                        send_action(cx, AppAction::PromoteActiveStreamToPermanent);
+                    },
+                ),
+            );
+        }
+        row.add(
+            view::widget(ghost_button("标记本集已看", ControlSize::Small).icon(CHECK_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::MarkCurrentEpisodeWatched);
+                }),
+        );
+    });
+
+    let tags_row = view::widget(Stack::row(6.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+    }))
+    .with(|r| {
+        for tag in subject.tags.iter().take(7) {
+            r.add(quiet_badge(
+                tag,
+                SemanticColorRole::Subtle,
+                SemanticColorRole::Muted,
+            ));
+        }
+    });
+
+    let info_col = view::widget(Stack::column(8.0).with_layout(|l| {
+        l.flex_grow = Some(1.0);
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.align_items = AlignSpec::Start;
+    }))
+    .children((
+        view::widget(Stack::row(10.0).with_layout(|l| {
+            l.align_items = AlignSpec::Baseline;
+            l.min_width = Some(LengthSpec::Px(0.0));
+        }))
+        .children((
+            view::widget(styled_text(
+                subject.display_title(),
+                TypeRole::Section,
+                TextWeight::Bold,
+                None,
+                Some(1),
+            )),
+            view::widget(muted_text(&subject.name)),
+        )),
+        view::widget(meta_text(meta_line, SemanticColorRole::Warning)),
+        view::widget(Stack::row(12.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((collection_switcher, action_row)),
+        tags_row,
+    ));
+
+    let header_row = view::widget(Stack::row(18.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Start;
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
+    .children((view::widget(poster), info_col));
+
+    let synopsis = if subject.summary.trim().is_empty() {
+        "暂无 Bangumi 剧情简介。".to_owned()
+    } else {
+        subject.summary.clone()
+    };
+
+    view::widget(
+        Stack::column(14.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.padding_left = Some(LengthSpec::Px(22.0));
+                l.padding_right = Some(LengthSpec::Px(22.0));
+                l.padding_top = Some(LengthSpec::Px(18.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((
+        header_row,
+        hairline_divider(),
+        view::widget(styled_text(
+            "作品简介",
+            TypeRole::Meta,
+            TextWeight::Semibold,
+            Some(SemanticColorRole::Muted),
+            Some(1),
+        )),
+        view::widget(body_text(synopsis)),
+    ))
+    .into_any()
+}
+
+fn collection_opt(
+    subject_id: u64,
+    status: CollectionStatus,
+    current: Option<CollectionStatus>,
+) -> view::AnyView {
+    segmented_option(status.label_zh())
+        .selected(current == Some(status))
+        .on_cx::<SegmentedOptionChosen>(move |_, _, cx| {
+            send_action(cx, AppAction::SetSubjectCollection { subject_id, status });
+        })
+        .into_any()
+}
+
+fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
+    let positioned = app.positioned_danmaku();
+    let fallback_comments = if positioned.is_empty() {
+        app.visible_danmaku()
+    } else {
+        Vec::new()
+    };
+    let layer = Stack::column(0.0)
+        .width(LengthSpec::Fill)
+        .height(LengthSpec::Fill)
+        .with_layout(|l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_left = Some(LengthSpec::Px(0.0));
+            l.offset_top = Some(LengthSpec::Px(0.0));
+            l.width = Some(LengthSpec::Percent(100.0));
+            l.height = Some(LengthSpec::Percent(100.0));
+        });
+
+    const LANE_OFFSETS: [(f32, f32); 5] = [
+        (58.0, 420.0),
+        (98.0, 86.0),
+        (140.0, 290.0),
+        (182.0, 64.0),
+        (224.0, 380.0),
+    ];
+
+    view::widget(layer)
+        .with(|container| {
+            if !positioned.is_empty() {
+                for item in positioned.iter().take(7) {
+                    let (top_px, left_px) = match item.mode {
+                        DanmakuMode::Top => (
+                            52.0 + (item.lane as f32) * 34.0,
+                            (item.x_norm * 460.0).clamp(120.0, 320.0),
+                        ),
+                        DanmakuMode::Bottom => (
+                            (374.0 - (item.lane as f32) * 36.0).max(250.0),
+                            (item.x_norm * 460.0).clamp(120.0, 320.0),
+                        ),
+                        DanmakuMode::Scroll => (
+                            102.0 + (item.lane as f32) * 44.0,
+                            (item.x_norm * 480.0).clamp(18.0, 410.0),
+                        ),
+                    };
+                    let pill = view::widget(
+                        Stack::row(0.0)
+                            .radius(RadiusTier::Sm)
+                            .surface(SemanticColorRole::ModalScrim)
+                            .with_layout(move |l| {
+                                l.position = PositionSpec::Absolute;
+                                l.offset_top = Some(LengthSpec::Px(top_px));
+                                l.offset_left = Some(LengthSpec::Px(left_px));
+                                l.padding_left = Some(LengthSpec::Px(9.0));
+                                l.padding_right = Some(LengthSpec::Px(9.0));
+                                l.padding_top = Some(LengthSpec::Px(2.0));
+                                l.padding_bottom = Some(LengthSpec::Px(2.0));
+                            }),
+                    )
+                    .children((view::widget(on_media_text(
+                        &item.text,
+                        TypeRole::Body,
+                        TextWeight::Semibold,
+                        Some(1),
+                    )),));
+                    container.add(pill);
+                }
+            } else {
+                for (idx, comment) in fallback_comments.iter().take(5).enumerate() {
+                    let (top_px, left_px) = LANE_OFFSETS[idx % LANE_OFFSETS.len()];
+                    let pill = view::widget(
+                        Stack::row(0.0)
+                            .radius(RadiusTier::Sm)
+                            .surface(SemanticColorRole::ModalScrim)
+                            .with_layout(move |l| {
+                                l.position = PositionSpec::Absolute;
+                                l.offset_top = Some(LengthSpec::Px(top_px));
+                                l.offset_left = Some(LengthSpec::Px(left_px));
+                                l.padding_left = Some(LengthSpec::Px(9.0));
+                                l.padding_right = Some(LengthSpec::Px(9.0));
+                                l.padding_top = Some(LengthSpec::Px(2.0));
+                                l.padding_bottom = Some(LengthSpec::Px(2.0));
+                            }),
+                    )
+                    .children((view::widget(on_media_text(
+                        &comment.text,
+                        TypeRole::Body,
+                        TextWeight::Semibold,
+                        Some(1),
+                    )),));
+                    container.add(pill);
+                }
+            }
+        })
+        .into_any()
+}
+
+fn build_right_panel(app: &AninekoApp) -> view::AnyView {
+    let tab_key = match app.watch_side_tab {
+        WatchSideTab::Episodes => "episodes",
+        WatchSideTab::Sources => "sources",
+        WatchSideTab::Danmaku => "danmaku",
+    };
+
+    let tabs = view::widget(
+        Tabs::new(tab_key)
+            .label("观看侧栏页签")
+            .size(ControlSize::Small)
+            .options([
+                TabOption::new("episodes", "选集"),
+                TabOption::new("sources", "数据源"),
+                TabOption::new("danmaku", "弹幕"),
+            ]),
+    )
+    .on_cx::<TabsEvent>(|_, ev, cx| {
+        if let TabsEvent::Select(val) = ev {
+            let tab = match val.as_ref() {
+                "sources" => WatchSideTab::Sources,
+                "danmaku" => WatchSideTab::Danmaku,
+                _ => WatchSideTab::Episodes,
+            };
+            send_action(cx, AppAction::SelectWatchSideTab(tab));
+        }
+    });
+
+    let header = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Fill)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .with_layout(|l| {
+                l.padding_left = Some(LengthSpec::Px(14.0));
+                l.padding_right = Some(LengthSpec::Px(14.0));
+                l.padding_top = Some(LengthSpec::Px(8.0));
+                l.padding_bottom = Some(LengthSpec::Px(8.0));
+                l.flex_shrink = Some(0.0);
+                l.border_sides.top_width = Some(0.0);
+                l.border_sides.left_width = Some(0.0);
+                l.border_sides.right_width = Some(0.0);
+                l.theme.border_bottom_width =
+                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
+            }),
+    )
+    .children((tabs,));
+
+    let body_content: view::AnyView = match app.watch_side_tab {
+        WatchSideTab::Episodes => build_episodes_tab(app),
+        WatchSideTab::Sources => build_sources_tab(app),
+        WatchSideTab::Danmaku => build_danmaku_tab(app),
+    };
+
+    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("观看侧栏内容");
+    {
+        let l = Arc::make_mut(&mut scroll.style.layout);
+        l.width = Some(LengthSpec::Fill);
+        l.height = Some(LengthSpec::Fill);
+        l.flex_grow = Some(1.0);
+        l.min_height = Some(LengthSpec::Px(0.0));
+    }
+
+    let padded = view::widget(
+        Stack::column(12.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.padding_left = Some(LengthSpec::Px(14.0));
+                l.padding_right = Some(LengthSpec::Px(14.0));
+                l.padding_top = Some(LengthSpec::Px(12.0));
+                l.padding_bottom = Some(LengthSpec::Px(18.0));
+            }),
+    )
+    .children((body_content,));
+
+    view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Px(376.0))
+            .height(LengthSpec::Fill)
+            .surface(SemanticColorRole::Surface)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .with_layout(|l| {
+                l.flex_shrink = Some(0.0);
+                l.align_items = AlignSpec::Stretch;
+                l.border_sides.top_width = Some(0.0);
+                l.border_sides.right_width = Some(0.0);
+                l.border_sides.bottom_width = Some(0.0);
+                l.theme.border_left_width =
+                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
+            }),
+    )
+    .children((header, view::widget(scroll).children((padded,))))
+    .into_any()
+}
+
+fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
+    let pb = &app.playback;
+    let subject = app.active_watch_subject();
+    let subject_id = subject.id;
+
+    let legend = view::widget(Stack::row(5.0).with_layout(|l| l.align_items = AlignSpec::Center))
+        .children((
+            quiet_badge(
+                "已看",
+                SemanticColorRole::Subtle,
+                SemanticColorRole::Success,
+            ),
+            quiet_badge(
+                "已缓存",
+                SemanticColorRole::AccentSoft,
+                SemanticColorRole::Accent,
+            ),
+            quiet_badge(
+                "下载中",
+                SemanticColorRole::WarningSoft,
+                SemanticColorRole::Warning,
+            ),
+            quiet_badge("未看", SemanticColorRole::Subtle, SemanticColorRole::Text),
+            quiet_badge("未播", SemanticColorRole::Subtle, SemanticColorRole::Faint),
+        ));
+
+    // Compact 6-column 5-state point grid
+    let point_grid = view::widget(
+        Stack::column(6.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .with(|col| {
+        for chunk in subject.episodes.chunks(6) {
+            let row =
+                view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                    .with(|r| {
+                        for ep in chunk {
+                            r.add(episode_grid_chip(
+                                subject_id,
+                                ep,
+                                subject_id == pb.subject_id
+                                    && (ep.id == pb.episode_id
+                                        || (ep.number - pb.episode_number).abs() < 0.05),
+                            ));
+                        }
+                    });
+            col.add(row);
+        }
+    });
+
+    // Episode list with inline Bangumi check-in (`标记已看`) & single-episode cache (`缓存此集`)
+    let ep_list = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .with(|col| {
+        for ep in &subject.episodes {
+            let ep_id = ep.id;
+            let active = subject_id == pb.subject_id
+                && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05);
+            let is_watched = ep.status == EpisodeStatus::Watched;
+            let toggle_status = if is_watched {
+                EpisodeStatus::Unwatched
+            } else {
+                EpisodeStatus::Watched
+            };
+            let status_role = match ep.status {
+                EpisodeStatus::Watched => SemanticColorRole::Success,
+                EpisodeStatus::Cached => SemanticColorRole::Accent,
+                EpisodeStatus::Downloading => SemanticColorRole::Warning,
+                EpisodeStatus::Unwatched => SemanticColorRole::Muted,
+                EpisodeStatus::Unaired => SemanticColorRole::Faint,
+            };
+
+            let row = view::widget(flat_hairline_row(6.0, 7.0)).children((
+                view::widget(Stack::column(2.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.align_items = AlignSpec::Stretch;
+                }))
+                .children((
+                    view::widget(styled_text(
+                        format!(
+                            "{}{}",
+                            if active { "▶ " } else { "" },
+                            format_episode_heading(ep.number, ep.display_title())
+                        ),
+                        TypeRole::Meta,
+                        if active {
+                            TextWeight::Semibold
+                        } else {
+                            TextWeight::Regular
+                        },
+                        if active {
+                            Some(SemanticColorRole::Accent)
+                        } else {
+                            None
+                        },
+                        Some(1),
+                    )),
+                    view::widget(meta_text(ep.status.label_zh(), status_role)),
+                )),
+                view::widget(ghost_button(
+                    if is_watched { "已看" } else { "标记已看" },
+                    ControlSize::Small,
+                ))
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(
+                        cx,
+                        AppAction::SetEpisodeStatus {
+                            subject_id,
+                            episode_id: ep_id,
+                            status: toggle_status,
+                        },
+                    );
+                }),
+                view::widget(ghost_button("缓存", ControlSize::Small)).on_cx::<Activate>(
+                    move |_, _, cx| {
+                        send_action(
+                            cx,
+                            AppAction::CacheSingleEpisode {
+                                subject_id,
+                                episode_id: ep_id,
+                            },
+                        );
+                    },
+                ),
+            ));
+            col.add(row);
+        }
+    });
+
+    view::widget(
+        Stack::column(12.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((legend, point_grid, hairline_divider(), ep_list))
+    .into_any()
+}
+
+fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::AnyView {
+    let ep_id = ep.id;
+    let label = format!("{:02}", ep.number.round() as u32);
+    let mut btn = Button::new(label)
+        .kind(if active {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Subtle
+        })
+        .size(ControlSize::Small);
+    let mut style = std::mem::take(&mut btn.style);
+    {
+        let layout = Arc::make_mut(&mut style.layout);
+        layout.width = Some(LengthSpec::Px(51.0));
+        layout.flex_shrink = Some(0.0);
+    }
+    if active {
+        style.background = Some(SemanticColorRole::Accent);
+        style.foreground = Some(SemanticColorRole::OnMedia);
+        style.border = Some(SemanticColorRole::Accent);
+    } else {
+        match ep.status {
+            EpisodeStatus::Watched => {
+                style.background = Some(SemanticColorRole::Subtle);
+                style.foreground = Some(SemanticColorRole::Success);
+                style.border = Some(SemanticColorRole::Success);
+            }
+            EpisodeStatus::Cached => {
+                style.background = Some(SemanticColorRole::AccentSoft);
+                style.foreground = Some(SemanticColorRole::Accent);
+                style.border = Some(SemanticColorRole::Accent);
+            }
+            EpisodeStatus::Downloading => {
+                style.background = Some(SemanticColorRole::WarningSoft);
+                style.foreground = Some(SemanticColorRole::Warning);
+                style.border = Some(SemanticColorRole::Warning);
+            }
+            EpisodeStatus::Unwatched => {
+                style.background = Some(SemanticColorRole::Subtle);
+                style.foreground = Some(SemanticColorRole::Text);
+                style.border = Some(SemanticColorRole::BorderSoft);
+            }
+            EpisodeStatus::Unaired => {
+                style.background = Some(SemanticColorRole::Background);
+                style.foreground = Some(SemanticColorRole::Faint);
+                style.border = Some(SemanticColorRole::BorderSoft);
+                btn.disabled = true;
+            }
+        }
+    }
+    btn = btn.style(style);
+    view::widget(btn)
+        .on_cx::<Activate>(move |_, _, cx| {
+            send_action(
+                cx,
+                AppAction::PlayEpisode {
+                    subject_id,
+                    episode_id: Some(ep_id),
+                    source_id: None,
+                },
+            );
+        })
+        .into_any()
+}
+
+fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
+    let pb = &app.playback;
+    let subject_id = app.active_watch_subject().id;
+    let ep_id = pb.episode_id;
+    let ep_num = pb.episode_number;
+    let sources = app.sources_for_episode(subject_id, Some(ep_num));
+
+    view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .with(|col| {
+        col.add(view::widget(muted_text(
+            "按偏好字幕组、画质编码与做种健康度自动排序",
+        )));
+        for src in sources {
+            let sid = src.id.clone();
+            let src_uri = src.uri.clone();
+            let src_title = src.title.clone();
+            let proto = match src.protocol {
+                SourceProtocol::BitTorrent => "BT",
+                SourceProtocol::Http => "HTTP",
+                SourceProtocol::Hls => "HLS",
+            };
+            let seeds_str = src
+                .seeders
+                .map_or_else(|| "直连秒播".into(), |s| format!("S:{s}"));
+            let size_str = src
+                .file_size_bytes
+                .map_or_else(|| "流媒体".into(), format_bytes);
+
+            let row = view::widget(flat_hairline_row(8.0, 9.0)).children((
+                view::widget(Stack::column(3.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.align_items = AlignSpec::Stretch;
+                }))
+                .children((
+                    view::widget(
+                        Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                    )
+                    .children((
+                        quiet_badge(
+                            format!("{} 分", src.quality_score),
+                            SemanticColorRole::AccentSoft,
+                            SemanticColorRole::Accent,
+                        ),
+                        view::widget(styled_text(
+                            format!(
+                                "{} · {}",
+                                src.fansub_group.as_deref().unwrap_or(&src.provider),
+                                src.resolution.as_deref().unwrap_or("1080p")
+                            ),
+                            TypeRole::Meta,
+                            TextWeight::Semibold,
+                            None,
+                            Some(1),
+                        )),
+                    )),
+                    view::widget(muted_text(format!(
+                        "{} ({proto}) · {} · {size_str} · {seeds_str}",
+                        src.provider,
+                        src.video_codec.as_deref().unwrap_or("HEVC")
+                    ))),
+                )),
+                view::widget(primary_button("播放", ControlSize::Small)).on_cx::<Activate>(
+                    move |_, _, cx| {
+                        send_action(
+                            cx,
+                            AppAction::PlayEpisode {
+                                subject_id,
+                                episode_id: Some(ep_id),
+                                source_id: Some(sid.clone()),
+                            },
+                        );
+                    },
+                ),
+                view::widget(ghost_button("缓存", ControlSize::Small)).on_cx::<Activate>(
+                    move |_, _, cx| {
+                        send_action(
+                            cx,
+                            AppAction::EnqueueDownload(NewDownloadDraft {
+                                uri: src_uri.clone(),
+                                title_hint: src_title.clone(),
+                                subject_id: Some(subject_id),
+                                episode_number: Some(ep_num.round() as u32),
+                                intent: StorageIntent::PermanentLibrary,
+                                start_paused: false,
+                            }),
+                        );
+                    },
+                ),
+            ));
+            col.add(row);
+        }
+    })
+    .into_any()
+}
+
+fn build_danmaku_tab(app: &AninekoApp) -> view::AnyView {
+    let pb = &app.playback;
+    let filter_input_sig = signal(String::new());
+
+    let controls = view::widget(
+        Stack::column(10.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((
+        view::widget(Stack::row(8.0).with_layout(|l| {
+            l.justify_content = JustifySpec::SpaceBetween;
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(styled_text(
+                "弹幕显示与不透明度",
+                TypeRole::Meta,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            view::widget(
+                secondary_button(
+                    if pb.danmaku_enabled {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    },
+                    ControlSize::Small,
+                )
+                .icon(DANMAKU_ICON),
+            )
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleDanmaku)),
+        )),
+        view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center)).children(
+            (
+                filter_chip("40%", (pb.danmaku_opacity - 0.40).abs() < 0.08, |cx| {
+                    send_action(cx, AppAction::SetDanmakuOpacity(0.40));
+                }),
+                filter_chip("70%", (pb.danmaku_opacity - 0.70).abs() < 0.08, |cx| {
+                    send_action(cx, AppAction::SetDanmakuOpacity(0.70));
+                }),
+                filter_chip("85%", (pb.danmaku_opacity - 0.85).abs() < 0.08, |cx| {
+                    send_action(cx, AppAction::SetDanmakuOpacity(0.85));
+                }),
+                filter_chip("100%", pb.danmaku_opacity >= 0.95, |cx| {
+                    send_action(cx, AppAction::SetDanmakuOpacity(1.0));
+                }),
+            ),
+        ),
+        hairline_divider(),
+        view::widget(styled_text(
+            "弹幕关键词屏蔽",
+            TypeRole::Meta,
+            TextWeight::Semibold,
+            None,
+            Some(1),
+        )),
+        view::widget(Stack::row(6.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(Stack::row(0.0).with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }))
+            .children((text_input()
+                .placeholder("添加屏蔽关键词…")
+                .model(filter_input_sig)
+                .on_cx::<TextSubmitted>(move |_, ev, cx| {
+                    let kw = ev.value.trim().to_owned();
+                    if !kw.is_empty() {
+                        filter_input_sig.set(String::new());
+                        send_action(cx, AppAction::AddDanmakuFilter(kw));
+                    }
+                }),)),
+            view::widget(secondary_button("添加", ControlSize::Small)).on_cx::<Activate>(
+                move |_, _, cx| {
+                    let kw = filter_input_sig.get_untracked();
+                    if !kw.trim().is_empty() {
+                        filter_input_sig.set(String::new());
+                        send_action(cx, AppAction::AddDanmakuFilter(kw));
+                    }
+                },
+            ),
+        )),
+        view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center)).with(
+            |row| {
+                for rule in &app.settings.danmaku_filters {
+                    let id = rule.id.clone();
+                    let label =
+                        format!("{}{}", if rule.enabled { "✓ " } else { "○ " }, rule.pattern);
+                    row.add(filter_chip(label, rule.enabled, move |cx| {
+                        send_action(cx, AppAction::ToggleDanmakuFilter(id.clone()));
+                    }));
+                }
+            },
+        ),
+        hairline_divider(),
+        view::widget(styled_text(
+            format!("实时弹幕池 ({} 条)", app.catalog.danmaku.len()),
+            TypeRole::Meta,
+            TextWeight::Semibold,
+            None,
+            Some(1),
+        )),
+    ));
+
+    let pool = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .with(|col| {
+        for d in &app.catalog.danmaku {
+            let row = view::widget(flat_hairline_row(8.0, 6.0)).children((
+                view::widget(meta_text(
+                    format_clock(d.time_secs),
+                    SemanticColorRole::Muted,
+                )),
+                view::widget(styled_text(
+                    &d.text,
+                    TypeRole::Meta,
+                    TextWeight::Regular,
+                    None,
+                    Some(2),
+                )),
+            ));
+            col.add(row);
+        }
+    });
+
+    view::widget(
+        Stack::column(8.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((controls, pool))
+    .into_any()
+}
