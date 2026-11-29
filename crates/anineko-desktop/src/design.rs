@@ -1,10 +1,5 @@
-//! Anti-cardified desktop design tokens, typography helpers, hairline dividers,
+//! Halo desktop typography helpers, hairline dividers, pill badges,
 //! and Tabler icons for Anineko.
-//!
-//! Visual rules (Section 2.3):
-//! - Continuous `--background` canvas; NO heavy bordered SaaS cards around sections/lists.
-//! - Clear typographic hierarchy, breathing whitespace, and 1px hairline dividers.
-//! - Poster Art is King: borderless 2:3 vertical posters and 16:9 thumbnails.
 
 use std::sync::Arc;
 
@@ -12,25 +7,25 @@ use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
     AlignSpec, Button, ControlSize, Divider, JustifySpec, LengthSpec, MediaTransportIcons,
-    RadiusTier, SemanticColorRole, Stack, Text, WordBreakSpec,
+    RadiusTier, SemanticColorRole, Stack, Text, WhiteSpaceSpec, WordBreakSpec,
 };
-use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
+use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
 pub(crate) const HAIRLINE: f32 = nana_ui::theme::HAIRLINE;
 
 // Tabler icons (tree-shaken by linker; only referenced icons enter the binary).
 pub(crate) use nana_ui::icons_tabler::{
-    ARROW_LEFT as BACK_ICON, ARROWS_MAXIMIZE as FULLSCREEN_ICON,
-    ARROWS_MINIMIZE as FULLSCREEN_EXIT_ICON, CALENDAR as CALENDAR_ICON, CHECK as CHECK_ICON,
-    COMPASS as DISCOVER_ICON, DOWNLOAD as DOWNLOAD_ICON, MESSAGE_CIRCLE as DANMAKU_ICON,
-    MOON as MOON_ICON, PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON, PLUS as PLUS_ICON,
-    SEND as SEND_ICON, SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, SUN as SUN_ICON,
-    TRASH as TRASH_ICON, VOLUME as VOLUME_ICON, VOLUME_OFF as VOLUME_OFF_ICON,
+    ARCHIVE as ARCHIVE_ICON, ARROW_LEFT as BACK_ICON, ARROWS_MAXIMIZE as FULLSCREEN_ICON,
+    ARROWS_MINIMIZE as FULLSCREEN_EXIT_ICON, CALENDAR as CALENDAR_ICON,
+    CHART_LINE as CHART_LINE_ICON, CHECK as CHECK_ICON, CLOCK as CLOCK_ICON,
+    COMPASS as DISCOVER_ICON, DOWNLOAD as DOWNLOAD_ICON, FILES as FILES_ICON,
+    FILTER as FILTER_ICON, FLAME as FLAME_ICON, LAYOUT_GRID as LAYOUT_GRID_ICON, LINK as LINK_ICON,
+    LIST as LIST_ICON, MESSAGE_CIRCLE as DANMAKU_ICON, MOON as MOON_ICON, PALETTE as PALETTE_ICON,
+    PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON, PLAYLIST as PLAYLIST_ICON,
+    PLUS as PLUS_ICON, SEARCH as SEARCH_ICON, SEND as SEND_ICON, SERVER as SERVER_ICON,
+    SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, SUN as SUN_ICON, TRASH as TRASH_ICON,
+    USERS as USERS_ICON, VOLUME as VOLUME_ICON, VOLUME_OFF as VOLUME_OFF_ICON,
 };
-
-pub(crate) fn spacing(step: SpacingStep) -> ThemeExpr {
-    ThemeExpr::token(ThemeToken::Space(step))
-}
 
 /// Editorial text builder with proper shrinkable `min_width = 0` and clean word wrapping.
 pub(crate) fn styled_text(
@@ -104,13 +99,12 @@ pub(crate) fn on_media_text(
     )
 }
 
-/// 1px horizontal hairline divider separating sections or flat list rows.
+/// 1px horizontal hairline divider separating sections or rows.
 pub(crate) fn hairline_divider() -> view::El<Divider> {
     view::widget(Divider::horizontal())
 }
 
-/// Anti-cardified section header: title + quiet subtitle on the left, optional trailing action,
-/// underlined by a single 1px hairline.
+/// Clean section header with title + quiet subtitle on the left and optional trailing element.
 pub(crate) fn section_header(
     title: &str,
     subtitle: &str,
@@ -150,66 +144,44 @@ pub(crate) fn section_header(
     .into_any()
 }
 
-/// Flat hairline row container (bottom 1px hairline only, zero side/top borders or box cards).
-pub(crate) fn flat_hairline_row(gap: f32, pad_y: f32) -> Stack {
-    Stack::row(gap)
-        .width(LengthSpec::Fill)
-        .border(SemanticColorRole::BorderSoft, HAIRLINE)
-        .with_layout(move |l| {
-            l.align_items = AlignSpec::Center;
-            l.min_width = Some(LengthSpec::Px(0.0));
-            l.padding_top = Some(LengthSpec::Px(pad_y));
-            l.padding_bottom = Some(LengthSpec::Px(pad_y));
-            l.border_sides.top_width = Some(0.0);
-            l.border_sides.left_width = Some(0.0);
-            l.border_sides.right_width = Some(0.0);
-            l.theme.border_bottom_width =
-                Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
-        })
-}
-
-/// Quiet inline pill tag (no heavy card border, subtle semantic fill).
+/// Halo full-pill tag (`RadiusTier::Full` everywhere!).
 pub(crate) fn quiet_badge(
     label: impl Into<String>,
     bg: SemanticColorRole,
     fg: SemanticColorRole,
 ) -> view::AnyView {
+    let mut text = styled_text(label, TypeRole::Meta, TextWeight::Medium, Some(fg), Some(1));
+    Arc::make_mut(&mut text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
     view::widget(
         Stack::row(4.0)
-            .radius(RadiusTier::Sm)
+            .radius(RadiusTier::Full)
             .surface(bg)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(7.0));
-                l.padding_right = Some(LengthSpec::Px(7.0));
+                l.padding_left = Some(LengthSpec::Px(9.0));
+                l.padding_right = Some(LengthSpec::Px(9.0));
                 l.padding_top = Some(LengthSpec::Px(2.0));
                 l.padding_bottom = Some(LengthSpec::Px(2.0));
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((view::widget(styled_text(
-        label,
-        TypeRole::Meta,
-        TextWeight::Medium,
-        Some(fg),
-        Some(1),
-    )),))
+    .children((view::widget(text),))
     .into_any()
 }
 
-/// Minimalist ghost/link action button.
+/// Minimalist ghost pill action button.
 pub(crate) fn ghost_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into()).kind(ButtonKind::Ghost).size(size)
 }
 
-/// Primary accent CTA button.
+/// Halo Step-1 solid accent pill CTA button (`AccentText` on `Accent`).
 pub(crate) fn primary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Primary)
         .size(size)
 }
 
-/// Secondary subtle button (used sparingly for secondary CTAs).
+/// Halo Step-2 soft sky-blue/tinted pill button (`AccentOnSoft` on `Selected`).
 pub(crate) fn secondary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Subtle)

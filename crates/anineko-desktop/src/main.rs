@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capsule;
 mod cover_loader;
 mod design;
+mod halo_theme;
 mod shell;
 mod textures;
 mod views;

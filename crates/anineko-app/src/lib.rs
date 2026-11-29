@@ -506,6 +506,7 @@ pub enum AppAction {
 
     // Settings & Persistence
     SetTheme(ThemePreference),
+    SetColorfulDomains(bool),
     SetWindowMaterial(WindowMaterialPreference),
     SetAutoHardlink(bool),
     SetDx12ZeroCopy(bool),
@@ -1643,6 +1644,9 @@ impl AninekoApp {
             }
             AppAction::SetTheme(theme) => {
                 self.settings.theme = theme;
+            }
+            AppAction::SetColorfulDomains(enabled) => {
+                self.settings.colorful_domains = enabled;
             }
             AppAction::SetWindowMaterial(material) => {
                 self.settings.window_material = material;

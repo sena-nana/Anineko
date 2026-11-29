@@ -710,10 +710,16 @@ pub struct BangumiAccountConfig {
     pub connected: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Top-level persisted application settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemePreference,
+    #[serde(default = "default_true")]
+    pub colorful_domains: bool,
     pub window_material: WindowMaterialPreference,
     pub window_width: f64,
     pub window_height: f64,
@@ -729,6 +735,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::System,
+            colorful_domains: true,
             window_material: WindowMaterialPreference::Mica,
             window_width: 1280.0,
             window_height: 820.0,

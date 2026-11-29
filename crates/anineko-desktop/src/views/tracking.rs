@@ -1,103 +1,108 @@
-//! Default Landing View: 我的追番.
+//! Default Landing View: 我的追番 (Halo Sky Blue Domain).
 //!
-//! Opens immediately above the fold with Bangumi 5-state collection tabs
-//! (`在看` / `想看` / `看过` / `搁置` / `抛弃`) + a subtle `海报网格` / `追番条` toggle
-//! and full-screen breathable 2:3 real Bangumi posters. Clicking any anime enters the
-//! unified Watch page (`Route::Watch`) directly.
+//! Top bar features NanaLive-style floating 38px Horizontal Capsule Tab Bars:
+//! - Left capsule: Bangumi 5-state collection tabs (`在看` / `想看` / `看过` / `搁置` / `抛弃`)
+//!   with solid sky-blue active pill.
+//! - Right capsule: Compact `海报网格 | 追番条` floating pill switcher.
+//!
+//! Below: airy 6-column real Bangumi 2:3 posters (`RadiusTier::Lg` 16px corners, full-pill
+//! floating score & unwatched badges) or Halo floating `Surface` card with `Subtle` capsule rows.
 
 use std::sync::Arc;
 
 use anineko_app::{AninekoApp, AppAction, Route, TrackingViewMode, format_ep};
 use anineko_core::{BangumiSubject, CollectionStatus, EpisodeStatus};
-use nana_ui::runtime::view::{self, IntoView, progress, segmented_option};
+use nana_ui::runtime::view::{self, IntoView, progress};
 use nana_ui::runtime::{
     Activate, AlignSpec, ContentFit, ControlSize, JustifySpec, LengthSpec, RadiusTier, ScrollAxes,
-    ScrollView, SegmentedControl, SegmentedOptionChosen, SemanticColorRole, Stack, TabOption, Tabs,
-    TabsEvent, Thumbnail,
+    ScrollView, SemanticColorRole, Stack, Thumbnail,
 };
-use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
+use nana_ui::theme::{TextWeight, TypeRole};
 
+use crate::capsule::{CapsuleTabItem, capsule_tab_bar, floating_card, subtle_capsule_row};
 use crate::design::{
-    HAIRLINE, PLAY_ICON, flat_hairline_row, ghost_button, meta_text, muted_text, primary_button,
-    styled_text,
+    LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, meta_text, muted_text, primary_button,
+    secondary_button, styled_text,
 };
+use crate::halo_theme::AninekoDomain;
+use crate::shell::resolve_theme;
 use crate::textures::poster_slot;
 use crate::views::{poster_rows, poster_tile, send_action};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    let selected_key = collection_key(app.selected_collection_tab);
-    let tabs = view::widget(
-        Tabs::new(selected_key)
-            .label("Bangumi 五态收藏")
-            .size(ControlSize::Small)
-            .options(CollectionStatus::all().map(|st| {
+    let appearance = resolve_theme(app.settings.theme);
+    let colorful = app.settings.colorful_domains;
+
+    // Left floating 38px Horizontal Capsule: 5 Bangumi states
+    let state_tabs = capsule_tab_bar(
+        CollectionStatus::all()
+            .into_iter()
+            .map(|st| {
                 let count = app.subjects_in_collection(st).len();
-                TabOption::new(collection_key(st), format!("{} ({count})", st.label_zh()))
-            })),
-    )
-    .on_cx::<TabsEvent>(|_, ev, cx| {
-        if let TabsEvent::Select(val) = ev
-            && let Some(status) = key_to_collection(val.as_ref())
-        {
-            send_action(cx, AppAction::SetCollectionTab(status));
-        }
-    });
+                CapsuleTabItem {
+                    label: format!("{} ({count})", st.label_zh()),
+                    icon: None,
+                    active: app.selected_collection_tab == st,
+                    on_select: Box::new(move |cx| {
+                        send_action(cx, AppAction::SetCollectionTab(st));
+                    }),
+                }
+            })
+            .collect(),
+        AninekoDomain::Tracking,
+        appearance,
+        colorful,
+    );
 
-    let mode_toggle = view::widget(
-        SegmentedControl::new()
-            .label("视图模式")
-            .size(ControlSize::Small),
-    )
-    .children((
-        segmented_option("海报网格")
-            .selected(app.tracking_view_mode == TrackingViewMode::PosterGrid)
-            .on_cx::<SegmentedOptionChosen>(|_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::SetTrackingViewMode(TrackingViewMode::PosterGrid),
-                );
-            }),
-        segmented_option("追番条")
-            .selected(app.tracking_view_mode == TrackingViewMode::TrackingRows)
-            .on_cx::<SegmentedOptionChosen>(|_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::SetTrackingViewMode(TrackingViewMode::TrackingRows),
-                );
-            }),
-    ));
+    // Right compact floating 38px Capsule: 海报网格 | 追番条
+    let mode_capsule = capsule_tab_bar(
+        vec![
+            CapsuleTabItem {
+                label: "海报网格".into(),
+                icon: Some(LAYOUT_GRID_ICON),
+                active: app.tracking_view_mode == TrackingViewMode::PosterGrid,
+                on_select: Box::new(|cx| {
+                    send_action(
+                        cx,
+                        AppAction::SetTrackingViewMode(TrackingViewMode::PosterGrid),
+                    );
+                }),
+            },
+            CapsuleTabItem {
+                label: "追番条".into(),
+                icon: Some(LIST_ICON),
+                active: app.tracking_view_mode == TrackingViewMode::TrackingRows,
+                on_select: Box::new(|cx| {
+                    send_action(
+                        cx,
+                        AppAction::SetTrackingViewMode(TrackingViewMode::TrackingRows),
+                    );
+                }),
+            },
+        ],
+        AninekoDomain::Tracking,
+        appearance,
+        colorful,
+    );
 
-    let top_bar = view::widget(
-        Stack::row(16.0)
-            .width(LengthSpec::Fill)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(28.0));
-                l.padding_right = Some(LengthSpec::Px(28.0));
-                l.padding_top = Some(LengthSpec::Px(10.0));
-                l.padding_bottom = Some(LengthSpec::Px(10.0));
-                l.flex_shrink = Some(0.0);
-                l.border_sides.top_width = Some(0.0);
-                l.border_sides.left_width = Some(0.0);
-                l.border_sides.right_width = Some(0.0);
-                l.theme.border_bottom_width =
-                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
-            }),
-    )
-    .children((tabs, mode_toggle));
+    let top_bar = view::widget(Stack::row(16.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.align_items = AlignSpec::Center;
+        l.padding_left = Some(LengthSpec::Px(6.0));
+        l.padding_right = Some(LengthSpec::Px(20.0));
+        l.padding_top = Some(LengthSpec::Px(8.0));
+        l.padding_bottom = Some(LengthSpec::Px(12.0));
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((state_tabs, mode_capsule));
 
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
     let content: view::AnyView = if subjects.is_empty() {
-        view::widget(
-            Stack::column(10.0)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.padding_top = Some(LengthSpec::Px(72.0));
-                    l.align_items = AlignSpec::Center;
-                }),
-        )
+        view::widget(floating_card(12.0).with_layout(|l| {
+            l.padding_top = Some(LengthSpec::Px(56.0));
+            l.padding_bottom = Some(LengthSpec::Px(56.0));
+            l.align_items = AlignSpec::Center;
+        }))
         .children((
             view::widget(styled_text(
                 format!("「{}」暂无番剧", app.selected_collection_tab.label_zh()),
@@ -106,9 +111,10 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 Some(SemanticColorRole::Muted),
                 Some(1),
             )),
-            view::widget(ghost_button("前往找番发现新番 →", ControlSize::Small)).on_cx::<Activate>(
-                |_, _, cx| send_action(cx, AppAction::Navigate(Route::Discover)),
-            ),
+            view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::Navigate(Route::Discover))
+                }),
         ))
         .into_any()
     } else {
@@ -122,10 +128,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         } else {
                             format!("已看 {} 话", s.watched_episodes)
                         };
-                        poster_tile(s, Some(sub_line), true)
+                        poster_tile(app, s, Some(sub_line), true)
                     })
                     .collect();
-                poster_rows(tiles, 5, 18.0, 22.0)
+                // 6-column real Bangumi poster wall taking advantage of the reclaimed sidebar width!
+                poster_rows(tiles, 6, 16.0, 22.0)
             }
             TrackingViewMode::TrackingRows => build_tracking_rows(&subjects),
         }
@@ -133,9 +140,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 
     let body = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
         l.align_items = AlignSpec::Stretch;
-        l.padding_left = Some(LengthSpec::Px(28.0));
-        l.padding_right = Some(LengthSpec::Px(28.0));
-        l.padding_top = Some(LengthSpec::Px(18.0));
+        l.padding_left = Some(LengthSpec::Px(6.0));
+        l.padding_right = Some(LengthSpec::Px(20.0));
+        l.padding_top = Some(LengthSpec::Px(4.0));
         l.padding_bottom = Some(LengthSpec::Px(28.0));
         l.min_width = Some(LengthSpec::Px(0.0));
     }))
@@ -155,7 +162,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .height(LengthSpec::Fill)
-            .surface(SemanticColorRole::Background)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));
@@ -167,9 +173,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
-    view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Stretch;
-        l.min_width = Some(LengthSpec::Px(0.0));
+    view::widget(floating_card(6.0).with_layout(|l| {
+        l.padding_left = Some(LengthSpec::Px(12.0));
+        l.padding_right = Some(LengthSpec::Px(12.0));
+        l.padding_top = Some(LengthSpec::Px(12.0));
+        l.padding_bottom = Some(LengthSpec::Px(12.0));
     }))
     .with(|list| {
         for subject in subjects {
@@ -192,7 +200,7 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                 l.width = Some(LengthSpec::Px(54.0));
                 l.height = Some(LengthSpec::Px(80.0));
                 l.flex_shrink = Some(0.0);
-                thumb.style.radius = Some(RadiusTier::Sm);
+                thumb.style.radius = Some(RadiusTier::Md);
             }
 
             let mid = view::widget(Stack::column(6.0).with_layout(|l| {
@@ -228,11 +236,11 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                 progress(1.0)
                     .value(f64::from(subject.watch_progress()))
                     .thickness(4.0)
-                    .track(SemanticColorRole::Subtle)
+                    .track(SemanticColorRole::Hover)
                     .fill(SemanticColorRole::Accent),
             ));
 
-            let row = view::widget(flat_hairline_row(16.0, 12.0)).children((
+            let row = view::widget(subtle_capsule_row(16.0, 12.0, 10.0)).children((
                 view::widget(thumb),
                 mid,
                 view::widget(Stack::row(8.0).with_layout(|l| {
@@ -251,34 +259,14 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                             },
                         );
                     }),
-                    view::widget(ghost_button("+1 看过", ControlSize::Small)).on_cx::<Activate>(
-                        move |_, _, cx| send_action(cx, AppAction::QuickCheckInNext(sid)),
-                    ),
+                    view::widget(secondary_button("+1 看过", ControlSize::Small))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::QuickCheckInNext(sid))
+                        }),
                 )),
             ));
             list.add(row);
         }
     })
     .into_any()
-}
-
-fn collection_key(status: CollectionStatus) -> &'static str {
-    match status {
-        CollectionStatus::Watching => "watching",
-        CollectionStatus::Wish => "wish",
-        CollectionStatus::Done => "done",
-        CollectionStatus::OnHold => "on_hold",
-        CollectionStatus::Dropped => "dropped",
-    }
-}
-
-fn key_to_collection(key: &str) -> Option<CollectionStatus> {
-    match key {
-        "watching" => Some(CollectionStatus::Watching),
-        "wish" => Some(CollectionStatus::Wish),
-        "done" => Some(CollectionStatus::Done),
-        "on_hold" => Some(CollectionStatus::OnHold),
-        "dropped" => Some(CollectionStatus::Dropped),
-        _ => None,
-    }
 }

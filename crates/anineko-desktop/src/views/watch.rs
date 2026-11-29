@@ -1,14 +1,17 @@
-//! Unified Animeko Watch Page (`Route::Watch(SubjectId)`):
-//! Merges Video Player + Episodes + Sources + Danmaku + Metadata/Synopsis into ONE cohesive screen.
+//! Unified Animeko Watch Page (`Route::Watch(SubjectId)`) — Halo Capsule Edition.
 //!
 //! Layout:
 //! - Left primary column (~68%, scrollable):
-//!   - 16:9 cinema video viewport (`HostTexture` + scrolling danmaku overlay)
-//!   - Dual BT buffer + playhead bar + `MediaTransportBar` + compact danmaku input strip
-//!   - Editorial anime info below player: poster thumbnail, titles, Bangumi score/rank/studio,
-//!     Bangumi 5-state collection switcher, `⬇ 批量缓存未看集`, `转永久保留`, synopsis & tags.
-//! - Right panel (~32%, fixed height fill with internal scroll):
-//!   - 3 clean Animeko tabs: `选集` / `数据源` / `弹幕`.
+//!   - Rounded `Lg` (`16px`) 16:9 cinema viewport (`HostTexture` + full-pill danmaku overlay)
+//!   - Floating `Surface` `Lg`-rounded transport & danmaku control dock
+//!   - Floating `Surface` `Lg`-rounded anime metadata card (`Subtle` full-pill tags, Halo two-step
+//!     blue action pills, 5-state Bangumi pill switcher, synopsis)
+//! - Right column (`384px`, NanaLive Right-Stack style!):
+//!   - Top right-aligned **Expand-on-Active Horizontal Capsule Tab Bar** (`选集` | `数据源` | `弹幕`):
+//!     active tab expands into a solid functional-color pill with icon + label, inactive tabs stay
+//!     sleek `30×30` round icon buttons with hover tooltips!
+//!   - Floating `Surface` `Lg`-rounded panel card with pill-shaped 5-state episode chips and
+//!     `Subtle` capsule rows (`Md` 12px radius, `4px` gap).
 
 use std::sync::Arc;
 
@@ -20,35 +23,43 @@ use anineko_core::{
     CollectionStatus, DanmakuMode, EpisodeInfo, EpisodeStatus, SourceProtocol, StorageIntent,
 };
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{self, IntoView, progress, segmented_option, signal, text_input};
+use nana_ui::runtime::view::{self, IntoView, progress, signal};
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ContentFit, ControlSize, GpuTextureView, JustifySpec, LengthSpec,
     MediaTransportBar, MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement,
-    OverflowSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView, SegmentedControl,
-    SegmentedOptionChosen, SemanticColorRole, Stack, TabOption, Tabs, TabsEvent, TextSubmitted,
-    Thumbnail,
+    OverflowSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack,
+    TextInput, TextSubmitted, Thumbnail, WhiteSpaceSpec,
 };
-use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
+use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 
+use crate::capsule::{
+    CapsuleTabItem, ExpandableCapsuleTab, capsule_tab_bar, domain_filter_pill, domain_pill_badge,
+    expandable_capsule_tabs, floating_card, subtle_capsule_row,
+};
 use crate::design::{
-    CHECK_ICON, DANMAKU_ICON, DOWNLOAD_ICON, HAIRLINE, SEND_ICON, body_text, flat_hairline_row,
+    CHECK_ICON, DANMAKU_ICON, DOWNLOAD_ICON, PLAYLIST_ICON, SEND_ICON, SERVER_ICON, body_text,
     ghost_button, hairline_divider, meta_text, muted_text, on_media_text, primary_button,
     quiet_badge, secondary_button, styled_text, transport_icons,
 };
+use crate::halo_theme::{AninekoDomain, domain_tone, paint_color, paint_rgba, palette};
+use crate::shell::resolve_theme;
 use crate::textures::{PLAYER_FRAME_SLOT, poster_slot};
-use crate::views::{filter_chip, send_action};
+use crate::views::send_action;
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let left_col = build_left_column(app);
     let right_panel = build_right_panel(app);
 
     view::widget(
-        Stack::row(0.0)
+        Stack::row(16.0)
             .width(LengthSpec::Fill)
             .height(LengthSpec::Fill)
-            .surface(SemanticColorRole::Background)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
+                l.padding_left = Some(LengthSpec::Px(6.0));
+                l.padding_right = Some(LengthSpec::Px(20.0));
+                l.padding_top = Some(LengthSpec::Px(6.0));
+                l.padding_bottom = Some(LengthSpec::Px(14.0));
                 l.min_width = Some(LengthSpec::Px(0.0));
                 l.min_height = Some(LengthSpec::Px(0.0));
             }),
@@ -62,8 +73,9 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
     let subject = app.active_watch_subject();
     let subject_id = subject.id;
 
-    // 1. 16:9 Cinema Video Viewport
+    // 1. Rounded Lg (16px) 16:9 Cinema Video Viewport
     let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT);
+    video_tex.corner_radius = 16.0;
     {
         let l = Arc::make_mut(&mut video_tex.style.layout);
         l.position = PositionSpec::Absolute;
@@ -75,48 +87,47 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
 
     let danmaku_layer = build_danmaku_overlay(app);
 
-    let playing_overlay = view::widget(
-        Stack::row(8.0)
-            .radius(RadiusTier::Sm)
-            .surface(SemanticColorRole::ModalScrim)
-            .with_layout(|l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_top = Some(LengthSpec::Px(12.0));
-                l.offset_left = Some(LengthSpec::Px(14.0));
-                l.padding_left = Some(LengthSpec::Px(10.0));
-                l.padding_right = Some(LengthSpec::Px(10.0));
-                l.padding_top = Some(LengthSpec::Px(4.0));
-                l.padding_bottom = Some(LengthSpec::Px(4.0));
-                l.align_items = AlignSpec::Center;
-            }),
-    )
-    .children((
-        view::widget(on_media_text(
-            format!(
-                "{} · {}",
-                subject.display_title(),
-                format_episode_heading(pb.episode_number, &pb.episode_title)
-            ),
-            TypeRole::Meta,
-            TextWeight::Semibold,
-            Some(1),
-        )),
-        view::widget(on_media_text(
-            format!(
-                "缓冲 +{}s (↓ {})",
-                pb.buffer_ahead_secs(),
-                format_speed(pb.buffer_speed_bps)
-            ),
-            TypeRole::Meta,
-            TextWeight::Regular,
-            Some(1),
-        )),
-    ));
+    let playing_overlay =
+        view::widget(Stack::row(10.0).radius(RadiusTier::Full).with_layout(|l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_top = Some(LengthSpec::Px(12.0));
+            l.offset_left = Some(LengthSpec::Px(14.0));
+            l.padding_left = Some(LengthSpec::Px(12.0));
+            l.padding_right = Some(LengthSpec::Px(12.0));
+            l.padding_top = Some(LengthSpec::Px(5.0));
+            l.padding_bottom = Some(LengthSpec::Px(5.0));
+            l.align_items = AlignSpec::Center;
+            l.paint_colors.background = Some(paint_rgba([0.06, 0.08, 0.13, 0.78]));
+        }))
+        .children((
+            view::widget(on_media_text(
+                format!(
+                    "{} · {}",
+                    subject.display_title(),
+                    format_episode_heading(pb.episode_number, &pb.episode_title)
+                ),
+                TypeRole::Meta,
+                TextWeight::Semibold,
+                Some(1),
+            )),
+            view::widget(on_media_text(
+                format!(
+                    "缓冲 +{}s (↓ {})",
+                    pb.buffer_ahead_secs(),
+                    format_speed(pb.buffer_speed_bps)
+                ),
+                TypeRole::Meta,
+                TextWeight::Regular,
+                Some(1),
+            )),
+        ));
 
     let video_stage = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(446.0))
+            .height(LengthSpec::Px(452.0))
+            .radius(RadiusTier::Lg)
+            .elevation(ElevationRole::Surface)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
@@ -126,11 +137,12 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
     )
     .children((view::widget(video_tex), danmaku_layer, playing_overlay));
 
-    // 2. Dual BT Buffer + Playhead Bar
+    // 2. Dual BT Buffer + Playhead Bar inside Floating Lg Surface Transport Dock
     let dual_buffer_bar = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .height(LengthSpec::Px(5.0))
+            .radius(RadiusTier::Full)
             .surface(SemanticColorRole::Subtle)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
@@ -150,7 +162,7 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
             .value(pb.buffer_ratio())
             .thickness(5.0)
             .track(SemanticColorRole::Subtle)
-            .fill(SemanticColorRole::AccentSoft),)),
+            .fill(SemanticColorRole::Selected),)),
         view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
             l.position = PositionSpec::Absolute;
             l.offset_left = Some(LengthSpec::Px(0.0));
@@ -163,7 +175,6 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
             .fill(SemanticColorRole::Accent),)),
     ));
 
-    // 3. MediaTransportBar + Live Danmaku Input Strip
     let mut bar = MediaTransportBar::new()
         .density(MediaTransportDensity::Stacked)
         .placement(MediaTransportPlacement::Inline)
@@ -194,25 +205,21 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
         "弹幕: 关"
     };
 
-    let danmaku_bar = view::widget(
-        Stack::row(10.0)
-            .width(LengthSpec::Fill)
-            .surface(SemanticColorRole::Surface)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(14.0));
-                l.padding_right = Some(LengthSpec::Px(14.0));
-                l.padding_top = Some(LengthSpec::Px(6.0));
-                l.padding_bottom = Some(LengthSpec::Px(8.0));
-                l.flex_shrink = Some(0.0);
-                l.border_sides.top_width = Some(0.0);
-                l.border_sides.left_width = Some(0.0);
-                l.border_sides.right_width = Some(0.0);
-                l.theme.border_bottom_width =
-                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
-            }),
-    )
+    let mut danmaku_input = TextInput::new("")
+        .placeholder("发送实时弹幕…")
+        .size(ControlSize::Small);
+    danmaku_input.style.radius = Some(RadiusTier::Full);
+    danmaku_input.style.background = Some(SemanticColorRole::Subtle);
+    danmaku_input.style.border = Some(SemanticColorRole::BorderSoft);
+
+    let danmaku_bar = view::widget(Stack::row(10.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.padding_left = Some(LengthSpec::Px(12.0));
+        l.padding_right = Some(LengthSpec::Px(12.0));
+        l.padding_top = Some(LengthSpec::Px(4.0));
+        l.padding_bottom = Some(LengthSpec::Px(10.0));
+        l.flex_shrink = Some(0.0);
+    }))
     .children((
         view::widget(
             Button::new(danmaku_toggle_label)
@@ -228,7 +235,7 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
         view::widget(muted_text(&pb.source_label)),
         view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))),
         view::widget(
-            Stack::row(6.0)
+            Stack::row(8.0)
                 .width(LengthSpec::Px(310.0))
                 .with_layout(|l| {
                     l.align_items = AlignSpec::Center;
@@ -240,16 +247,15 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
                 l.flex_grow = Some(1.0);
                 l.min_width = Some(LengthSpec::Px(0.0));
             }))
-            .children((text_input()
-                .placeholder("发送实时弹幕…")
+            .children((view::widget(danmaku_input)
                 .model(draft_danmaku)
                 .on_cx::<TextSubmitted>(move |_, ev, cx| {
-                    let msg = ev.value.trim().to_owned();
-                    if !msg.is_empty() {
-                        draft_danmaku.set(String::new());
-                        send_action(cx, AppAction::SendDanmaku(msg));
-                    }
-                }),)),
+                let msg = ev.value.trim().to_owned();
+                if !msg.is_empty() {
+                    draft_danmaku.set(String::new());
+                    send_action(cx, AppAction::SendDanmaku(msg));
+                }
+            }),)),
             view::widget(secondary_button("发送", ControlSize::Small).icon(SEND_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
                     let msg = draft_danmaku.get_untracked();
@@ -261,26 +267,35 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
         )),
     ));
 
-    let transport_dock = view::widget(
-        Stack::column(0.0)
+    let transport_card = view::widget(floating_card(2.0).with_layout(|l| {
+        l.flex_shrink = Some(0.0);
+        l.overflow_x = OverflowSpec::Hidden;
+        l.overflow_y = OverflowSpec::Hidden;
+    }))
+    .children((
+        view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.padding_left = Some(LengthSpec::Px(12.0));
+            l.padding_right = Some(LengthSpec::Px(12.0));
+            l.padding_top = Some(LengthSpec::Px(10.0));
+        }))
+        .children((dual_buffer_bar,)),
+        transport,
+        danmaku_bar,
+    ));
+
+    // 3. Floating Surface Metadata Card below player
+    let metadata_card = build_below_player_info(app, subject_id);
+
+    let flow = view::widget(
+        Stack::column(12.0)
             .width(LengthSpec::Fill)
-            .surface(SemanticColorRole::Surface)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
-                l.flex_shrink = Some(0.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.padding_bottom = Some(LengthSpec::Px(24.0));
             }),
     )
-    .children((dual_buffer_bar, transport, danmaku_bar));
-
-    // 4. Below Player: Natural Flow Anime Metadata, Collection Switcher, Actions & Synopsis
-    let metadata_section = build_below_player_info(app, subject_id);
-
-    let flow = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Stretch;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.padding_bottom = Some(LengthSpec::Px(32.0));
-    }))
-    .children((video_stage, transport_dock, metadata_section));
+    .children((video_stage, transport_card, metadata_card));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("播放与番剧信息");
     {
@@ -295,6 +310,8 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
+    let appearance = resolve_theme(app.settings.theme);
+    let colorful = app.settings.colorful_domains;
     let subject = app.active_watch_subject();
     let unwatched = subject.unwatched_aired_count();
 
@@ -333,33 +350,36 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
         subject.score, subject.watched_episodes, subject.total_episodes
     );
 
+    // 5-state Bangumi collection pill switcher (Halo Capsule!)
     let current_collection = subject.collection;
-    let collection_switcher = view::widget(
-        SegmentedControl::new()
-            .label("Bangumi 收藏状态")
-            .size(ControlSize::Small),
-    )
-    .children((
-        collection_opt(subject_id, CollectionStatus::Wish, current_collection),
-        collection_opt(subject_id, CollectionStatus::Watching, current_collection),
-        collection_opt(subject_id, CollectionStatus::Done, current_collection),
-        collection_opt(subject_id, CollectionStatus::OnHold, current_collection),
-        collection_opt(subject_id, CollectionStatus::Dropped, current_collection),
-    ));
+    let collection_pills = capsule_tab_bar(
+        [
+            CollectionStatus::Wish,
+            CollectionStatus::Watching,
+            CollectionStatus::Done,
+            CollectionStatus::OnHold,
+            CollectionStatus::Dropped,
+        ]
+        .into_iter()
+        .map(|status| CapsuleTabItem {
+            label: status.label_zh().to_owned(),
+            icon: None,
+            active: current_collection == Some(status),
+            on_select: Box::new(move |cx| {
+                send_action(cx, AppAction::SetSubjectCollection { subject_id, status });
+            }),
+        })
+        .collect(),
+        AninekoDomain::Tracking,
+        appearance,
+        colorful,
+    );
 
+    // Halo two-step blue action pills (`Primary` solid + `Subtle` soft sky-blue!)
     let action_row = view::widget(Stack::row(8.0).with_layout(|l| {
         l.align_items = AlignSpec::Center;
     }))
     .with(|row| {
-        row.add(
-            view::widget(
-                secondary_button(format!("批量缓存未看集 ({unwatched})"), ControlSize::Small)
-                    .icon(DOWNLOAD_ICON),
-            )
-            .on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
-            }),
-        );
         if linked_is_stream_cache {
             row.add(
                 view::widget(primary_button("转永久保留", ControlSize::Small)).on_cx::<Activate>(
@@ -368,12 +388,31 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
                     },
                 ),
             );
+            row.add(
+                view::widget(
+                    secondary_button(format!("批量缓存未看集 ({unwatched})"), ControlSize::Small)
+                        .icon(DOWNLOAD_ICON),
+                )
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
+                }),
+            );
+        } else {
+            row.add(
+                view::widget(
+                    primary_button(format!("批量缓存未看集 ({unwatched})"), ControlSize::Small)
+                        .icon(DOWNLOAD_ICON),
+                )
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
+                }),
+            );
         }
         row.add(
-            view::widget(ghost_button("标记本集已看", ControlSize::Small).icon(CHECK_ICON))
+            view::widget(secondary_button("标记本集已看", ControlSize::Small).icon(CHECK_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::MarkCurrentEpisodeWatched);
-                }),
+                send_action(cx, AppAction::MarkCurrentEpisodeWatched);
+            }),
         );
     });
 
@@ -390,7 +429,7 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
         }
     });
 
-    let info_col = view::widget(Stack::column(8.0).with_layout(|l| {
+    let info_col = view::widget(Stack::column(9.0).with_layout(|l| {
         l.flex_grow = Some(1.0);
         l.min_width = Some(LengthSpec::Px(0.0));
         l.align_items = AlignSpec::Start;
@@ -403,7 +442,7 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
         .children((
             view::widget(styled_text(
                 subject.display_title(),
-                TypeRole::Section,
+                TypeRole::Heading,
                 TextWeight::Bold,
                 None,
                 Some(1),
@@ -411,10 +450,8 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
             view::widget(muted_text(&subject.name)),
         )),
         view::widget(meta_text(meta_line, SemanticColorRole::Warning)),
-        view::widget(Stack::row(12.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-        }))
-        .children((collection_switcher, action_row)),
+        collection_pills,
+        action_row,
         tags_row,
     ));
 
@@ -430,17 +467,12 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
         subject.summary.clone()
     };
 
-    view::widget(
-        Stack::column(14.0)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.padding_left = Some(LengthSpec::Px(22.0));
-                l.padding_right = Some(LengthSpec::Px(22.0));
-                l.padding_top = Some(LengthSpec::Px(18.0));
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
+    view::widget(floating_card(14.0).with_layout(|l| {
+        l.padding_left = Some(LengthSpec::Px(20.0));
+        l.padding_right = Some(LengthSpec::Px(20.0));
+        l.padding_top = Some(LengthSpec::Px(18.0));
+        l.padding_bottom = Some(LengthSpec::Px(18.0));
+    }))
     .children((
         header_row,
         hairline_divider(),
@@ -454,19 +486,6 @@ fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
         view::widget(body_text(synopsis)),
     ))
     .into_any()
-}
-
-fn collection_opt(
-    subject_id: u64,
-    status: CollectionStatus,
-    current: Option<CollectionStatus>,
-) -> view::AnyView {
-    segmented_option(status.label_zh())
-        .selected(current == Some(status))
-        .on_cx::<SegmentedOptionChosen>(move |_, _, cx| {
-            send_action(cx, AppAction::SetSubjectCollection { subject_id, status });
-        })
-        .into_any()
 }
 
 fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
@@ -513,20 +532,18 @@ fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
                             (item.x_norm * 480.0).clamp(18.0, 410.0),
                         ),
                     };
-                    let pill = view::widget(
-                        Stack::row(0.0)
-                            .radius(RadiusTier::Sm)
-                            .surface(SemanticColorRole::ModalScrim)
-                            .with_layout(move |l| {
-                                l.position = PositionSpec::Absolute;
-                                l.offset_top = Some(LengthSpec::Px(top_px));
-                                l.offset_left = Some(LengthSpec::Px(left_px));
-                                l.padding_left = Some(LengthSpec::Px(9.0));
-                                l.padding_right = Some(LengthSpec::Px(9.0));
-                                l.padding_top = Some(LengthSpec::Px(2.0));
-                                l.padding_bottom = Some(LengthSpec::Px(2.0));
-                            }),
-                    )
+                    let pill = view::widget(Stack::row(0.0).radius(RadiusTier::Full).with_layout(
+                        move |l| {
+                            l.position = PositionSpec::Absolute;
+                            l.offset_top = Some(LengthSpec::Px(top_px));
+                            l.offset_left = Some(LengthSpec::Px(left_px));
+                            l.padding_left = Some(LengthSpec::Px(11.0));
+                            l.padding_right = Some(LengthSpec::Px(11.0));
+                            l.padding_top = Some(LengthSpec::Px(3.0));
+                            l.padding_bottom = Some(LengthSpec::Px(3.0));
+                            l.paint_colors.background = Some(paint_rgba([0.06, 0.08, 0.13, 0.68]));
+                        },
+                    ))
                     .children((view::widget(on_media_text(
                         &item.text,
                         TypeRole::Body,
@@ -538,20 +555,18 @@ fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
             } else {
                 for (idx, comment) in fallback_comments.iter().take(5).enumerate() {
                     let (top_px, left_px) = LANE_OFFSETS[idx % LANE_OFFSETS.len()];
-                    let pill = view::widget(
-                        Stack::row(0.0)
-                            .radius(RadiusTier::Sm)
-                            .surface(SemanticColorRole::ModalScrim)
-                            .with_layout(move |l| {
-                                l.position = PositionSpec::Absolute;
-                                l.offset_top = Some(LengthSpec::Px(top_px));
-                                l.offset_left = Some(LengthSpec::Px(left_px));
-                                l.padding_left = Some(LengthSpec::Px(9.0));
-                                l.padding_right = Some(LengthSpec::Px(9.0));
-                                l.padding_top = Some(LengthSpec::Px(2.0));
-                                l.padding_bottom = Some(LengthSpec::Px(2.0));
-                            }),
-                    )
+                    let pill = view::widget(Stack::row(0.0).radius(RadiusTier::Full).with_layout(
+                        move |l| {
+                            l.position = PositionSpec::Absolute;
+                            l.offset_top = Some(LengthSpec::Px(top_px));
+                            l.offset_left = Some(LengthSpec::Px(left_px));
+                            l.padding_left = Some(LengthSpec::Px(11.0));
+                            l.padding_right = Some(LengthSpec::Px(11.0));
+                            l.padding_top = Some(LengthSpec::Px(3.0));
+                            l.padding_bottom = Some(LengthSpec::Px(3.0));
+                            l.paint_colors.background = Some(paint_rgba([0.06, 0.08, 0.13, 0.68]));
+                        },
+                    ))
                     .children((view::widget(on_media_text(
                         &comment.text,
                         TypeRole::Body,
@@ -565,52 +580,69 @@ fn build_danmaku_overlay(app: &AninekoApp) -> view::AnyView {
         .into_any()
 }
 
+/// NanaLive Right-Stack style panel:
+/// Top right-aligned **Expand-on-Active Horizontal Capsule Tab Bar** (`选集` | `数据源` | `弹幕`),
+/// sitting cleanly above a floating `Surface` `Lg`-rounded panel card!
 fn build_right_panel(app: &AninekoApp) -> view::AnyView {
-    let tab_key = match app.watch_side_tab {
-        WatchSideTab::Episodes => "episodes",
-        WatchSideTab::Sources => "sources",
-        WatchSideTab::Danmaku => "danmaku",
-    };
+    let appearance = resolve_theme(app.settings.theme);
+    let colorful = app.settings.colorful_domains;
 
-    let tabs = view::widget(
-        Tabs::new(tab_key)
-            .label("观看侧栏页签")
-            .size(ControlSize::Small)
-            .options([
-                TabOption::new("episodes", "选集"),
-                TabOption::new("sources", "数据源"),
-                TabOption::new("danmaku", "弹幕"),
-            ]),
-    )
-    .on_cx::<TabsEvent>(|_, ev, cx| {
-        if let TabsEvent::Select(val) = ev {
-            let tab = match val.as_ref() {
-                "sources" => WatchSideTab::Sources,
-                "danmaku" => WatchSideTab::Danmaku,
-                _ => WatchSideTab::Episodes,
-            };
-            send_action(cx, AppAction::SelectWatchSideTab(tab));
-        }
-    });
+    let tab_bar = expandable_capsule_tabs(
+        vec![
+            ExpandableCapsuleTab {
+                label: "选集".into(),
+                icon: PLAYLIST_ICON,
+                active: app.watch_side_tab == WatchSideTab::Episodes,
+                on_select_btn: Box::new(|cx| {
+                    send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Episodes));
+                }),
+                on_select_icon: Box::new(|cx| {
+                    send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Episodes));
+                }),
+            },
+            ExpandableCapsuleTab {
+                label: "数据源".into(),
+                icon: SERVER_ICON,
+                active: app.watch_side_tab == WatchSideTab::Sources,
+                on_select_btn: Box::new(|cx| {
+                    send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+                }),
+                on_select_icon: Box::new(|cx| {
+                    send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+                }),
+            },
+            ExpandableCapsuleTab {
+                label: "弹幕".into(),
+                icon: DANMAKU_ICON,
+                active: app.watch_side_tab == WatchSideTab::Danmaku,
+                on_select_btn: Box::new(|cx| {
+                    send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Danmaku));
+                }),
+                on_select_icon: Box::new(|cx| {
+                    send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Danmaku));
+                }),
+            },
+        ],
+        AninekoDomain::Tracking,
+        appearance,
+        colorful,
+    );
 
-    let header = view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Fill)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .with_layout(|l| {
-                l.padding_left = Some(LengthSpec::Px(14.0));
-                l.padding_right = Some(LengthSpec::Px(14.0));
-                l.padding_top = Some(LengthSpec::Px(8.0));
-                l.padding_bottom = Some(LengthSpec::Px(8.0));
-                l.flex_shrink = Some(0.0);
-                l.border_sides.top_width = Some(0.0);
-                l.border_sides.left_width = Some(0.0);
-                l.border_sides.right_width = Some(0.0);
-                l.theme.border_bottom_width =
-                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
-            }),
-    )
-    .children((tabs,));
+    let tab_header_row = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((
+        view::widget(styled_text(
+            app.watch_side_tab.label_zh(),
+            TypeRole::Section,
+            TextWeight::Semibold,
+            None,
+            Some(1),
+        )),
+        tab_bar,
+    ));
 
     let body_content: view::AnyView = match app.watch_side_tab {
         WatchSideTab::Episodes => build_episodes_tab(app),
@@ -634,29 +666,31 @@ fn build_right_panel(app: &AninekoApp) -> view::AnyView {
                 l.align_items = AlignSpec::Stretch;
                 l.padding_left = Some(LengthSpec::Px(14.0));
                 l.padding_right = Some(LengthSpec::Px(14.0));
-                l.padding_top = Some(LengthSpec::Px(12.0));
+                l.padding_top = Some(LengthSpec::Px(14.0));
                 l.padding_bottom = Some(LengthSpec::Px(18.0));
             }),
     )
     .children((body_content,));
 
+    let floating_panel = view::widget(floating_card(0.0).with_layout(|l| {
+        l.flex_grow = Some(1.0);
+        l.min_height = Some(LengthSpec::Px(0.0));
+        l.overflow_x = OverflowSpec::Hidden;
+        l.overflow_y = OverflowSpec::Hidden;
+    }))
+    .children((view::widget(scroll).children((padded,)),));
+
     view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Px(376.0))
+        Stack::column(10.0)
+            .width(LengthSpec::Px(384.0))
             .height(LengthSpec::Fill)
-            .surface(SemanticColorRole::Surface)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
                 l.flex_shrink = Some(0.0);
                 l.align_items = AlignSpec::Stretch;
-                l.border_sides.top_width = Some(0.0);
-                l.border_sides.right_width = Some(0.0);
-                l.border_sides.bottom_width = Some(0.0);
-                l.theme.border_left_width =
-                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
+                l.min_height = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((header, view::widget(scroll).children((padded,))))
+    .children((tab_header_row, floating_panel))
     .into_any()
 }
 
@@ -664,6 +698,8 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
     let subject_id = subject.id;
+    let appearance = resolve_theme(app.settings.theme);
+    let colorful = app.settings.colorful_domains;
 
     let legend = view::widget(Stack::row(5.0).with_layout(|l| l.align_items = AlignSpec::Center))
         .children((
@@ -672,10 +708,12 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
                 SemanticColorRole::Subtle,
                 SemanticColorRole::Success,
             ),
-            quiet_badge(
+            domain_pill_badge(
                 "已缓存",
-                SemanticColorRole::AccentSoft,
-                SemanticColorRole::Accent,
+                AninekoDomain::Tracking,
+                appearance,
+                colorful,
+                false,
             ),
             quiet_badge(
                 "下载中",
@@ -686,7 +724,7 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
             quiet_badge("未播", SemanticColorRole::Subtle, SemanticColorRole::Faint),
         ));
 
-    // Compact 6-column 5-state point grid
+    // Pill-shaped 5-state episode grid chips (6 per row)
     let point_grid = view::widget(
         Stack::column(6.0)
             .width(LengthSpec::Fill)
@@ -704,6 +742,8 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
                                 subject_id == pb.subject_id
                                     && (ep.id == pb.episode_id
                                         || (ep.number - pb.episode_number).abs() < 0.05),
+                                appearance,
+                                colorful,
                             ));
                         }
                     });
@@ -711,9 +751,9 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
         }
     });
 
-    // Episode list with inline Bangumi check-in (`标记已看`) & single-episode cache (`缓存此集`)
+    // Subtle capsule rows (`Md` 12px radius, `4px` gap)
     let ep_list = view::widget(
-        Stack::column(0.0)
+        Stack::column(4.0)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -736,7 +776,12 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
                 EpisodeStatus::Unaired => SemanticColorRole::Faint,
             };
 
-            let row = view::widget(flat_hairline_row(6.0, 7.0)).children((
+            let mut row_stack = subtle_capsule_row(6.0, 10.0, 7.0);
+            if active {
+                row_stack = row_stack.surface(SemanticColorRole::Selected);
+            }
+
+            let row = view::widget(row_stack).children((
                 view::widget(Stack::column(2.0).with_layout(|l| {
                     l.flex_grow = Some(1.0);
                     l.min_width = Some(LengthSpec::Px(0.0));
@@ -756,7 +801,7 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
                             TextWeight::Regular
                         },
                         if active {
-                            Some(SemanticColorRole::Accent)
+                            Some(SemanticColorRole::AccentOnSoft)
                         } else {
                             None
                         },
@@ -803,9 +848,18 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
-fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::AnyView {
+fn episode_grid_chip(
+    subject_id: u64,
+    ep: &EpisodeInfo,
+    active: bool,
+    appearance: nana_ui::ThemeAppearance,
+    colorful: bool,
+) -> view::AnyView {
     let ep_id = ep.id;
     let label = format!("{:02}", ep.number.round() as u32);
+    let tone = domain_tone(AninekoDomain::Tracking, appearance, colorful);
+    let pal = palette(appearance);
+
     let mut btn = Button::new(label)
         .kind(if active {
             ButtonKind::Primary
@@ -813,47 +867,51 @@ fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::A
             ButtonKind::Subtle
         })
         .size(ControlSize::Small);
-    let mut style = std::mem::take(&mut btn.style);
+    btn.style.radius = Some(RadiusTier::Full);
     {
-        let layout = Arc::make_mut(&mut style.layout);
-        layout.width = Some(LengthSpec::Px(51.0));
+        let layout = Arc::make_mut(&mut btn.style.layout);
+        layout.width = Some(LengthSpec::Px(52.0));
+        layout.height = Some(LengthSpec::Px(28.0));
+        layout.min_height = Some(LengthSpec::Px(28.0));
         layout.flex_shrink = Some(0.0);
+        layout.white_space = WhiteSpaceSpec::Nowrap;
+        if active {
+            layout.paint_colors.background = Some(paint_color(tone.solid));
+            layout.paint_colors.color = Some(paint_color(pal.accent_text));
+        }
     }
     if active {
-        style.background = Some(SemanticColorRole::Accent);
-        style.foreground = Some(SemanticColorRole::OnMedia);
-        style.border = Some(SemanticColorRole::Accent);
+        btn.style.foreground = Some(SemanticColorRole::AccentText);
     } else {
         match ep.status {
             EpisodeStatus::Watched => {
-                style.background = Some(SemanticColorRole::Subtle);
-                style.foreground = Some(SemanticColorRole::Success);
-                style.border = Some(SemanticColorRole::Success);
+                btn.style.background = Some(SemanticColorRole::Subtle);
+                btn.style.foreground = Some(SemanticColorRole::Success);
+                btn.style.border = Some(SemanticColorRole::Success);
             }
             EpisodeStatus::Cached => {
-                style.background = Some(SemanticColorRole::AccentSoft);
-                style.foreground = Some(SemanticColorRole::Accent);
-                style.border = Some(SemanticColorRole::Accent);
+                btn.style.background = Some(SemanticColorRole::Selected);
+                btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
+                btn.style.border = Some(SemanticColorRole::Accent);
             }
             EpisodeStatus::Downloading => {
-                style.background = Some(SemanticColorRole::WarningSoft);
-                style.foreground = Some(SemanticColorRole::Warning);
-                style.border = Some(SemanticColorRole::Warning);
+                btn.style.background = Some(SemanticColorRole::WarningSoft);
+                btn.style.foreground = Some(SemanticColorRole::Warning);
+                btn.style.border = Some(SemanticColorRole::Warning);
             }
             EpisodeStatus::Unwatched => {
-                style.background = Some(SemanticColorRole::Subtle);
-                style.foreground = Some(SemanticColorRole::Text);
-                style.border = Some(SemanticColorRole::BorderSoft);
+                btn.style.background = Some(SemanticColorRole::Subtle);
+                btn.style.foreground = Some(SemanticColorRole::Text);
+                btn.style.border = Some(SemanticColorRole::BorderSoft);
             }
             EpisodeStatus::Unaired => {
-                style.background = Some(SemanticColorRole::Background);
-                style.foreground = Some(SemanticColorRole::Faint);
-                style.border = Some(SemanticColorRole::BorderSoft);
+                btn.style.background = Some(SemanticColorRole::Background);
+                btn.style.foreground = Some(SemanticColorRole::Faint);
+                btn.style.border = Some(SemanticColorRole::BorderSoft);
                 btn.disabled = true;
             }
         }
     }
-    btn = btn.style(style);
     view::widget(btn)
         .on_cx::<Activate>(move |_, _, cx| {
             send_action(
@@ -874,9 +932,11 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
     let ep_id = pb.episode_id;
     let ep_num = pb.episode_number;
     let sources = app.sources_for_episode(subject_id, Some(ep_num));
+    let appearance = resolve_theme(app.settings.theme);
+    let colorful = app.settings.colorful_domains;
 
     view::widget(
-        Stack::column(0.0)
+        Stack::column(6.0)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -900,7 +960,7 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                 .file_size_bytes
                 .map_or_else(|| "流媒体".into(), format_bytes);
 
-            let row = view::widget(flat_hairline_row(8.0, 9.0)).children((
+            let row = view::widget(subtle_capsule_row(8.0, 10.0, 9.0)).children((
                 view::widget(Stack::column(3.0).with_layout(|l| {
                     l.flex_grow = Some(1.0);
                     l.min_width = Some(LengthSpec::Px(0.0));
@@ -911,10 +971,12 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                         Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
                     )
                     .children((
-                        quiet_badge(
+                        domain_pill_badge(
                             format!("{} 分", src.quality_score),
-                            SemanticColorRole::AccentSoft,
-                            SemanticColorRole::Accent,
+                            AninekoDomain::Tracking,
+                            appearance,
+                            colorful,
+                            false,
                         ),
                         view::widget(styled_text(
                             format!(
@@ -946,7 +1008,7 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                         );
                     },
                 ),
-                view::widget(ghost_button("缓存", ControlSize::Small)).on_cx::<Activate>(
+                view::widget(secondary_button("缓存", ControlSize::Small)).on_cx::<Activate>(
                     move |_, _, cx| {
                         send_action(
                             cx,
@@ -970,7 +1032,15 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
 
 fn build_danmaku_tab(app: &AninekoApp) -> view::AnyView {
     let pb = &app.playback;
+    let appearance = resolve_theme(app.settings.theme);
+    let colorful = app.settings.colorful_domains;
     let filter_input_sig = signal(String::new());
+
+    let mut kw_input = TextInput::new("")
+        .placeholder("添加屏蔽关键词…")
+        .size(ControlSize::Small);
+    kw_input.style.radius = Some(RadiusTier::Full);
+    kw_input.style.background = Some(SemanticColorRole::Subtle);
 
     let controls = view::widget(
         Stack::column(10.0)
@@ -1005,18 +1075,38 @@ fn build_danmaku_tab(app: &AninekoApp) -> view::AnyView {
         )),
         view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center)).children(
             (
-                filter_chip("40%", (pb.danmaku_opacity - 0.40).abs() < 0.08, |cx| {
-                    send_action(cx, AppAction::SetDanmakuOpacity(0.40));
-                }),
-                filter_chip("70%", (pb.danmaku_opacity - 0.70).abs() < 0.08, |cx| {
-                    send_action(cx, AppAction::SetDanmakuOpacity(0.70));
-                }),
-                filter_chip("85%", (pb.danmaku_opacity - 0.85).abs() < 0.08, |cx| {
-                    send_action(cx, AppAction::SetDanmakuOpacity(0.85));
-                }),
-                filter_chip("100%", pb.danmaku_opacity >= 0.95, |cx| {
-                    send_action(cx, AppAction::SetDanmakuOpacity(1.0));
-                }),
+                domain_filter_pill(
+                    "40%",
+                    (pb.danmaku_opacity - 0.40).abs() < 0.08,
+                    AninekoDomain::Tracking,
+                    appearance,
+                    colorful,
+                    |cx| send_action(cx, AppAction::SetDanmakuOpacity(0.40)),
+                ),
+                domain_filter_pill(
+                    "70%",
+                    (pb.danmaku_opacity - 0.70).abs() < 0.08,
+                    AninekoDomain::Tracking,
+                    appearance,
+                    colorful,
+                    |cx| send_action(cx, AppAction::SetDanmakuOpacity(0.70)),
+                ),
+                domain_filter_pill(
+                    "85%",
+                    (pb.danmaku_opacity - 0.85).abs() < 0.08,
+                    AninekoDomain::Tracking,
+                    appearance,
+                    colorful,
+                    |cx| send_action(cx, AppAction::SetDanmakuOpacity(0.85)),
+                ),
+                domain_filter_pill(
+                    "100%",
+                    pb.danmaku_opacity >= 0.95,
+                    AninekoDomain::Tracking,
+                    appearance,
+                    colorful,
+                    |cx| send_action(cx, AppAction::SetDanmakuOpacity(1.0)),
+                ),
             ),
         ),
         hairline_divider(),
@@ -1035,8 +1125,7 @@ fn build_danmaku_tab(app: &AninekoApp) -> view::AnyView {
                 l.flex_grow = Some(1.0);
                 l.min_width = Some(LengthSpec::Px(0.0));
             }))
-            .children((text_input()
-                .placeholder("添加屏蔽关键词…")
+            .children((view::widget(kw_input)
                 .model(filter_input_sig)
                 .on_cx::<TextSubmitted>(move |_, ev, cx| {
                     let kw = ev.value.trim().to_owned();
@@ -1061,9 +1150,14 @@ fn build_danmaku_tab(app: &AninekoApp) -> view::AnyView {
                     let id = rule.id.clone();
                     let label =
                         format!("{}{}", if rule.enabled { "✓ " } else { "○ " }, rule.pattern);
-                    row.add(filter_chip(label, rule.enabled, move |cx| {
-                        send_action(cx, AppAction::ToggleDanmakuFilter(id.clone()));
-                    }));
+                    row.add(domain_filter_pill(
+                        label,
+                        rule.enabled,
+                        AninekoDomain::Tracking,
+                        appearance,
+                        colorful,
+                        move |cx| send_action(cx, AppAction::ToggleDanmakuFilter(id.clone())),
+                    ));
                 }
             },
         ),
@@ -1078,13 +1172,13 @@ fn build_danmaku_tab(app: &AninekoApp) -> view::AnyView {
     ));
 
     let pool = view::widget(
-        Stack::column(0.0)
+        Stack::column(4.0)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
     .with(|col| {
         for d in &app.catalog.danmaku {
-            let row = view::widget(flat_hairline_row(8.0, 6.0)).children((
+            let row = view::widget(subtle_capsule_row(8.0, 10.0, 6.0)).children((
                 view::widget(meta_text(
                     format_clock(d.time_secs),
                     SemanticColorRole::Muted,

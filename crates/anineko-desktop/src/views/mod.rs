@@ -1,9 +1,9 @@
-//! Authentic Animeko desktop views:
-//! - `tracking`: 我的追番 (default landing)
-//! - `discover`: 找番 (Daily Schedule / Bangumi Hot / Search & Index)
-//! - `watch`: Unified Watch Page (Player + Episodes + Sources + Danmaku + Metadata)
-//! - `cache`: 缓存 (Pro PC Download Manager, Inspector, Local Media Library & view-local StatusBar)
-//! - `settings`: 设置
+//! Authentic Animeko desktop views styled with NanaLive's 「光环 Halo」 Capsule Design System:
+//! - `tracking`: 我的追番 (default landing, Sky Blue domain)
+//! - `discover`: 找番 (Daily Schedule / Bangumi Hot / Search & Index, Lavender domain)
+//! - `watch`: Unified Watch Page (Cinema viewport + Floating Metadata + NanaLive Right-Stack Capsule Tabs)
+//! - `cache`: 缓存 (Pro PC Download Manager, Inspector, Local Media Library & Floating Bottom Status Capsule, Teal domain)
+//! - `settings`: 设置 (Floating Surface Lg cards + Subtle capsule rows + Colorful/Monochrome & Light/Dark toggles)
 
 pub(crate) mod cache;
 pub(crate) mod discover;
@@ -20,10 +20,13 @@ use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ContentFit, ControlSize, Entity, LengthSpec, OverflowSpec,
     PositionSpec, RadiusTier, SemanticColorRole, Stack, Thumbnail, Toast, ViewContext,
+    WhiteSpaceSpec,
 };
-use nana_ui::theme::{TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 
 use crate::design::{muted_text, on_media_text, styled_text};
+use crate::halo_theme::{AninekoDomain, domain_tone, paint_color, paint_rgba, palette};
+use crate::shell::resolve_theme;
 use crate::textures::poster_slot;
 
 /// Program message dispatched from NanaUI view handlers to [`crate::shell::AninekoShell`].
@@ -53,14 +56,21 @@ pub(crate) fn build_page(app: &AninekoApp) -> view::AnyView {
     }
 }
 
-/// Clean, borderless 2:3 Bangumi anime poster tile.
+/// Clean Halo 2:3 Bangumi anime poster tile with `RadiusTier::Lg` (`16px`) corners,
+/// crisp full-pill floating `★ 8.5` & `剩 21 话` corner pills, and 2-line caption.
 /// Clicking anywhere on the poster or title opens the unified Watch page (`Route::Watch`).
 pub(crate) fn poster_tile(
+    app: &AninekoApp,
     subject: &BangumiSubject,
     subtitle_override: Option<String>,
     show_tracking_badge: bool,
 ) -> view::AnyView {
     let subject_id = subject.id;
+    let appearance = resolve_theme(app.settings.theme);
+    let colorful = app.settings.colorful_domains;
+    let tracking_tone = domain_tone(AninekoDomain::Tracking, appearance, colorful);
+    let pal = palette(appearance);
+
     let sub_line = subtitle_override.unwrap_or_else(|| {
         let ep_part = if subject.total_episodes > 0 {
             format!("全 {} 话", subject.total_episodes)
@@ -86,10 +96,10 @@ pub(crate) fn poster_tile(
         layout.height = Some(LengthSpec::Fill);
         layout.min_width = Some(LengthSpec::Px(0.0));
         layout.min_height = Some(LengthSpec::Px(0.0));
-        thumb.style.radius = Some(RadiusTier::Md);
+        thumb.style.radius = Some(RadiusTier::Lg);
     }
 
-    // Transparent full-poster hit target so clicking the artwork itself enters Watch directly.
+    // Transparent full-poster hit target so clicking the artwork enters Watch directly.
     let mut poster_hit = Button::new("")
         .kind(ButtonKind::Ghost)
         .size(ControlSize::Small);
@@ -101,14 +111,16 @@ pub(crate) fn poster_tile(
         l.width = Some(LengthSpec::Percent(100.0));
         l.height = Some(LengthSpec::Percent(100.0));
         poster_hit.style.control_padding_x = None;
+        poster_hit.style.radius = Some(RadiusTier::Lg);
     }
 
     let unwatched = subject.unwatched_aired_count();
     let art_box = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(292.0))
-            .radius(RadiusTier::Md)
+            .height(LengthSpec::Px(288.0))
+            .radius(RadiusTier::Lg)
+            .elevation(ElevationRole::Surface)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
@@ -119,49 +131,53 @@ pub(crate) fn poster_tile(
     .with(|box_el| {
         box_el.add(view::widget(thumb));
         if subject.score > 0.0 {
-            let score_pill = view::widget(
-                Stack::row(0.0)
-                    .radius(RadiusTier::Sm)
-                    .surface(SemanticColorRole::ModalScrim)
-                    .with_layout(|l| {
-                        l.position = PositionSpec::Absolute;
-                        l.offset_top = Some(LengthSpec::Px(7.0));
-                        l.offset_right = Some(LengthSpec::Px(7.0));
-                        l.padding_left = Some(LengthSpec::Px(6.0));
-                        l.padding_right = Some(LengthSpec::Px(6.0));
-                        l.padding_top = Some(LengthSpec::Px(2.0));
-                        l.padding_bottom = Some(LengthSpec::Px(2.0));
-                    }),
-            )
-            .children((view::widget(on_media_text(
+            let mut score_text = on_media_text(
                 format!("★ {:.1}", subject.score),
                 TypeRole::Meta,
                 TextWeight::Semibold,
                 Some(1),
-            )),));
+            );
+            Arc::make_mut(&mut score_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+            let score_pill =
+                view::widget(Stack::row(0.0).radius(RadiusTier::Full).with_layout(|l| {
+                    l.position = PositionSpec::Absolute;
+                    l.offset_top = Some(LengthSpec::Px(8.0));
+                    l.offset_right = Some(LengthSpec::Px(8.0));
+                    l.padding_left = Some(LengthSpec::Px(8.0));
+                    l.padding_right = Some(LengthSpec::Px(8.0));
+                    l.padding_top = Some(LengthSpec::Px(2.0));
+                    l.padding_bottom = Some(LengthSpec::Px(2.0));
+                    l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.14, 0.78]));
+                }))
+                .children((view::widget(score_text),));
             box_el.add(score_pill);
         }
         if show_tracking_badge && unwatched > 0 {
-            let badge = view::widget(
-                Stack::row(0.0)
-                    .radius(RadiusTier::Sm)
-                    .surface(SemanticColorRole::Accent)
-                    .with_layout(|l| {
-                        l.position = PositionSpec::Absolute;
-                        l.offset_bottom = Some(LengthSpec::Px(7.0));
-                        l.offset_left = Some(LengthSpec::Px(7.0));
-                        l.padding_left = Some(LengthSpec::Px(6.0));
-                        l.padding_right = Some(LengthSpec::Px(6.0));
-                        l.padding_top = Some(LengthSpec::Px(2.0));
-                        l.padding_bottom = Some(LengthSpec::Px(2.0));
-                    }),
-            )
-            .children((view::widget(on_media_text(
+            let mut badge_text = styled_text(
                 format!("剩 {unwatched} 话"),
                 TypeRole::Meta,
-                TextWeight::Medium,
+                TextWeight::Semibold,
+                None,
                 Some(1),
-            )),));
+            );
+            {
+                let l = Arc::make_mut(&mut badge_text.style.layout);
+                l.white_space = WhiteSpaceSpec::Nowrap;
+                l.paint_colors.color = Some(paint_color(pal.accent_text));
+            }
+            let badge = view::widget(Stack::row(0.0).radius(RadiusTier::Full).with_layout(
+                move |l| {
+                    l.position = PositionSpec::Absolute;
+                    l.offset_bottom = Some(LengthSpec::Px(8.0));
+                    l.offset_left = Some(LengthSpec::Px(8.0));
+                    l.padding_left = Some(LengthSpec::Px(8.0));
+                    l.padding_right = Some(LengthSpec::Px(8.0));
+                    l.padding_top = Some(LengthSpec::Px(2.0));
+                    l.padding_bottom = Some(LengthSpec::Px(2.0));
+                    l.paint_colors.background = Some(paint_color(tracking_tone.solid));
+                },
+            ))
+            .children((view::widget(badge_text),));
             box_el.add(badge);
         }
         box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
@@ -186,6 +202,8 @@ pub(crate) fn poster_tile(
         l.position = PositionSpec::Relative;
         l.align_items = AlignSpec::Stretch;
         l.min_width = Some(LengthSpec::Px(0.0));
+        l.padding_left = Some(LengthSpec::Px(2.0));
+        l.padding_right = Some(LengthSpec::Px(2.0));
         l.padding_top = Some(LengthSpec::Px(2.0));
     }))
     .children((
@@ -202,7 +220,7 @@ pub(crate) fn poster_tile(
         }),
     ));
 
-    view::widget(Stack::column(6.0).with_layout(|l| {
+    view::widget(Stack::column(7.0).with_layout(|l| {
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
         l.min_width = Some(LengthSpec::Px(0.0));
@@ -266,28 +284,6 @@ pub(crate) fn poster_rows(
         }
     })
     .into_any()
-}
-
-/// Clean filter pill button used in `找番` (Mon–Sun / Tag / Year / Sort inline chips).
-pub(crate) fn filter_chip(
-    label: impl Into<String>,
-    selected: bool,
-    on_click: impl Fn(&mut ViewContext<'_, Button>) + Send + 'static,
-) -> view::AnyView {
-    let mut btn = Button::new(label.into())
-        .kind(if selected {
-            ButtonKind::Subtle
-        } else {
-            ButtonKind::Ghost
-        })
-        .size(ControlSize::Small);
-    if selected {
-        btn.style.background = Some(SemanticColorRole::AccentSoft);
-        btn.style.foreground = Some(SemanticColorRole::Accent);
-    }
-    view::widget(btn)
-        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
-        .into_any()
 }
 
 /// Small muted row label for inline filter strips (`题材`, `年份`, `排序`).

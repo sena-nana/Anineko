@@ -1,11 +1,13 @@
 //! Opt-in headless visual capture host (`--features visual-capture -- --visual-capture <dir>`).
 //!
 //! Hydrates live Bangumi online calendar & trending data and preloads real Bangumi cover
-//! artwork (with a bounded timeout and graceful offline fallback), then renders 5 crisp
-//! 1440×900 production desktop PNGs through `nana-ui-devtools` `OffscreenSnapshots`:
+//! artwork (with a bounded timeout and graceful offline fallback), applies the full Halo
+//! `ThemeDefinition` in both Dark & Light modes, then renders 6 crisp 1440×900 desktop PNGs
+//! through `nana-ui-devtools` `OffscreenSnapshots`:
 //! - `tracking-dark.png`
 //! - `tracking-light.png`
 //! - `discover-dark.png`
+//! - `discover-light.png`
 //! - `watch-dark.png`
 //! - `cache-dark.png`
 
@@ -18,10 +20,11 @@ use anineko_app::{
     AninekoApp, AppAction, LiveRuntimeConfig, LiveServiceHooks, NoopServiceHooks, Route,
 };
 use anineko_core::{AppPaths, AppSettings, ThemePreference};
+use nana_ui::NanaTextShaper;
 use nana_ui::runtime::LayoutViewport;
-use nana_ui::{NanaTextShaper, ThemeAppearance};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, write_png};
 
+use crate::halo_theme::{DARK_PALETTE, LIGHT_PALETTE, rgba};
 use crate::shell::AninekoShell;
 
 pub(crate) fn run() -> Result<(), Box<dyn Error>> {
@@ -92,36 +95,45 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     shell.sync_textures(&gpu.gpu);
     let textures = shell.textures.registry();
 
-    let scenarios: [(&str, Route, ThemePreference, [f32; 4]); 5] = [
+    let dark_clear = rgba(DARK_PALETTE.background);
+    let light_clear = rgba(LIGHT_PALETTE.background);
+
+    let scenarios: [(&str, Route, ThemePreference, [f32; 4]); 6] = [
         (
             "tracking-dark.png",
             Route::Tracking,
             ThemePreference::Dark,
-            [0.08, 0.09, 0.11, 1.0],
+            dark_clear,
         ),
         (
             "tracking-light.png",
             Route::Tracking,
             ThemePreference::Light,
-            [0.97, 0.97, 0.98, 1.0],
-        ),
-        (
-            "discover-dark.png",
-            Route::Discover,
-            ThemePreference::Dark,
-            [0.08, 0.09, 0.11, 1.0],
+            light_clear,
         ),
         (
             "watch-dark.png",
             Route::Watch(watch_subject_id),
             ThemePreference::Dark,
-            [0.08, 0.09, 0.11, 1.0],
+            dark_clear,
+        ),
+        (
+            "discover-dark.png",
+            Route::Discover,
+            ThemePreference::Dark,
+            dark_clear,
+        ),
+        (
+            "discover-light.png",
+            Route::Discover,
+            ThemePreference::Light,
+            light_clear,
         ),
         (
             "cache-dark.png",
             Route::Cache,
             ThemePreference::Dark,
-            [0.08, 0.09, 0.11, 1.0],
+            dark_clear,
         ),
     ];
 
@@ -129,13 +141,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     for (filename, route, theme_pref, clear) in scenarios {
         shell.apply_action(AppAction::SetTheme(theme_pref))?;
         shell.apply_action(AppAction::Navigate(route))?;
+        shell.install_halo_theme()?;
         shell.sync_textures(&gpu.gpu);
-
-        let appearance = match theme_pref {
-            ThemePreference::Light => ThemeAppearance::Light,
-            ThemePreference::Dark | ThemePreference::System => ThemeAppearance::Dark,
-        };
-        shell.document.context_mut().set_preset_theme(appearance)?;
 
         for _ in 0..3 {
             shell.document.flush(viewport, &mut shaper)?;

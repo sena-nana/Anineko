@@ -1,6 +1,17 @@
-//! Production NanaUI `DesktopShell` host with authentic Animeko 4-entry `SidebarFrame`,
-//! clutter-free `AppTitleBar`, ZERO global bottom BT status bar, `CommandPalette`,
-//! New Download `Dialog`, `ToastStack`, and background live Bangumi hydration.
+//! Production NanaUI Halo Capsule Shell for Anineko Desktop.
+//!
+//! Architecture:
+//! - Full Halo `ThemeDefinition` installed via `RuntimeProgram::theme` + `set_theme_tokens`
+//!   in both Light (pale sky wash `#EAF4FB` + white floating capsules) and Dark (deep graphite
+//!   `#13151A` + elevated slate capsules with mist-blue accents).
+//! - Airy floating Top Capsules over the continuous Halo background (`AppTitleBar` transparent +
+//!   `controls_capsule(true)`):
+//!   - Left: Brand capsule (`Anineko`), seamlessly transforming into `[ ← 返回 | 番剧名 ]` in Watch.
+//!   - Center: Full-pill `Surface` search capsule (`搜索 Bangumi 番剧… Enter / Ctrl+K`).
+//!   - Right: Status & theme-toggle capsule (`● Bangumi · Sena | ☀/☾`) + Window Controls Capsule.
+//! - Floating 54px vertical Left Mode Capsule (`我的追番` / `找番` / `缓存` / `设置`) replacing
+//!   the traditional wide rectangle sidebar and reclaiming ~140px for 6-column poster walls!
+//! - Full-window `OverlayHost` (`CommandPalette` + New Download `Dialog`) and Halo `ToastStack`.
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -10,85 +21,52 @@ use anineko_app::{
     NoopServiceHooks, PlaybackState, Route, ToastSeverity, fetch_bangumi_hydration,
 };
 use anineko_core::{AppPaths, StorageIntent, ThemePreference, WindowMaterialPreference};
-use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
+use nana_ui::runtime::view::{self, IntoView, signal, text_input};
 use nana_ui::runtime::{
-    Activate, AlignSpec, CommandPalette, CommandPaletteEvent, CommandPaletteItem, ControlSize,
-    DesktopShell, Dialog, DisplaySpec, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
-    JustifySpec, LayoutBox, LengthSpec, List, MountedView, NodeStyle, OverlayHost, PanelInsets,
-    PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument, SemanticColorRole, SidebarFooter,
-    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, StableNodeId, Stack, TextSubmitted,
-    Toast, ToastDismissed, ToastStack, ToastTone,
+    Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
+    ControlSize, Dialog, DocumentId, Entity, FrameworkError, IconButton, IconGlyph, JustifySpec,
+    LayoutBox, LengthSpec, MountedView, OverlayHost, PanelInsets, PointerEventsSpec,
+    PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument, SemanticColorRole, StableNodeId,
+    Stack, TextInput, TextSubmitted, Toast, ToastDismissed, ToastStack, ToastTone, WhiteSpaceSpec,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, SpacingStep, TextWeight, TypeRole};
 use nana_ui::{
-    DialogSize, GpuContext, HostTextureRegistry, MaterialEffect, RoutedInput, RuntimeProgram,
-    RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
+    ButtonKind, CompiledTheme, DialogSize, GpuContext, HostTextureRegistry, MaterialEffect,
+    RoutedInput, RuntimeProgram, RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
 };
 use nana_ui_platform::{InputPayload, KeyState, WindowEvent, WindowId};
 
+use crate::capsule::{
+    MODE_RAIL_WIDTH, ModeRailSnapshot, build_mode_rail, capsule_v_divider, floating_capsule,
+    full_pill_radii, status_dot,
+};
 use crate::design::{
-    BACK_ICON, CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, MOON_ICON, SETTINGS_ICON,
-    SPARKLES_ICON, SUN_ICON, ghost_button, meta_text, muted_text, primary_button, secondary_button,
-    spacing, styled_text,
+    BACK_ICON, MOON_ICON, SEARCH_ICON, SPARKLES_ICON, SUN_ICON, ghost_button, meta_text,
+    muted_text, primary_button, secondary_button, styled_text,
+};
+use crate::halo_theme::{
+    self, AninekoDomain, compile_halo_theme, domain_tone, paint_color, palette,
 };
 use crate::textures::TextureStore;
 use crate::views::{self, UiMsg, send_action};
 
-/// Reactive signals driving the minimal Animeko shell chrome (`SidebarFrame`, `AppTitleBar`).
-#[derive(Clone, Copy)]
-struct ChromeSignals {
-    route: Signal<Route>,
-    previous_route: Signal<Route>,
-    active_dl_count: Signal<usize>,
-    bangumi_badge: Signal<String>,
-    is_dark: Signal<bool>,
-}
-
-impl ChromeSignals {
-    fn from_app(app: &AninekoApp) -> Self {
-        Self {
-            route: signal(app.route),
-            previous_route: signal(app.previous_route),
-            active_dl_count: signal(app.active_download_count()),
-            bangumi_badge: signal(bangumi_badge_label(app)),
-            is_dark: signal(app.settings.theme != ThemePreference::Light),
-        }
-    }
-
-    fn sync(&self, app: &AninekoApp) {
-        self.route.set_if_changed(app.route);
-        self.previous_route.set_if_changed(app.previous_route);
-        self.active_dl_count
-            .set_if_changed(app.active_download_count());
-        self.bangumi_badge.set_if_changed(bangumi_badge_label(app));
-        self.is_dark
-            .set_if_changed(app.settings.theme != ThemePreference::Light);
-    }
-}
-
-fn bangumi_badge_label(app: &AninekoApp) -> String {
-    if app.settings.bangumi.connected {
-        let name = app
-            .settings
-            .bangumi
-            .nickname
-            .as_deref()
-            .or(app.settings.bangumi.username.as_deref())
-            .unwrap_or("Bangumi");
-        format!("● Bangumi · {name}")
-    } else {
-        "Bangumi 未登录".into()
-    }
-}
+const TOP_CAPSULE_HEIGHT: f32 = 34.0;
+const LEFT_RAIL_LANE_WIDTH: f32 = MODE_RAIL_WIDTH + 24.0; // 12px left + 54px capsule + 12px gap
 
 /// Top-level desktop shell & NanaUI `RuntimeProgram`.
 pub(crate) struct AninekoShell {
     pub(crate) app: AninekoApp,
     pub(crate) document: RuntimeDocument,
     pub(crate) textures: TextureStore,
-    chrome: ChromeSignals,
-    shell_entity: Entity<DesktopShell>,
+    compiled_theme: Arc<CompiledTheme>,
+    title_leading_host: StableNodeId,
+    title_trailing_host: StableNodeId,
+    mode_rail_host: StableNodeId,
     primary_host: StableNodeId,
+    overlay_host: Entity<OverlayHost>,
+    mounted_leading: Option<MountedView>,
+    mounted_trailing: Option<MountedView>,
+    mounted_rail: Option<MountedView>,
     active_page_view: Option<MountedView>,
     palette_entity: Entity<CommandPalette>,
     new_dl_dialog: Entity<Dialog>,
@@ -107,219 +85,244 @@ impl AninekoShell {
         let doc_id = DocumentId::new(1).expect("non-zero document id");
         let mut document = RuntimeDocument::new(doc_id);
         let appearance = resolve_theme(app.settings.theme);
-        document.context_mut().set_preset_theme(appearance)?;
+        let compiled_theme = compile_halo_theme(appearance);
+        document
+            .context_mut()
+            .set_theme_tokens(Arc::clone(&compiled_theme))?;
 
-        let chrome_slot = std::cell::Cell::new(None);
         let initial_commands = build_palette_items(&app, "");
 
-        let (_, (shell_entity, primary_host_ref, palette_entity, dialog_entity, toast_entity)) =
-            document.context_mut().mount_view_root(doc_id, || {
-                let chrome = ChromeSignals::from_app(&app);
-                chrome_slot.set(Some(chrome));
+        let (
+            _,
+            (
+                leading_host,
+                trailing_host,
+                rail_host,
+                primary_host,
+                overlay_entity,
+                palette_entity,
+                dialog_entity,
+                toast_entity,
+            ),
+        ) = document.context_mut().mount_view_root(doc_id, || {
+            let leading_ref = view::node_ref();
+            let trailing_ref = view::node_ref();
+            let rail_ref = view::node_ref();
+            let primary_ref = view::node_ref();
+            let overlay_ref = view::entity_ref::<OverlayHost>();
+            let palette_ref = view::entity_ref::<CommandPalette>();
+            let dialog_ref = view::entity_ref::<Dialog>();
+            let toast_ref = view::entity_ref::<ToastStack>();
 
-                let shell_ref = view::entity_ref::<DesktopShell>();
-                let primary_ref = view::node_ref();
-                let palette_ref = view::entity_ref::<CommandPalette>();
-                let dialog_ref = view::entity_ref::<Dialog>();
-                let toast_ref = view::entity_ref::<ToastStack>();
+            let leading_slot = view::widget(Stack::row(0.0).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }))
+            .node_ref(leading_ref);
 
-                // Optional `← 返回` button — ONLY visible when inside the unified Watch page!
-                let back_wrap = view::widget(Stack::row(0.0).with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.display = Some(DisplaySpec::None);
-                }))
-                .bind(move |s| {
-                    let show = matches!(chrome.route.get(), Route::Watch(_));
-                    s.layout_mut().display = Some(if show {
-                        DisplaySpec::Flex
-                    } else {
-                        DisplaySpec::None
-                    });
-                })
-                .children((view::widget(
-                    ghost_button("返回", ControlSize::Small).icon(BACK_ICON),
-                )
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::GoBack);
-                }),));
+            let trailing_slot = view::widget(Stack::row(0.0).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }))
+            .node_ref(trailing_ref);
 
-                let brand = view::widget(Stack::row(8.0).with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                }))
-                .children((
-                    view::widget(
-                        Stack::row(0.0)
-                            .width(LengthSpec::Px(22.0))
-                            .height(LengthSpec::Px(22.0))
-                            .radius(RadiusTier::Sm)
-                            .surface(SemanticColorRole::Accent)
-                            .with_layout(|l| {
-                                l.align_items = AlignSpec::Center;
-                                l.justify_content = JustifySpec::Center;
-                            }),
-                    )
-                    .children((view::widget(IconGlyph::new(SPARKLES_ICON).size(13.0)),)),
-                    view::widget(styled_text(
-                        "Anineko",
-                        TypeRole::Body,
-                        TextWeight::Bold,
-                        None,
-                        Some(1),
-                    )),
-                ));
+            // Center floating full-pill Surface search capsule
+            let search_sig = signal(String::new());
+            let mut search_field = TextInput::new("")
+                .placeholder("搜索 Bangumi 番剧… Enter / Ctrl+K")
+                .size(ControlSize::Small);
+            search_field.style.radius = Some(RadiusTier::Full);
+            search_field.style.background = Some(SemanticColorRole::Surface);
+            search_field.style.border = Some(SemanticColorRole::BorderSoft);
+            search_field
+                .style
+                .set_elevation(Some(ElevationRole::Surface));
+            search_field.style.control_padding_x = None;
+            {
+                let l = Arc::make_mut(&mut search_field.style.layout);
+                l.width = Some(LengthSpec::Fill);
+                l.height = Some(LengthSpec::Px(TOP_CAPSULE_HEIGHT));
+                l.min_height = Some(LengthSpec::Px(TOP_CAPSULE_HEIGHT));
+                l.padding_left = Some(LengthSpec::Px(34.0));
+                l.padding_right = Some(LengthSpec::Px(14.0));
+                l.border_width = Some(1.0);
+            }
+            let search_icon = view::widget(Stack::row(0.0).with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_left = Some(LengthSpec::Px(12.0));
+                l.offset_top = Some(LengthSpec::Px(9.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+                l.align_items = AlignSpec::Center;
+            }))
+            .children((view::widget(IconGlyph::new(SEARCH_ICON).size(15.0).style(
+                nana_ui::runtime::NodeStyle {
+                    foreground: Some(SemanticColorRole::Muted),
+                    ..nana_ui::runtime::NodeStyle::default()
+                },
+            )),));
 
-                let title_leading = view::widget(Stack::row(10.0).with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                }))
-                .children((back_wrap, brand));
-
-                // Clean top search input: typing & pressing Enter jumps to `找番` and queries Bangumi!
-                let search_sig = signal(String::new());
-                let title_center = view::widget(
-                    Stack::row(6.0)
-                        .width(LengthSpec::Px(360.0))
-                        .with_layout(|l| {
-                            l.align_items = AlignSpec::Center;
-                        }),
-                )
-                .children((view::widget(Stack::row(0.0).with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                }))
-                .children((text_input()
-                    .placeholder("搜索 Bangumi 番剧… (Enter 搜索 / Ctrl+K)")
+            let title_center = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Px(376.0))
+                    .height(LengthSpec::Px(TOP_CAPSULE_HEIGHT))
+                    .with_layout(|l| {
+                        l.position = PositionSpec::Relative;
+                        l.align_items = AlignSpec::Center;
+                    }),
+            )
+            .children((
+                view::widget(search_field)
                     .model(search_sig)
                     .on_cx::<TextSubmitted>(|_, ev, cx| {
                         let q = ev.value.trim().to_owned();
                         if !q.is_empty() {
                             send_action(cx, AppAction::SearchBangumi(q));
                         }
-                    }),)),));
+                    }),
+                search_icon,
+            ));
 
-                let theme_toggle = view::widget(
-                    IconButton::new(SUN_ICON, "切换深浅色主题")
-                        .size(ControlSize::Small)
-                        .with_tooltip("切换深色 / 浅色主题"),
-                )
-                .bind(move |btn| {
-                    btn.icon = if chrome.is_dark.get() {
-                        SUN_ICON
-                    } else {
-                        MOON_ICON
-                    };
-                })
-                .on_cx::<Activate>(|_, _, cx| {
-                    cx.dispatch_program_all(UiMsg::ToggleThemeQuick);
-                });
+            // Floating transparent AppTitleBar with NanaLive's Window Controls Capsule!
+            let title_bar = view::widget(
+                AppTitleBar::new("")
+                    .transparent(true)
+                    .controls_capsule(true)
+                    .edge_inset(SpacingStep::Md)
+                    .center_width(396.0),
+            )
+            .leading(leading_slot)
+            .center(title_center)
+            .trailing(trailing_slot);
 
-                let bangumi_pill = view::widget(
-                    Stack::row(4.0)
-                        .radius(RadiusTier::Sm)
-                        .surface(SemanticColorRole::Subtle)
-                        .with_layout(|l| {
-                            l.align_items = AlignSpec::Center;
-                            l.padding_left = Some(LengthSpec::Px(8.0));
-                            l.padding_right = Some(LengthSpec::Px(8.0));
-                            l.padding_top = Some(LengthSpec::Px(3.0));
-                            l.padding_bottom = Some(LengthSpec::Px(3.0));
-                        }),
-                )
-                .children((view::widget(meta_text(
-                    "",
-                    SemanticColorRole::Success,
-                ))
-                .bind(move |t| {
-                    t.value = chrome.bangumi_badge.get();
-                }),));
+            let top_chrome_band =
+                view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
+                    l.padding_top = Some(LengthSpec::Px(10.0));
+                    l.padding_bottom = Some(LengthSpec::Px(4.0));
+                    l.flex_shrink = Some(0.0);
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((title_bar,));
 
-                // Clean trailing chrome: Bangumi account badge + dark/light toggle ONLY (no global BT speed readout).
-                let title_trailing = view::widget(
-                    Stack::row(10.0).with_layout(|l| l.align_items = AlignSpec::Center),
-                )
-                .children((bangumi_pill, theme_toggle));
+            // Left floating 54px Mode Capsule lane (vertically centered, Halo canvas breathes around it)
+            let rail_lane = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Px(LEFT_RAIL_LANE_WIDTH))
+                    .height(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Center;
+                        l.justify_content = JustifySpec::Center;
+                        l.padding_left = Some(LengthSpec::Px(12.0));
+                        l.padding_right = Some(LengthSpec::Px(12.0));
+                        l.flex_shrink = Some(0.0);
+                    }),
+            )
+            .node_ref(rail_ref);
 
-                let sidebar = build_sidebar(chrome);
+            // Right primary page workspace (reclaims ~140px over the old 200px sidebar!)
+            let primary_body = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .height(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.flex_grow = Some(1.0);
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                        l.min_height = Some(LengthSpec::Px(0.0));
+                        l.align_items = AlignSpec::Stretch;
+                    }),
+            )
+            .node_ref(primary_ref);
 
-                // Clean full-height primary workspace with ZERO global bottom StatusBar!
-                let primary_body = view::widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Fill)
-                        .height(LengthSpec::Fill)
-                        .surface(SemanticColorRole::Background)
-                        .with_layout(|l| {
-                            l.flex_grow = Some(1.0);
-                            l.min_width = Some(LengthSpec::Px(0.0));
-                            l.min_height = Some(LengthSpec::Px(0.0));
-                            l.align_items = AlignSpec::Stretch;
-                        }),
-                )
-                .node_ref(primary_ref);
+            let main_row = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .height(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.flex_grow = Some(1.0);
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                        l.min_height = Some(LengthSpec::Px(0.0));
+                        l.align_items = AlignSpec::Stretch;
+                    }),
+            )
+            .children((rail_lane, primary_body));
 
-                let palette_view = view::widget(
-                    CommandPalette::new("Anineko 命令面板", initial_commands)
-                        .placeholder("搜索番剧名、跳转页面或快捷命令…")
-                        .empty_label("没有匹配的番剧或命令"),
-                )
-                .entity_ref(palette_ref)
-                .on_cx::<CommandPaletteEvent>(|_, ev, cx| match ev {
-                    CommandPaletteEvent::Select(action_id) => {
-                        send_action(cx, AppAction::ExecuteCommand(action_id.as_str().to_owned()));
-                    }
-                    CommandPaletteEvent::Dismiss => {
-                        send_action(cx, AppAction::CloseCommandPalette);
-                    }
-                    CommandPaletteEvent::Search(q) => {
-                        send_action(cx, AppAction::SetCommandQuery(q.clone()));
-                    }
-                    CommandPaletteEvent::Navigate(_) => {}
-                });
+            // Modal overlays (CommandPalette + New Download Dialog)
+            let palette_view = view::widget(
+                CommandPalette::new("Anineko 命令面板", initial_commands)
+                    .placeholder("搜索番剧名、跳转页面或快捷命令…")
+                    .empty_label("没有匹配的番剧或命令"),
+            )
+            .entity_ref(palette_ref)
+            .on_cx::<CommandPaletteEvent>(|_, ev, cx| match ev {
+                CommandPaletteEvent::Select(action_id) => {
+                    send_action(cx, AppAction::ExecuteCommand(action_id.as_str().to_owned()));
+                }
+                CommandPaletteEvent::Dismiss => {
+                    send_action(cx, AppAction::CloseCommandPalette);
+                }
+                CommandPaletteEvent::Search(q) => {
+                    send_action(cx, AppAction::SetCommandQuery(q.clone()));
+                }
+                CommandPaletteEvent::Navigate(_) => {}
+            });
 
-                let new_dl_view = build_new_download_dialog(dialog_ref);
+            let new_dl_view = build_new_download_dialog(dialog_ref);
 
-                let shell_view = view::widget(
-                    DesktopShell::new()
-                        .title("Anineko")
-                        .title_center_width(380.0)
-                        .workspace_corners(false),
-                )
-                .entity_ref(shell_ref)
-                .title_leading(title_leading)
-                .title_center(title_center)
-                .title_trailing(title_trailing)
-                .navigation(sidebar)
-                .primary(primary_body)
-                .overlay(palette_view)
-                .overlay(new_dl_view);
+            let mut overlay_host = OverlayHost::new();
+            {
+                let l = Arc::make_mut(&mut overlay_host.style.layout);
+                l.set_absolute_fill();
+                l.z_index = Some(900);
+            }
+            let overlay_view = view::widget(overlay_host)
+                .entity_ref(overlay_ref)
+                .children((palette_view, new_dl_view));
 
-                let mut toast_corner = ToastStack::new().max_visible(3).label("Anineko 通知");
-                toast_corner.style.layout_mut().position = PositionSpec::Absolute;
-                toast_corner.style.layout_mut().z_index = Some(1200);
-                let toast_view = view::widget(toast_corner).entity_ref(toast_ref);
+            // Floating Halo Toasts
+            let mut toast_corner = ToastStack::new().max_visible(3).label("Anineko 通知");
+            toast_corner.style.layout_mut().position = PositionSpec::Absolute;
+            toast_corner.style.layout_mut().z_index = Some(1200);
+            let toast_view = view::widget(toast_corner).entity_ref(toast_ref);
 
-                let root = view::widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Fill)
-                        .height(LengthSpec::Fill)
-                        .with_layout(|l| l.position = PositionSpec::Relative),
-                )
-                .children((shell_view, toast_view));
+            let root = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .height(LengthSpec::Fill)
+                    .surface(SemanticColorRole::Background)
+                    .with_layout(|l| {
+                        l.position = PositionSpec::Relative;
+                        l.align_items = AlignSpec::Stretch;
+                    }),
+            )
+            .children((top_chrome_band, main_row, overlay_view, toast_view));
 
-                view::with_refs(
-                    root,
-                    (shell_ref, primary_ref, palette_ref, dialog_ref, toast_ref),
-                )
-            })?;
-
-        let chrome = chrome_slot.take().expect("chrome signals initialized");
-        let primary_host = primary_host_ref;
+            view::with_refs(
+                root,
+                (
+                    leading_ref,
+                    trailing_ref,
+                    rail_ref,
+                    primary_ref,
+                    overlay_ref,
+                    palette_ref,
+                    dialog_ref,
+                    toast_ref,
+                ),
+            )
+        })?;
 
         let mut shell = Self {
             app,
             document,
             textures: TextureStore::new(),
-            chrome,
-            shell_entity,
+            compiled_theme,
+            title_leading_host: leading_host,
+            title_trailing_host: trailing_host,
+            mode_rail_host: rail_host,
             primary_host,
+            overlay_host: overlay_entity,
+            mounted_leading: None,
+            mounted_trailing: None,
+            mounted_rail: None,
             active_page_view: None,
             palette_entity,
             new_dl_dialog: dialog_entity,
@@ -330,6 +333,7 @@ impl AninekoShell {
             next_service_tick: Instant::now() + Duration::from_millis(250),
             hydration_rx: None,
         };
+        shell.remount_chrome()?;
         shell.remount_active_page()?;
         shell.place_toast_stack();
         Ok(shell)
@@ -355,8 +359,19 @@ impl AninekoShell {
             });
     }
 
-    /// Applies an [`AppAction`], refreshes chrome signals, remounts the active page view,
-    /// synchronizes overlays & toasts, and applies theme changes immediately.
+    /// Reinstalls the compiled Halo `ThemeDefinition` for the current appearance.
+    pub(crate) fn install_halo_theme(&mut self) -> Result<(), FrameworkError> {
+        let appearance = resolve_theme(self.app.settings.theme);
+        let compiled = compile_halo_theme(appearance);
+        self.document
+            .context_mut()
+            .set_theme_tokens(Arc::clone(&compiled))?;
+        self.compiled_theme = compiled;
+        Ok(())
+    }
+
+    /// Applies an [`AppAction`], refreshes floating capsules, remounts the active page view,
+    /// synchronizes overlays & toasts, and installs Halo theme updates immediately.
     pub(crate) fn apply_action(&mut self, action: AppAction) -> Result<(), FrameworkError> {
         let prev_theme = self.app.settings.theme;
         let prev_palette = self.app.command_palette_open;
@@ -373,15 +388,13 @@ impl AninekoShell {
         );
 
         self.app.dispatch(action);
-        self.chrome.sync(&self.app);
 
         if self.app.settings.theme != prev_theme {
-            self.document
-                .context_mut()
-                .set_preset_theme(resolve_theme(self.app.settings.theme))?;
+            self.install_halo_theme()?;
         }
 
         if needs_page_remount {
+            self.remount_chrome()?;
             self.remount_active_page()?;
         }
 
@@ -425,6 +438,38 @@ impl AninekoShell {
         }
     }
 
+    fn remount_chrome(&mut self) -> Result<(), FrameworkError> {
+        let appearance = resolve_theme(self.app.settings.theme);
+        let colorful = self.app.settings.colorful_domains;
+        let rail_snap = ModeRailSnapshot {
+            route: self.app.route,
+            previous_route: self.app.previous_route,
+            active_dl_count: self.app.active_download_count(),
+            appearance,
+            colorful_domains: colorful,
+        };
+
+        let leading_view = build_top_leading_capsule(&self.app, appearance, colorful);
+        let trailing_view = build_top_trailing_capsule(&self.app, appearance);
+
+        let cx = self.document.context_mut();
+        if let Some(prev) = self.mounted_leading.take() {
+            prev.unmount(cx)?;
+        }
+        if let Some(prev) = self.mounted_trailing.take() {
+            prev.unmount(cx)?;
+        }
+        if let Some(prev) = self.mounted_rail.take() {
+            prev.unmount(cx)?;
+        }
+
+        self.mounted_leading = Some(cx.mount_view(self.title_leading_host, || leading_view)?);
+        self.mounted_trailing = Some(cx.mount_view(self.title_trailing_host, || trailing_view)?);
+        self.mounted_rail =
+            Some(cx.mount_view(self.mode_rail_host, || build_mode_rail(rail_snap))?);
+        Ok(())
+    }
+
     fn remount_active_page(&mut self) -> Result<(), FrameworkError> {
         let cx = self.document.context_mut();
         if let Some(prev) = self.active_page_view.take() {
@@ -436,24 +481,12 @@ impl AninekoShell {
         Ok(())
     }
 
-    fn overlay_host(&self) -> Option<Entity<OverlayHost>> {
-        self.document
-            .context()
-            .read(self.shell_entity, |shell| {
-                shell.overlay.map(Entity::from_stable_id)
-            })
-            .ok()
-            .flatten()
-    }
-
     fn sync_overlay(
         &mut self,
         overlay_node: StableNodeId,
         open: bool,
     ) -> Result<(), FrameworkError> {
-        let Some(host) = self.overlay_host() else {
-            return Ok(());
-        };
+        let host = self.overlay_host;
         let cx = self.document.context_mut();
         if open {
             cx.activate_overlay(host, Entity::<Stack>::from_stable_id(overlay_node))?;
@@ -509,7 +542,7 @@ impl AninekoShell {
             height: h,
         };
         let insets = PanelInsets {
-            top: 48.0,
+            top: 56.0,
             right: 18.0,
             bottom: 24.0,
             left: 18.0,
@@ -686,7 +719,7 @@ impl RuntimeProgram for AninekoShell {
         {
             self.hydration_rx = None;
             if self.app.apply_bangumi_hydration(payload) {
-                self.chrome.sync(&self.app);
+                let _ = self.remount_chrome();
                 let _ = self.remount_active_page();
                 let _ = self.document.context_mut().flush_reactive();
                 needs_redraw = true;
@@ -695,7 +728,7 @@ impl RuntimeProgram for AninekoShell {
 
         // 2. Poll live DownloadManager & MediaPlayer snapshots.
         if self.app.tick_live_services() {
-            self.chrome.sync(&self.app);
+            let _ = self.remount_chrome();
             if matches!(self.app.route, Route::Cache | Route::Watch(_)) {
                 let _ = self.remount_active_page();
             }
@@ -715,8 +748,16 @@ impl RuntimeProgram for AninekoShell {
         }
     }
 
+    fn theme(&self) -> Arc<CompiledTheme> {
+        Arc::clone(&self.compiled_theme)
+    }
+
     fn theme_mode(&self) -> ThemeAppearance {
         resolve_theme(self.app.settings.theme)
+    }
+
+    fn window_background(&self) -> Option<nana_ui::SemanticColor> {
+        Some(halo_theme::palette(self.theme_mode()).background)
     }
 
     fn window_material_mode(&self) -> MaterialEffect {
@@ -728,121 +769,161 @@ impl RuntimeProgram for AninekoShell {
     }
 }
 
-/// Authentic Animeko 4-entry desktop sidebar:
-/// 1. 我的追番 (default)
-/// 2. 找番
-/// 3. 缓存 (with subtle active-count indicator when tasks are active)
-/// 4. Footer: 设置
-fn build_sidebar(chrome: ChromeSignals) -> view::AnyView {
-    let active_badge = view::widget(
-        Stack::row(0.0)
-            .radius(RadiusTier::Sm)
-            .surface(SemanticColorRole::AccentSoft)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(6.0));
-                l.padding_right = Some(LengthSpec::Px(6.0));
-                l.padding_top = Some(LengthSpec::Px(1.0));
-                l.padding_bottom = Some(LengthSpec::Px(1.0));
-            }),
-    )
-    .bind(move |s| {
-        let count = chrome.active_dl_count.get();
-        s.layout_mut().display = Some(if count > 0 {
-            DisplaySpec::Flex
-        } else {
-            DisplaySpec::None
-        });
-    })
-    .children((
-        view::widget(meta_text("", SemanticColorRole::Accent)).bind(move |t| {
-            t.value = chrome.active_dl_count.get().to_string();
-        }),
-    ));
+/// Top-left floating Halo capsule:
+/// - Default: `[ ✨ Anineko ]` brand pill
+/// - Watch page: `[ ← 返回 | 番剧名 ]` with an internal vertical hairline!
+fn build_top_leading_capsule(
+    app: &AninekoApp,
+    appearance: ThemeAppearance,
+    colorful: bool,
+) -> view::AnyView {
+    if matches!(app.route, Route::Watch(_)) {
+        let title = app.active_watch_subject().display_title().to_owned();
+        let mut back_btn = ghost_button("返回", ControlSize::Small).icon(BACK_ICON);
+        back_btn.style.radius = Some(RadiusTier::Full);
+        {
+            let l = Arc::make_mut(&mut back_btn.style.layout);
+            l.height = Some(LengthSpec::Px(26.0));
+            l.min_height = Some(LengthSpec::Px(26.0));
+            l.padding_left = Some(LengthSpec::Px(8.0));
+            l.padding_right = Some(LengthSpec::Px(10.0));
+            l.flex_shrink = Some(0.0);
+        }
 
-    let cache_row = view::widget(SidebarRow::new("缓存").size(ControlSize::Medium))
-        .key("cache")
-        .leading(view::widget(SidebarRowIcon::new(DOWNLOAD_ICON)))
-        .trailing(active_badge)
-        .bind(move |row| {
-            let current = chrome.route.get();
-            let prev = chrome.previous_route.get();
-            let is_active = current == Route::Cache
-                || (matches!(current, Route::Watch(_)) && prev == Route::Cache);
-            row.state = if is_active {
-                SidebarRowState::Active
-            } else {
-                SidebarRowState::Idle
-            };
-        })
-        .on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::Navigate(Route::Cache));
+        let mut title_text =
+            styled_text(title, TypeRole::Body, TextWeight::Semibold, None, Some(1));
+        {
+            let l = Arc::make_mut(&mut title_text.style.layout);
+            l.max_width = Some(LengthSpec::Px(240.0));
+            l.white_space = WhiteSpaceSpec::Nowrap;
+        }
+
+        let plate = floating_capsule(6.0).with_layout(|l| {
+            l.height = Some(LengthSpec::Px(TOP_CAPSULE_HEIGHT));
+            l.padding_left = Some(LengthSpec::Px(4.0));
+            l.padding_right = Some(LengthSpec::Px(14.0));
         });
 
-    let footer = view::widget(SidebarFooter::new())
-        .key("footer")
-        .children((sidebar_row(
-            chrome,
-            "settings",
-            "设置",
-            SETTINGS_ICON,
-            Route::Settings,
-        ),));
-
-    let mut list_style = NodeStyle::default();
-    {
-        let l = Arc::make_mut(&mut list_style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.align_items = AlignSpec::Stretch;
-        l.padding_top = Some(LengthSpec::Px(8.0));
-        l.theme.gap = Some(spacing(SpacingStep::Xs));
+        return view::widget(plate)
+            .children((
+                view::widget(back_btn).on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::GoBack);
+                }),
+                capsule_v_divider(16.0),
+                view::widget(title_text),
+            ))
+            .into_any();
     }
 
-    view::widget(SidebarFrame::new())
-        .key("sidebar")
-        .body(
-            view::widget(List::new().style(list_style))
-                .key("nav")
-                .children((
-                    sidebar_row(
-                        chrome,
-                        "tracking",
-                        "我的追番",
-                        CALENDAR_ICON,
-                        Route::Tracking,
-                    ),
-                    sidebar_row(chrome, "discover", "找番", DISCOVER_ICON, Route::Discover),
-                    cache_row,
-                )),
-        )
-        .footer(footer)
+    let active_domain = match app.route {
+        Route::Tracking | Route::Watch(_) => AninekoDomain::Tracking,
+        Route::Discover => AninekoDomain::Discover,
+        Route::Cache => AninekoDomain::Cache,
+        Route::Settings => AninekoDomain::Settings,
+    };
+    let tone = domain_tone(active_domain, appearance, colorful);
+    let pal = palette(appearance);
+
+    let mut emblem_glyph = IconGlyph::new(SPARKLES_ICON).size(13.0);
+    Arc::make_mut(&mut emblem_glyph.style.layout)
+        .paint_colors
+        .color = Some(paint_color(pal.accent_text));
+
+    let emblem = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(24.0))
+            .height(LengthSpec::Px(24.0))
+            .radius(RadiusTier::Full)
+            .with_layout(move |l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::Center;
+                l.flex_shrink = Some(0.0);
+                l.paint_colors.background = Some(paint_color(tone.solid));
+            }),
+    )
+    .children((view::widget(emblem_glyph),));
+
+    let mut wordmark = styled_text("Anineko", TypeRole::Body, TextWeight::Bold, None, Some(1));
+    Arc::make_mut(&mut wordmark.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+
+    let plate = floating_capsule(8.0).with_layout(|l| {
+        l.height = Some(LengthSpec::Px(TOP_CAPSULE_HEIGHT));
+        l.padding_left = Some(LengthSpec::Px(5.0));
+        l.padding_right = Some(LengthSpec::Px(14.0));
+    });
+
+    view::widget(plate)
+        .children((emblem, view::widget(wordmark)))
         .into_any()
 }
 
-fn sidebar_row(
-    chrome: ChromeSignals,
-    key: &'static str,
-    label: &'static str,
-    icon: nana_ui::Icon,
-    target: Route,
-) -> impl IntoView {
-    view::widget(SidebarRow::new(label).size(ControlSize::Medium))
-        .key(key)
-        .leading(view::widget(SidebarRowIcon::new(icon)))
-        .bind(move |row| {
-            let current = chrome.route.get();
-            let prev = chrome.previous_route.get();
-            let is_active =
-                current == target || (matches!(current, Route::Watch(_)) && prev == target);
-            row.state = if is_active {
-                SidebarRowState::Active
+/// Top-right status & quick theme-toggle floating capsule: `[ ● Bangumi · Sena | ☀/☾ ]`.
+fn build_top_trailing_capsule(app: &AninekoApp, appearance: ThemeAppearance) -> view::AnyView {
+    let is_dark = appearance == ThemeAppearance::Dark;
+    let connected = app.settings.bangumi.connected;
+    let badge_text = if connected {
+        let name = app
+            .settings
+            .bangumi
+            .nickname
+            .as_deref()
+            .or(app.settings.bangumi.username.as_deref())
+            .unwrap_or("Bangumi");
+        format!("Bangumi · {name}")
+    } else {
+        "Bangumi 未登录".into()
+    };
+
+    let mut status_label = meta_text(
+        badge_text,
+        if connected {
+            SemanticColorRole::Text
+        } else {
+            SemanticColorRole::Muted
+        },
+    );
+    Arc::make_mut(&mut status_label.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+
+    let mut theme_btn =
+        IconButton::new(if is_dark { SUN_ICON } else { MOON_ICON }, "切换深浅色主题")
+            .kind(ButtonKind::Ghost)
+            .size(ControlSize::Small)
+            .with_tooltip(if is_dark {
+                "切换至 Halo 浅色模式"
             } else {
-                SidebarRowState::Idle
-            };
-        })
-        .on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::Navigate(target));
-        })
+                "切换至 Halo 深色模式"
+            });
+    theme_btn.icon_size = Some(15.0);
+    theme_btn.style.radius = Some(RadiusTier::Full);
+    {
+        let l = Arc::make_mut(&mut theme_btn.style.layout);
+        l.width = Some(LengthSpec::Px(26.0));
+        l.min_width = Some(LengthSpec::Px(26.0));
+        l.height = Some(LengthSpec::Px(26.0));
+        l.min_height = Some(LengthSpec::Px(26.0));
+        l.paint.border_radii = Some(full_pill_radii());
+    }
+
+    let plate = floating_capsule(8.0).with_layout(|l| {
+        l.height = Some(LengthSpec::Px(TOP_CAPSULE_HEIGHT));
+        l.padding_left = Some(LengthSpec::Px(12.0));
+        l.padding_right = Some(LengthSpec::Px(4.0));
+    });
+
+    view::widget(plate)
+        .children((
+            status_dot(if connected {
+                SemanticColorRole::Success
+            } else {
+                SemanticColorRole::Muted
+            }),
+            view::widget(status_label),
+            capsule_v_divider(16.0),
+            view::widget(theme_btn).on_cx::<Activate>(|_, _, cx| {
+                cx.dispatch_program_all(UiMsg::ToggleThemeQuick);
+            }),
+        ))
+        .into_any()
 }
 
 fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyView {
