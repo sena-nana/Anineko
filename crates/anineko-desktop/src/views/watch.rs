@@ -29,8 +29,8 @@ use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ContentFit, ControlSize, GpuTextureView, IconButton, JustifySpec,
     LengthSpec, MediaTransportBar, MediaTransportDensity, MediaTransportEvent,
-    MediaTransportPlacement, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
+    MediaTransportPlacement, OverflowSpec, PointerEventsSpec, PointerHoverChanged, PositionSpec,
+    RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 
@@ -198,6 +198,12 @@ fn build_fullscreen_cinema_view(app: &AninekoApp) -> view::AnyView {
         .trailing(trailing_controls)
         .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
 
+    let mut stage_children = vec![view::widget(video_tex).into_any()];
+    if app.should_show_watch_overlay() {
+        stage_children.push(top_header.into_any());
+    }
+    stage_children.push(transport.into_any());
+
     view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
@@ -206,10 +212,14 @@ fn build_fullscreen_cinema_view(app: &AninekoApp) -> view::AnyView {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
+                l.pointer_events = Some(PointerEventsSpec::Auto);
                 l.paint_colors.background = Some(paint_rgba([0.025, 0.032, 0.048, 1.0]));
             }),
     )
-    .children((view::widget(video_tex), top_header, transport))
+    .on_cx::<PointerHoverChanged>(|_, ev, cx| {
+        send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+    })
+    .children(stage_children)
     .into_any()
 }
 
@@ -316,6 +326,12 @@ fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
         .trailing(pip_trailing)
         .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
 
+    let mut pip_children = vec![view::widget(video_tex).into_any()];
+    if app.should_show_watch_overlay() {
+        pip_children.push(top_strip.into_any());
+    }
+    pip_children.push(transport.into_any());
+
     view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
@@ -324,10 +340,14 @@ fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
+                l.pointer_events = Some(PointerEventsSpec::Auto);
                 l.paint_colors.background = Some(paint_rgba([0.025, 0.032, 0.048, 1.0]));
             }),
     )
-    .children((view::widget(video_tex), top_strip, transport))
+    .on_cx::<PointerHoverChanged>(|_, ev, cx| {
+        send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+    })
+    .children(pip_children)
     .into_any()
 }
 
@@ -583,6 +603,7 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
             l.padding_top = Some(LengthSpec::Px(5.0));
             l.padding_bottom = Some(LengthSpec::Px(5.0));
             l.align_items = AlignSpec::Center;
+            l.pointer_events = Some(PointerEventsSpec::None);
             l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.13, 0.80]));
         }))
         .children((
@@ -612,6 +633,11 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
             )),
         ));
 
+    let mut stage_children = vec![view::widget(video_tex).into_any()];
+    if app.should_show_watch_overlay() {
+        stage_children.push(playing_overlay.into_any());
+    }
+
     let video_stage = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
@@ -623,9 +649,13 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
                 l.flex_shrink = Some(0.0);
+                l.pointer_events = Some(PointerEventsSpec::Auto);
             }),
     )
-    .children((view::widget(video_tex), playing_overlay));
+    .on_cx::<PointerHoverChanged>(|_, ev, cx| {
+        send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+    })
+    .children(stage_children);
 
     // 2. Clean Single-Track Transport Bar inside Rounded Surface Dock
     let mut bar = MediaTransportBar::new()

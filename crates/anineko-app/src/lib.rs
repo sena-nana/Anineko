@@ -910,6 +910,7 @@ pub enum AppAction {
     ToggleMonitorFullscreen,
     TogglePip,
     ExitSpecialViewportMode,
+    SetWatchStageHovered(bool),
     MarkCurrentEpisodeWatched,
     PromoteActiveStreamToPermanent,
     CacheSingleEpisode {
@@ -1033,6 +1034,7 @@ pub struct AninekoApp {
     pub watch_side_tab: WatchSideTab,
     pub episode_display_mode: EpisodeDisplayMode,
     pub watch_viewport_mode: WatchViewportMode,
+    pub watch_stage_hovered: bool,
 
     // 缓存 (Downloads & Local Library) state
     pub selected_download_id: Option<DownloadId>,
@@ -1168,6 +1170,7 @@ impl AninekoApp {
             watch_side_tab: WatchSideTab::Episodes,
             episode_display_mode: EpisodeDisplayMode::List,
             watch_viewport_mode: WatchViewportMode::Normal,
+            watch_stage_hovered: false,
             selected_download_id,
             download_filter: DownloadFilter::All,
             download_search: String::new(),
@@ -1944,6 +1947,10 @@ impl AninekoApp {
             }
             AppAction::ExitSpecialViewportMode => {
                 self.watch_viewport_mode = WatchViewportMode::Normal;
+                self.watch_stage_hovered = false;
+            }
+            AppAction::SetWatchStageHovered(hovered) => {
+                self.watch_stage_hovered = hovered;
             }
             AppAction::MarkCurrentEpisodeWatched => {
                 let subject_id = self.playback.subject_id;
@@ -2369,10 +2376,12 @@ impl AninekoApp {
         // Navigating away from Route::Watch(_) always restores Normal viewport mode cleanly.
         if !matches!(self.route, Route::Watch(_)) {
             self.watch_viewport_mode = WatchViewportMode::Normal;
+            self.watch_stage_hovered = false;
         }
     }
 
     fn set_watch_viewport_mode(&mut self, mode: WatchViewportMode) {
+        self.watch_stage_hovered = false;
         if matches!(self.route, Route::Watch(_)) {
             self.watch_viewport_mode = mode;
         } else {
@@ -2396,6 +2405,12 @@ impl AninekoApp {
     #[must_use]
     pub fn is_special_watch_viewport(&self) -> bool {
         matches!(self.route, Route::Watch(_)) && self.watch_viewport_mode.is_special()
+    }
+
+    /// Shows the Watch top-left video overlay only when paused/buffering or hovered by the pointer.
+    #[must_use]
+    pub fn should_show_watch_overlay(&self) -> bool {
+        self.watch_stage_hovered || self.playback.state != PlaybackState::Playing
     }
 
     // -------------------------------------------------------------------------
@@ -5046,5 +5061,37 @@ mod tests {
         );
         app.dispatch(AppAction::CycleHdrMode);
         assert_eq!(app.settings.player.hdr_mode, HdrPreference::Off);
+    }
+
+    #[test]
+    fn watch_overlay_hides_while_playing_until_hovered() {
+        let mut app = AninekoApp::new(temp_app_paths("watch-hover"), Arc::new(NoopServiceHooks));
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+        assert!(!app.watch_stage_hovered);
+        assert!(!app.should_show_watch_overlay());
+
+        app.dispatch(AppAction::SetWatchStageHovered(true));
+        assert!(app.should_show_watch_overlay());
+
+        app.dispatch(AppAction::SetWatchStageHovered(false));
+        assert!(!app.should_show_watch_overlay());
+
+        // Pausing reveals the overlay even when unhovered.
+        app.dispatch(AppAction::TogglePlayback);
+        assert_eq!(app.playback.state, PlaybackState::Paused);
+        assert!(app.should_show_watch_overlay());
+
+        // Resuming hides it again; viewport/route changes clear stale hover.
+        app.dispatch(AppAction::TogglePlayback);
+        app.dispatch(AppAction::SetWatchStageHovered(true));
+        assert!(app.should_show_watch_overlay());
+        app.dispatch(AppAction::TogglePageFullscreen);
+        assert!(!app.watch_stage_hovered);
+        assert!(!app.should_show_watch_overlay());
+
+        app.dispatch(AppAction::SetWatchStageHovered(true));
+        app.dispatch(AppAction::Navigate(Route::Tracking));
+        assert!(!app.watch_stage_hovered);
     }
 }

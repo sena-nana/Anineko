@@ -796,6 +796,11 @@ impl RuntimeProgram for AninekoShell {
                 return RuntimeProgramUpdate::redraw_all();
             }
             UiMsg::Action(action) => {
+                if let AppAction::SetWatchStageHovered(hovered) = action
+                    && self.app.watch_stage_hovered == hovered
+                {
+                    return RuntimeProgramUpdate::default();
+                }
                 if let Err(err) = self.apply_action(action) {
                     eprintln!("Anineko UI update error: {err}");
                 }
@@ -976,6 +981,17 @@ impl RuntimeProgram for AninekoShell {
                     WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
                 ) {
                     self.snapshot_normal_window_bounds();
+                }
+            }
+            WindowEvent::PointerPresenceChanged {
+                id: WindowId::PRIMARY,
+                inside: false,
+            } => {
+                if self.app.watch_stage_hovered {
+                    if let Err(err) = self.apply_action(AppAction::SetWatchStageHovered(false)) {
+                        eprintln!("Anineko pointer presence reset error: {err}");
+                    }
+                    return self.redraw_with_viewport_sync();
                 }
             }
             WindowEvent::FileDialogCompleted {
