@@ -1,0 +1,887 @@
+//! Safe `libmpv` playback session wrapper supporting both SW RGBA rendering and
+//! OpenGL/ANGLE zero-copy FBO rendering.
+
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+
+use crate::ffi::{
+    self, MpvEventEndFile, MpvNode, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderFrameInfo,
+    MpvRenderParam, end_file_reason, event_id, format, render_param,
+};
+use crate::{MediaError, MediaTrack, TrackKind};
+
+const BUFFER_ALIGN: usize = 64;
+
+/// Low-level lifecycle events drained from `libmpv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MpvSessionEvent {
+    FileLoaded,
+    PlaybackRestart,
+    Ended,
+    Stopped,
+    Error(String),
+    Shutdown,
+}
+
+/// Configuration for creating a live [`MpvSession`].
+#[derive(Debug, Clone, Default)]
+pub struct MpvSessionOptions {
+    pub audio_output: Option<String>,
+    pub render_pacing: bool,
+}
+
+/// Owns a `mpv_handle` and `mpv_render_context`.
+///
+/// `Send` but not `Sync`: intended to be driven serially by the player owner / worker thread.
+pub struct MpvSession {
+    mpv: *mut c_void,
+    render: *mut c_void,
+    buf: Vec<u8>,
+    buf_offset: usize,
+    sw_format: &'static CStr,
+    fix_alpha: bool,
+    dead: bool,
+    opengl: bool,
+    rendered_frame: bool,
+    options: MpvSessionOptions,
+    pending: VecDeque<MpvSessionEvent>,
+}
+
+// SAFETY: libmpv handles can be moved across threads as long as all calls are serialized (`!Sync`).
+unsafe impl Send for MpvSession {}
+
+impl MpvSession {
+    /// Creates a software-rendered `libmpv` session (`hwdec=auto-copy`, `API_TYPE="sw"`).
+    pub fn try_new_software(options: MpvSessionOptions) -> Result<Self, MediaError> {
+        Self::create(options, None)
+    }
+
+    /// Creates an OpenGL/ANGLE zero-copy `libmpv` session (`hwdec=auto`, `API_TYPE="opengl"`).
+    ///
+    /// # Safety
+    /// The caller must guarantee the GL/ANGLE context stays alive and current on the
+    /// calling thread for creation, rendering, and destruction.
+    pub unsafe fn try_new_opengl(
+        options: MpvSessionOptions,
+        get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+        context: *mut c_void,
+    ) -> Result<Self, MediaError> {
+        Self::create(
+            options,
+            Some(MpvOpenGlInitParams {
+                get_proc_address,
+                get_proc_address_ctx: context,
+            }),
+        )
+    }
+
+    fn create(
+        options: MpvSessionOptions,
+        opengl: Option<MpvOpenGlInitParams>,
+    ) -> Result<Self, MediaError> {
+        let api = ffi::libmpv().map_err(MediaError::BackendUnavailable)?;
+        unsafe {
+            let mpv = (api.create)();
+            if mpv.is_null() {
+                return Err(MediaError::BackendUnavailable(
+                    "mpv_create returned null".to_string(),
+                ));
+            }
+            match Self::initialize(api, mpv, &options, opengl) {
+                Ok(session) => Ok(session),
+                Err(err) => {
+                    (api.terminate_destroy)(mpv);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    unsafe fn initialize(
+        api: &'static ffi::MpvApi,
+        mpv: *mut c_void,
+        options: &MpvSessionOptions,
+        mut opengl: Option<MpvOpenGlInitParams>,
+    ) -> Result<Self, MediaError> {
+        let set_option = |name: &CStr, value: &CStr| -> Result<(), MediaError> {
+            let code = unsafe { (api.set_option_string)(mpv, name.as_ptr(), value.as_ptr()) };
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(MediaError::CommandFailed(format!(
+                    "mpv_set_option_string({}) failed: {} ({code})",
+                    name.to_string_lossy(),
+                    ffi::error_message(code)
+                )))
+            }
+        };
+
+        set_option(c"vo", c"libmpv")?;
+        set_option(
+            c"hwdec",
+            if opengl.is_some() {
+                c"auto"
+            } else {
+                c"auto-copy"
+            },
+        )?;
+        if opengl.is_some() {
+            set_option(c"target-trc", c"srgb")?;
+            set_option(c"target-prim", c"bt.709")?;
+        }
+        set_option(c"idle", c"yes")?;
+        set_option(c"audio-display", c"no")?;
+        set_option(c"osc", c"no")?;
+        set_option(c"load-scripts", c"no")?;
+        set_option(c"ytdl", c"no")?;
+        set_option(c"autoload-files", c"no")?;
+
+        if let Some(ao) = &options.audio_output {
+            let value = CString::new(ao.as_str())
+                .map_err(|_| MediaError::CommandFailed("audio_output contains NUL".into()))?;
+            set_option(c"ao", &value)?;
+        }
+
+        let init_code = unsafe { (api.initialize)(mpv) };
+        if init_code != 0 {
+            return Err(MediaError::CommandFailed(format!(
+                "mpv_initialize failed: {} ({init_code})",
+                ffi::error_message(init_code)
+            )));
+        }
+
+        let mut params = [
+            MpvRenderParam::of_str(
+                render_param::API_TYPE,
+                if opengl.is_some() {
+                    ffi::API_TYPE_OPENGL
+                } else {
+                    ffi::API_TYPE_SW
+                },
+            ),
+            match &mut opengl {
+                Some(init) => MpvRenderParam::of(render_param::OPENGL_INIT_PARAMS, init),
+                None => MpvRenderParam::terminator(),
+            },
+            MpvRenderParam::terminator(),
+        ];
+        let mut render: *mut c_void = std::ptr::null_mut();
+        let rc_code = unsafe { (api.render_context_create)(&mut render, mpv, params.as_mut_ptr()) };
+        if rc_code != 0 {
+            return Err(MediaError::CommandFailed(format!(
+                "mpv_render_context_create failed: {} ({rc_code})",
+                ffi::error_message(rc_code)
+            )));
+        }
+
+        Ok(Self {
+            mpv,
+            render,
+            buf: Vec::new(),
+            buf_offset: 0,
+            sw_format: ffi::SW_FORMAT_RGBA,
+            fix_alpha: false,
+            dead: false,
+            opengl: opengl.is_some(),
+            rendered_frame: false,
+            options: options.clone(),
+            pending: VecDeque::new(),
+        })
+    }
+
+    pub fn load(&mut self, uri: &str) -> Result<(), MediaError> {
+        if uri.trim().is_empty() {
+            return Err(MediaError::OpenFailed {
+                uri: uri.to_string(),
+                reason: "empty source URI".into(),
+            });
+        }
+        self.rendered_frame = false;
+        self.command(&["loadfile", uri, "replace"])
+            .map_err(|err| MediaError::OpenFailed {
+                uri: uri.to_string(),
+                reason: err.to_string(),
+            })
+    }
+
+    pub fn play(&mut self) -> Result<(), MediaError> {
+        self.set_flag("pause", false)
+    }
+
+    pub fn pause(&mut self) -> Result<(), MediaError> {
+        self.set_flag("pause", true)
+    }
+
+    pub fn stop(&mut self) -> Result<(), MediaError> {
+        self.rendered_frame = false;
+        self.command(&["stop"])
+    }
+
+    pub fn seek(&mut self, position_secs: f64) -> Result<(), MediaError> {
+        if !position_secs.is_finite() || position_secs < 0.0 {
+            return Err(MediaError::CommandFailed(
+                "seek position must be a non-negative finite number".into(),
+            ));
+        }
+        let target = format!("{position_secs:.3}");
+        self.command(&["seek", &target, "absolute"])
+    }
+
+    pub fn set_volume_percent(&mut self, volume_percent: f64) -> Result<(), MediaError> {
+        if !volume_percent.is_finite() {
+            return Err(MediaError::CommandFailed("volume must be finite".into()));
+        }
+        self.set_double("volume", volume_percent.clamp(0.0, 100.0))
+    }
+
+    pub fn set_muted(&mut self, muted: bool) -> Result<(), MediaError> {
+        self.set_flag("mute", muted)
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> Result<(), MediaError> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(MediaError::CommandFailed(
+                "playback speed must be a positive finite number".into(),
+            ));
+        }
+        self.set_double("speed", speed.clamp(0.25, 4.0))
+    }
+
+    pub fn set_subtitle_track(&mut self, track_id: Option<i64>) -> Result<(), MediaError> {
+        match track_id {
+            Some(id) if id > 0 => {
+                let id_str = id.to_string();
+                self.command(&["set", "sid", &id_str])
+            }
+            _ => self.command(&["set", "sid", "no"]),
+        }
+    }
+
+    pub fn add_external_subtitle(&mut self, path_or_url: &str) -> Result<i64, MediaError> {
+        if path_or_url.trim().is_empty() {
+            return Err(MediaError::CommandFailed(
+                "subtitle path must not be empty".into(),
+            ));
+        }
+        self.command(&["sub-add", path_or_url, "select"])?;
+        Ok(self.get_int64("sid").unwrap_or(1))
+    }
+
+    #[must_use]
+    pub fn time_pos(&self) -> Option<f64> {
+        self.get_double("time-pos")
+    }
+
+    #[must_use]
+    pub fn duration(&self) -> Option<f64> {
+        self.get_double("duration")
+    }
+
+    #[must_use]
+    pub fn buffered_until_secs(&self) -> Option<f64> {
+        self.get_double("demuxer-cache-time")
+    }
+
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.get_flag("pause").unwrap_or(true)
+    }
+
+    #[must_use]
+    pub fn muted(&self) -> bool {
+        self.get_flag("mute").unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn volume_percent(&self) -> Option<f64> {
+        self.get_double("volume")
+    }
+
+    #[must_use]
+    pub fn speed(&self) -> Option<f64> {
+        self.get_double("speed")
+    }
+
+    #[must_use]
+    pub fn hwdec_current(&self) -> Option<String> {
+        self.get_string("hwdec-current")
+    }
+
+    #[must_use]
+    pub fn video_dimensions(&self) -> Option<(u32, u32)> {
+        let w = self
+            .get_int64("dwidth")
+            .or_else(|| self.get_int64("width"))?;
+        let h = self
+            .get_int64("dheight")
+            .or_else(|| self.get_int64("height"))?;
+        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+    }
+
+    /// Queries `track-list` from `libmpv` and decodes video, audio, and subtitle tracks.
+    #[must_use]
+    pub fn tracks(&self) -> Vec<MediaTrack> {
+        if self.dead {
+            return Vec::new();
+        }
+        let Some(api) = self.api() else {
+            return Vec::new();
+        };
+        let mut owned = OwnedMpvNode::new(api);
+        let code = unsafe {
+            (api.get_property)(
+                self.mpv,
+                c"track-list".as_ptr(),
+                format::NODE,
+                (&mut owned.node as *mut MpvNode).cast::<c_void>(),
+            )
+        };
+        if code != 0 || owned.node.format != format::NODE_ARRAY {
+            return Vec::new();
+        }
+        parse_track_list_node(&owned.node)
+    }
+
+    pub fn poll_event(&mut self) -> Option<MpvSessionEvent> {
+        self.drain();
+        self.pending.pop_front()
+    }
+
+    /// Renders the current frame into tightly-aligned RGBA8 bytes (`(pixels, stride, pts)`).
+    pub fn render_software_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Option<(Vec<u8>, usize, f64)> {
+        if self.dead || self.opengl || width == 0 || height == 0 {
+            return None;
+        }
+        self.drain();
+        if self.dead {
+            return None;
+        }
+        let api = self.api()?;
+        if !self.frame_ready(api) {
+            return None;
+        }
+        let stride = align_up((width as usize).checked_mul(4)?);
+        let needed = stride.checked_mul(height as usize)?;
+        self.ensure_buffer(needed);
+
+        let mut block = c_int::from(self.options.render_pacing);
+        let mut fmt = self.sw_format;
+        loop {
+            let ptr = self.aligned_data();
+            let mut size = [width as c_int, height as c_int];
+            let mut stride_val = stride;
+            let mut params = [
+                MpvRenderParam::of(render_param::SW_SIZE, &mut size),
+                MpvRenderParam::of_str(render_param::SW_FORMAT, fmt),
+                MpvRenderParam::of(render_param::SW_STRIDE, &mut stride_val),
+                MpvRenderParam {
+                    kind: render_param::SW_POINTER,
+                    data: ptr,
+                },
+                MpvRenderParam::of(render_param::BLOCK_FOR_TARGET_TIME, &mut block),
+                MpvRenderParam::terminator(),
+            ];
+            let code = unsafe { (api.render_context_render)(self.render, params.as_mut_ptr()) };
+            if code == 0 {
+                break;
+            }
+            if fmt == ffi::SW_FORMAT_RGBA {
+                fmt = ffi::SW_FORMAT_RGB0;
+                self.sw_format = ffi::SW_FORMAT_RGB0;
+                self.fix_alpha = true;
+                continue;
+            }
+            return None;
+        }
+        self.rendered_frame = true;
+        if self.fix_alpha {
+            fix_alpha(&mut self.buf, self.buf_offset, stride, width, height);
+        }
+        let pts = self.time_pos().unwrap_or(0.0);
+        let start = self.buf_offset;
+        Some((self.buf[start..start + needed].to_vec(), stride, pts))
+    }
+
+    /// Renders directly into the currently bound OpenGL/ANGLE FBO without CPU readback.
+    ///
+    /// # Safety
+    /// The ANGLE/GL context bound at session creation must be current on the calling thread,
+    /// and `fbo` must be a complete color-renderable framebuffer matching `(width, height)`.
+    pub unsafe fn render_opengl_frame(
+        &mut self,
+        fbo: i32,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<f64>, MediaError> {
+        if self.dead {
+            return Err(MediaError::CommandFailed("mpv session closed".into()));
+        }
+        if !self.opengl
+            || width == 0
+            || height == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+        {
+            return Err(MediaError::CommandFailed(
+                "invalid OpenGL render target".into(),
+            ));
+        }
+        self.drain();
+        if self.dead {
+            return Err(MediaError::CommandFailed("mpv session closed".into()));
+        }
+        let api = self
+            .api()
+            .ok_or_else(|| MediaError::CommandFailed("libmpv unavailable".into()))?;
+        if !self.frame_ready(api) {
+            return Ok(None);
+        }
+        let mut target = MpvOpenGlFbo {
+            fbo,
+            width: width as i32,
+            height: height as i32,
+            internal_format: 0,
+        };
+        let mut flip = 0i32;
+        let mut pacing = c_int::from(self.options.render_pacing);
+        let mut params = [
+            MpvRenderParam::of(render_param::OPENGL_FBO, &mut target),
+            MpvRenderParam::of(render_param::FLIP_Y, &mut flip),
+            MpvRenderParam::of(render_param::BLOCK_FOR_TARGET_TIME, &mut pacing),
+            MpvRenderParam::terminator(),
+        ];
+        let code = unsafe { (api.render_context_render)(self.render, params.as_mut_ptr()) };
+        if code != 0 {
+            return Err(MediaError::CommandFailed(format!(
+                "mpv_render_context_render(opengl) failed: {} ({code})",
+                ffi::error_message(code)
+            )));
+        }
+        self.rendered_frame = true;
+        Ok(self.time_pos())
+    }
+
+    fn frame_ready(&self, api: &ffi::MpvApi) -> bool {
+        let mut info = MpvRenderFrameInfo::default();
+        let code = unsafe {
+            (api.render_context_get_info)(
+                self.render,
+                MpvRenderParam::of(render_param::NEXT_FRAME_INFO, &mut info),
+            )
+        };
+        if code < 0 {
+            return false;
+        }
+        if self.rendered_frame {
+            return true;
+        }
+        if info.flags & 2 != 0 {
+            let mut skip = 1i32;
+            let mut pacing = 0i32;
+            let mut params = [
+                MpvRenderParam::of(render_param::SKIP_RENDERING, &mut skip),
+                MpvRenderParam::of(render_param::BLOCK_FOR_TARGET_TIME, &mut pacing),
+                MpvRenderParam::terminator(),
+            ];
+            unsafe {
+                (api.render_context_render)(self.render, params.as_mut_ptr());
+            }
+            return false;
+        }
+        info.flags & 1 != 0
+    }
+
+    fn drain(&mut self) {
+        if self.dead {
+            return;
+        }
+        let Some(api) = self.api() else {
+            return;
+        };
+        loop {
+            let event = unsafe { (api.wait_event)(self.mpv, 0.0) };
+            if event.is_null() {
+                break;
+            }
+            let event = unsafe { &*event };
+            match event.event_id {
+                event_id::NONE => break,
+                event_id::FILE_LOADED => self.pending.push_back(MpvSessionEvent::FileLoaded),
+                event_id::PLAYBACK_RESTART => {
+                    self.pending.push_back(MpvSessionEvent::PlaybackRestart);
+                }
+                event_id::END_FILE => {
+                    self.rendered_frame = false;
+                    let (reason, error) = if event.data.is_null() {
+                        (end_file_reason::ERROR, event.error)
+                    } else {
+                        let ef = unsafe { &*(event.data.cast::<MpvEventEndFile>()) };
+                        (ef.reason, ef.error)
+                    };
+                    let mapped = match reason {
+                        end_file_reason::EOF => MpvSessionEvent::Ended,
+                        end_file_reason::STOP | end_file_reason::QUIT => MpvSessionEvent::Stopped,
+                        _ => MpvSessionEvent::Error(ffi::error_message(error)),
+                    };
+                    self.pending.push_back(mapped);
+                }
+                event_id::SHUTDOWN => {
+                    self.dead = true;
+                    self.pending.push_back(MpvSessionEvent::Shutdown);
+                }
+                event_id::QUEUE_OVERFLOW => {
+                    self.pending.push_back(MpvSessionEvent::Error(
+                        "mpv event queue overflow".to_string(),
+                    ));
+                }
+                _ => {}
+            }
+            if self.dead {
+                break;
+            }
+        }
+    }
+
+    fn api(&self) -> Option<&'static ffi::MpvApi> {
+        ffi::libmpv().ok()
+    }
+
+    fn command(&mut self, args: &[&str]) -> Result<(), MediaError> {
+        if self.dead {
+            return Err(MediaError::CommandFailed("mpv session closed".into()));
+        }
+        let api = self
+            .api()
+            .ok_or_else(|| MediaError::CommandFailed("libmpv unavailable".into()))?;
+        let mut owned = Vec::with_capacity(args.len());
+        let mut ptrs: Vec<*const c_char> = Vec::with_capacity(args.len() + 1);
+        for arg in args {
+            let cstr = CString::new(*arg)
+                .map_err(|_| MediaError::CommandFailed("command argument contains NUL".into()))?;
+            ptrs.push(cstr.as_ptr());
+            owned.push(cstr);
+        }
+        ptrs.push(std::ptr::null());
+        let code = unsafe { (api.command)(self.mpv, ptrs.as_ptr()) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(MediaError::CommandFailed(format!(
+                "mpv_command({}) failed: {} ({code})",
+                args.first().copied().unwrap_or_default(),
+                ffi::error_message(code)
+            )))
+        }
+    }
+
+    fn set_flag(&mut self, name: &str, value: bool) -> Result<(), MediaError> {
+        if self.dead {
+            return Err(MediaError::CommandFailed("mpv session closed".into()));
+        }
+        let api = self
+            .api()
+            .ok_or_else(|| MediaError::CommandFailed("libmpv unavailable".into()))?;
+        let cname = CString::new(name)
+            .map_err(|_| MediaError::CommandFailed("property name contains NUL".into()))?;
+        let mut flag = c_int::from(value);
+        let code = unsafe {
+            (api.set_property)(
+                self.mpv,
+                cname.as_ptr(),
+                format::FLAG,
+                (&mut flag as *mut c_int).cast::<c_void>(),
+            )
+        };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(MediaError::CommandFailed(format!(
+                "set_property({name}) failed: {} ({code})",
+                ffi::error_message(code)
+            )))
+        }
+    }
+
+    fn set_double(&mut self, name: &str, value: f64) -> Result<(), MediaError> {
+        if self.dead {
+            return Err(MediaError::CommandFailed("mpv session closed".into()));
+        }
+        let api = self
+            .api()
+            .ok_or_else(|| MediaError::CommandFailed("libmpv unavailable".into()))?;
+        let cname = CString::new(name)
+            .map_err(|_| MediaError::CommandFailed("property name contains NUL".into()))?;
+        let mut num = value;
+        let code = unsafe {
+            (api.set_property)(
+                self.mpv,
+                cname.as_ptr(),
+                format::DOUBLE,
+                (&mut num as *mut f64).cast::<c_void>(),
+            )
+        };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(MediaError::CommandFailed(format!(
+                "set_property({name}) failed: {} ({code})",
+                ffi::error_message(code)
+            )))
+        }
+    }
+
+    fn get_double(&self, name: &str) -> Option<f64> {
+        if self.dead {
+            return None;
+        }
+        let api = self.api()?;
+        let cname = CString::new(name).ok()?;
+        let mut num = 0.0_f64;
+        let code = unsafe {
+            (api.get_property)(
+                self.mpv,
+                cname.as_ptr(),
+                format::DOUBLE,
+                (&mut num as *mut f64).cast::<c_void>(),
+            )
+        };
+        (code == 0).then_some(num)
+    }
+
+    fn get_int64(&self, name: &str) -> Option<i64> {
+        if self.dead {
+            return None;
+        }
+        let api = self.api()?;
+        let cname = CString::new(name).ok()?;
+        let mut num = 0_i64;
+        let code = unsafe {
+            (api.get_property)(
+                self.mpv,
+                cname.as_ptr(),
+                format::INT64,
+                (&mut num as *mut i64).cast::<c_void>(),
+            )
+        };
+        (code == 0).then_some(num)
+    }
+
+    fn get_flag(&self, name: &str) -> Option<bool> {
+        if self.dead {
+            return None;
+        }
+        let api = self.api()?;
+        let cname = CString::new(name).ok()?;
+        let mut flag = 0_i32;
+        let code = unsafe {
+            (api.get_property)(
+                self.mpv,
+                cname.as_ptr(),
+                format::FLAG,
+                (&mut flag as *mut c_int).cast::<c_void>(),
+            )
+        };
+        (code == 0).then_some(flag != 0)
+    }
+
+    fn get_string(&self, name: &str) -> Option<String> {
+        if self.dead {
+            return None;
+        }
+        let api = self.api()?;
+        let cname = CString::new(name).ok()?;
+        let mut owned = OwnedMpvNode::new(api);
+        let code = unsafe {
+            (api.get_property)(
+                self.mpv,
+                cname.as_ptr(),
+                format::NODE,
+                (&mut owned.node as *mut MpvNode).cast::<c_void>(),
+            )
+        };
+        if code != 0 || owned.node.format != format::STRING {
+            return None;
+        }
+        let ptr = unsafe { owned.node.u.string };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn ensure_buffer(&mut self, needed: usize) {
+        let required = needed + BUFFER_ALIGN;
+        if self.buf.len() < required {
+            self.buf.resize(required, 0);
+        }
+        let addr = self.buf.as_ptr() as usize;
+        let rem = addr % BUFFER_ALIGN;
+        self.buf_offset = if rem == 0 { 0 } else { BUFFER_ALIGN - rem };
+    }
+
+    fn aligned_data(&mut self) -> *mut c_void {
+        unsafe { self.buf.as_mut_ptr().add(self.buf_offset).cast::<c_void>() }
+    }
+}
+
+impl Drop for MpvSession {
+    fn drop(&mut self) {
+        if let Some(api) = self.api() {
+            unsafe {
+                if !self.render.is_null() {
+                    (api.render_context_free)(self.render);
+                    self.render = std::ptr::null_mut();
+                }
+                if !self.mpv.is_null() {
+                    (api.terminate_destroy)(self.mpv);
+                    self.mpv = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
+struct OwnedMpvNode {
+    api: &'static ffi::MpvApi,
+    node: MpvNode,
+}
+
+impl OwnedMpvNode {
+    fn new(api: &'static ffi::MpvApi) -> Self {
+        Self {
+            api,
+            node: MpvNode::none(),
+        }
+    }
+}
+
+impl Drop for OwnedMpvNode {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.free_node_contents)(&mut self.node);
+        }
+    }
+}
+
+fn parse_track_list_node(node: &MpvNode) -> Vec<MediaTrack> {
+    if node.format != format::NODE_ARRAY {
+        return Vec::new();
+    }
+    let Some(list) = (unsafe { node.u.list.as_ref() }) else {
+        return Vec::new();
+    };
+    if list.values.is_null() || list.num <= 0 {
+        return Vec::new();
+    }
+    let mut tracks = Vec::with_capacity(list.num as usize);
+    for idx in 0..list.num as usize {
+        let item = unsafe { &*list.values.add(idx) };
+        if item.format != format::NODE_MAP {
+            continue;
+        }
+        let Some(kind_str) = node_map_string(item, "type") else {
+            continue;
+        };
+        let kind = match kind_str.as_str() {
+            "video" => TrackKind::Video,
+            "audio" => TrackKind::Audio,
+            "sub" => TrackKind::Subtitle,
+            _ => continue,
+        };
+        let Some(id) = node_map_int(item, "id") else {
+            continue;
+        };
+        tracks.push(MediaTrack {
+            id,
+            kind,
+            title: node_map_string(item, "title"),
+            lang: node_map_string(item, "lang"),
+            codec: node_map_string(item, "codec"),
+            selected: node_map_flag(item, "selected").unwrap_or(false),
+            external: node_map_flag(item, "external").unwrap_or(false),
+        });
+    }
+    tracks
+}
+
+fn node_map_field<'a>(node: &'a MpvNode, key: &str) -> Option<&'a MpvNode> {
+    if node.format != format::NODE_MAP {
+        return None;
+    }
+    let list = unsafe { node.u.list.as_ref() }?;
+    if list.keys.is_null() || list.values.is_null() || list.num <= 0 {
+        return None;
+    }
+    for i in 0..list.num as usize {
+        let kptr = unsafe { *list.keys.add(i) };
+        if kptr.is_null() {
+            continue;
+        }
+        if unsafe { CStr::from_ptr(kptr) }.to_bytes() == key.as_bytes() {
+            return Some(unsafe { &*list.values.add(i) });
+        }
+    }
+    None
+}
+
+fn node_map_string(node: &MpvNode, key: &str) -> Option<String> {
+    let field = node_map_field(node, key)?;
+    if field.format != format::STRING {
+        return None;
+    }
+    let ptr = unsafe { field.u.string };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn node_map_int(node: &MpvNode, key: &str) -> Option<i64> {
+    let field = node_map_field(node, key)?;
+    match field.format {
+        format::INT64 => Some(unsafe { field.u.int64 }),
+        format::DOUBLE => Some(unsafe { field.u.double } as i64),
+        _ => None,
+    }
+}
+
+fn node_map_flag(node: &MpvNode, key: &str) -> Option<bool> {
+    let field = node_map_field(node, key)?;
+    match field.format {
+        format::FLAG => Some(unsafe { field.u.flag } != 0),
+        format::INT64 => Some(unsafe { field.u.int64 } != 0),
+        _ => None,
+    }
+}
+
+const fn align_up(bytes: usize) -> usize {
+    let rem = bytes % BUFFER_ALIGN;
+    if rem == 0 {
+        bytes
+    } else {
+        bytes + (BUFFER_ALIGN - rem)
+    }
+}
+
+fn fix_alpha(buf: &mut [u8], offset: usize, stride: usize, width: u32, height: u32) {
+    let row_bytes = width as usize * 4;
+    for y in 0..height as usize {
+        let row_start = offset + y * stride;
+        let row = &mut buf[row_start..row_start + row_bytes];
+        for px in row.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+}

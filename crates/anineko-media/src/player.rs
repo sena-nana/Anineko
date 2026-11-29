@@ -1,0 +1,831 @@
+//! High-level [`MediaPlayer`] controller bridging `libmpv`, Windows DX12/ANGLE zero-copy,
+//! CPU RGBA software fallback, and deterministic simulated preview playback.
+
+use std::sync::Arc;
+
+use crate::ffi::{LibmpvProbeStatus, probe_libmpv};
+use crate::frame::{SimulatedFrameGenerator, VideoFrameSlot};
+use crate::session::{MpvSession, MpvSessionEvent, MpvSessionOptions};
+use crate::{MediaError, PlaybackSnapshot, PlaybackState, PlayerController, VideoBackendKind};
+
+/// Active video presentation pipeline selected by [`MediaPlayer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderPipelineMode {
+    /// Windows primary path: ANGLE/D3D11 shared surface -> `nana-gpu::NativeImportPool` (DX12).
+    Dx12AngleZeroCopy,
+    /// Software render API (`API_TYPE="sw"`) RGBA8 upload into NanaUI `HostTexture`.
+    CpuRgbaFallback,
+    /// Deterministic RGBA preview generator when `libmpv` is missing or during visual-capture.
+    #[default]
+    SimulatedPreview,
+}
+
+impl RenderPipelineMode {
+    #[must_use]
+    pub const fn to_video_backend_kind(self) -> Option<VideoBackendKind> {
+        match self {
+            Self::Dx12AngleZeroCopy => Some(VideoBackendKind::Dx12ZeroCopy),
+            Self::CpuRgbaFallback => Some(VideoBackendKind::CpuFallback),
+            Self::SimulatedPreview => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dx12AngleZeroCopy => "DX12/ANGLE Zero-Copy",
+            Self::CpuRgbaFallback => "CPU RGBA Fallback",
+            Self::SimulatedPreview => "Simulated Preview",
+        }
+    }
+}
+
+/// Availability and degradation state of the underlying playback engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerBackendState {
+    Ready {
+        render_mode: RenderPipelineMode,
+        libmpv_version: Option<String>,
+    },
+    DegradedSimulated {
+        reason: String,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+impl Default for PlayerBackendState {
+    fn default() -> Self {
+        Self::DegradedSimulated {
+            reason: "uninitialized".to_string(),
+        }
+    }
+}
+
+impl PlayerBackendState {
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable { .. })
+    }
+}
+
+/// Media stream track classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+/// Single media track exposed in [`PlaybackSnapshot::tracks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrack {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub external: bool,
+}
+
+/// Configuration for creating a [`MediaPlayer`].
+#[derive(Debug, Clone)]
+pub struct MediaPlayerConfig {
+    /// Prefer Windows DX12/ANGLE zero-copy when both `libmpv` and ANGLE DLLs are present.
+    pub prefer_dx12_zero_copy: bool,
+    /// When `true` and `libmpv` is unavailable, degrade into [`RenderPipelineMode::SimulatedPreview`]
+    /// so UI & visual-capture tests can still render real RGBA frames.
+    /// When `false`, missing `libmpv` enters [`PlayerBackendState::Unavailable`].
+    pub allow_simulated_fallback: bool,
+    /// Initial normalized volume (`0.0..=1.0`).
+    pub default_volume: f32,
+    /// Frame dimensions used in simulated preview mode.
+    pub simulated_resolution: (u32, u32),
+    /// Synthetic episode duration in seconds for simulated preview mode.
+    pub simulated_duration_secs: f64,
+    /// Optional mpv `--ao` override (e.g. `Some("null")` for headless tests).
+    pub audio_output: Option<String>,
+}
+
+impl Default for MediaPlayerConfig {
+    fn default() -> Self {
+        Self {
+            prefer_dx12_zero_copy: true,
+            allow_simulated_fallback: true,
+            default_volume: 0.8,
+            simulated_resolution: (640, 360),
+            simulated_duration_secs: 1440.0,
+            audio_output: None,
+        }
+    }
+}
+
+enum BackendImpl {
+    LiveSoftware(Box<MpvSession>),
+    Simulated {
+        generator: Option<SimulatedFrameGenerator>,
+    },
+    Unavailable(String),
+}
+
+/// High-level anime media player controller for `anineko-app` and `anineko-desktop`.
+pub struct MediaPlayer {
+    config: MediaPlayerConfig,
+    backend: BackendImpl,
+    backend_state: PlayerBackendState,
+    render_mode: RenderPipelineMode,
+    frame_slot: Arc<VideoFrameSlot>,
+    snapshot: PlaybackSnapshot,
+    next_external_sub_id: i64,
+}
+
+impl MediaPlayer {
+    /// Creates a [`MediaPlayer`] by probing `libmpv` (and ANGLE on Windows) at runtime.
+    ///
+    /// Never panics if DLLs are absent: degrades to [`RenderPipelineMode::SimulatedPreview`]
+    /// when `config.allow_simulated_fallback` is `true`, or [`PlayerBackendState::Unavailable`]
+    /// otherwise.
+    #[must_use]
+    pub fn new(config: MediaPlayerConfig) -> Self {
+        let probe = probe_libmpv();
+        Self::from_probe_result(config, probe, probe_angle_available())
+    }
+
+    /// Creates a deterministic simulated player regardless of whether `libmpv` is installed.
+    /// Ideal for UI integration tests and `--visual-capture`.
+    #[must_use]
+    pub fn with_simulated_preview(config: MediaPlayerConfig) -> Self {
+        let reason = "explicit simulated preview mode".to_string();
+        Self::build_simulated(config, reason)
+    }
+
+    /// Creates a player explicitly configured as unavailable (for testing missing-DLL handling).
+    #[must_use]
+    pub fn unavailable(config: MediaPlayerConfig, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self::build_unavailable(config, reason)
+    }
+
+    pub(crate) fn from_probe_result(
+        config: MediaPlayerConfig,
+        probe: LibmpvProbeStatus,
+        angle_available: bool,
+    ) -> Self {
+        match probe {
+            LibmpvProbeStatus::Available(info) => {
+                let target_mode = if config.prefer_dx12_zero_copy && angle_available {
+                    RenderPipelineMode::Dx12AngleZeroCopy
+                } else {
+                    RenderPipelineMode::CpuRgbaFallback
+                };
+
+                // Open a live software render session by default so `MediaPlayer` stays Send
+                // and immediately capable of rendering RGBA frames; callers on a dedicated
+                // Windows DX12/ANGLE thread can upgrade via `angle::AngleContext` + `MpvSession::try_new_opengl`.
+                let session_opts = MpvSessionOptions {
+                    audio_output: config.audio_output.clone(),
+                    render_pacing: false,
+                };
+                match MpvSession::try_new_software(session_opts) {
+                    Ok(mut session) => {
+                        let vol = config.default_volume.clamp(0.0, 1.0);
+                        let _ = session.set_volume_percent(f64::from(vol) * 100.0);
+                        let backend_state = PlayerBackendState::Ready {
+                            render_mode: target_mode,
+                            libmpv_version: Some(info.version_string()),
+                        };
+                        let snapshot = PlaybackSnapshot {
+                            state: PlaybackState::Idle,
+                            volume: vol,
+                            speed: 1.0,
+                            backend: target_mode.to_video_backend_kind(),
+                            render_mode: target_mode,
+                            backend_state: backend_state.clone(),
+                            ..PlaybackSnapshot::default()
+                        };
+                        Self {
+                            config,
+                            backend: BackendImpl::LiveSoftware(Box::new(session)),
+                            backend_state,
+                            render_mode: target_mode,
+                            frame_slot: Arc::new(VideoFrameSlot::new()),
+                            snapshot,
+                            next_external_sub_id: 100,
+                        }
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        if config.allow_simulated_fallback {
+                            Self::build_simulated(config, reason)
+                        } else {
+                            Self::build_unavailable(config, reason)
+                        }
+                    }
+                }
+            }
+            LibmpvProbeStatus::Unavailable { reason, .. } => {
+                if config.allow_simulated_fallback {
+                    Self::build_simulated(config, reason)
+                } else {
+                    Self::build_unavailable(config, reason)
+                }
+            }
+        }
+    }
+
+    fn build_simulated(config: MediaPlayerConfig, reason: String) -> Self {
+        let vol = config.default_volume.clamp(0.0, 1.0);
+        let backend_state = PlayerBackendState::DegradedSimulated { reason };
+        let snapshot = PlaybackSnapshot {
+            state: PlaybackState::Idle,
+            volume: vol,
+            speed: 1.0,
+            render_mode: RenderPipelineMode::SimulatedPreview,
+            backend_state: backend_state.clone(),
+            ..PlaybackSnapshot::default()
+        };
+        Self {
+            config,
+            backend: BackendImpl::Simulated { generator: None },
+            backend_state,
+            render_mode: RenderPipelineMode::SimulatedPreview,
+            frame_slot: Arc::new(VideoFrameSlot::new()),
+            snapshot,
+            next_external_sub_id: 100,
+        }
+    }
+
+    fn build_unavailable(config: MediaPlayerConfig, reason: String) -> Self {
+        let vol = config.default_volume.clamp(0.0, 1.0);
+        let backend_state = PlayerBackendState::Unavailable {
+            reason: reason.clone(),
+        };
+        let snapshot = PlaybackSnapshot {
+            state: PlaybackState::Idle,
+            volume: vol,
+            speed: 1.0,
+            render_mode: RenderPipelineMode::CpuRgbaFallback,
+            backend_state: backend_state.clone(),
+            error: Some(reason.clone()),
+            ..PlaybackSnapshot::default()
+        };
+        Self {
+            config,
+            backend: BackendImpl::Unavailable(reason),
+            backend_state,
+            render_mode: RenderPipelineMode::CpuRgbaFallback,
+            frame_slot: Arc::new(VideoFrameSlot::new()),
+            snapshot,
+            next_external_sub_id: 100,
+        }
+    }
+
+    /// Shared frame slot ready to be polled by the NanaUI renderer for `HostTexture` uploads.
+    #[must_use]
+    pub fn frame_slot(&self) -> Arc<VideoFrameSlot> {
+        Arc::clone(&self.frame_slot)
+    }
+
+    #[must_use]
+    pub fn backend_state(&self) -> &PlayerBackendState {
+        &self.backend_state
+    }
+
+    #[must_use]
+    pub fn render_mode(&self) -> RenderPipelineMode {
+        self.render_mode
+    }
+
+    /// Opens a local file path or streaming URL (including local HTTP Range bridge URLs).
+    pub fn open(&mut self, source_url_or_path: &str) -> Result<(), MediaError> {
+        let trimmed = source_url_or_path.trim();
+        if trimmed.is_empty() {
+            return Err(MediaError::OpenFailed {
+                uri: source_url_or_path.to_string(),
+                reason: "source URL or path must not be empty".into(),
+            });
+        }
+
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => {
+                let err = MediaError::BackendUnavailable(reason.clone());
+                self.snapshot.error = Some(err.to_string());
+                Err(err)
+            }
+            BackendImpl::LiveSoftware(session) => {
+                self.frame_slot.clear();
+                session.load(trimmed)?;
+                let _ = session.play();
+                self.snapshot.source = Some(trimmed.to_string());
+                self.snapshot.state = PlaybackState::Buffering;
+                self.snapshot.playing = true;
+                self.snapshot.position_secs = 0.0;
+                self.snapshot.buffered_until_secs = 0.0;
+                self.snapshot.buffered_secs = 0.0;
+                self.snapshot.error = None;
+                Ok(())
+            }
+            BackendImpl::Simulated { generator } => {
+                let (w, h) = self.config.simulated_resolution;
+                let duration = self.config.simulated_duration_secs.max(1.0);
+                let frame_gen = SimulatedFrameGenerator::from_source(trimmed);
+                let pixels = frame_gen.generate_rgba(w, h, 0.0);
+                self.frame_slot.publish_rgba(
+                    w,
+                    h,
+                    w as usize * 4,
+                    0.0,
+                    pixels,
+                    RenderPipelineMode::SimulatedPreview,
+                );
+                *generator = Some(frame_gen);
+
+                self.snapshot.source = Some(trimmed.to_string());
+                self.snapshot.state = PlaybackState::Playing;
+                self.snapshot.playing = true;
+                self.snapshot.position_secs = 0.0;
+                self.snapshot.duration_secs = duration;
+                self.snapshot.buffered_until_secs = (duration * 0.25).min(duration);
+                self.snapshot.buffered_secs = self.snapshot.buffered_until_secs;
+                self.snapshot.video_width = w;
+                self.snapshot.video_height = h;
+                self.snapshot.hwdec_name = Some("simulated".to_string());
+                self.snapshot.tracks = default_simulated_tracks();
+                self.snapshot.active_subtitle_track = Some(1);
+                self.snapshot.error = None;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn play(&mut self) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.play()?;
+                self.snapshot.playing = true;
+                if self.snapshot.source.is_some() {
+                    self.snapshot.state = PlaybackState::Playing;
+                }
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => {
+                if self.snapshot.source.is_none() {
+                    return Err(MediaError::CommandFailed("no media loaded".into()));
+                }
+                if self.snapshot.state == PlaybackState::Ended {
+                    self.snapshot.position_secs = 0.0;
+                }
+                self.snapshot.playing = true;
+                self.snapshot.state = PlaybackState::Playing;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn pause(&mut self) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.pause()?;
+                self.snapshot.playing = false;
+                if self.snapshot.source.is_some() {
+                    self.snapshot.state = PlaybackState::Paused;
+                }
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => {
+                if self.snapshot.source.is_none() {
+                    return Err(MediaError::CommandFailed("no media loaded".into()));
+                }
+                self.snapshot.playing = false;
+                self.snapshot.state = PlaybackState::Paused;
+                Ok(())
+            }
+        }
+    }
+
+    /// Toggles between playing and paused, returning the new `playing` state.
+    pub fn toggle_play(&mut self) -> Result<bool, MediaError> {
+        if self.snapshot.playing {
+            self.pause()?;
+            Ok(false)
+        } else {
+            self.play()?;
+            Ok(true)
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.stop()?;
+                self.frame_slot.clear();
+                self.snapshot.state = PlaybackState::Idle;
+                self.snapshot.playing = false;
+                self.snapshot.position_secs = 0.0;
+                self.snapshot.source = None;
+                Ok(())
+            }
+            BackendImpl::Simulated { generator } => {
+                *generator = None;
+                self.frame_slot.clear();
+                self.snapshot.state = PlaybackState::Idle;
+                self.snapshot.playing = false;
+                self.snapshot.position_secs = 0.0;
+                self.snapshot.buffered_until_secs = 0.0;
+                self.snapshot.buffered_secs = 0.0;
+                self.snapshot.source = None;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn seek(&mut self, secs: f64) -> Result<(), MediaError> {
+        if !secs.is_finite() || secs < 0.0 {
+            return Err(MediaError::CommandFailed(
+                "seek position must be a non-negative finite number".into(),
+            ));
+        }
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.seek(secs)?;
+                self.snapshot.position_secs = secs;
+                Ok(())
+            }
+            BackendImpl::Simulated { generator } => {
+                if self.snapshot.source.is_none() {
+                    return Err(MediaError::CommandFailed("no media loaded".into()));
+                }
+                let clamped = secs.min(self.snapshot.duration_secs);
+                self.snapshot.position_secs = clamped;
+                self.snapshot.buffered_until_secs =
+                    (clamped + 180.0).min(self.snapshot.duration_secs);
+                self.snapshot.buffered_secs =
+                    (self.snapshot.buffered_until_secs - clamped).max(0.0);
+                if clamped >= self.snapshot.duration_secs {
+                    self.snapshot.state = PlaybackState::Ended;
+                    self.snapshot.playing = false;
+                } else if self.snapshot.state == PlaybackState::Ended {
+                    self.snapshot.state = PlaybackState::Paused;
+                }
+                if let Some(frame_gen) = generator.as_ref() {
+                    let (w, h) = self.config.simulated_resolution;
+                    let pixels = frame_gen.generate_rgba(w, h, clamped);
+                    self.frame_slot.publish_rgba(
+                        w,
+                        h,
+                        w as usize * 4,
+                        clamped,
+                        pixels,
+                        RenderPipelineMode::SimulatedPreview,
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Sets normalized volume in `0.0..=1.0`.
+    pub fn set_volume(&mut self, volume: f32) -> Result<(), MediaError> {
+        if !volume.is_finite() {
+            return Err(MediaError::CommandFailed("volume must be finite".into()));
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        if let BackendImpl::LiveSoftware(session) = &mut self.backend {
+            session.set_volume_percent(f64::from(clamped) * 100.0)?;
+        }
+        self.snapshot.volume = clamped;
+        Ok(())
+    }
+
+    pub fn set_muted(&mut self, muted: bool) -> Result<(), MediaError> {
+        if let BackendImpl::LiveSoftware(session) = &mut self.backend {
+            session.set_muted(muted)?;
+        }
+        self.snapshot.muted = muted;
+        Ok(())
+    }
+
+    /// Sets playback rate multiplier (clamped to `0.25..=4.0`).
+    pub fn set_speed(&mut self, speed: f64) -> Result<(), MediaError> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(MediaError::CommandFailed(
+                "speed must be a positive finite number".into(),
+            ));
+        }
+        let clamped = speed.clamp(0.25, 4.0);
+        if let BackendImpl::LiveSoftware(session) = &mut self.backend {
+            session.set_speed(clamped)?;
+        }
+        self.snapshot.speed = clamped;
+        Ok(())
+    }
+
+    /// Selects a subtitle track by ID, or disables subtitles with `None`.
+    pub fn set_subtitle_track(&mut self, track_id: Option<i64>) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.set_subtitle_track(track_id)?;
+                self.snapshot.active_subtitle_track = track_id;
+                update_selected_subtitle(&mut self.snapshot.tracks, track_id);
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => {
+                if let Some(id) = track_id
+                    && !self
+                        .snapshot
+                        .tracks
+                        .iter()
+                        .any(|t| t.kind == TrackKind::Subtitle && t.id == id)
+                {
+                    return Err(MediaError::CommandFailed(format!(
+                        "subtitle track {id} does not exist"
+                    )));
+                }
+                self.snapshot.active_subtitle_track = track_id;
+                update_selected_subtitle(&mut self.snapshot.tracks, track_id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Loads and selects an external subtitle file (`.ass`, `.srt`, `.vtt`).
+    pub fn add_external_subtitle(&mut self, path_or_url: &str) -> Result<i64, MediaError> {
+        let trimmed = path_or_url.trim();
+        if trimmed.is_empty() {
+            return Err(MediaError::CommandFailed(
+                "external subtitle path must not be empty".into(),
+            ));
+        }
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                let id = session.add_external_subtitle(trimmed)?;
+                self.snapshot.active_subtitle_track = Some(id);
+                self.snapshot.tracks = session.tracks();
+                Ok(id)
+            }
+            BackendImpl::Simulated { .. } => {
+                let id = self.next_external_sub_id;
+                self.next_external_sub_id += 1;
+                let file_name = std::path::Path::new(trimmed)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(trimmed)
+                    .to_string();
+                self.snapshot.tracks.push(MediaTrack {
+                    id,
+                    kind: TrackKind::Subtitle,
+                    title: Some(file_name),
+                    lang: Some("und".into()),
+                    codec: Some("ass".into()),
+                    selected: true,
+                    external: true,
+                });
+                update_selected_subtitle(&mut self.snapshot.tracks, Some(id));
+                self.snapshot.active_subtitle_track = Some(id);
+                Ok(id)
+            }
+        }
+    }
+
+    /// Advances playback time (for simulated mode) or pumps events & renders a frame into [`VideoFrameSlot`].
+    pub fn tick(&mut self, delta_secs: f64) {
+        let dt = if delta_secs.is_finite() && delta_secs > 0.0 {
+            delta_secs
+        } else {
+            0.0
+        };
+        match &mut self.backend {
+            BackendImpl::Unavailable(_) => {}
+            BackendImpl::LiveSoftware(_) => {
+                let _ = self.poll_snapshot();
+                let w = self.snapshot.video_width.max(640);
+                let h = self.snapshot.video_height.max(360);
+                let _ = self.render_frame_to_slot(w, h);
+            }
+            BackendImpl::Simulated { generator } => {
+                if self.snapshot.playing && self.snapshot.state == PlaybackState::Playing {
+                    let next_pos = self.snapshot.position_secs + dt * self.snapshot.speed;
+                    if next_pos >= self.snapshot.duration_secs {
+                        self.snapshot.position_secs = self.snapshot.duration_secs;
+                        self.snapshot.playing = false;
+                        self.snapshot.state = PlaybackState::Ended;
+                    } else {
+                        self.snapshot.position_secs = next_pos;
+                        self.snapshot.buffered_until_secs =
+                            (next_pos + 180.0).min(self.snapshot.duration_secs);
+                        self.snapshot.buffered_secs =
+                            (self.snapshot.buffered_until_secs - next_pos).max(0.0);
+                    }
+                    if let Some(frame_gen) = generator.as_ref() {
+                        let (w, h) = self.config.simulated_resolution;
+                        let pixels = frame_gen.generate_rgba(w, h, self.snapshot.position_secs);
+                        self.frame_slot.publish_rgba(
+                            w,
+                            h,
+                            w as usize * 4,
+                            self.snapshot.position_secs,
+                            pixels,
+                            RenderPipelineMode::SimulatedPreview,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders a frame at `(width, height)` into [`VideoFrameSlot`], returning the new generation.
+    pub fn render_frame_to_slot(&mut self, width: u32, height: u32) -> Option<u64> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        match &mut self.backend {
+            BackendImpl::Unavailable(_) => None,
+            BackendImpl::LiveSoftware(session) => {
+                let (pixels, stride, pts) = session.render_software_rgba(width, height)?;
+                Some(self.frame_slot.publish_rgba(
+                    width,
+                    height,
+                    stride,
+                    pts,
+                    pixels,
+                    RenderPipelineMode::CpuRgbaFallback,
+                ))
+            }
+            BackendImpl::Simulated { generator } => {
+                let frame_gen = generator.as_ref()?;
+                let pixels = frame_gen.generate_rgba(width, height, self.snapshot.position_secs);
+                Some(self.frame_slot.publish_rgba(
+                    width,
+                    height,
+                    width as usize * 4,
+                    self.snapshot.position_secs,
+                    pixels,
+                    RenderPipelineMode::SimulatedPreview,
+                ))
+            }
+        }
+    }
+
+    /// Refreshes and returns the latest UI-facing [`PlaybackSnapshot`].
+    #[must_use]
+    pub fn poll_snapshot(&mut self) -> PlaybackSnapshot {
+        if let BackendImpl::LiveSoftware(session) = &mut self.backend {
+            while let Some(ev) = session.poll_event() {
+                match ev {
+                    MpvSessionEvent::FileLoaded | MpvSessionEvent::PlaybackRestart => {
+                        self.snapshot.state = if session.paused() {
+                            PlaybackState::Paused
+                        } else {
+                            PlaybackState::Playing
+                        };
+                        self.snapshot.playing = !session.paused();
+                        self.snapshot.error = None;
+                    }
+                    MpvSessionEvent::Ended => {
+                        self.snapshot.state = PlaybackState::Ended;
+                        self.snapshot.playing = false;
+                    }
+                    MpvSessionEvent::Stopped => {
+                        self.snapshot.state = PlaybackState::Idle;
+                        self.snapshot.playing = false;
+                    }
+                    MpvSessionEvent::Error(msg) => {
+                        self.snapshot.error = Some(msg);
+                    }
+                    MpvSessionEvent::Shutdown => {
+                        self.snapshot.state = PlaybackState::Idle;
+                        self.snapshot.playing = false;
+                        self.snapshot.error = Some("mpv core shut down".into());
+                    }
+                }
+            }
+
+            if let Some(pos) = session.time_pos() {
+                self.snapshot.position_secs = pos.max(0.0);
+            }
+            if let Some(dur) = session.duration() {
+                self.snapshot.duration_secs = dur.max(0.0);
+            }
+            if let Some(cache_time) = session.buffered_until_secs() {
+                self.snapshot.buffered_until_secs = cache_time.max(self.snapshot.position_secs);
+                self.snapshot.buffered_secs =
+                    (self.snapshot.buffered_until_secs - self.snapshot.position_secs).max(0.0);
+            }
+            if let Some(vol) = session.volume_percent() {
+                self.snapshot.volume = (vol / 100.0).clamp(0.0, 1.0) as f32;
+            }
+            self.snapshot.muted = session.muted();
+            if let Some(speed) = session.speed() {
+                self.snapshot.speed = speed;
+            }
+            if let Some((w, h)) = session.video_dimensions() {
+                self.snapshot.video_width = w;
+                self.snapshot.video_height = h;
+            }
+            self.snapshot.hwdec_name = session.hwdec_current();
+            self.snapshot.tracks = session.tracks();
+            self.snapshot.active_subtitle_track = self
+                .snapshot
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Subtitle && t.selected)
+                .map(|t| t.id);
+        }
+
+        self.snapshot.clone()
+    }
+}
+
+impl PlayerController for MediaPlayer {
+    fn open(&mut self, uri: &str) -> Result<(), MediaError> {
+        MediaPlayer::open(self, uri)
+    }
+
+    fn play(&mut self) -> Result<(), MediaError> {
+        MediaPlayer::play(self)
+    }
+
+    fn pause(&mut self) -> Result<(), MediaError> {
+        MediaPlayer::pause(self)
+    }
+
+    fn seek(&mut self, position_secs: f64) -> Result<(), MediaError> {
+        MediaPlayer::seek(self, position_secs)
+    }
+
+    fn set_volume(&mut self, volume: f32) -> Result<(), MediaError> {
+        MediaPlayer::set_volume(self, volume)
+    }
+
+    fn snapshot(&self) -> PlaybackSnapshot {
+        self.snapshot.clone()
+    }
+}
+
+fn probe_angle_available() -> bool {
+    #[cfg(windows)]
+    {
+        crate::angle::probe_angle_runtime().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn update_selected_subtitle(tracks: &mut [MediaTrack], active: Option<i64>) {
+    for track in tracks.iter_mut() {
+        if track.kind == TrackKind::Subtitle {
+            track.selected = active == Some(track.id);
+        }
+    }
+}
+
+fn default_simulated_tracks() -> Vec<MediaTrack> {
+    vec![
+        MediaTrack {
+            id: 1,
+            kind: TrackKind::Video,
+            title: Some("HEVC 10-bit 1080p".into()),
+            lang: Some("jpn".into()),
+            codec: Some("hevc".into()),
+            selected: true,
+            external: false,
+        },
+        MediaTrack {
+            id: 1,
+            kind: TrackKind::Audio,
+            title: Some("Japanese AAC 2.0".into()),
+            lang: Some("jpn".into()),
+            codec: Some("aac".into()),
+            selected: true,
+            external: false,
+        },
+        MediaTrack {
+            id: 1,
+            kind: TrackKind::Subtitle,
+            title: Some("简日双语 (ASS)".into()),
+            lang: Some("chs".into()),
+            codec: Some("ass".into()),
+            selected: true,
+            external: false,
+        },
+        MediaTrack {
+            id: 2,
+            kind: TrackKind::Subtitle,
+            title: Some("繁日雙語 (ASS)".into()),
+            lang: Some("cht".into()),
+            codec: Some("ass".into()),
+            selected: false,
+            external: false,
+        },
+    ]
+}
