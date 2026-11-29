@@ -4,14 +4,17 @@
 //! - [`anineko_download::DownloadManager`] (`librqbit` + HTTP/HLS + speed limiter + NTFS hardlink + local HTTP Range stream bridge)
 //! - [`anineko_media::MediaPlayer`] (dynamic `libmpv` + DX12/ANGLE zero-copy / CPU RGBA / simulated preview + [`VideoFrameSlot`])
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
     AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
-    DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, MediaSourceItem,
-    PlayerSettings, ScheduleDay, SpeedLimitMode, StorageIntent, SuperResolutionPreference,
+    DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
+    MediaSourceItem, PlayerSettings, ScheduleDay, SpeedLimitMode, StorageIntent,
+    SuperResolutionPreference,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
@@ -29,9 +32,32 @@ use anineko_tracker::{
     StoredToken, TrackerError, TrackerService, calendar_to_schedule_days,
 };
 
+use crate::SubjectId;
 use crate::services::{
     AppServiceHooks, BangumiAsyncEvent, DiscoverQueryRequest, DiscoverQueryResponse,
+    DownloadAsyncEvent, SourcesQueryResponse,
 };
+
+/// Target cadence for the dedicated background video playback pump (~30 FPS).
+const PLAYER_PUMP_CADENCE: Duration = Duration::from_millis(33);
+
+#[derive(Debug)]
+enum PlayerCommand {
+    Open { uri: String },
+    SetPlaying(bool),
+    Seek(f64),
+    SetVolume(f32),
+    SetEnhancement(VideoEnhancementConfig),
+    Shutdown,
+}
+
+#[derive(Debug, Default)]
+struct PlayerPumpQueue {
+    commands: VecDeque<PlayerCommand>,
+    playing: bool,
+    watch_active: bool,
+    shutdown: bool,
+}
 
 /// Startup configuration for [`LiveServiceHooks`].
 #[derive(Debug, Clone)]
@@ -79,14 +105,24 @@ pub struct LiveServiceHooks {
     sources: Arc<SourceAggregator>,
     source_pref: RwLock<SourcePreference>,
     downloads: DownloadHandle,
-    player: Mutex<MediaPlayer>,
+    last_dl_revision: Mutex<u64>,
+    player_pump: Arc<(Mutex<PlayerPumpQueue>, Condvar)>,
+    player_thread: Mutex<Option<JoinHandle<()>>>,
+    latest_playback_snapshot: Arc<RwLock<Option<PlaybackSnapshot>>>,
+    latest_enhancement: Arc<RwLock<crate::EnhancementTelemetry>>,
     frame_slot: Arc<VideoFrameSlot>,
-    last_player_tick: Mutex<Instant>,
     discover_tx: mpsc::Sender<DiscoverQueryResponse>,
     discover_rx: Mutex<mpsc::Receiver<DiscoverQueryResponse>>,
     bangumi_tx: mpsc::Sender<BangumiAsyncEvent>,
     bangumi_rx: Mutex<mpsc::Receiver<BangumiAsyncEvent>>,
+    sources_tx: mpsc::Sender<SourcesQueryResponse>,
+    sources_rx: Mutex<mpsc::Receiver<SourcesQueryResponse>>,
+    download_events_tx: mpsc::Sender<DownloadAsyncEvent>,
+    download_events_rx: Mutex<mpsc::Receiver<DownloadAsyncEvent>>,
+    library_scan_tx: mpsc::Sender<Vec<LocalMediaItem>>,
+    library_scan_rx: Mutex<mpsc::Receiver<Vec<LocalMediaItem>>>,
     oauth_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    shut_down: AtomicBool,
 }
 
 impl std::fmt::Debug for LiveServiceHooks {
@@ -164,8 +200,29 @@ impl LiveServiceHooks {
             MediaPlayer::new(player_cfg)
         };
         let frame_slot = player.frame_slot();
+        let initial_enhancement = enhancement_telemetry_from_media(
+            player.display_capabilities(),
+            player.enhancement_status(),
+        );
+        let latest_playback_snapshot = Arc::new(RwLock::new(None));
+        let latest_enhancement = Arc::new(RwLock::new(initial_enhancement));
+        let player_pump = Arc::new((Mutex::new(PlayerPumpQueue::default()), Condvar::new()));
+
+        let pump_queue = Arc::clone(&player_pump);
+        let pump_snapshot = Arc::clone(&latest_playback_snapshot);
+        let pump_enhancement = Arc::clone(&latest_enhancement);
+        let player_thread = std::thread::Builder::new()
+            .name("anineko-player-pump".into())
+            .spawn(move || {
+                run_player_pump_loop(player, pump_queue, pump_snapshot, pump_enhancement);
+            })
+            .map_err(|err| format!("failed to spawn anineko-player-pump thread: {err}"))?;
+
         let (discover_tx, discover_rx) = mpsc::channel();
         let (bangumi_tx, bangumi_rx) = mpsc::channel();
+        let (sources_tx, sources_rx) = mpsc::channel();
+        let (download_events_tx, download_events_rx) = mpsc::channel();
+        let (library_scan_tx, library_scan_rx) = mpsc::channel();
 
         Ok(Arc::new(Self {
             tokio_rt,
@@ -174,15 +231,70 @@ impl LiveServiceHooks {
             sources,
             source_pref: RwLock::new(source_pref),
             downloads,
-            player: Mutex::new(player),
+            last_dl_revision: Mutex::new(0),
+            player_pump,
+            player_thread: Mutex::new(Some(player_thread)),
+            latest_playback_snapshot,
+            latest_enhancement,
             frame_slot,
-            last_player_tick: Mutex::new(Instant::now()),
             discover_tx,
             discover_rx: Mutex::new(discover_rx),
             bangumi_tx,
             bangumi_rx: Mutex::new(bangumi_rx),
+            sources_tx,
+            sources_rx: Mutex::new(sources_rx),
+            download_events_tx,
+            download_events_rx: Mutex::new(download_events_rx),
+            library_scan_tx,
+            library_scan_rx: Mutex::new(library_scan_rx),
             oauth_cancel: Mutex::new(None),
+            shut_down: AtomicBool::new(false),
         }))
+    }
+
+    fn enqueue_player_command(&self, cmd: PlayerCommand) {
+        let (queue_lock, cvar) = &*self.player_pump;
+        if let Ok(mut queue) = queue_lock.lock() {
+            match &cmd {
+                PlayerCommand::Open { .. } => {
+                    queue.playing = true;
+                }
+                PlayerCommand::SetPlaying(playing) => {
+                    queue.playing = *playing;
+                }
+                PlayerCommand::Seek(_) => {
+                    // Coalesce queued seek commands so rapid scrubbing never builds backlog.
+                    if matches!(queue.commands.back(), Some(PlayerCommand::Seek(_))) {
+                        queue.commands.pop_back();
+                    }
+                }
+                PlayerCommand::SetVolume(_) => {
+                    if matches!(queue.commands.back(), Some(PlayerCommand::SetVolume(_))) {
+                        queue.commands.pop_back();
+                    }
+                }
+                PlayerCommand::Shutdown => {
+                    queue.shutdown = true;
+                }
+                PlayerCommand::SetEnhancement(_) => {}
+            }
+            queue.commands.push_back(cmd);
+            cvar.notify_one();
+        }
+    }
+
+    fn stop_player_pump(&self) {
+        let (queue_lock, cvar) = &*self.player_pump;
+        if let Ok(mut queue) = queue_lock.lock() {
+            queue.shutdown = true;
+            queue.commands.push_back(PlayerCommand::Shutdown);
+            cvar.notify_all();
+        }
+        if let Ok(mut handle_guard) = self.player_thread.lock()
+            && let Some(handle) = handle_guard.take()
+        {
+            let _ = handle.join();
+        }
     }
 
     /// Direct reference to the underlying [`TrackerService`].
@@ -210,8 +322,14 @@ impl LiveServiceHooks {
         }
     }
 
-    /// Explicitly flushes persisted download state and shuts down the background manager cleanly.
+    /// Explicitly stops the playback pump thread, flushes dirty tracker & download persistence,
+    /// and shuts down the background download manager cleanly.
     pub fn shutdown(&self) {
+        self.stop_player_pump();
+        let _ = self.tracker.flush_cache_if_dirty();
+        if self.shut_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let handle = self.downloads.clone();
         self.tokio_rt.block_on(async move {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle.flush_persistence()).await;
@@ -222,6 +340,11 @@ impl LiveServiceHooks {
 
 impl Drop for LiveServiceHooks {
     fn drop(&mut self) {
+        self.stop_player_pump();
+        let _ = self.tracker.flush_cache_if_dirty();
+        if self.shut_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let handle = self.downloads.clone();
         self.tokio_rt.block_on(async move {
             let _ =
@@ -535,12 +658,10 @@ impl AppServiceHooks for LiveServiceHooks {
         }
         let schedule = calendar_to_schedule_days(&calendar);
         let mut subjects = Vec::new();
+        let mut seen_ids = HashSet::new();
         for (_, items) in calendar {
             for sub in items {
-                if !subjects
-                    .iter()
-                    .any(|existing: &BangumiSubject| existing.id == sub.id)
-                {
+                if seen_ids.insert(sub.id) {
                     subjects.push(sub);
                 }
             }
@@ -634,13 +755,54 @@ impl AppServiceHooks for LiveServiceHooks {
             .filter(|items| !items.is_empty())
     }
 
+    fn submit_sources_query(
+        &self,
+        subject_id: SubjectId,
+        episode_number: f32,
+        query: SourceQuery,
+    ) -> bool {
+        let sources = Arc::clone(&self.sources);
+        let pref = self
+            .source_pref
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        let tx = self.sources_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let items = sources.search(&query, &pref).unwrap_or_default();
+            let _ = tx.send(SourcesQueryResponse {
+                subject_id,
+                episode_number,
+                items,
+            });
+        });
+        true
+    }
+
+    fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
+        let Ok(rx) = self.sources_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(resp) = rx.try_recv() {
+            out.push(resp);
+        }
+        out
+    }
+
     fn on_download_enqueued(&self, request: &AddDownloadRequest) -> Option<DownloadTaskSnapshot> {
+        let _ = self.submit_download_enqueue(request);
+        None
+    }
+
+    fn submit_download_enqueue(&self, request: &AddDownloadRequest) -> bool {
         let handle = self.downloads.clone();
         let req = request.clone();
         let uri_lower = req.uri.trim().to_ascii_lowercase();
         let is_torrent = uri_lower.starts_with("magnet:") || uri_lower.ends_with(".torrent");
+        let tx = self.download_events_tx.clone();
 
-        let added_id = self.tokio_rt.block_on(async move {
+        self.tokio_rt.spawn(async move {
             let fut = async {
                 if is_torrent {
                     handle.add_magnet(req, None).await
@@ -648,14 +810,28 @@ impl AppServiceHooks for LiveServiceHooks {
                     handle.add_http(req, None).await
                 }
             };
-            tokio::time::timeout(Duration::from_secs(3), fut)
-                .await
-                .ok()
-                .and_then(Result::ok)
-        })?;
-
-        let snap = self.downloads.latest_snapshot();
-        snap.tasks.into_iter().find(|t| t.id == added_id)
+            match tokio::time::timeout(Duration::from_secs(5), fut).await {
+                Ok(Ok(added_id)) => {
+                    let snap = handle.latest_snapshot();
+                    if let Some(task) = snap.tasks.into_iter().find(|t| t.id == added_id) {
+                        let _ = tx.send(DownloadAsyncEvent::Enqueued(Box::new(task)));
+                    } else {
+                        let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(format!(
+                            "任务 {added_id} 已提交但暂未返回快照"
+                        )));
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(err.to_string()));
+                }
+                Err(_) => {
+                    let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(
+                        "添加下载任务超时，请检查磁力链或网络连接".into(),
+                    ));
+                }
+            }
+        });
+        true
     }
 
     fn on_download_paused(&self, id: &DownloadId) {
@@ -734,18 +910,76 @@ impl AppServiceHooks for LiveServiceHooks {
         });
     }
 
-    fn on_start_streaming(&self, id: &DownloadId, file_index: usize) -> Option<String> {
+    fn on_start_streaming(&self, _id: &DownloadId, _file_index: usize) -> Option<String> {
+        None
+    }
+
+    fn submit_start_streaming(
+        &self,
+        id: &DownloadId,
+        file_index: usize,
+        subject_id: SubjectId,
+        episode_id: u64,
+    ) -> bool {
         let handle = self.downloads.clone();
         let id = id.clone();
-        self.tokio_rt.block_on(async move {
-            tokio::time::timeout(
+        let tx = self.download_events_tx.clone();
+        self.tokio_rt.spawn(async move {
+            let result = tokio::time::timeout(
                 Duration::from_secs(2),
-                handle.start_streaming(id, file_index),
+                handle.start_streaming(id.clone(), file_index),
             )
-            .await
-            .ok()
-            .and_then(Result::ok)
-        })
+            .await;
+            match result {
+                Ok(Ok(stream_uri)) => {
+                    let _ = tx.send(DownloadAsyncEvent::StreamingReady {
+                        download_id: id,
+                        subject_id,
+                        episode_id,
+                        stream_uri,
+                    });
+                }
+                _ => {
+                    let _ = tx.send(DownloadAsyncEvent::StreamingFailed {
+                        download_id: id,
+                        subject_id,
+                        episode_id,
+                    });
+                }
+            }
+        });
+        true
+    }
+
+    fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
+        let Ok(rx) = self.download_events_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    fn submit_local_library_scan(&self, user_dirs: Vec<String>) -> bool {
+        let tx = self.library_scan_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let items = crate::library::scan_user_library_dirs(&user_dirs, &[]);
+            let _ = tx.send(items);
+        });
+        true
+    }
+
+    fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
+        let Ok(rx) = self.library_scan_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(items) = rx.try_recv() {
+            out.push(items);
+        }
+        out
     }
 
     fn on_file_priority_changed(&self, id: &DownloadId, file_index: usize, priority: FilePriority) {
@@ -770,81 +1004,186 @@ impl AppServiceHooks for LiveServiceHooks {
     }
 
     fn poll_download_manager_snapshot(&self) -> Option<DownloadManagerSnapshot> {
-        Some(self.downloads.latest_snapshot())
+        let mut last_rev = self.last_dl_revision.lock().ok()?;
+        self.downloads.latest_snapshot_if_newer(&mut last_rev)
     }
 
     fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
-        if let Ok(mut player) = self.player.lock() {
-            let _ = player.open(uri);
-            let _ = player.play();
-            let _ = player.render_frame_to_slot(960, 540);
-        }
-        if let Ok(mut last) = self.last_player_tick.lock() {
-            *last = Instant::now();
-        }
+        self.enqueue_player_command(PlayerCommand::Open {
+            uri: uri.to_owned(),
+        });
     }
 
     fn on_playback_set_playing(&self, playing: bool) {
-        if let Ok(mut player) = self.player.lock() {
-            let _ = if playing {
-                player.play()
-            } else {
-                player.pause()
-            };
-        }
-        if let Ok(mut last) = self.last_player_tick.lock() {
-            *last = Instant::now();
-        }
+        self.enqueue_player_command(PlayerCommand::SetPlaying(playing));
     }
 
     fn on_playback_seek(&self, position_secs: f64) {
-        if let Ok(mut player) = self.player.lock() {
-            let _ = player.seek(position_secs);
-            let _ = player.render_frame_to_slot(960, 540);
-        }
+        self.enqueue_player_command(PlayerCommand::Seek(position_secs));
     }
 
     fn on_playback_volume(&self, volume: f32) {
-        if let Ok(mut player) = self.player.lock() {
-            let _ = player.set_volume(volume);
-        }
+        self.enqueue_player_command(PlayerCommand::SetVolume(volume));
     }
 
     fn on_video_enhancement_changed(&self, settings: &PlayerSettings) {
-        if let Ok(mut player) = self.player.lock() {
-            let cfg = player_settings_to_enhancement_config(settings);
-            let _ = player.set_enhancement_config(cfg);
-        }
+        let cfg = player_settings_to_enhancement_config(settings);
+        self.enqueue_player_command(PlayerCommand::SetEnhancement(cfg));
     }
 
     fn query_enhancement_telemetry(&self) -> Option<crate::EnhancementTelemetry> {
-        let player = self.player.lock().ok()?;
-        let caps = player.display_capabilities();
-        let status = player.enhancement_status();
-        Some(enhancement_telemetry_from_media(caps, status))
+        self.latest_enhancement
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+    }
+
+    fn set_watch_surface_active(&self, active: bool) {
+        let (queue_lock, cvar) = &*self.player_pump;
+        if let Ok(mut queue) = queue_lock.lock() {
+            let changed = queue.watch_active != active;
+            queue.watch_active = active;
+            if changed && active {
+                cvar.notify_one();
+            }
+        }
     }
 
     fn poll_playback_snapshot(&self) -> Option<PlaybackSnapshot> {
-        let dt = self
-            .last_player_tick
-            .lock()
+        self.latest_playback_snapshot
+            .read()
             .ok()
-            .map(|mut last| {
-                let now = Instant::now();
-                let elapsed = now.saturating_duration_since(*last);
-                *last = now;
-                elapsed.min(Duration::from_millis(250))
-            })
-            .unwrap_or_else(|| Duration::from_millis(33));
-
-        let mut player = self.player.lock().ok()?;
-        player.tick(dt.as_secs_f64());
-        let _ = player.render_frame_to_slot(960, 540);
-        Some(player.poll_snapshot())
+            .and_then(|guard| guard.clone())
     }
 
     fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
         Some(Arc::clone(&self.frame_slot))
+    }
+}
+
+fn run_player_pump_loop(
+    mut player: MediaPlayer,
+    pump: Arc<(Mutex<PlayerPumpQueue>, Condvar)>,
+    latest_snapshot: Arc<RwLock<Option<PlaybackSnapshot>>>,
+    latest_enhancement: Arc<RwLock<crate::EnhancementTelemetry>>,
+) {
+    let mut last_tick = Instant::now();
+    let mut next_tick = last_tick + PLAYER_PUMP_CADENCE;
+    let mut pending_cmds: Vec<PlayerCommand> = Vec::with_capacity(8);
+
+    loop {
+        let is_active;
+        {
+            let (queue_lock, cvar) = &*pump;
+            let Ok(mut queue) = queue_lock.lock() else {
+                break;
+            };
+            loop {
+                if queue.shutdown {
+                    return;
+                }
+                if !queue.commands.is_empty() {
+                    pending_cmds.extend(queue.commands.drain(..));
+                    is_active = queue.playing && queue.watch_active;
+                    break;
+                }
+                if queue.playing && queue.watch_active {
+                    let now = Instant::now();
+                    if now >= next_tick {
+                        is_active = true;
+                        break;
+                    }
+                    let wait = next_tick.saturating_duration_since(now);
+                    let Ok((guard, _)) = cvar.wait_timeout(queue, wait) else {
+                        return;
+                    };
+                    queue = guard;
+                } else {
+                    // Completely idle (paused or not on Watch): park on Condvar with zero CPU.
+                    let Ok(guard) = cvar.wait(queue) else {
+                        return;
+                    };
+                    queue = guard;
+                    last_tick = Instant::now();
+                    next_tick = last_tick;
+                }
+            }
+        }
+
+        let mut force_render = false;
+        let mut enhancement_dirty = false;
+        let mut did_work = !pending_cmds.is_empty();
+
+        for cmd in pending_cmds.drain(..) {
+            match cmd {
+                PlayerCommand::Open { uri } => {
+                    let gen_before = player.frame_slot().generation();
+                    let _ = player.open(&uri);
+                    let _ = player.play();
+                    last_tick = Instant::now();
+                    next_tick = last_tick + PLAYER_PUMP_CADENCE;
+                    if player.frame_slot().generation() == gen_before {
+                        force_render = true;
+                    }
+                }
+                PlayerCommand::SetPlaying(playing) => {
+                    let _ = if playing {
+                        player.play()
+                    } else {
+                        player.pause()
+                    };
+                    if playing {
+                        last_tick = Instant::now();
+                        next_tick = last_tick + PLAYER_PUMP_CADENCE;
+                    }
+                }
+                PlayerCommand::Seek(position_secs) => {
+                    let _ = player.seek(position_secs);
+                    force_render = true;
+                }
+                PlayerCommand::SetVolume(volume) => {
+                    let _ = player.set_volume(volume);
+                }
+                PlayerCommand::SetEnhancement(cfg) => {
+                    let _ = player.set_enhancement_config(cfg);
+                    enhancement_dirty = true;
+                }
+                PlayerCommand::Shutdown => {
+                    return;
+                }
+            }
+        }
+
+        if enhancement_dirty {
+            let telemetry = enhancement_telemetry_from_media(
+                player.display_capabilities(),
+                player.enhancement_status(),
+            );
+            if let Ok(mut guard) = latest_enhancement.write() {
+                *guard = telemetry;
+            }
+        }
+
+        let now = Instant::now();
+        if is_active && (force_render || now >= next_tick) {
+            let dt = now
+                .saturating_duration_since(last_tick)
+                .min(Duration::from_millis(250));
+            last_tick = now;
+            next_tick = now + PLAYER_PUMP_CADENCE;
+            let _ = player.tick_and_render(dt.as_secs_f64(), 960, 540);
+            did_work = true;
+        } else if force_render {
+            let _ = player.tick_and_render(0.0, 960, 540);
+            did_work = true;
+        }
+
+        if did_work {
+            let snap = player.poll_snapshot();
+            if let Ok(mut guard) = latest_snapshot.write() {
+                *guard = Some(snap);
+            }
+        }
     }
 }
 

@@ -10,7 +10,7 @@ pub mod services;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
@@ -40,7 +40,7 @@ pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
 pub use services::{
     AppServiceHooks, BangumiAsyncEvent, DiscoverQueryRequest, DiscoverQueryResponse,
-    DiscoverQueryTarget, NoopServiceHooks,
+    DiscoverQueryTarget, DownloadAsyncEvent, NoopServiceHooks, SourcesQueryResponse,
 };
 
 /// Strongly-typed Bangumi subject identifier.
@@ -1024,6 +1024,87 @@ pub enum AppAction {
     ReloadSettings,
 }
 
+/// Granular change flags returned by [`AninekoApp::tick_live_services_detailed`].
+///
+/// Enables the desktop shell to update playback progress in-place with zero page
+/// remounts when only `playback_time_only` changed on `Route::Watch(_)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickChanges {
+    /// Only playback position / duration / buffered runway advanced (no structural Watch change).
+    pub playback_time_only: bool,
+    /// Playback state, backend, stream URI, or VSR/HDR enhancement telemetry changed.
+    pub playback_structural: bool,
+    /// Download task snapshots or DHT node count changed.
+    pub downloads_changed: bool,
+    /// Asynchronous Bangumi Discover query responses arrived.
+    pub discover_changed: bool,
+    /// Asynchronous Bangumi account auth, collection sync, or subject detail events arrived.
+    pub bangumi_changed: bool,
+    /// Asynchronous media source query responses arrived.
+    pub sources_changed: bool,
+    /// Asynchronous local library folder scan results arrived.
+    pub library_changed: bool,
+}
+
+impl TickChanges {
+    /// Returns `true` if any live backend state changed on this tick.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.playback_time_only
+            || self.playback_structural
+            || self.downloads_changed
+            || self.discover_changed
+            || self.bangumi_changed
+            || self.sources_changed
+            || self.library_changed
+    }
+
+    /// Returns `true` when the active page for `route` must be remounted.
+    ///
+    /// Crucially returns `false` on `Route::Watch(_)` when ONLY `playback_time_only`
+    /// changed so 30–60 FPS video playback never unmounts the video surface or transport bar.
+    #[must_use]
+    pub const fn needs_page_remount(&self, route: Route) -> bool {
+        match route {
+            Route::Watch(_) => {
+                self.playback_structural || self.sources_changed || self.bangumi_changed
+            }
+            Route::Cache => self.downloads_changed,
+            Route::Discover => self.discover_changed || self.bangumi_changed,
+            Route::Tracking => self.bangumi_changed,
+            Route::Library => {
+                self.library_changed || self.downloads_changed || self.bangumi_changed
+            }
+            Route::Settings => self.bangumi_changed || self.playback_structural,
+        }
+    }
+
+    /// Returns `true` when shell chrome (sidebar download badge, account pill, or Watch header)
+    /// needs a remount. Returns `false` for pure playback time ticks.
+    #[must_use]
+    pub const fn needs_chrome_remount(&self) -> bool {
+        self.downloads_changed || self.bangumi_changed || self.playback_structural
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecommendationCacheKey {
+    catalog_revision: u64,
+    subject_count: usize,
+    first_sig: Option<(SubjectId, Option<CollectionStatus>)>,
+    last_sig: Option<(SubjectId, Option<CollectionStatus>)>,
+    active_subject_id: SubjectId,
+}
+
+#[derive(Debug, Clone)]
+struct RecommendationCache {
+    key: RecommendationCacheKey,
+    profile_tags: HashSet<String>,
+    reason: String,
+    anchor_tags: Vec<String>,
+    ranked_ids: Vec<SubjectId>,
+}
+
 /// Complete UI-independent application state machine for Anineko.
 pub struct AninekoApp {
     pub route: Route,
@@ -1031,6 +1112,9 @@ pub struct AninekoApp {
     pub settings: AppSettings,
     pub paths: AppPaths,
     pub catalog: DemoCatalog,
+    subject_index: HashMap<SubjectId, usize>,
+    catalog_revision: u64,
+    rec_cache: RwLock<Option<RecommendationCache>>,
     pub activity_heatmap: Vec<ActivityDay>,
 
     // Live Bangumi state
@@ -1094,6 +1178,13 @@ pub struct AninekoApp {
     pub library_view_mode: LocalLibraryViewMode,
     pub add_library_dialog_open: bool,
     pub local_media_items: Vec<LocalMediaItem>,
+    pending_local_library_scan: bool,
+    notify_local_scan_complete: bool,
+
+    // Async background tracking for sources & download enqueue/stream-start
+    pending_sources_queries: usize,
+    pending_sources_target: Option<(SubjectId, f32)>,
+    pending_download_ops: usize,
 
     // Overlays & Toasts
     pub command_palette_open: bool,
@@ -1187,12 +1278,16 @@ impl AninekoApp {
                 .unwrap_or_else(|| EnhancementTelemetry::from_settings(&settings.player)),
         };
 
+        let subject_index = build_subject_index(&catalog.subjects);
         let mut app = Self {
             route: Route::Tracking,
             previous_route: Route::Tracking,
             settings,
             paths,
             catalog,
+            subject_index,
+            catalog_revision: 1,
+            rec_cache: RwLock::new(None),
             activity_heatmap: demo_activity_heatmap(),
             bangumi_hydrated: false,
             trending_subject_ids,
@@ -1242,6 +1337,11 @@ impl AninekoApp {
             library_view_mode: LocalLibraryViewMode::PosterGrid,
             add_library_dialog_open: false,
             local_media_items: Vec::new(),
+            pending_local_library_scan: false,
+            notify_local_scan_complete: false,
+            pending_sources_queries: 0,
+            pending_sources_target: None,
+            pending_download_ops: 0,
             command_palette_open: false,
             command_query: String::new(),
             new_download_dialog_open: false,
@@ -1251,7 +1351,7 @@ impl AninekoApp {
             next_task_seq: 100,
             services,
         };
-        app.rescan_local_library();
+        app.request_local_library_rescan(false);
         app
     }
 
@@ -1281,7 +1381,7 @@ impl AninekoApp {
             if let Some(telemetry) = app.services.query_enhancement_telemetry() {
                 app.playback.enhancement = telemetry;
             }
-            app.rescan_local_library();
+            app.request_local_library_rescan(false);
         }
         Ok(app)
     }
@@ -1540,7 +1640,7 @@ impl AninekoApp {
             }
         }
 
-        self.catalog.subjects = final_subjects;
+        self.replace_subjects(final_subjects);
         if !trending_ids.is_empty() {
             self.trending_subject_ids = trending_ids;
         }
@@ -1599,7 +1699,7 @@ impl AninekoApp {
             }
         }
 
-        self.rescan_local_library();
+        self.request_local_library_rescan(false);
 
         true
     }
@@ -1610,15 +1710,27 @@ impl AninekoApp {
         self.services.video_frame_slot()
     }
 
-    /// Polls live backend snapshots (`DownloadManager` + `MediaPlayer`) on a throttled cadence
-    /// and merges updates into UI state without blocking the UI thread.
+    /// Notifies the media playback pump thread whether `Route::Watch(_)` is currently visible.
+    /// When `false`, the background playback pump parks on its condition variable with zero CPU.
+    pub fn set_watch_surface_active(&self, active: bool) {
+        self.services.set_watch_surface_active(active);
+    }
+
+    /// Polls live backend snapshots (`DownloadManager` + `MediaPlayer` + async queries) on a
+    /// throttled cadence and merges updates into UI state without blocking the UI thread.
     pub fn tick_live_services(&mut self) -> bool {
-        let mut changed = false;
+        self.tick_live_services_detailed().any()
+    }
+
+    /// Granular variant of [`Self::tick_live_services`] returning [`TickChanges`] so the desktop
+    /// shell can perform zero-remount in-place progress updates when only playback time advanced.
+    pub fn tick_live_services_detailed(&mut self) -> TickChanges {
+        let mut changes = TickChanges::default();
 
         if let Some(dl_snap) = self.services.poll_download_manager_snapshot() {
             if dl_snap.dht_nodes > 0 && self.dht_nodes != dl_snap.dht_nodes {
                 self.dht_nodes = dl_snap.dht_nodes;
-                changed = true;
+                changes.downloads_changed = true;
             }
             if !dl_snap.tasks.is_empty() {
                 for live_task in dl_snap.tasks {
@@ -1630,12 +1742,65 @@ impl AninekoApp {
                     {
                         if *existing != live_task {
                             *existing = live_task;
-                            changed = true;
+                            changes.downloads_changed = true;
                         }
                     } else {
                         self.catalog.downloads.insert(0, live_task);
-                        changed = true;
+                        changes.downloads_changed = true;
                     }
+                }
+            }
+        }
+
+        // Poll completed asynchronous download enqueue & HTTP Range stream-start events.
+        let dl_events = self.services.poll_download_events();
+        for ev in dl_events {
+            match ev {
+                DownloadAsyncEvent::Enqueued(snapshot) => {
+                    let snapshot = *snapshot;
+                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
+                    let task_id = snapshot.id.clone();
+                    let task_name = snapshot.name.clone();
+                    if let Some(existing) =
+                        self.catalog.downloads.iter_mut().find(|t| t.id == task_id)
+                    {
+                        *existing = snapshot;
+                    } else {
+                        self.catalog.downloads.insert(0, snapshot);
+                    }
+                    self.selected_download_id = Some(task_id);
+                    self.push_toast(
+                        "已加入纯 Rust 缓存队列",
+                        Some(task_name),
+                        ToastSeverity::Success,
+                    );
+                    changes.downloads_changed = true;
+                }
+                DownloadAsyncEvent::EnqueueFailed(msg) => {
+                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
+                    self.push_toast("加入缓存队列失败", Some(msg), ToastSeverity::Error);
+                    changes.downloads_changed = true;
+                }
+                DownloadAsyncEvent::StreamingReady {
+                    download_id,
+                    subject_id,
+                    episode_id,
+                    stream_uri,
+                } => {
+                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
+                    if self.playback.subject_id == subject_id
+                        && self.playback.episode_id == episode_id
+                        && self.playback.stream_uri != stream_uri
+                    {
+                        self.playback.stream_uri = stream_uri.clone();
+                        self.playback.download_id = Some(download_id);
+                        self.services
+                            .on_playback_open(&stream_uri, subject_id, episode_id);
+                        changes.playback_structural = true;
+                    }
+                }
+                DownloadAsyncEvent::StreamingFailed { .. } => {
+                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
                 }
             }
         }
@@ -1644,24 +1809,31 @@ impl AninekoApp {
             && let Some(pb_snap) = self.services.poll_playback_snapshot()
             && pb_snap.source.is_some()
         {
+            let mut time_changed = false;
             if (self.playback.position_secs - pb_snap.position_secs).abs() > 0.05 {
                 self.playback.position_secs = pb_snap.position_secs;
-                changed = true;
+                time_changed = true;
             }
             if pb_snap.duration_secs > 0.0
                 && (self.playback.duration_secs - pb_snap.duration_secs).abs() > 0.5
             {
                 self.playback.duration_secs = pb_snap.duration_secs;
-                changed = true;
+                time_changed = true;
             }
-            if pb_snap.buffered_until_secs > 0.0 {
+            if pb_snap.buffered_until_secs > 0.0
+                && (self.playback.buffered_until_secs - pb_snap.buffered_until_secs).abs() > 0.25
+            {
                 self.playback.buffered_until_secs = pb_snap.buffered_until_secs;
+                time_changed = true;
             }
             if let Some(backend) = pb_snap.backend
                 && self.playback.backend != backend
             {
                 self.playback.backend = backend;
-                changed = true;
+                changes.playback_structural = true;
+            }
+            if time_changed && !changes.playback_structural {
+                changes.playback_time_only = true;
             }
         }
 
@@ -1669,7 +1841,8 @@ impl AninekoApp {
             && self.playback.enhancement != telemetry
         {
             self.playback.enhancement = telemetry;
-            changed = true;
+            changes.playback_structural = true;
+            changes.playback_time_only = false;
         }
 
         // Poll completed asynchronous Bangumi Discover queries (seasonal / genre / index search).
@@ -1678,7 +1851,7 @@ impl AninekoApp {
             for resp in discover_responses {
                 self.apply_discover_query_response(resp);
             }
-            changed = true;
+            changes.discover_changed = true;
         }
 
         // Poll completed asynchronous Bangumi Account & Collection Sync events.
@@ -1687,10 +1860,46 @@ impl AninekoApp {
             for ev in bangumi_events {
                 self.apply_bangumi_event(ev);
             }
-            changed = true;
+            changes.bangumi_changed = true;
         }
 
-        changed
+        // Poll completed asynchronous RSS/online media source queries.
+        let source_responses = self.services.poll_sources_responses();
+        if !source_responses.is_empty() {
+            for resp in source_responses {
+                self.pending_sources_queries = self.pending_sources_queries.saturating_sub(1);
+                let matches_target = self.pending_sources_target.is_none_or(|(sid, ep)| {
+                    sid == resp.subject_id && (ep - resp.episode_number).abs() < 0.05
+                });
+                if matches_target && !resp.items.is_empty() {
+                    self.catalog.sources = resp.items;
+                    changes.sources_changed = true;
+                }
+            }
+            if self.pending_sources_queries == 0 {
+                self.pending_sources_target = None;
+            }
+        }
+
+        // Poll completed asynchronous local library directory scans.
+        let scan_batches = self.services.poll_local_library_scans();
+        if let Some(mut user_items) = scan_batches.into_iter().last() {
+            library::resolve_subject_matches(&mut user_items, &self.catalog.subjects);
+            self.merge_local_library_items(user_items);
+            self.pending_local_library_scan = false;
+            changes.library_changed = true;
+            if std::mem::take(&mut self.notify_local_scan_complete) {
+                let groups = self.local_library_group_count(LocalLibraryFilter::All);
+                let files = self.local_media_items.len();
+                self.push_toast(
+                    "本地库重新扫描完成",
+                    Some(format!("共索引 {groups} 部番剧 · {files} 个视频文件")),
+                    ToastSeverity::Success,
+                );
+            }
+        }
+
+        changes
     }
 
     /// Alias for [`Self::tick_live_services`].
@@ -1710,6 +1919,46 @@ impl AninekoApp {
     #[must_use]
     pub fn has_pending_bangumi_activity(&self) -> bool {
         self.bangumi_auth_busy || self.bangumi_oauth_waiting || self.bangumi_sync_busy
+    }
+
+    /// Returns true while any asynchronous RSS/online media source query is still in flight.
+    #[must_use]
+    pub fn has_pending_sources_queries(&self) -> bool {
+        self.pending_sources_queries > 0
+    }
+
+    /// Returns true while an asynchronous local library directory scan is running in the background.
+    #[must_use]
+    pub fn has_pending_local_library_scan(&self) -> bool {
+        self.pending_local_library_scan
+    }
+
+    /// Returns `true` when any live background activity needs active UI polling
+    /// (active video playback on Watch, downloading/seeding tasks, or in-flight async
+    /// Discover, Bangumi, source, download, or local-library work).
+    ///
+    /// When `false`, the desktop shell can back off idle wakeups to `1500ms`.
+    #[must_use]
+    pub fn has_active_background_work(&self) -> bool {
+        let playing_on_watch =
+            matches!(self.route, Route::Watch(_)) && self.playback.state == PlaybackState::Playing;
+        let has_active_downloads = self.catalog.downloads.iter().any(|t| {
+            matches!(
+                t.state,
+                DownloadState::Downloading
+                    | DownloadState::Seeding
+                    | DownloadState::Queued
+                    | DownloadState::ResolvingMetadata
+                    | DownloadState::Checking
+            )
+        });
+        playing_on_watch
+            || has_active_downloads
+            || self.pending_download_ops > 0
+            || self.has_pending_discover_queries()
+            || self.has_pending_bangumi_activity()
+            || self.has_pending_sources_queries()
+            || self.has_pending_local_library_scan()
     }
 
     /// Drains any external HTTPS URLs queued by async flows (e.g. OAuth2 browser authorization).
@@ -1746,7 +1995,9 @@ impl AninekoApp {
         }
     }
 
-    /// Queries the live multi-source aggregator for a subject/episode and refreshes `catalog.sources`.
+    /// Queries the live multi-source aggregator synchronously for a subject/episode and refreshes
+    /// `catalog.sources`. Prefer [`Self::request_episode_sources`] on UI interactions so HTTP RSS
+    /// fetches never block the UI thread.
     pub fn refresh_episode_sources(
         &mut self,
         subject_id: SubjectId,
@@ -1768,6 +2019,35 @@ impl AninekoApp {
         }
     }
 
+    /// Submits a non-blocking background RSS/online media source query for a subject/episode
+    /// (falling back to synchronous [`AppServiceHooks::query_sources`] only when the active
+    /// hooks do not support async source queries). Returns `true` if queued asynchronously.
+    pub fn request_episode_sources(&mut self, subject_id: SubjectId, episode: Option<f32>) -> bool {
+        let Some(title) = self
+            .subject(subject_id)
+            .map(|s| s.display_title().to_owned())
+        else {
+            return false;
+        };
+        let ep_num = episode.unwrap_or(self.playback.episode_number);
+        let mut query = SourceQuery::new(&title).with_subject(subject_id);
+        if let Some(ep) = episode {
+            query = query.with_episode(ep);
+        }
+        if self
+            .services
+            .submit_sources_query(subject_id, ep_num, query.clone())
+        {
+            self.pending_sources_queries = self.pending_sources_queries.saturating_add(1);
+            self.pending_sources_target = Some((subject_id, ep_num));
+            return true;
+        }
+        if let Some(items) = self.services.query_sources(&query) {
+            self.catalog.sources = items;
+        }
+        false
+    }
+
     /// Convenience helper for direct navigation.
     pub fn navigate(&mut self, route: Route) {
         self.dispatch(AppAction::Navigate(route));
@@ -1775,6 +2055,7 @@ impl AninekoApp {
 
     /// Dispatches a UI or system [`AppAction`] and updates application state deterministically.
     pub fn dispatch(&mut self, action: AppAction) {
+        let was_on_watch = matches!(self.route, Route::Watch(_));
         match action {
             AppAction::Navigate(route) => {
                 if !matches!(self.route, Route::Watch(_)) && matches!(route, Route::Watch(_)) {
@@ -1944,6 +2225,7 @@ impl AninekoApp {
                     None
                 };
                 if let Some(title) = title {
+                    self.bump_catalog_revision();
                     self.services.on_collection_updated(subject_id, status);
                     let detail = if self.settings.bangumi.connected {
                         Some("正在同步至 Bangumi 收藏".into())
@@ -2056,6 +2338,11 @@ impl AninekoApp {
             }
             AppAction::SelectWatchSideTab(tab) => {
                 self.watch_side_tab = tab;
+                if tab == WatchSideTab::Sources {
+                    let sid = self.active_watch_subject().id;
+                    let ep = self.playback.episode_number;
+                    let _ = self.request_episode_sources(sid, Some(ep));
+                }
             }
             AppAction::SetEpisodeDisplayMode(mode) => {
                 self.episode_display_mode = mode;
@@ -2244,18 +2531,22 @@ impl AninekoApp {
                 }
             }
             AppAction::PromoteDownloadToPermanent(id) => {
+                let series_name = self
+                    .catalog
+                    .downloads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.subject_id)
+                    .and_then(|sid| self.subject(sid))
+                    .map_or_else(|| "Anime".to_owned(), |s| s.display_title().to_owned());
                 let mut promoted_entry = None;
                 if let Some(task) = self.catalog.downloads.iter_mut().find(|t| t.id == id) {
                     task.intent = StorageIntent::PermanentLibrary;
                     if task.hardlink_target.is_none() {
                         let lib_root = Path::new(&self.settings.download.permanent_library_dir);
-                        let series = task
-                            .subject_id
-                            .and_then(|sid| self.catalog.subjects.iter().find(|s| s.id == sid))
-                            .map_or("Anime", BangumiSubject::display_title);
                         let path = format_jellyfin_episode_path(
                             lib_root,
-                            series,
+                            &series_name,
                             1,
                             task.episode_number.unwrap_or(1.0),
                             Some("LoliHouse"),
@@ -2319,7 +2610,7 @@ impl AninekoApp {
                     Some("永久媒体库硬链接文件不受影响".into()),
                     ToastSeverity::Success,
                 );
-                self.rescan_local_library();
+                self.request_local_library_rescan(false);
             }
             AppAction::HardlinkDownload(id) => {
                 if let Some(task) = self.catalog.downloads.iter().find(|d| d.id == id).cloned() {
@@ -2363,14 +2654,21 @@ impl AninekoApp {
                 self.remove_user_library_path(&path_to_remove);
             }
             AppAction::RescanLocalLibrary => {
-                self.rescan_local_library();
-                let groups = self.local_library_group_count(LocalLibraryFilter::All);
-                let files = self.local_media_items.len();
-                self.push_toast(
-                    "本地库重新扫描完成",
-                    Some(format!("共索引 {groups} 部番剧 · {files} 个视频文件")),
-                    ToastSeverity::Success,
-                );
+                if self.request_local_library_rescan(true) {
+                    self.push_toast(
+                        "正在后台扫描本地媒体库",
+                        Some("扫描完成后将自动更新列表".into()),
+                        ToastSeverity::Info,
+                    );
+                } else {
+                    let groups = self.local_library_group_count(LocalLibraryFilter::All);
+                    let files = self.local_media_items.len();
+                    self.push_toast(
+                        "本地库重新扫描完成",
+                        Some(format!("共索引 {groups} 部番剧 · {files} 个视频文件")),
+                        ToastSeverity::Success,
+                    );
+                }
             }
             AppAction::PlayLocalFile {
                 subject_id,
@@ -2668,7 +2966,7 @@ impl AninekoApp {
                     self.settings = loaded;
                     self.playback.volume = self.settings.player.volume;
                     self.apply_video_enhancement_settings();
-                    self.rescan_local_library();
+                    self.request_local_library_rescan(false);
                     self.push_toast("已重新载入本地设置", None, ToastSeverity::Info);
                 }
                 Err(err) => self.push_toast(
@@ -2679,10 +2977,15 @@ impl AninekoApp {
             },
         }
 
-        // Navigating away from Route::Watch(_) always restores Normal viewport mode cleanly.
-        if !matches!(self.route, Route::Watch(_)) {
+        // Navigating away from Route::Watch(_) always restores Normal viewport mode cleanly,
+        // and updates the background player pump's watch-surface active flag.
+        let now_on_watch = matches!(self.route, Route::Watch(_));
+        if !now_on_watch {
             self.watch_viewport_mode = WatchViewportMode::Normal;
             self.watch_stage_hovered = false;
+        }
+        if now_on_watch != was_on_watch {
+            self.services.set_watch_surface_active(now_on_watch);
         }
     }
 
@@ -2723,16 +3026,75 @@ impl AninekoApp {
     // Queries & Derived View Models
     // -------------------------------------------------------------------------
 
+    fn rebuild_subject_index(&mut self) {
+        self.subject_index = build_subject_index(&self.catalog.subjects);
+        self.bump_catalog_revision();
+    }
+
+    fn bump_catalog_revision(&mut self) {
+        self.catalog_revision = self.catalog_revision.saturating_add(1);
+        if let Ok(mut guard) = self.rec_cache.write() {
+            *guard = None;
+        }
+    }
+
+    fn push_subject(&mut self, subject: BangumiSubject) {
+        let idx = self.catalog.subjects.len();
+        self.subject_index.insert(subject.id, idx);
+        self.catalog.subjects.push(subject);
+        self.bump_catalog_revision();
+    }
+
+    fn replace_subjects(&mut self, subjects: Vec<BangumiSubject>) {
+        self.catalog.subjects = subjects;
+        self.rebuild_subject_index();
+    }
+
+    fn subject_index_in_sync(&self) -> bool {
+        let len = self.catalog.subjects.len();
+        if self.subject_index.len() != len {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let first_ok = self.subject_index.get(&self.catalog.subjects[0].id) == Some(&0);
+        let last_ok =
+            self.subject_index.get(&self.catalog.subjects[len - 1].id) == Some(&(len - 1));
+        first_ok && last_ok
+    }
+
     #[must_use]
     pub fn subject(&self, subject_id: SubjectId) -> Option<&BangumiSubject> {
+        if let Some(&idx) = self.subject_index.get(&subject_id)
+            && let Some(sub) = self.catalog.subjects.get(idx)
+            && sub.id == subject_id
+        {
+            return Some(sub);
+        }
+        if self.subject_index_in_sync() {
+            return None;
+        }
         self.catalog.subjects.iter().find(|s| s.id == subject_id)
     }
 
     fn subject_mut(&mut self, subject_id: SubjectId) -> Option<&mut BangumiSubject> {
-        self.catalog
-            .subjects
-            .iter_mut()
-            .find(|s| s.id == subject_id)
+        if let Some(&idx) = self.subject_index.get(&subject_id)
+            && self
+                .catalog
+                .subjects
+                .get(idx)
+                .is_some_and(|s| s.id == subject_id)
+        {
+            return self.catalog.subjects.get_mut(idx);
+        }
+        if !self.subject_index_in_sync() {
+            self.rebuild_subject_index();
+            if let Some(&idx) = self.subject_index.get(&subject_id) {
+                return self.catalog.subjects.get_mut(idx);
+            }
+        }
+        None
     }
 
     /// Broadcast schedule entries for a specific weekday.
@@ -2790,9 +3152,25 @@ impl AninekoApp {
         (reason, items)
     }
 
-    /// Detailed variant of [`Self::same_type_recommendations`] also returning the top matched genre tags.
-    #[must_use]
-    pub fn same_type_recommendations_detailed(&self) -> (String, Vec<String>, Vec<&AnimeSubject>) {
+    fn recommendation_cache_key(&self) -> RecommendationCacheKey {
+        RecommendationCacheKey {
+            catalog_revision: self.catalog_revision,
+            subject_count: self.catalog.subjects.len(),
+            first_sig: self.catalog.subjects.first().map(|s| (s.id, s.collection)),
+            last_sig: self.catalog.subjects.last().map(|s| (s.id, s.collection)),
+            active_subject_id: self.playback.subject_id,
+        }
+    }
+
+    fn ensure_recommendation_cache(&self) -> RecommendationCache {
+        let key = self.recommendation_cache_key();
+        if let Ok(guard) = self.rec_cache.read()
+            && let Some(cached) = guard.as_ref()
+            && cached.key == key
+        {
+            return cached.clone();
+        }
+
         let mut watched_or_watching: Vec<&AnimeSubject> = self
             .catalog
             .subjects
@@ -2829,6 +3207,7 @@ impl AninekoApp {
         let watched_ids: HashSet<SubjectId> = watched_or_watching.iter().map(|s| s.id).collect();
 
         let mut taste_weights: HashMap<String, f32> = HashMap::new();
+        let mut profile_tags: HashSet<String> = HashSet::new();
         for sub in &watched_or_watching {
             let base = if sub.collection == Some(CollectionStatus::Watching) {
                 1.5
@@ -2841,9 +3220,10 @@ impl AninekoApp {
                 0.0
             };
             for tag in sub.tags.iter().filter(|t| is_meaningful_genre_tag(t)) {
+                let lower = tag.to_lowercase();
+                profile_tags.insert(lower.clone());
                 let genre_mult = if is_curated_genre_tag(tag) { 1.4 } else { 0.8 };
-                *taste_weights.entry(tag.to_lowercase()).or_insert(0.0) +=
-                    (base + anchor_boost) * genre_mult;
+                *taste_weights.entry(lower).or_insert(0.0) += (base + anchor_boost) * genre_mult;
             }
         }
 
@@ -2913,12 +3293,12 @@ impl AninekoApp {
                 .then_with(|| b.0.score.total_cmp(&a.0.score))
         });
 
-        let mut ranked: Vec<&AnimeSubject> = primary.into_iter().map(|(s, _, _)| s).collect();
+        let mut ranked_ids: Vec<SubjectId> = primary.into_iter().map(|(s, _, _)| s.id).collect();
 
         // If the offline catalog has fewer than 5 unwatched subjects, top up from other non-anchor subjects.
-        if ranked.len() < 5 {
+        if ranked_ids.len() < 5 {
             let anchor_id = anchor.map(|a| a.id);
-            let mut existing_ids: HashSet<SubjectId> = ranked.iter().map(|s| s.id).collect();
+            let mut existing_ids: HashSet<SubjectId> = ranked_ids.iter().copied().collect();
             let mut extras: Vec<(&AnimeSubject, usize, f32)> = self
                 .catalog
                 .subjects
@@ -2937,9 +3317,9 @@ impl AninekoApp {
             });
             for (s, _, _) in extras {
                 if existing_ids.insert(s.id) {
-                    ranked.push(s);
+                    ranked_ids.push(s.id);
                 }
-                if ranked.len() >= 10 {
+                if ranked_ids.len() >= 10 {
                     break;
                 }
             }
@@ -2950,27 +3330,51 @@ impl AninekoApp {
             None => "为你精选高分人气动画".to_owned(),
         };
 
-        (reason, anchor_tags, ranked)
+        let computed = RecommendationCache {
+            key,
+            profile_tags,
+            reason,
+            anchor_tags,
+            ranked_ids,
+        };
+        if let Ok(mut guard) = self.rec_cache.write() {
+            *guard = Some(computed.clone());
+        }
+        computed
     }
 
-    /// Returns shared meaningful genre tags between `subject` and the user's `Watching`/`Done` profile.
+    /// Detailed variant of [`Self::same_type_recommendations`] also returning the top matched genre tags.
     #[must_use]
-    pub fn shared_tags_with_watching(&self, subject: &AnimeSubject) -> Vec<String> {
-        let profile_tags: HashSet<String> = self
-            .catalog
-            .subjects
+    pub fn same_type_recommendations_detailed(&self) -> (String, Vec<String>, Vec<&AnimeSubject>) {
+        let cached = self.ensure_recommendation_cache();
+        let ranked: Vec<&AnimeSubject> = cached
+            .ranked_ids
             .iter()
-            .filter(|s| {
-                matches!(
-                    s.collection,
-                    Some(CollectionStatus::Watching | CollectionStatus::Done)
-                )
-            })
-            .flat_map(|s| s.tags.iter())
-            .filter(|t| is_meaningful_genre_tag(t))
-            .map(|t| t.to_lowercase())
+            .filter_map(|&id| self.subject(id))
             .collect();
+        (cached.reason, cached.anchor_tags, ranked)
+    }
 
+    /// Returns the lowercased set of meaningful genre tags across the user's `Watching`/`Done` profile.
+    /// Cached per catalog revision to avoid repeated `HashSet` rebuilds when rendering card grids.
+    #[must_use]
+    pub fn watching_profile_tags(&self) -> HashSet<String> {
+        let key = self.recommendation_cache_key();
+        if let Ok(guard) = self.rec_cache.read()
+            && let Some(cached) = guard.as_ref()
+            && cached.key == key
+        {
+            return cached.profile_tags.clone();
+        }
+        self.ensure_recommendation_cache().profile_tags
+    }
+
+    /// Matches `subject`'s meaningful genre tags against a precomputed `profile_tags` set.
+    #[must_use]
+    pub fn shared_tags_from_profile(
+        subject: &AnimeSubject,
+        profile_tags: &HashSet<String>,
+    ) -> Vec<String> {
         subject
             .tags
             .iter()
@@ -2978,6 +3382,20 @@ impl AninekoApp {
             .take(2)
             .cloned()
             .collect()
+    }
+
+    /// Returns shared meaningful genre tags between `subject` and the user's `Watching`/`Done` profile.
+    #[must_use]
+    pub fn shared_tags_with_watching(&self, subject: &AnimeSubject) -> Vec<String> {
+        let key = self.recommendation_cache_key();
+        if let Ok(guard) = self.rec_cache.read()
+            && let Some(cached) = guard.as_ref()
+            && cached.key == key
+        {
+            return Self::shared_tags_from_profile(subject, &cached.profile_tags);
+        }
+        let cached = self.ensure_recommendation_cache();
+        Self::shared_tags_from_profile(subject, &cached.profile_tags)
     }
 
     /// Seasonal Bangumi anime matching `(year, quarter)` — combines live Bangumi seasonal
@@ -3247,19 +3665,41 @@ impl AninekoApp {
             })
     }
 
-    /// Rebuilds the in-memory `本地库` index from cached downloads/library entries and
-    /// all user-added directories (`settings.user_library_dirs`).
+    /// Rebuilds the in-memory `本地库` index synchronously from cached downloads/library entries
+    /// and all user-added directories (`settings.user_library_dirs`).
+    ///
+    /// Used as the deterministic fallback for `NoopServiceHooks` and unit tests; live UI actions
+    /// call [`Self::request_local_library_rescan`] so directory traversal runs off the UI thread.
     pub fn rescan_local_library(&mut self) {
+        let user_items = library::scan_user_library_dirs(
+            &self.settings.user_library_dirs,
+            &self.catalog.subjects,
+        );
+        self.merge_local_library_items(user_items);
+    }
+
+    /// Triggers an asynchronous background rescan of `settings.user_library_dirs` when supported
+    /// by the active [`AppServiceHooks`], or falls back to synchronous [`Self::rescan_local_library`].
+    /// Returns `true` when queued asynchronously.
+    pub fn request_local_library_rescan(&mut self, notify_on_complete: bool) -> bool {
+        if self
+            .services
+            .submit_local_library_scan(self.settings.user_library_dirs.clone())
+        {
+            self.pending_local_library_scan = true;
+            self.notify_local_scan_complete |= notify_on_complete;
+            return true;
+        }
+        self.rescan_local_library();
+        false
+    }
+
+    fn merge_local_library_items(&mut self, user_items: Vec<LocalMediaItem>) {
         let mut combined = library::build_cached_local_items(&self.catalog, &self.settings);
         let mut seen_paths: HashSet<String> = combined
             .iter()
             .map(|item| library::normalize_path_key(&item.path))
             .collect();
-
-        let user_items = library::scan_user_library_dirs(
-            &self.settings.user_library_dirs,
-            &self.catalog.subjects,
-        );
         for item in user_items {
             if seen_paths.insert(library::normalize_path_key(&item.path)) {
                 combined.push(item);
@@ -3496,6 +3936,7 @@ impl AninekoApp {
         for subject in &mut self.catalog.subjects {
             subject.collection = None;
         }
+        self.bump_catalog_revision();
     }
 
     fn apply_bangumi_event(&mut self, event: BangumiAsyncEvent) {
@@ -3661,9 +4102,10 @@ impl AninekoApp {
                     }
                 }
             } else {
-                self.catalog.subjects.push(incoming);
+                self.push_subject(incoming);
             }
         }
+        self.bump_catalog_revision();
         self.settings.bangumi_last_sync_unix = Some(synced_at_unix);
         let _ = save_settings(&self.paths, &self.settings);
     }
@@ -3712,8 +4154,9 @@ impl AninekoApp {
                 incoming.episodes = existing.episodes.clone();
             }
             *existing = incoming;
+            self.bump_catalog_revision();
         } else {
-            self.catalog.subjects.push(incoming);
+            self.push_subject(incoming);
         }
 
         if self.playback.subject_id == sid
@@ -3878,10 +4321,11 @@ impl AninekoApp {
                     }
                 }
             } else {
-                self.catalog.subjects.push(sub);
+                self.push_subject(sub);
             }
             ids.push(id);
         }
+        self.bump_catalog_revision();
         ids
     }
 
@@ -3891,22 +4335,27 @@ impl AninekoApp {
         episode_id: u64,
         status: EpisodeStatus,
     ) -> Option<(String, f32)> {
-        let subject = self.subject_mut(subject_id)?;
-        let ep = subject.episodes.iter_mut().find(|e| e.id == episode_id)?;
-        ep.status = status;
-        let ep_num = ep.number;
-        subject.watched_episodes = subject
-            .episodes
-            .iter()
-            .filter(|e| e.status == EpisodeStatus::Watched)
-            .count() as u32;
-        if subject.total_episodes > 0 && subject.watched_episodes >= subject.total_episodes {
-            subject.collection = Some(CollectionStatus::Done);
-        } else if subject.watched_episodes > 0 && subject.collection == Some(CollectionStatus::Wish)
-        {
-            subject.collection = Some(CollectionStatus::Watching);
-        }
-        Some((subject.display_title().to_owned(), ep_num))
+        let (title, ep_num) = {
+            let subject = self.subject_mut(subject_id)?;
+            let ep = subject.episodes.iter_mut().find(|e| e.id == episode_id)?;
+            ep.status = status;
+            let ep_num = ep.number;
+            subject.watched_episodes = subject
+                .episodes
+                .iter()
+                .filter(|e| e.status == EpisodeStatus::Watched)
+                .count() as u32;
+            if subject.total_episodes > 0 && subject.watched_episodes >= subject.total_episodes {
+                subject.collection = Some(CollectionStatus::Done);
+            } else if subject.watched_episodes > 0
+                && subject.collection == Some(CollectionStatus::Wish)
+            {
+                subject.collection = Some(CollectionStatus::Watching);
+            }
+            (subject.display_title().to_owned(), ep_num)
+        };
+        self.bump_catalog_revision();
+        Some((title, ep_num))
     }
 
     fn activate_watch_subject(
@@ -3976,10 +4425,21 @@ impl AninekoApp {
             .find(|d| d.subject_id == Some(subject_id))
             .map(|d| d.id.clone());
 
-        let effective_uri = matching_dl
-            .as_ref()
-            .and_then(|dl_id| self.services.on_start_streaming(dl_id, 0))
-            .unwrap_or(stream_uri);
+        let effective_uri = if let Some(dl_id) = matching_dl.as_ref() {
+            if self
+                .services
+                .submit_start_streaming(dl_id, 0, subject_id, ep_id)
+            {
+                self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                stream_uri
+            } else {
+                self.services
+                    .on_start_streaming(dl_id, 0)
+                    .unwrap_or(stream_uri)
+            }
+        } else {
+            stream_uri
+        };
 
         self.playback = PlaybackSession {
             subject_id,
@@ -4040,6 +4500,23 @@ impl AninekoApp {
             episode_number: draft.episode_number.map(|n| n as f32),
             start_paused: draft.start_paused,
         };
+
+        if self.services.submit_download_enqueue(&req) {
+            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+            self.new_download_dialog_open = false;
+            self.new_download_draft.uri.clear();
+            self.new_download_draft.title_hint.clear();
+            self.push_toast(
+                "正在加入纯 Rust 缓存队列",
+                Some(if !draft.title_hint.trim().is_empty() {
+                    draft.title_hint.trim().to_owned()
+                } else {
+                    compact_display_path(uri, 48)
+                }),
+                ToastSeverity::Info,
+            );
+            return;
+        }
 
         let snapshot = if let Some(live) = self.services.on_download_enqueued(&req) {
             live
@@ -4281,9 +4758,29 @@ impl AninekoApp {
 
         if already_exists {
             self.add_library_dialog_open = false;
-            self.rescan_local_library();
+            if self.request_local_library_rescan(true) {
+                self.push_toast(
+                    "该本地路径已在库中，正在后台重新扫描",
+                    Some(compact_display_path(&cleaned, 48)),
+                    ToastSeverity::Info,
+                );
+            } else {
+                self.push_toast(
+                    "该本地路径已在库中，已重新扫描",
+                    Some(compact_display_path(&cleaned, 48)),
+                    ToastSeverity::Info,
+                );
+            }
+            return;
+        }
+
+        self.settings.user_library_dirs.push(cleaned.clone());
+        self.add_library_dialog_open = false;
+        let _ = save_settings(&self.paths, &self.settings);
+
+        if self.request_local_library_rescan(true) {
             self.push_toast(
-                "该本地路径已在库中，已重新扫描",
+                "已添加本地路径，正在后台扫描视频文件",
                 Some(compact_display_path(&cleaned, 48)),
                 ToastSeverity::Info,
             );
@@ -4296,11 +4793,6 @@ impl AninekoApp {
             &self.catalog.subjects,
         )
         .len();
-
-        self.settings.user_library_dirs.push(cleaned.clone());
-        self.add_library_dialog_open = false;
-        self.rescan_local_library();
-        let _ = save_settings(&self.paths, &self.settings);
 
         if scanned_count > 0 {
             self.push_toast(
@@ -4325,7 +4817,7 @@ impl AninekoApp {
             .retain(|existing| library::normalize_path_key(existing) != remove_key);
 
         if self.settings.user_library_dirs.len() < before {
-            self.rescan_local_library();
+            self.request_local_library_rescan(false);
             let _ = save_settings(&self.paths, &self.settings);
             self.push_toast(
                 "已从本地库索引移除该目录",
@@ -4469,7 +4961,7 @@ impl AninekoApp {
         };
 
         let total = episodes.len() as u32;
-        self.catalog.subjects.push(BangumiSubject {
+        self.push_subject(BangumiSubject {
             id: synthetic_id,
             name: title.to_owned(),
             name_cn: title.to_owned(),
@@ -4491,6 +4983,14 @@ impl AninekoApp {
         });
         synthetic_id
     }
+}
+
+fn build_subject_index(subjects: &[BangumiSubject]) -> HashMap<SubjectId, usize> {
+    let mut map = HashMap::with_capacity(subjects.len());
+    for (idx, sub) in subjects.iter().enumerate() {
+        map.insert(sub.id, idx);
+    }
+    map
 }
 
 fn now_unix_secs() -> u64 {
@@ -5107,10 +5607,15 @@ mod tests {
         app.dispatch(AppAction::SeekPlayback(12.0));
 
         let slot = app.video_frame_slot().expect("live VideoFrameSlot exposed");
+        // Wait briefly for the dedicated `anineko-player-pump` background thread to process Open/Seek.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while slot.generation() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = app.tick_live_services();
         assert!(
             slot.generation() > 0,
-            "live MediaPlayer must publish frames into VideoFrameSlot"
+            "live MediaPlayer pump must publish frames into VideoFrameSlot off the UI thread"
         );
 
         app.dispatch(AppAction::DisconnectBangumi);
@@ -5836,6 +6341,366 @@ mod tests {
         assert!(!live_app.settings.bangumi.connected);
         assert_eq!(live_app.total_bangumi_collection_count(), 0);
 
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn tick_changes_separates_playback_time_only_from_structural_and_controls_remount() {
+        let time_only = TickChanges {
+            playback_time_only: true,
+            ..Default::default()
+        };
+        assert!(time_only.any());
+        assert!(!time_only.needs_page_remount(Route::Watch(400_602)));
+        assert!(!time_only.needs_page_remount(Route::Tracking));
+        assert!(!time_only.needs_chrome_remount());
+
+        let structural = TickChanges {
+            playback_structural: true,
+            ..Default::default()
+        };
+        assert!(structural.any());
+        assert!(structural.needs_page_remount(Route::Watch(400_602)));
+        assert!(structural.needs_page_remount(Route::Settings));
+        assert!(structural.needs_chrome_remount());
+
+        let dl_only = TickChanges {
+            downloads_changed: true,
+            ..Default::default()
+        };
+        assert!(!dl_only.needs_page_remount(Route::Watch(400_602)));
+        assert!(dl_only.needs_page_remount(Route::Cache));
+        assert!(dl_only.needs_chrome_remount());
+
+        struct PlaybackSnapStub {
+            snap: std::sync::Mutex<Option<anineko_media::PlaybackSnapshot>>,
+        }
+        impl AppServiceHooks for PlaybackSnapStub {
+            fn poll_playback_snapshot(&self) -> Option<anineko_media::PlaybackSnapshot> {
+                self.snap.lock().unwrap().clone()
+            }
+        }
+
+        let stub = Arc::new(PlaybackSnapStub {
+            snap: std::sync::Mutex::new(None),
+        });
+        let mut app = AninekoApp::new(temp_app_paths("tick-changes"), stub.clone());
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+
+        // Advance only position -> playback_time_only = true, playback_structural = false.
+        *stub.snap.lock().unwrap() = Some(anineko_media::PlaybackSnapshot {
+            source: Some("http://127.0.0.1:18920/stream/dl-frieren-ep09/0".into()),
+            state: PlaybackState::Playing,
+            playing: true,
+            position_secs: app.playback.position_secs + 1.5,
+            duration_secs: app.playback.duration_secs,
+            buffered_until_secs: app.playback.buffered_until_secs,
+            backend: Some(app.playback.backend),
+            ..Default::default()
+        });
+        let changes = app.tick_live_services_detailed();
+        assert!(changes.playback_time_only);
+        assert!(!changes.playback_structural);
+        assert!(!changes.needs_page_remount(app.route));
+
+        // Change backend -> playback_structural = true, needs_page_remount = true.
+        *stub.snap.lock().unwrap() = Some(anineko_media::PlaybackSnapshot {
+            source: Some("http://127.0.0.1:18920/stream/dl-frieren-ep09/0".into()),
+            state: PlaybackState::Playing,
+            playing: true,
+            position_secs: app.playback.position_secs + 2.0,
+            duration_secs: app.playback.duration_secs,
+            buffered_until_secs: app.playback.buffered_until_secs,
+            backend: Some(VideoBackendKind::CpuFallback),
+            ..Default::default()
+        });
+        let changes2 = app.tick_live_services_detailed();
+        assert!(changes2.playback_structural);
+        assert!(!changes2.playback_time_only);
+        assert!(changes2.needs_page_remount(app.route));
+    }
+
+    #[test]
+    fn has_active_background_work_tracks_idle_vs_active_state() {
+        let mut app = AninekoApp::new(temp_app_paths("idle-check"), Arc::new(NoopServiceHooks));
+        // Pause all seeded downloads -> Tracking screen should be completely idle.
+        app.dispatch(AppAction::PauseAllDownloads);
+        assert!(!app.has_active_background_work());
+
+        // Entering Watch while playing -> active background work.
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+        assert!(app.has_active_background_work());
+
+        // Pausing playback on Watch -> idle again.
+        app.dispatch(AppAction::TogglePlayback);
+        assert!(!app.has_active_background_work());
+
+        // Resuming downloads -> active background work.
+        app.dispatch(AppAction::Navigate(Route::Tracking));
+        app.dispatch(AppAction::ResumeAllDownloads);
+        assert!(app.has_active_background_work());
+    }
+
+    #[test]
+    fn async_sources_download_streaming_and_local_scan_round_trip() {
+        struct AsyncIoStub {
+            watch_active_log: std::sync::Mutex<Vec<bool>>,
+            opened_uris: std::sync::Mutex<Vec<String>>,
+            sources_out: std::sync::Mutex<Vec<SourcesQueryResponse>>,
+            dl_events: std::sync::Mutex<Vec<DownloadAsyncEvent>>,
+            scans_out: std::sync::Mutex<Vec<Vec<LocalMediaItem>>>,
+        }
+
+        impl AppServiceHooks for AsyncIoStub {
+            fn submit_sources_query(
+                &self,
+                _subject_id: SubjectId,
+                _episode_number: f32,
+                _query: SourceQuery,
+            ) -> bool {
+                true
+            }
+            fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
+                std::mem::take(&mut *self.sources_out.lock().unwrap())
+            }
+            fn submit_download_enqueue(&self, _request: &AddDownloadRequest) -> bool {
+                true
+            }
+            fn submit_start_streaming(
+                &self,
+                _id: &DownloadId,
+                _file_index: usize,
+                _subject_id: SubjectId,
+                _episode_id: u64,
+            ) -> bool {
+                true
+            }
+            fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
+                std::mem::take(&mut *self.dl_events.lock().unwrap())
+            }
+            fn submit_local_library_scan(&self, _user_dirs: Vec<String>) -> bool {
+                true
+            }
+            fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
+                std::mem::take(&mut *self.scans_out.lock().unwrap())
+            }
+            fn set_watch_surface_active(&self, active: bool) {
+                self.watch_active_log.lock().unwrap().push(active);
+            }
+            fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
+                self.opened_uris.lock().unwrap().push(uri.to_owned());
+            }
+        }
+
+        let stub = Arc::new(AsyncIoStub {
+            watch_active_log: std::sync::Mutex::new(Vec::new()),
+            opened_uris: std::sync::Mutex::new(Vec::new()),
+            sources_out: std::sync::Mutex::new(Vec::new()),
+            dl_events: std::sync::Mutex::new(Vec::new()),
+            scans_out: std::sync::Mutex::new(Vec::new()),
+        });
+        let paths = temp_app_paths("async-io-roundtrip");
+        let mut app = AninekoApp::new(paths.clone(), stub.clone());
+
+        // 1. Entering Watch activates watch surface and submits async start_streaming.
+        app.dispatch(AppAction::PlayEpisode {
+            subject_id: 400_602,
+            episode_id: Some(1_200_009),
+            source_id: None,
+        });
+        assert_eq!(*stub.watch_active_log.lock().unwrap(), vec![true]);
+        let active_ep = app.playback.episode_id;
+        let dl_id = app.playback.download_id.clone().expect("matching dl");
+        stub.dl_events
+            .lock()
+            .unwrap()
+            .push(DownloadAsyncEvent::StreamingReady {
+                download_id: dl_id,
+                subject_id: 400_602,
+                episode_id: active_ep,
+                stream_uri: "http://127.0.0.1:41234/stream/dl-frieren-ep09/0".into(),
+            });
+        let ch = app.tick_live_services_detailed();
+        assert!(ch.playback_structural);
+        assert_eq!(
+            app.playback.stream_uri,
+            "http://127.0.0.1:41234/stream/dl-frieren-ep09/0"
+        );
+        assert!(
+            stub.opened_uris
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|u| u == "http://127.0.0.1:41234/stream/dl-frieren-ep09/0")
+        );
+
+        // 2. Switching to Sources tab submits async source query.
+        app.dispatch(AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+        assert!(app.has_pending_sources_queries());
+        let mut fake_src = app.catalog.sources[0].clone();
+        fake_src.id = "async-src-1".into();
+        fake_src.episode = Some(app.playback.episode_number);
+        fake_src.quality_score = 99;
+        stub.sources_out.lock().unwrap().push(SourcesQueryResponse {
+            subject_id: 400_602,
+            episode_number: app.playback.episode_number,
+            items: vec![fake_src],
+        });
+        let ch_src = app.tick_live_services_detailed();
+        assert!(ch_src.sources_changed);
+        assert!(!app.has_pending_sources_queries());
+        assert_eq!(app.catalog.sources[0].id, "async-src-1");
+
+        // 3. Async download enqueue.
+        app.dispatch(AppAction::EnqueueDownload(NewDownloadDraft {
+            uri: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            title_hint: "异步下载测试".into(),
+            subject_id: Some(400_602),
+            episode_number: Some(12),
+            intent: StorageIntent::PermanentLibrary,
+            start_paused: false,
+        }));
+        let mut fake_snap = app.catalog.downloads[0].clone();
+        fake_snap.id = DownloadId::new("dl-async-live-1");
+        fake_snap.name = "异步下载测试".into();
+        stub.dl_events
+            .lock()
+            .unwrap()
+            .push(DownloadAsyncEvent::Enqueued(Box::new(fake_snap)));
+        let ch_dl = app.tick_live_services_detailed();
+        assert!(ch_dl.downloads_changed);
+        assert!(
+            app.catalog
+                .downloads
+                .iter()
+                .any(|d| d.id == DownloadId::new("dl-async-live-1"))
+        );
+
+        // 4. Async local library scan resolves Bangumi subject match in memory.
+        app.dispatch(AppAction::RescanLocalLibrary);
+        assert!(app.has_pending_local_library_scan());
+        stub.scans_out.lock().unwrap().push(vec![LocalMediaItem {
+            id: "local-async-1".into(),
+            subject_id: None,
+            title: "葬送的芙莉莲".into(),
+            origin: LocalLibraryOrigin::UserAdded,
+            path: r"D:\Anime\[LoliHouse] 葬送的芙莉莲 - 12 [1080p HEVC].mkv".into(),
+            directory: r"D:\Anime".into(),
+            episode_number: 12.0,
+            resolution: Some("1080p".into()),
+            codec: Some("HEVC".into()),
+            fansub_group: Some("LoliHouse".into()),
+            size_bytes: 123_456,
+        }]);
+        let ch_lib = app.tick_live_services_detailed();
+        assert!(ch_lib.library_changed);
+        assert!(!app.has_pending_local_library_scan());
+        assert!(
+            app.local_media_items
+                .iter()
+                .any(|i| i.id == "local-async-1" && i.subject_id == Some(400_602))
+        );
+
+        // 5. Leaving Watch deactivates watch surface.
+        app.dispatch(AppAction::Navigate(Route::Tracking));
+        assert_eq!(*stub.watch_active_log.lock().unwrap(), vec![true, false]);
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn subject_index_o1_lookup_and_recommendation_cache_consistency() {
+        let mut app = AninekoApp::default();
+        assert!(app.subject(400_602).is_some());
+        assert!(app.subject(999_999_999).is_none());
+
+        // Cached watching profile tags match shared_tags_with_watching.
+        let profile = app.watching_profile_tags();
+        assert!(!profile.is_empty());
+        let frieren = app.subject(400_602).unwrap().clone();
+        assert_eq!(
+            app.shared_tags_with_watching(&frieren),
+            AninekoApp::shared_tags_from_profile(&frieren, &profile)
+        );
+
+        // Hydration replaces subjects and rebuilds subject_index cleanly.
+        let hydrated = app.apply_bangumi_hydration(BangumiHydrationPayload {
+            trending_subjects: vec![test_subject(
+                777_001,
+                "索引测试新番",
+                "2026-10-01",
+                8.6,
+                Some(33),
+                &["科幻", "悬疑"],
+                None,
+            )],
+            ..Default::default()
+        });
+        assert!(hydrated);
+        assert!(app.subject(777_001).is_some());
+        assert!(app.subject(999_999_999).is_none());
+
+        // Mutating collection invalidates recommendation cache.
+        app.dispatch(AppAction::SetSubjectCollection {
+            subject_id: 777_001,
+            status: CollectionStatus::Watching,
+        });
+        let updated_profile = app.watching_profile_tags();
+        assert!(updated_profile.contains("科幻"));
+    }
+
+    #[test]
+    fn live_player_pump_parks_when_inactive_and_ticks_on_watch() {
+        let paths = temp_app_paths("player-pump");
+        let hooks = LiveServiceHooks::start(LiveRuntimeConfig::offline_for_tests(
+            paths.clone(),
+            AppSettings::default(),
+        ))
+        .expect("start offline live runtime");
+
+        let slot = hooks.video_frame_slot().expect("frame slot");
+        // Download snapshot revision polling skips redundant clones when idle.
+        assert!(hooks.poll_download_manager_snapshot().is_some());
+        assert!(
+            hooks.poll_download_manager_snapshot().is_none(),
+            "unchanged idle download snapshot must be skipped in O(1)"
+        );
+
+        hooks.on_playback_open("http://127.0.0.1:18920/stream/test/0", 400_602, 1);
+
+        // Wait for the initial Open frame to publish while watch_active is still false.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while slot.generation() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let gen_idle_start = slot.generation();
+        assert!(gen_idle_start > 0);
+        // Pump must remain parked while watch_active is false.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(
+            slot.generation(),
+            gen_idle_start,
+            "player pump should park with zero ticks when Watch surface is inactive"
+        );
+
+        // Activating Watch surface resumes background 30 FPS pumping.
+        hooks.set_watch_surface_active(true);
+        let active_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while slot.generation() <= gen_idle_start && std::time::Instant::now() < active_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            slot.generation() > gen_idle_start,
+            "player pump should advance frames once Watch surface is active"
+        );
+        let snap = hooks
+            .poll_playback_snapshot()
+            .expect("published snapshot available without locking player");
+        assert!(snap.source.is_some());
+
+        // Deactivating Watch surface parks the pump again and shutdown exits cleanly.
+        hooks.set_watch_surface_active(false);
+        hooks.shutdown();
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

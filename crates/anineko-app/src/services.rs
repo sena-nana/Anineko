@@ -10,13 +10,15 @@ use std::sync::Arc;
 
 use anineko_core::{
     BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId, DownloadTaskSnapshot,
-    EpisodeStatus, FilePriority, MediaSourceItem, PlayerSettings, ScheduleDay, SpeedLimitMode,
-    StorageIntent,
+    EpisodeStatus, FilePriority, LocalMediaItem, MediaSourceItem, PlayerSettings, ScheduleDay,
+    SpeedLimitMode, StorageIntent,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{PlaybackSnapshot, VideoFrameSlot};
 use anineko_source::SourceQuery;
 use anineko_tracker::{BangumiSort, SearchSort, SearchSubjectsRequest};
+
+use crate::SubjectId;
 
 /// Which Discover surface triggered an asynchronous Bangumi query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +77,37 @@ pub enum BangumiAsyncEvent {
     SubjectDetailRefreshed(BangumiSubject),
     /// A live Bangumi write or sync operation failed.
     SyncError { operation: String, message: String },
+}
+
+/// Completed asynchronous media source query returned to [`crate::AninekoApp`].
+#[derive(Debug, Clone)]
+pub struct SourcesQueryResponse {
+    pub subject_id: SubjectId,
+    pub episode_number: f32,
+    pub items: Vec<MediaSourceItem>,
+}
+
+/// Asynchronous download enqueue / local HTTP streaming event delivered off the UI thread
+/// and polled via [`AppServiceHooks::poll_download_events`].
+#[derive(Debug, Clone)]
+pub enum DownloadAsyncEvent {
+    /// A download task finished enqueueing into the live `DownloadManager`.
+    Enqueued(Box<DownloadTaskSnapshot>),
+    /// Enqueueing a download task failed or timed out in the live `DownloadManager`.
+    EnqueueFailed(String),
+    /// Local HTTP Byte-Range stream URL is ready for an active or pending Watch session.
+    StreamingReady {
+        download_id: DownloadId,
+        subject_id: SubjectId,
+        episode_id: u64,
+        stream_uri: String,
+    },
+    /// Local HTTP Byte-Range stream activation failed or timed out.
+    StreamingFailed {
+        download_id: DownloadId,
+        subject_id: SubjectId,
+        episode_id: u64,
+    },
 }
 
 /// Clean service integration boundary connecting all 4 real backend crates
@@ -211,10 +244,34 @@ pub trait AppServiceHooks: Send + Sync {
         None
     }
 
+    /// Submits a non-blocking background RSS/online media source query.
+    /// Returns `true` if queued asynchronously (results arrive via [`Self::poll_sources_responses`]);
+    /// returns `false` to let callers fall back to synchronous [`Self::query_sources`].
+    fn submit_sources_query(
+        &self,
+        _subject_id: SubjectId,
+        _episode_number: f32,
+        _query: SourceQuery,
+    ) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed asynchronous media source query responses.
+    fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
+        Vec::new()
+    }
+
     /// Enqueues a download task into the live `DownloadManager` (`librqbit` / HTTP / HLS).
     /// Returning `Some(snapshot)` lets the engine supply the authoritative task snapshot.
     fn on_download_enqueued(&self, _request: &AddDownloadRequest) -> Option<DownloadTaskSnapshot> {
         None
+    }
+
+    /// Submits a non-blocking download enqueue into the live `DownloadManager`.
+    /// Returns `true` if queued asynchronously (result arrives via [`Self::poll_download_events`]);
+    /// returns `false` to let callers fall back to synchronous [`Self::on_download_enqueued`].
+    fn submit_download_enqueue(&self, _request: &AddDownloadRequest) -> bool {
+        false
     }
 
     /// Pauses a download task in the live engine.
@@ -256,6 +313,36 @@ pub trait AppServiceHooks: Send + Sync {
         None
     }
 
+    /// Submits a non-blocking local HTTP Byte-Range stream activation for a download task file.
+    /// Returns `true` if queued asynchronously (result arrives via [`Self::poll_download_events`]);
+    /// returns `false` to let callers fall back to synchronous [`Self::on_start_streaming`].
+    fn submit_start_streaming(
+        &self,
+        _id: &DownloadId,
+        _file_index: usize,
+        _subject_id: SubjectId,
+        _episode_id: u64,
+    ) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed asynchronous download enqueue & stream-start events.
+    fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
+        Vec::new()
+    }
+
+    /// Submits a non-blocking background scan of user-added local library directories.
+    /// Returns `true` if queued asynchronously (results arrive via [`Self::poll_local_library_scans`]);
+    /// returns `false` to let callers fall back to synchronous local scanning.
+    fn submit_local_library_scan(&self, _user_dirs: Vec<String>) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed asynchronous local library directory scans.
+    fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
+        Vec::new()
+    }
+
     /// Updates a torrent file priority.
     fn on_file_priority_changed(
         &self,
@@ -293,7 +380,11 @@ pub trait AppServiceHooks: Send + Sync {
         None
     }
 
-    /// Polls live telemetry (and advances frame rendering) from the active media player.
+    /// Notifies the media playback pump whether the `Route::Watch(_)` video surface is active.
+    /// When `false`, the background playback pump thread parks with zero CPU usage.
+    fn set_watch_surface_active(&self, _active: bool) {}
+
+    /// Polls live telemetry from the active media player without blocking the UI thread.
     fn poll_playback_snapshot(&self) -> Option<PlaybackSnapshot> {
         None
     }

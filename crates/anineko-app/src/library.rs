@@ -392,6 +392,40 @@ pub fn scan_user_library_dirs(
     items
 }
 
+/// Resolves Bangumi subject IDs and canonical titles in memory for items scanned on a
+/// background thread without holding a copy of the catalog.
+pub fn resolve_subject_matches(items: &mut [LocalMediaItem], subjects: &[BangumiSubject]) {
+    if subjects.is_empty() || items.is_empty() {
+        return;
+    }
+    let subject_by_id: HashMap<SubjectId, &BangumiSubject> =
+        subjects.iter().map(|s| (s.id, s)).collect();
+    for item in items {
+        if item
+            .subject_id
+            .is_some_and(|sid| subject_by_id.contains_key(&sid))
+        {
+            continue;
+        }
+        let filename = Path::new(&item.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&item.title);
+        let parsed = parse_anime_title(filename);
+        let candidate_title = if parsed.title.trim().is_empty() {
+            item.title.as_str()
+        } else {
+            parsed.title.as_str()
+        };
+        if let Some(sid) = match_subject_id(candidate_title, &parsed.alt_titles, subjects) {
+            item.subject_id = Some(sid);
+            if let Some(sub) = subject_by_id.get(&sid) {
+                item.title = sub.display_title().to_owned();
+            }
+        }
+    }
+}
+
 /// Groups flat [`LocalMediaItem`]s by anime title / Bangumi `subject_id` in stable display order.
 #[must_use]
 pub fn group_local_media_items(items: &[LocalMediaItem]) -> Vec<LocalLibraryGroup> {
