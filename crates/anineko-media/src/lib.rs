@@ -8,6 +8,7 @@
 
 #[cfg(windows)]
 pub mod angle;
+pub mod enhancement;
 pub mod ffi;
 pub mod frame;
 pub mod player;
@@ -15,6 +16,12 @@ pub mod session;
 
 use thiserror::Error;
 
+pub use enhancement::{
+    DisplayCapabilities, EnhancementStatus, HdrMode, MpvEnhancementPlan, NVIDIA_VENDOR_ID,
+    SuperResolutionMode, VSR_QUALITY_DEFAULT, VSR_QUALITY_MAX, VSR_QUALITY_MIN,
+    VideoEnhancementConfig, build_enhancement_plan, nvidia_vsr_vf_string,
+    probe_display_capabilities, probe_display_capabilities_with_surface_hdr,
+};
 pub use ffi::{
     LibmpvProbeStatus, LoadedLibmpvInfo, candidate_paths, managed_runtime_dir, probe_libmpv,
 };
@@ -76,6 +83,8 @@ pub struct PlaybackSnapshot {
     pub backend_state: PlayerBackendState,
     pub tracks: Vec<MediaTrack>,
     pub active_subtitle_track: Option<i64>,
+    pub display_capabilities: DisplayCapabilities,
+    pub enhancement_status: EnhancementStatus,
     pub error: Option<String>,
 }
 
@@ -100,6 +109,8 @@ impl Default for PlaybackSnapshot {
             backend_state: PlayerBackendState::default(),
             tracks: Vec::new(),
             active_subtitle_track: None,
+            display_capabilities: DisplayCapabilities::default(),
+            enhancement_status: EnhancementStatus::default(),
             error: None,
         }
     }
@@ -332,5 +343,390 @@ mod tests {
             frame_t0_a, frame_t5,
             "animated preview frame must evolve over playback time"
         );
+    }
+
+    fn caps_nvidia_hdr(surface_hdr_capable: bool) -> DisplayCapabilities {
+        DisplayCapabilities {
+            adapter_name: Some("NVIDIA GeForce RTX 4080".to_string()),
+            vendor_id: NVIDIA_VENDOR_ID,
+            is_nvidia_gpu: true,
+            display_hdr_supported: true,
+            display_hdr_enabled: true,
+            max_luminance_nits: Some(1000.0),
+            surface_hdr_capable,
+        }
+    }
+
+    fn caps_nvidia_sdr() -> DisplayCapabilities {
+        DisplayCapabilities {
+            adapter_name: Some("NVIDIA GeForce RTX 4070".to_string()),
+            vendor_id: NVIDIA_VENDOR_ID,
+            is_nvidia_gpu: true,
+            display_hdr_supported: false,
+            display_hdr_enabled: false,
+            max_luminance_nits: Some(250.0),
+            surface_hdr_capable: false,
+        }
+    }
+
+    fn caps_amd_hdr(surface_hdr_capable: bool) -> DisplayCapabilities {
+        DisplayCapabilities {
+            adapter_name: Some("AMD Radeon RX 7900 XTX".to_string()),
+            vendor_id: 0x1002,
+            is_nvidia_gpu: false,
+            display_hdr_supported: true,
+            display_hdr_enabled: true,
+            max_luminance_nits: Some(600.0),
+            surface_hdr_capable,
+        }
+    }
+
+    fn caps_intel_sdr() -> DisplayCapabilities {
+        DisplayCapabilities {
+            adapter_name: Some("Intel Arc A770".to_string()),
+            vendor_id: 0x8086,
+            is_nvidia_gpu: false,
+            display_hdr_supported: true,
+            display_hdr_enabled: false,
+            max_luminance_nits: Some(400.0),
+            surface_hdr_capable: true,
+        }
+    }
+
+    #[test]
+    fn enhancement_plan_matrix_covers_all_sr_hdr_and_capability_combinations() {
+        let sr_modes = [
+            SuperResolutionMode::Off,
+            SuperResolutionMode::NvidiaVsr,
+            SuperResolutionMode::QualityScaler,
+        ];
+        let hdr_modes = [
+            HdrMode::Auto,
+            HdrMode::Passthrough,
+            HdrMode::SdrToneMap,
+            HdrMode::Off,
+        ];
+        let profiles = [
+            ("nvidia_hdr_surface", caps_nvidia_hdr(true)),
+            ("nvidia_hdr_sdr_surface", caps_nvidia_hdr(false)),
+            ("nvidia_sdr", caps_nvidia_sdr()),
+            ("amd_hdr_surface", caps_amd_hdr(true)),
+            ("amd_hdr_sdr_surface", caps_amd_hdr(false)),
+            ("intel_hdr_disabled", caps_intel_sdr()),
+        ];
+
+        for (label, caps) in &profiles {
+            for &sr in &sr_modes {
+                for &hdr in &hdr_modes {
+                    let cfg = VideoEnhancementConfig {
+                        super_resolution: sr,
+                        vsr_quality: 2,
+                        hdr_mode: hdr,
+                    };
+                    let plan = build_enhancement_plan(cfg, caps, true);
+
+                    assert_eq!(plan.status.requested_super_resolution, sr, "{label}");
+                    assert_eq!(plan.status.requested_hdr_mode, hdr, "{label}");
+
+                    // Verify Super Resolution expectations.
+                    match sr {
+                        SuperResolutionMode::Off => {
+                            assert_eq!(
+                                plan.status.active_super_resolution,
+                                SuperResolutionMode::Off
+                            );
+                            assert_eq!(plan.hwdec, "auto");
+                            assert!(plan.vf.is_empty());
+                            assert_eq!(plan.option("scale"), Some("bilinear"));
+                            assert_eq!(plan.option("sigmoid-upscaling"), Some("no"));
+                        }
+                        SuperResolutionMode::QualityScaler => {
+                            assert_eq!(
+                                plan.status.active_super_resolution,
+                                SuperResolutionMode::QualityScaler
+                            );
+                            assert_eq!(plan.hwdec, "auto");
+                            assert!(plan.vf.is_empty());
+                            assert_eq!(plan.option("scale"), Some("ewa_lanczossharp"));
+                            assert_eq!(plan.option("cscale"), Some("ewa_lanczossoft"));
+                            assert_eq!(plan.option("dscale"), Some("mitchell"));
+                            assert_eq!(plan.option("sigmoid-upscaling"), Some("yes"));
+                        }
+                        SuperResolutionMode::NvidiaVsr => {
+                            if caps.is_nvidia_gpu {
+                                assert_eq!(
+                                    plan.status.active_super_resolution,
+                                    SuperResolutionMode::NvidiaVsr
+                                );
+                                assert_eq!(plan.hwdec, "d3d11va");
+                                assert_eq!(plan.vf, "d3d11vpp=scale=2:scaling-mode=nvidia");
+                                assert!(plan.status.is_vsr_active());
+                            } else {
+                                assert_eq!(
+                                    plan.status.active_super_resolution,
+                                    SuperResolutionMode::QualityScaler
+                                );
+                                assert_eq!(plan.hwdec, "auto");
+                                assert!(plan.vf.is_empty());
+                                assert_eq!(plan.option("scale"), Some("ewa_lanczossharp"));
+                                assert!(
+                                    plan.status
+                                        .fallback_reason
+                                        .as_deref()
+                                        .is_some_and(|r| r.contains("NVIDIA RTX VSR unavailable")),
+                                    "non-NVIDIA VSR must record fallback reason for {label}"
+                                );
+                            }
+                        }
+                    }
+
+                    // Verify HDR / Tone-Mapping expectations.
+                    match hdr {
+                        HdrMode::Auto => {
+                            if caps.can_hdr_passthrough() {
+                                assert_eq!(plan.status.active_hdr_mode, HdrMode::Passthrough);
+                                assert_eq!(plan.option("target-colorspace-hint"), Some("yes"));
+                                assert_eq!(plan.option("target-trc"), Some("pq"));
+                                assert_eq!(plan.option("target-prim"), Some("bt.2020"));
+                                assert!(plan.status.is_hdr_passthrough_active());
+                            } else {
+                                assert_eq!(plan.status.active_hdr_mode, HdrMode::SdrToneMap);
+                                assert_eq!(plan.option("target-colorspace-hint"), Some("no"));
+                                assert_eq!(plan.option("target-trc"), Some("srgb"));
+                                assert_eq!(plan.option("target-prim"), Some("bt.709"));
+                                assert_eq!(plan.option("tone-mapping"), Some("bt.2446a"));
+                                assert_eq!(plan.option("hdr-compute-peak"), Some("yes"));
+                            }
+                        }
+                        HdrMode::Passthrough => {
+                            if caps.can_hdr_passthrough() {
+                                assert_eq!(plan.status.active_hdr_mode, HdrMode::Passthrough);
+                                assert_eq!(plan.option("target-colorspace-hint"), Some("yes"));
+                                assert_eq!(plan.option("target-trc"), Some("pq"));
+                                assert_eq!(plan.option("target-prim"), Some("bt.2020"));
+                            } else {
+                                assert_eq!(plan.status.active_hdr_mode, HdrMode::SdrToneMap);
+                                assert_eq!(plan.option("target-colorspace-hint"), Some("no"));
+                                assert_eq!(plan.option("target-trc"), Some("srgb"));
+                                assert_eq!(plan.option("target-prim"), Some("bt.709"));
+                                assert_eq!(plan.option("tone-mapping"), Some("bt.2446a"));
+                                assert!(
+                                    plan.status
+                                        .fallback_reason
+                                        .as_deref()
+                                        .is_some_and(|r| r.contains("HDR passthrough unavailable")),
+                                    "Passthrough fallback must record reason for {label}"
+                                );
+                            }
+                        }
+                        HdrMode::SdrToneMap => {
+                            assert_eq!(plan.status.active_hdr_mode, HdrMode::SdrToneMap);
+                            assert_eq!(plan.option("target-trc"), Some("srgb"));
+                            assert_eq!(plan.option("target-prim"), Some("bt.709"));
+                            assert_eq!(plan.option("tone-mapping"), Some("bt.2446a"));
+                            assert_eq!(plan.option("hdr-compute-peak"), Some("yes"));
+                        }
+                        HdrMode::Off => {
+                            assert_eq!(plan.status.active_hdr_mode, HdrMode::Off);
+                            assert_eq!(plan.option("target-trc"), Some("srgb"));
+                            assert_eq!(plan.option("target-prim"), Some("bt.709"));
+                            assert_eq!(plan.option("hdr-compute-peak"), Some("no"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vsr_quality_levels_clamp_and_map_deterministically() {
+        assert_eq!(
+            nvidia_vsr_vf_string(0),
+            "d3d11vpp=scale=1.5:scaling-mode=nvidia"
+        );
+        assert_eq!(
+            nvidia_vsr_vf_string(1),
+            "d3d11vpp=scale=1.5:scaling-mode=nvidia"
+        );
+        assert_eq!(
+            nvidia_vsr_vf_string(2),
+            "d3d11vpp=scale=2:scaling-mode=nvidia"
+        );
+        assert_eq!(
+            nvidia_vsr_vf_string(3),
+            "d3d11vpp=scale=2.5:scaling-mode=nvidia"
+        );
+        assert_eq!(
+            nvidia_vsr_vf_string(4),
+            "d3d11vpp=scale=3:scaling-mode=nvidia"
+        );
+        assert_eq!(
+            nvidia_vsr_vf_string(99),
+            "d3d11vpp=scale=3:scaling-mode=nvidia"
+        );
+
+        let caps = caps_nvidia_sdr();
+        let sw_plan = build_enhancement_plan(
+            VideoEnhancementConfig {
+                super_resolution: SuperResolutionMode::NvidiaVsr,
+                vsr_quality: 4,
+                hdr_mode: HdrMode::SdrToneMap,
+            },
+            &caps,
+            false,
+        );
+        assert_eq!(sw_plan.hwdec, "d3d11va-copy");
+        assert_eq!(sw_plan.vf, "d3d11vpp=scale=3:scaling-mode=nvidia");
+        assert_eq!(sw_plan.status.vsr_quality, 4);
+    }
+
+    #[test]
+    fn runtime_mpv_rejection_falls_back_gracefully_for_vsr_and_hdr() {
+        let caps = caps_nvidia_hdr(true);
+        let plan = build_enhancement_plan(
+            VideoEnhancementConfig {
+                super_resolution: SuperResolutionMode::NvidiaVsr,
+                vsr_quality: 3,
+                hdr_mode: HdrMode::Passthrough,
+            },
+            &caps,
+            true,
+        );
+
+        let mut applied: Vec<(String, String)> = Vec::new();
+        let status = session::apply_plan_with_setter(&plan, true, |name, val| {
+            applied.push((name.to_string(), val.to_string()));
+            if name == "vf" && val.contains("d3d11vpp") {
+                return Err("option error (-5)".to_string());
+            }
+            if name == "target-colorspace-hint" && val == "yes" {
+                return Err("property unavailable (-10)".to_string());
+            }
+            if name == "tone-mapping" && val == "bt.2446a" {
+                return Err("unsupported tonemap (-4)".to_string());
+            }
+            Ok(())
+        });
+
+        assert_eq!(
+            status.requested_super_resolution,
+            SuperResolutionMode::NvidiaVsr
+        );
+        assert_eq!(
+            status.active_super_resolution,
+            SuperResolutionMode::QualityScaler
+        );
+        assert_eq!(status.requested_hdr_mode, HdrMode::Passthrough);
+        assert_eq!(status.active_hdr_mode, HdrMode::SdrToneMap);
+        let reason = status
+            .fallback_reason
+            .as_deref()
+            .expect("runtime rejection must record fallback reason");
+        assert!(reason.contains("d3d11vpp"));
+        assert!(reason.contains("HDR passthrough"));
+        assert!(
+            applied.iter().any(|(k, v)| k == "vf" && v.is_empty()),
+            "rejected d3d11vpp filter must be cleared"
+        );
+        assert!(
+            applied
+                .iter()
+                .any(|(k, v)| k == "tone-mapping" && v == "spline"),
+            "rejected bt.2446a must fall back to spline"
+        );
+    }
+
+    #[test]
+    fn simulated_player_supports_live_enhancement_switching_and_snapshot_telemetry() {
+        let cfg = MediaPlayerConfig {
+            simulated_resolution: (128, 72),
+            enhancement: VideoEnhancementConfig {
+                super_resolution: SuperResolutionMode::NvidiaVsr,
+                vsr_quality: 2,
+                hdr_mode: HdrMode::Auto,
+            },
+            display_capabilities_override: Some(caps_nvidia_hdr(true)),
+            ..MediaPlayerConfig::default()
+        };
+        let mut player = MediaPlayer::with_simulated_preview(cfg);
+
+        // Initial snapshot reflects init-time config & NVIDIA+HDR capabilities.
+        let snap = player.poll_snapshot();
+        assert!(snap.display_capabilities.is_nvidia_gpu);
+        assert!(snap.display_capabilities.can_hdr_passthrough());
+        assert_eq!(
+            snap.enhancement_status.active_super_resolution,
+            SuperResolutionMode::NvidiaVsr
+        );
+        assert_eq!(
+            snap.enhancement_status.active_hdr_mode,
+            HdrMode::Passthrough
+        );
+        assert!(snap.enhancement_status.fallback_reason.is_none());
+
+        // Switch live to QualityScaler + SdrToneMap.
+        let status = player.set_enhancement_config(VideoEnhancementConfig {
+            super_resolution: SuperResolutionMode::QualityScaler,
+            vsr_quality: 2,
+            hdr_mode: HdrMode::SdrToneMap,
+        });
+        assert_eq!(
+            status.active_super_resolution,
+            SuperResolutionMode::QualityScaler
+        );
+        assert_eq!(status.active_hdr_mode, HdrMode::SdrToneMap);
+        assert_eq!(player.poll_snapshot().enhancement_status, status);
+
+        // Switch display capabilities to non-NVIDIA SDR and request VSR + Passthrough -> both fall back cleanly.
+        player.set_display_capabilities(caps_intel_sdr());
+        let fallback = player.set_enhancement_config(VideoEnhancementConfig {
+            super_resolution: SuperResolutionMode::NvidiaVsr,
+            vsr_quality: 4,
+            hdr_mode: HdrMode::Passthrough,
+        });
+        assert_eq!(
+            fallback.active_super_resolution,
+            SuperResolutionMode::QualityScaler
+        );
+        assert_eq!(fallback.active_hdr_mode, HdrMode::SdrToneMap);
+        assert!(fallback.is_fallback());
+        let snap2 = player.poll_snapshot();
+        assert!(!snap2.display_capabilities.is_nvidia_gpu);
+        assert_eq!(snap2.enhancement_status, fallback);
+
+        // Switch back to Off + Off -> clears fallback reason.
+        let off = player.set_enhancement_config(VideoEnhancementConfig {
+            super_resolution: SuperResolutionMode::Off,
+            vsr_quality: 2,
+            hdr_mode: HdrMode::Off,
+        });
+        assert_eq!(off.active_super_resolution, SuperResolutionMode::Off);
+        assert_eq!(off.active_hdr_mode, HdrMode::Off);
+        assert!(!off.is_fallback());
+    }
+
+    #[test]
+    fn windows_dxgi_probe_smoke_test_never_panics() {
+        let caps_default = probe_display_capabilities();
+        assert_eq!(
+            caps_default.is_nvidia_gpu,
+            caps_default.vendor_id == NVIDIA_VENDOR_ID
+        );
+        assert!(
+            !caps_default.display_hdr_enabled || caps_default.display_hdr_supported,
+            "enabled HDR implies display HDR support"
+        );
+        assert!(
+            !caps_default.surface_hdr_capable,
+            "default 8-bit BGRA8/RGBA8 pipeline must report surface_hdr_capable = false"
+        );
+        if let Some(nits) = caps_default.max_luminance_nits {
+            assert!(nits.is_finite() && nits > 0.0);
+        }
+
+        let caps_hdr_surface = probe_display_capabilities_with_surface_hdr(true);
+        assert!(caps_hdr_surface.surface_hdr_capable);
+        assert_eq!(caps_hdr_surface.vendor_id, caps_default.vendor_id);
+        assert_eq!(caps_hdr_surface.adapter_name, caps_default.adapter_name);
     }
 }

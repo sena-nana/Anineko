@@ -4,6 +4,11 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
+use crate::enhancement::{
+    DisplayCapabilities, EnhancementStatus, HdrMode, MpvEnhancementPlan, SuperResolutionMode,
+    VideoEnhancementConfig, build_enhancement_plan, probe_display_capabilities,
+    push_sdr_tonemap_options,
+};
 use crate::ffi::{
     self, MpvEventEndFile, MpvNode, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderFrameInfo,
     MpvRenderParam, end_file_reason, event_id, format, render_param,
@@ -28,6 +33,10 @@ pub enum MpvSessionEvent {
 pub struct MpvSessionOptions {
     pub audio_output: Option<String>,
     pub render_pacing: bool,
+    /// Video super-resolution and HDR / SDR tone-mapping configuration applied at init time.
+    pub enhancement: VideoEnhancementConfig,
+    /// Optional pre-probed GPU/display capabilities; probed automatically on Windows when `None`.
+    pub display_capabilities: Option<DisplayCapabilities>,
 }
 
 /// Owns a `mpv_handle` and `mpv_render_context`.
@@ -44,6 +53,9 @@ pub struct MpvSession {
     opengl: bool,
     rendered_frame: bool,
     options: MpvSessionOptions,
+    display_capabilities: DisplayCapabilities,
+    enhancement_config: VideoEnhancementConfig,
+    enhancement_status: EnhancementStatus,
     pending: VecDeque<MpvSessionEvent>,
 }
 
@@ -116,25 +128,35 @@ impl MpvSession {
             }
         };
 
-        set_option(c"vo", c"libmpv")?;
-        set_option(
-            c"hwdec",
-            if opengl.is_some() {
-                c"auto"
+        let set_option_str = |name: &str, value: &str| -> Result<(), String> {
+            let cname =
+                CString::new(name).map_err(|_| format!("option name contains NUL: {name}"))?;
+            let cval =
+                CString::new(value).map_err(|_| format!("option value contains NUL: {value}"))?;
+            let code = unsafe { (api.set_option_string)(mpv, cname.as_ptr(), cval.as_ptr()) };
+            if code == 0 {
+                Ok(())
             } else {
-                c"auto-copy"
-            },
-        )?;
-        if opengl.is_some() {
-            set_option(c"target-trc", c"srgb")?;
-            set_option(c"target-prim", c"bt.709")?;
-        }
+                Err(format!("{} ({code})", ffi::error_message(code)))
+            }
+        };
+
+        let is_opengl = opengl.is_some();
+        let display_capabilities = options
+            .display_capabilities
+            .clone()
+            .unwrap_or_else(probe_display_capabilities);
+        let plan = build_enhancement_plan(options.enhancement, &display_capabilities, is_opengl);
+
+        set_option(c"vo", c"libmpv")?;
         set_option(c"idle", c"yes")?;
         set_option(c"audio-display", c"no")?;
         set_option(c"osc", c"no")?;
         set_option(c"load-scripts", c"no")?;
         set_option(c"ytdl", c"no")?;
         set_option(c"autoload-files", c"no")?;
+
+        let enhancement_status = apply_plan_with_setter(&plan, is_opengl, set_option_str);
 
         if let Some(ao) = &options.audio_output {
             let value = CString::new(ao.as_str())
@@ -153,7 +175,7 @@ impl MpvSession {
         let mut params = [
             MpvRenderParam::of_str(
                 render_param::API_TYPE,
-                if opengl.is_some() {
+                if is_opengl {
                     ffi::API_TYPE_OPENGL
                 } else {
                     ffi::API_TYPE_SW
@@ -182,11 +204,69 @@ impl MpvSession {
             sw_format: ffi::SW_FORMAT_RGBA,
             fix_alpha: false,
             dead: false,
-            opengl: opengl.is_some(),
+            opengl: is_opengl,
             rendered_frame: false,
             options: options.clone(),
+            display_capabilities,
+            enhancement_config: options.enhancement,
+            enhancement_status,
             pending: VecDeque::new(),
         })
+    }
+
+    /// Returns the hardware GPU & display HDR capabilities associated with this session.
+    #[must_use]
+    pub fn display_capabilities(&self) -> &DisplayCapabilities {
+        &self.display_capabilities
+    }
+
+    /// Returns the currently requested [`VideoEnhancementConfig`].
+    #[must_use]
+    pub const fn enhancement_config(&self) -> VideoEnhancementConfig {
+        self.enhancement_config
+    }
+
+    /// Returns the latest resolved [`EnhancementStatus`], including any runtime fallback reason.
+    #[must_use]
+    pub fn enhancement_status(&self) -> &EnhancementStatus {
+        &self.enhancement_status
+    }
+
+    /// Applies updated super-resolution and HDR / tone-mapping settings live to the running
+    /// `libmpv` session with graceful fallback if a filter or property is rejected.
+    pub fn apply_enhancement(&mut self, config: VideoEnhancementConfig) -> EnhancementStatus {
+        self.enhancement_config = config;
+        let plan = build_enhancement_plan(config, &self.display_capabilities, self.opengl);
+
+        if self.dead {
+            let mut status = plan.status;
+            append_fallback(&mut status.fallback_reason, "mpv session closed");
+            self.enhancement_status = status.clone();
+            return status;
+        }
+        let Some(api) = self.api() else {
+            let mut status = plan.status;
+            append_fallback(&mut status.fallback_reason, "libmpv unavailable");
+            self.enhancement_status = status.clone();
+            return status;
+        };
+
+        let mpv = self.mpv;
+        let status = apply_plan_with_setter(&plan, self.opengl, |name, value| {
+            set_mpv_property_string(api, mpv, name, value)
+        });
+        self.enhancement_status = status.clone();
+        status
+    }
+
+    /// Updates cached [`DisplayCapabilities`] (e.g. after a display HDR change) and re-applies
+    /// the current enhancement configuration.
+    pub fn set_display_capabilities(
+        &mut self,
+        capabilities: DisplayCapabilities,
+    ) -> EnhancementStatus {
+        self.display_capabilities = capabilities;
+        self.apply_enhancement(self.enhancement_config)
     }
 
     pub fn load(&mut self, uri: &str) -> Result<(), MediaError> {
@@ -884,4 +964,125 @@ fn fix_alpha(buf: &mut [u8], offset: usize, stride: usize, width: u32, height: u
             px[3] = 255;
         }
     }
+}
+
+fn set_mpv_property_string(
+    api: &'static ffi::MpvApi,
+    mpv: *mut c_void,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    let cname = CString::new(name).map_err(|_| format!("property name contains NUL: {name}"))?;
+    let cval = CString::new(value).map_err(|_| format!("property value contains NUL: {value}"))?;
+    let mut ptr: *const c_char = cval.as_ptr();
+    let code = unsafe {
+        (api.set_property)(
+            mpv,
+            cname.as_ptr(),
+            format::STRING,
+            (&mut ptr as *mut *const c_char).cast::<c_void>(),
+        )
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{} ({code})", ffi::error_message(code)))
+    }
+}
+
+fn append_fallback(slot: &mut Option<String>, message: impl Into<String>) {
+    let msg = message.into();
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(&msg);
+        }
+        _ => *slot = Some(msg),
+    }
+}
+
+/// Applies an [`MpvEnhancementPlan`] through `setter` (either `mpv_set_option_string` at init
+/// or `mpv_set_property` at runtime), degrading gracefully if `libmpv` rejects any filter or
+/// color-management property.
+pub(crate) fn apply_plan_with_setter<F>(
+    plan: &MpvEnhancementPlan,
+    opengl: bool,
+    mut setter: F,
+) -> EnhancementStatus
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    let mut status = plan.status.clone();
+
+    // 1. Hardware decoder selection (fall back to auto / auto-copy if d3d11va is rejected).
+    if setter("hwdec", plan.hwdec).is_err() {
+        let fallback_hwdec = if opengl { "auto" } else { "auto-copy" };
+        if fallback_hwdec != plan.hwdec {
+            let _ = setter("hwdec", fallback_hwdec);
+        }
+    }
+
+    // 2. Apply video filter chain (`d3d11vpp` for NVIDIA RTX VSR, or empty string to clear).
+    if !plan.vf.is_empty() {
+        if let Err(err) = setter("vf", &plan.vf) {
+            let _ = setter("vf", "");
+            let fallback_hwdec = if opengl { "auto" } else { "auto-copy" };
+            let _ = setter("hwdec", fallback_hwdec);
+            status.active_super_resolution = SuperResolutionMode::QualityScaler;
+            status.active_filter_summary =
+                "QualityScaler (ewa_lanczossharp, VSR runtime fallback)".to_string();
+            append_fallback(
+                &mut status.fallback_reason,
+                format!("libmpv rejected {} ({err}); using QualityScaler", plan.vf),
+            );
+        }
+    } else {
+        let _ = setter("vf", "");
+    }
+
+    // 3. Apply scaler and HDR / color-management options with graceful property fallbacks.
+    let mut hdr_passthrough_failed: Option<String> = None;
+    for (name, value) in &plan.options {
+        if let Err(err) = setter(name, value) {
+            match (*name, value.as_str()) {
+                ("tone-mapping", "bt.2446a") => {
+                    if setter("tone-mapping", "spline").is_ok()
+                        && status.active_hdr_mode == HdrMode::SdrToneMap
+                    {
+                        status.active_hdr_summary =
+                            status.active_hdr_summary.replace("bt.2446a", "spline");
+                    }
+                }
+                ("target-colorspace-hint", "yes")
+                | ("target-trc", "pq")
+                | ("target-prim", "bt.2020")
+                    if status.active_hdr_mode == HdrMode::Passthrough
+                        && hdr_passthrough_failed.is_none() =>
+                {
+                    hdr_passthrough_failed = Some(format!("{name}={value}: {err}"));
+                }
+                _ => {
+                    // Non-fatal optional scaler/color hint rejected by this libmpv build.
+                }
+            }
+        }
+    }
+
+    if let Some(reason) = hdr_passthrough_failed {
+        let mut sdr_opts = Vec::new();
+        push_sdr_tonemap_options(&mut sdr_opts);
+        for (name, value) in &sdr_opts {
+            if setter(name, value).is_err() && *name == "tone-mapping" {
+                let _ = setter("tone-mapping", "spline");
+            }
+        }
+        status.active_hdr_mode = HdrMode::SdrToneMap;
+        status.active_hdr_summary = "SDR Tone-Map (bt.2446a, HDR runtime fallback)".to_string();
+        append_fallback(
+            &mut status.fallback_reason,
+            format!("libmpv rejected HDR passthrough ({reason}); using SDR tone mapping"),
+        );
+    }
+
+    status
 }

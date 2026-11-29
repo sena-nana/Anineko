@@ -262,6 +262,17 @@ pub struct AngleContext {
 }
 
 impl AngleContext {
+    /// Returns whether the ANGLE / `nana-gpu::NativeImportPool` shared-surface path currently
+    /// transports HDR pixel formats.
+    ///
+    /// `nana-gpu::NativeImportPool` currently allocates `DXGI_FORMAT_B8G8R8A8_UNORM` shared
+    /// textures (viewed as `Bgra8UnormSrgb`) and `AngleContext` validates single-sample BGRA8,
+    /// so HDR output stays safely tone-mapped to SDR until 10-bit/FP16 shared surfaces are added.
+    #[must_use]
+    pub const fn supports_hdr_surface() -> bool {
+        false
+    }
+
     /// Creates an ANGLE context on the DXGI adapter matching `adapter_luid`.
     pub fn new(adapter_luid: i64) -> Result<Self, String> {
         let api = AngleApi::load()?;

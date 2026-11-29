@@ -3,6 +3,10 @@
 
 use std::sync::Arc;
 
+use crate::enhancement::{
+    DisplayCapabilities, EnhancementStatus, VideoEnhancementConfig, build_enhancement_plan,
+    probe_display_capabilities,
+};
 use crate::ffi::{LibmpvProbeStatus, probe_libmpv};
 use crate::frame::{SimulatedFrameGenerator, VideoFrameSlot};
 use crate::session::{MpvSession, MpvSessionEvent, MpvSessionOptions};
@@ -107,6 +111,10 @@ pub struct MediaPlayerConfig {
     pub simulated_duration_secs: f64,
     /// Optional mpv `--ao` override (e.g. `Some("null")` for headless tests).
     pub audio_output: Option<String>,
+    /// Initial video super-resolution (VSR / QualityScaler) and HDR / tone-mapping configuration.
+    pub enhancement: VideoEnhancementConfig,
+    /// Optional override for detected GPU & display HDR capabilities (probed via DXGI when `None`).
+    pub display_capabilities_override: Option<DisplayCapabilities>,
 }
 
 impl Default for MediaPlayerConfig {
@@ -118,6 +126,8 @@ impl Default for MediaPlayerConfig {
             simulated_resolution: (640, 360),
             simulated_duration_secs: 1440.0,
             audio_output: None,
+            enhancement: VideoEnhancementConfig::default(),
+            display_capabilities_override: None,
         }
     }
 }
@@ -136,6 +146,7 @@ pub struct MediaPlayer {
     backend: BackendImpl,
     backend_state: PlayerBackendState,
     render_mode: RenderPipelineMode,
+    display_capabilities: DisplayCapabilities,
     frame_slot: Arc<VideoFrameSlot>,
     snapshot: PlaybackSnapshot,
     next_external_sub_id: i64,
@@ -173,6 +184,10 @@ impl MediaPlayer {
         probe: LibmpvProbeStatus,
         angle_available: bool,
     ) -> Self {
+        let display_capabilities = config
+            .display_capabilities_override
+            .clone()
+            .unwrap_or_else(probe_display_capabilities);
         match probe {
             LibmpvProbeStatus::Available(info) => {
                 let target_mode = if config.prefer_dx12_zero_copy && angle_available {
@@ -187,6 +202,8 @@ impl MediaPlayer {
                 let session_opts = MpvSessionOptions {
                     audio_output: config.audio_output.clone(),
                     render_pacing: false,
+                    enhancement: config.enhancement,
+                    display_capabilities: Some(display_capabilities.clone()),
                 };
                 match MpvSession::try_new_software(session_opts) {
                     Ok(mut session) => {
@@ -196,6 +213,7 @@ impl MediaPlayer {
                             render_mode: target_mode,
                             libmpv_version: Some(info.version_string()),
                         };
+                        let enhancement_status = session.enhancement_status().clone();
                         let snapshot = PlaybackSnapshot {
                             state: PlaybackState::Idle,
                             volume: vol,
@@ -203,6 +221,8 @@ impl MediaPlayer {
                             backend: target_mode.to_video_backend_kind(),
                             render_mode: target_mode,
                             backend_state: backend_state.clone(),
+                            display_capabilities: display_capabilities.clone(),
+                            enhancement_status,
                             ..PlaybackSnapshot::default()
                         };
                         Self {
@@ -210,6 +230,7 @@ impl MediaPlayer {
                             backend: BackendImpl::LiveSoftware(Box::new(session)),
                             backend_state,
                             render_mode: target_mode,
+                            display_capabilities,
                             frame_slot: Arc::new(VideoFrameSlot::new()),
                             snapshot,
                             next_external_sub_id: 100,
@@ -238,12 +259,20 @@ impl MediaPlayer {
     fn build_simulated(config: MediaPlayerConfig, reason: String) -> Self {
         let vol = config.default_volume.clamp(0.0, 1.0);
         let backend_state = PlayerBackendState::DegradedSimulated { reason };
+        let display_capabilities = config
+            .display_capabilities_override
+            .clone()
+            .unwrap_or_else(probe_display_capabilities);
+        let enhancement_status =
+            build_enhancement_plan(config.enhancement, &display_capabilities, false).status;
         let snapshot = PlaybackSnapshot {
             state: PlaybackState::Idle,
             volume: vol,
             speed: 1.0,
             render_mode: RenderPipelineMode::SimulatedPreview,
             backend_state: backend_state.clone(),
+            display_capabilities: display_capabilities.clone(),
+            enhancement_status,
             ..PlaybackSnapshot::default()
         };
         Self {
@@ -251,6 +280,7 @@ impl MediaPlayer {
             backend: BackendImpl::Simulated { generator: None },
             backend_state,
             render_mode: RenderPipelineMode::SimulatedPreview,
+            display_capabilities,
             frame_slot: Arc::new(VideoFrameSlot::new()),
             snapshot,
             next_external_sub_id: 100,
@@ -262,12 +292,20 @@ impl MediaPlayer {
         let backend_state = PlayerBackendState::Unavailable {
             reason: reason.clone(),
         };
+        let display_capabilities = config
+            .display_capabilities_override
+            .clone()
+            .unwrap_or_else(probe_display_capabilities);
+        let enhancement_status =
+            build_enhancement_plan(config.enhancement, &display_capabilities, false).status;
         let snapshot = PlaybackSnapshot {
             state: PlaybackState::Idle,
             volume: vol,
             speed: 1.0,
             render_mode: RenderPipelineMode::CpuRgbaFallback,
             backend_state: backend_state.clone(),
+            display_capabilities: display_capabilities.clone(),
+            enhancement_status,
             error: Some(reason.clone()),
             ..PlaybackSnapshot::default()
         };
@@ -276,6 +314,7 @@ impl MediaPlayer {
             backend: BackendImpl::Unavailable(reason),
             backend_state,
             render_mode: RenderPipelineMode::CpuRgbaFallback,
+            display_capabilities,
             frame_slot: Arc::new(VideoFrameSlot::new()),
             snapshot,
             next_external_sub_id: 100,
@@ -296,6 +335,70 @@ impl MediaPlayer {
     #[must_use]
     pub fn render_mode(&self) -> RenderPipelineMode {
         self.render_mode
+    }
+
+    /// Returns the detected (or overridden) GPU and display HDR capabilities.
+    #[must_use]
+    pub fn display_capabilities(&self) -> &DisplayCapabilities {
+        &self.display_capabilities
+    }
+
+    /// Returns the currently requested [`VideoEnhancementConfig`].
+    #[must_use]
+    pub const fn enhancement_config(&self) -> VideoEnhancementConfig {
+        self.config.enhancement
+    }
+
+    /// Returns the latest resolved [`EnhancementStatus`].
+    #[must_use]
+    pub fn enhancement_status(&self) -> &EnhancementStatus {
+        &self.snapshot.enhancement_status
+    }
+
+    /// Updates video super-resolution (VSR / QualityScaler) and HDR / tone-mapping settings live.
+    ///
+    /// Applies immediately to a running `libmpv` session (with graceful fallback on rejected filters)
+    /// and updates [`PlaybackSnapshot::enhancement_status`].
+    pub fn set_enhancement_config(&mut self, config: VideoEnhancementConfig) -> EnhancementStatus {
+        self.config.enhancement = config;
+        let status = match &mut self.backend {
+            BackendImpl::LiveSoftware(session) => session.apply_enhancement(config),
+            BackendImpl::Simulated { .. } | BackendImpl::Unavailable(_) => {
+                let opengl = self.render_mode == RenderPipelineMode::Dx12AngleZeroCopy;
+                build_enhancement_plan(config, &self.display_capabilities, opengl).status
+            }
+        };
+        self.snapshot.enhancement_status = status.clone();
+        status
+    }
+
+    /// Re-probes Windows DXGI adapter & display HDR state (preserving `surface_hdr_capable`)
+    /// and re-applies the active [`VideoEnhancementConfig`].
+    pub fn refresh_display_capabilities(&mut self) -> DisplayCapabilities {
+        let surface_hdr = self.display_capabilities.surface_hdr_capable;
+        let fresh = crate::enhancement::probe_display_capabilities_with_surface_hdr(surface_hdr);
+        self.set_display_capabilities(fresh.clone());
+        fresh
+    }
+
+    /// Replaces cached [`DisplayCapabilities`] (for runtime display changes or deterministic tests)
+    /// and re-applies the active [`VideoEnhancementConfig`].
+    pub fn set_display_capabilities(
+        &mut self,
+        capabilities: DisplayCapabilities,
+    ) -> EnhancementStatus {
+        self.display_capabilities = capabilities.clone();
+        self.snapshot.display_capabilities = capabilities.clone();
+        let status = match &mut self.backend {
+            BackendImpl::LiveSoftware(session) => session.set_display_capabilities(capabilities),
+            BackendImpl::Simulated { .. } | BackendImpl::Unavailable(_) => {
+                let opengl = self.render_mode == RenderPipelineMode::Dx12AngleZeroCopy;
+                build_enhancement_plan(self.config.enhancement, &self.display_capabilities, opengl)
+                    .status
+            }
+        };
+        self.snapshot.enhancement_status = status.clone();
+        status
     }
 
     /// Opens a local file path or streaming URL (including local HTTP Range bridge URLs).
@@ -738,6 +841,8 @@ impl MediaPlayer {
                 .iter()
                 .find(|t| t.kind == TrackKind::Subtitle && t.selected)
                 .map(|t| t.id);
+            self.snapshot.display_capabilities = session.display_capabilities().clone();
+            self.snapshot.enhancement_status = session.enhancement_status().clone();
         }
 
         self.snapshot.clone()
