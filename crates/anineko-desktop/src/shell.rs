@@ -24,7 +24,6 @@ use anineko_app::{
 };
 use anineko_core::{
     AppPaths, BangumiSubject, CollectionStatus, StorageIntent, ThemePreference,
-    WindowMaterialPreference,
 };
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
@@ -38,7 +37,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{
     ButtonKind, CompiledTheme, DialogSize, FileDialogKind, FileDialogRequest, FileFilter,
-    GpuContext, HostTextureRegistry, MaterialEffect, RoutedInput, RuntimeProgram,
+    GpuBackendPolicy, GpuContext, HostTextureRegistry, MaterialEffect, RoutedInput, RuntimeProgram,
     RuntimeProgramContext, RuntimeProgramUpdate, ThemeAppearance,
 };
 use nana_ui_platform::host::WindowCommand;
@@ -1441,6 +1440,21 @@ impl RuntimeProgram for AninekoShell {
         }
     }
 
+    fn gpu_backend_policy() -> GpuBackendPolicy {
+        // On Windows, narrows GPU adapter selection to DX12 (aligning with the DX12
+        // video pipeline and avoiding NVIDIA Vulkan swapchain/DWM drag stalls), while
+        // still falling back cleanly if no DX12 adapter is available.
+        GpuBackendPolicy::CompositionCapable
+    }
+
+    fn continuous_presentation(&self, id: WindowId) -> bool {
+        // Keeps DX12 swapchain maximum frame latency steadily at 2 while leaving
+        // `frame_demand` OnDemand (zero idle wakeups). This avoids swapchain
+        // reconfiguration on WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE when dragging the
+        // window and prevents DXGI latency-1 waitable stalls during video playback.
+        id == WindowId::PRIMARY
+    }
+
     fn theme(&self) -> Arc<CompiledTheme> {
         Arc::clone(&self.compiled_theme)
     }
@@ -1454,11 +1468,10 @@ impl RuntimeProgram for AninekoShell {
     }
 
     fn window_material_mode(&self) -> MaterialEffect {
-        match self.app.settings.window_material {
-            WindowMaterialPreference::Mica => MaterialEffect::Mica,
-            WindowMaterialPreference::Acrylic => MaterialEffect::Acrylic,
-            WindowMaterialPreference::Solid => MaterialEffect::Solid,
-        }
+        // The root container paints an opaque `SemanticColorRole::Background` canvas,
+        // so requesting Mica/Acrylic only incurs DWM glass/redirection overhead (and
+        // severe drag lag on non-DX12 fallback backends) without visible translucency.
+        MaterialEffect::Solid
     }
 }
 
@@ -2605,5 +2618,36 @@ mod tests {
         app.discover_tab = DiscoverTab::Featured;
         let feat_vis = collect_visible_subjects(&app);
         assert!(feat_vis.len() <= 20);
+    }
+
+    #[test]
+    fn window_presentation_policy_uses_dx12_steady_solid_path() {
+        assert_eq!(
+            AninekoShell::gpu_backend_policy(),
+            GpuBackendPolicy::CompositionCapable
+        );
+        assert_eq!(
+            AninekoShell::startup_window_material_mode(),
+            MaterialEffect::Solid
+        );
+
+        let mut mica_app = AninekoApp::default();
+        mica_app.settings.window_material = anineko_core::WindowMaterialPreference::Mica;
+        let mica_shell = AninekoShell::mount(mica_app).expect("mount shell with mica pref");
+        assert_eq!(mica_shell.window_material_mode(), MaterialEffect::Solid);
+        assert!(mica_shell.continuous_presentation(WindowId::PRIMARY));
+        assert!(!mica_shell.continuous_presentation(WindowId(2)));
+
+        let mut acrylic_app = AninekoApp::default();
+        acrylic_app.settings.window_material = anineko_core::WindowMaterialPreference::Acrylic;
+        let mut acrylic_shell =
+            AninekoShell::mount(acrylic_app).expect("mount shell with acrylic pref");
+        assert_eq!(acrylic_shell.window_material_mode(), MaterialEffect::Solid);
+
+        let moved = acrylic_shell.handle_window_event(WindowEvent::Moved {
+            id: WindowId::PRIMARY,
+            geometry: WindowGeometry::default(),
+        });
+        assert_eq!(moved, RuntimeProgramUpdate::default());
     }
 }

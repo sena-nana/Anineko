@@ -137,7 +137,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             group_row(
                 settings_row("窗口背景材质")
                     .hint(Some(Arc::from(
-                        "通过 nana-ui-platform 启用 Windows 11 Mica / Acrylic 原生合成",
+                        "Windows 窗口当前使用 DX12 原生不透明呈现，确保拖动窗口与视频播放顺滑不卡顿",
                     )))
                     .control(material_select),
             ),

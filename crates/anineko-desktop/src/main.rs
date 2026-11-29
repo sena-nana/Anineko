@@ -11,7 +11,7 @@ mod views;
 mod visual_capture;
 
 use anineko_core::AppPaths;
-use nana_ui::WindowDescriptor;
+use nana_ui::{WindowDescriptor, WindowSurfacePreference};
 
 const APP_ICON_PNG: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/app-icon.png"));
@@ -28,6 +28,7 @@ fn main() -> Result<(), nana_ui::HostedRunError> {
 
     let settings = anineko_app::load_settings(&AppPaths::resolve()).unwrap_or_default();
     let window = WindowDescriptor::new("Anineko")
+        .surface(WindowSurfacePreference::NativeWindow)
         .initial_size(
             settings.window_width.max(1280.0),
             settings.window_height.max(820.0),
