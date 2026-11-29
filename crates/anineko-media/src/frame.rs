@@ -5,7 +5,7 @@
 //! and only clones the `Arc<VideoFrame>` when a newer frame is published.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::RenderPipelineMode;
 
@@ -107,16 +107,81 @@ impl VideoFrame {
 ///
 /// The generation counter is strictly monotonic (`1, 2, 3, ...`) and polled via an
 /// atomic load with zero lock contention when no new frame has arrived.
+///
+/// Maintains a single-entry spare RGBA buffer pool so 30-60 FPS software/simulated
+/// rendering reuses the same heap allocation instead of allocating and freeing
+/// multi-megabyte `Vec<u8>` buffers every frame.
 #[derive(Debug, Default)]
 pub struct VideoFrameSlot {
     generation: AtomicU64,
     latest: RwLock<Option<Arc<VideoFrame>>>,
+    spare: Mutex<Option<Vec<u8>>>,
 }
 
 impl VideoFrameSlot {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a reusable RGBA byte buffer of length `required_len`.
+    ///
+    /// Reuses a previously recycled heap allocation when available (zero heap
+    /// allocation once warmed up). Existing bytes in a reused buffer may contain
+    /// pixel data from a prior frame and should be overwritten by the caller.
+    #[must_use]
+    pub fn take_reusable_buffer(&self, required_len: usize) -> Vec<u8> {
+        let recycled = self
+            .spare
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match recycled {
+            Some(mut buf) => {
+                if buf.len() != required_len {
+                    buf.resize(required_len, 0);
+                }
+                buf
+            }
+            None => vec![0u8; required_len],
+        }
+    }
+
+    /// Returns an owned byte buffer to the slot's single-entry spare pool for reuse
+    /// by subsequent frame renders.
+    pub fn recycle_buffer(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        let mut spare = self
+            .spare
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_store = spare
+            .as_ref()
+            .is_none_or(|existing| buf.capacity() >= existing.capacity());
+        if should_store {
+            *spare = Some(buf);
+        }
+    }
+
+    /// Attempts to reclaim the RGBA pixel buffer from a consumed [`VideoFrame`] if
+    /// no other consumer holds a strong reference to it.
+    ///
+    /// Returns `true` when the underlying `Vec<u8>` was successfully recycled into
+    /// the spare pool.
+    pub fn recycle_frame(&self, frame: Arc<VideoFrame>) -> bool {
+        let Ok(frame) = Arc::try_unwrap(frame) else {
+            return false;
+        };
+        let VideoFrameData::Rgba { pixels, .. } = frame.rgba_or_handle else {
+            return false;
+        };
+        let Ok(buf) = Arc::try_unwrap(pixels) else {
+            return false;
+        };
+        self.recycle_buffer(buf);
+        true
     }
 
     /// Publishes a new RGBA8 frame into the slot and returns its monotonic generation number.
@@ -167,21 +232,27 @@ impl VideoFrameSlot {
         rgba_or_handle: VideoFrameData,
         render_mode: RenderPipelineMode,
     ) -> u64 {
-        let mut guard = self
-            .latest
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next_gen = self.generation.load(Ordering::Relaxed).saturating_add(1);
-        let frame = Arc::new(VideoFrame {
-            width,
-            height,
-            pts_secs,
-            rgba_or_handle,
-            generation: next_gen,
-            render_mode,
-        });
-        *guard = Some(frame);
-        self.generation.store(next_gen, Ordering::Release);
+        let (next_gen, prev) = {
+            let mut guard = self
+                .latest
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next_gen = self.generation.load(Ordering::Relaxed).saturating_add(1);
+            let frame = Arc::new(VideoFrame {
+                width,
+                height,
+                pts_secs,
+                rgba_or_handle,
+                generation: next_gen,
+                render_mode,
+            });
+            let prev = guard.replace(frame);
+            self.generation.store(next_gen, Ordering::Release);
+            (next_gen, prev)
+        };
+        if let Some(prev_frame) = prev {
+            let _ = self.recycle_frame(prev_frame);
+        }
         next_gen
     }
 
@@ -222,11 +293,16 @@ impl VideoFrameSlot {
     /// Clears the stored frame while preserving generation monotonicity so consumers
     /// never confuse a newly opened video with an old generation.
     pub fn clear(&self) {
-        let mut guard = self
-            .latest
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = None;
+        let prev = {
+            let mut guard = self
+                .latest
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take()
+        };
+        if let Some(prev_frame) = prev {
+            let _ = self.recycle_frame(prev_frame);
+        }
     }
 }
 
@@ -255,6 +331,19 @@ impl SimulatedFrameGenerator {
         let w = width.max(1) as usize;
         let h = height.max(1) as usize;
         let mut pixels = vec![0u8; w * h * 4];
+        self.generate_rgba_into(width, height, pts_secs, &mut pixels);
+        pixels
+    }
+
+    /// Renders a deterministic tightly-packed RGBA8 frame directly into a caller-supplied
+    /// buffer (resizing only when needed so recycled frame buffers incur zero allocations).
+    pub fn generate_rgba_into(&self, width: u32, height: u32, pts_secs: f64, pixels: &mut Vec<u8>) {
+        let w = width.max(1) as usize;
+        let h = height.max(1) as usize;
+        let needed = w * h * 4;
+        if pixels.len() != needed {
+            pixels.resize(needed, 0);
+        }
 
         // Derive a calm anime twilight / sky palette from the source hash.
         let hue_shift = ((self.seed & 0xff) as f32) / 255.0;
@@ -316,6 +405,5 @@ impl SimulatedFrameGenerator {
                 pixels[idx + 3] = 255;
             }
         }
-        pixels
     }
 }

@@ -1322,3 +1322,161 @@ fn oauth_code_exchange_and_refresh_token_over_loopback() {
     handle.join().expect("server thread finished");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn debounced_cache_coalesces_rapid_fetches_and_flushes_on_demand_and_drop() {
+    use anineko_tracker::TrackerCache;
+
+    let subject_512345 = r#"{
+      "id": 512345,
+      "type": 2,
+      "name": "Coalesced One",
+      "name_cn": "合并测试一",
+      "summary": "Debounced read #1",
+      "date": "2026-04-01",
+      "eps": 12,
+      "rating": { "rank": 50, "total": 1000, "score": 8.2 }
+    }"#;
+    let search_512346 = r#"{
+      "data": [
+        {
+          "id": 512346,
+          "name": "Coalesced Two",
+          "name_cn": "合并测试二",
+          "summary": "Debounced read #2",
+          "date": "2026-04-02",
+          "score": 8.5,
+          "eps": 12
+        }
+      ],
+      "total": 1,
+      "limit": 10,
+      "offset": 0
+    }"#;
+    let subject_512347 = r#"{
+      "id": 512347,
+      "type": 2,
+      "name": "Drop Flushed",
+      "name_cn": "退出落盘测试",
+      "summary": "Flushed on Drop",
+      "date": "2026-04-03",
+      "eps": 12,
+      "rating": { "rank": 60, "total": 900, "score": 8.0 }
+    }"#;
+    let empty_eps = r#"{"data":[],"total":0,"limit":100,"offset":0}"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        // Expect 6 HTTP requests:
+        // 1. GET /calendar
+        // 2. GET /v0/subjects/512345
+        // 3. GET /v0/episodes?subject_id=512345...
+        // 4. POST /v0/search/subjects
+        // 5. GET /v0/subjects/512347
+        // 6. GET /v0/episodes?subject_id=512347...
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_http_request(&mut stream);
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, body) = if first_line.starts_with("GET /calendar ") {
+                ("200 OK", CALENDAR_FIXTURE)
+            } else if first_line.starts_with("GET /v0/subjects/512345 ") {
+                ("200 OK", subject_512345)
+            } else if first_line.starts_with("GET /v0/subjects/512347 ") {
+                ("200 OK", subject_512347)
+            } else if first_line.starts_with("GET /v0/episodes?") {
+                ("200 OK", empty_eps)
+            } else if first_line.starts_with("POST /v0/search/subjects") {
+                ("200 OK", search_512346)
+            } else {
+                panic!("unexpected request: {first_line}");
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+        }
+    });
+
+    let dir = unique_temp_path("debounce-cache");
+    let cache_path = dir.join("tracker_cache.json");
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_secs(5),
+        ..BangumiClientConfig::default()
+    });
+
+    {
+        let service = TrackerService::new(
+            client,
+            cache_path.clone(),
+            Arc::new(MemoryTokenStore::default()),
+        );
+
+        // Clean cache initially -> flush_cache_if_dirty returns false.
+        assert!(!service.flush_cache_if_dirty().expect("clean flush"));
+
+        // First live read (last_disk_save == None) persists immediately.
+        let cal = service.fetch_calendar().expect("fetch calendar");
+        assert_eq!(cal.len(), 2);
+        let disk_after_first = TrackerCache::load_or_default(&cache_path);
+        assert!(disk_after_first.subjects.contains_key(&400_602));
+        assert!(!service.flush_cache_if_dirty().expect("already saved"));
+
+        // Rapid consecutive reads within the 1500ms debounce window stay dirty in memory
+        // and coalesce instead of writing full JSON on every fetch.
+        let sub1 = service.fetch_subject(512_345).expect("fetch subject 1");
+        assert_eq!(sub1.id, 512_345);
+        let search = service
+            .search_subjects("合并", 10, 0)
+            .expect("search coalesced");
+        assert_eq!(search.items[0].id, 512_346);
+
+        let mem_snap = service.cache_snapshot();
+        assert!(mem_snap.subjects.contains_key(&512_345));
+        assert!(mem_snap.subjects.contains_key(&512_346));
+
+        let disk_before_flush = TrackerCache::load_or_default(&cache_path);
+        assert!(
+            !disk_before_flush.subjects.contains_key(&512_345),
+            "rapid read #1 must be debounced rather than written immediately"
+        );
+        assert!(
+            !disk_before_flush.subjects.contains_key(&512_346),
+            "rapid read #2 must be debounced rather than written immediately"
+        );
+
+        // Explicit flush writes both coalesced reads in one atomic write and clears dirty flag.
+        assert!(
+            service.flush_cache_if_dirty().expect("flush dirty cache"),
+            "dirty cache must flush"
+        );
+        assert!(
+            !service.flush_cache_if_dirty().expect("second flush clean"),
+            "clean cache must be a no-op"
+        );
+        let disk_after_flush = TrackerCache::load_or_default(&cache_path);
+        assert!(disk_after_flush.subjects.contains_key(&512_345));
+        assert!(disk_after_flush.subjects.contains_key(&512_346));
+
+        // Another rapid read within the debounce window is NOT on disk yet,
+        // and MUST be flushed automatically when TrackerService drops.
+        let sub3 = service.fetch_subject(512_347).expect("fetch subject 3");
+        assert_eq!(sub3.id, 512_347);
+        let disk_before_drop = TrackerCache::load_or_default(&cache_path);
+        assert!(!disk_before_drop.subjects.contains_key(&512_347));
+    }
+
+    // After TrackerService drops, Drop::drop must have flushed 512_347 to disk.
+    let disk_after_drop = TrackerCache::load_or_default(&cache_path);
+    assert!(
+        disk_after_drop.subjects.contains_key(&512_347),
+        "Drop must flush dirty cache so no data is lost on exit"
+    );
+
+    handle.join().expect("server thread finished");
+    let _ = std::fs::remove_dir_all(&dir);
+}

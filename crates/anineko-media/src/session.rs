@@ -433,6 +433,17 @@ impl MpvSession {
         width: u32,
         height: u32,
     ) -> Option<(Vec<u8>, usize, f64)> {
+        self.render_software_rgba_with_buffer(width, height, Vec::with_capacity)
+    }
+
+    /// Renders the current frame into a caller-provided RGBA8 buffer (e.g. recycled from
+    /// [`crate::VideoFrameSlot::take_reusable_buffer`]), avoiding per-frame heap allocations.
+    pub fn render_software_rgba_with_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        take_buf: impl FnOnce(usize) -> Vec<u8>,
+    ) -> Option<(Vec<u8>, usize, f64)> {
         if self.dead || self.opengl || width == 0 || height == 0 {
             return None;
         }
@@ -483,7 +494,15 @@ impl MpvSession {
         }
         let pts = self.time_pos().unwrap_or(0.0);
         let start = self.buf_offset;
-        Some((self.buf[start..start + needed].to_vec(), stride, pts))
+        let src = &self.buf[start..start + needed];
+        let mut out = take_buf(needed);
+        if out.len() == needed {
+            out.copy_from_slice(src);
+        } else {
+            out.clear();
+            out.extend_from_slice(src);
+        }
+        Some((out, stride, pts))
     }
 
     /// Renders directly into the currently bound OpenGL/ANGLE FBO without CPU readback.

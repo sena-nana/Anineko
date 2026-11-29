@@ -109,6 +109,9 @@ impl DownloadManagerConfig {
 /// Live UI-ready aggregate snapshot published by [`DownloadManager`] on a throttled cadence.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DownloadManagerSnapshot {
+    /// Monotonic revision incremented only when download manager state actually changes.
+    #[serde(default)]
+    pub revision: u64,
     pub tasks: Vec<DownloadTaskSnapshot>,
     pub global_download_bps: u64,
     pub global_upload_bps: u64,
@@ -211,9 +214,37 @@ pub enum DownloadCommand {
 pub struct DownloadHandle {
     cmd_tx: mpsc::Sender<DownloadCommand>,
     snapshot_rx: watch::Receiver<DownloadManagerSnapshot>,
+    snapshot_revision: Arc<AtomicU64>,
 }
 
 impl DownloadHandle {
+    /// Lock-free `O(1)` read of the latest published snapshot revision.
+    ///
+    /// Stays constant while the manager is idle and increments monotonically whenever
+    /// download state changes.
+    #[must_use]
+    pub fn snapshot_revision(&self) -> u64 {
+        self.snapshot_revision.load(Ordering::Acquire)
+    }
+
+    /// Fast-path non-blocking snapshot poll: returns `None` in `O(1)` without cloning
+    /// `tasks` or `piece_states` when `snapshot_revision() == *last_revision`.
+    ///
+    /// When a newer revision has been published, updates `*last_revision` and returns
+    /// the cloned [`DownloadManagerSnapshot`].
+    pub fn latest_snapshot_if_newer(
+        &self,
+        last_revision: &mut u64,
+    ) -> Option<DownloadManagerSnapshot> {
+        let current = self.snapshot_revision.load(Ordering::Acquire);
+        if current == *last_revision {
+            return None;
+        }
+        let snap = self.snapshot_rx.borrow().clone();
+        *last_revision = snap.revision;
+        Some(snap)
+    }
+
     /// Non-blocking read of the latest throttled [`DownloadManagerSnapshot`].
     #[must_use]
     pub fn latest_snapshot(&self) -> DownloadManagerSnapshot {
@@ -592,6 +623,7 @@ impl DownloadManager {
         }
 
         let initial_snapshot = DownloadManagerSnapshot {
+            revision: 0,
             tasks: Vec::new(),
             global_download_bps: 0,
             global_upload_bps: 0,
@@ -610,6 +642,7 @@ impl DownloadManager {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let snapshot_revision = Arc::new(AtomicU64::new(0));
 
         let mut actor = ManagerActor {
             state_file,
@@ -628,14 +661,16 @@ impl DownloadManager {
             global_speed_history: VecDeque::with_capacity(MAX_GLOBAL_SPEED_SAMPLES),
             id_seq: AtomicU64::new(1),
             snapshot_tx,
+            snapshot_revision: Arc::clone(&snapshot_revision),
         };
 
-        actor.publish_snapshot();
+        actor.publish_snapshot(true);
         tokio::spawn(actor.run(cmd_rx));
 
         Ok(DownloadHandle {
             cmd_tx,
             snapshot_rx,
+            snapshot_revision,
         })
     }
 }
@@ -657,6 +692,7 @@ struct ManagerActor {
     global_speed_history: VecDeque<SpeedSample>,
     id_seq: AtomicU64,
     snapshot_tx: watch::Sender<DownloadManagerSnapshot>,
+    snapshot_revision: Arc<AtomicU64>,
 }
 
 impl ManagerActor {
@@ -668,7 +704,7 @@ impl ManagerActor {
             tokio::select! {
                 _ = ticker.tick() => {
                     self.refresh_effective_speed_limits();
-                    self.publish_snapshot();
+                    self.publish_snapshot(false);
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
@@ -684,14 +720,17 @@ impl ManagerActor {
                         }
                         break;
                     }
-                    self.handle_command(cmd).await;
-                    self.publish_snapshot();
+                    let (force_publish, rescan_cache_dir) = self.handle_command(cmd).await;
+                    if force_publish || rescan_cache_dir {
+                        self.publish_snapshot_inner(force_publish, rescan_cache_dir);
+                    }
                 }
             }
         }
     }
 
-    async fn handle_command(&mut self, cmd: DownloadCommand) {
+    /// Executes a command and returns `(force_publish, rescan_cache_dir)`.
+    async fn handle_command(&mut self, cmd: DownloadCommand) -> (bool, bool) {
         match cmd {
             DownloadCommand::AddMagnet {
                 mut request,
@@ -699,7 +738,9 @@ impl ManagerActor {
                 reply,
             } => {
                 let res = self.cmd_add_magnet(&mut request, only_files).await;
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, ok)
             }
             DownloadCommand::AddTorrentBytes {
                 bytes,
@@ -710,7 +751,9 @@ impl ManagerActor {
                 let res = self
                     .cmd_add_torrent_bytes(bytes, &mut request, only_files)
                     .await;
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, ok)
             }
             DownloadCommand::AddHttp {
                 mut request,
@@ -718,23 +761,35 @@ impl ManagerActor {
                 reply,
             } => {
                 let res = self.cmd_add_http(&mut request, connections);
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, ok)
             }
             DownloadCommand::Pause { id, reply } => {
                 let res = self.cmd_pause(&id).await;
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, false)
             }
             DownloadCommand::Resume { id, reply } => {
                 let res = self.cmd_resume(&id).await;
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, false)
             }
             DownloadCommand::PauseAll { reply } => {
+                let had_tasks = !self.records.is_empty();
                 let res = self.cmd_pause_all().await;
+                let ok = res.is_ok() && had_tasks;
                 let _ = reply.send(res);
+                (ok, false)
             }
             DownloadCommand::ResumeAll { reply } => {
+                let had_tasks = !self.records.is_empty();
                 let res = self.cmd_resume_all().await;
+                let ok = res.is_ok() && had_tasks;
                 let _ = reply.send(res);
+                (ok, false)
             }
             DownloadCommand::SetFilePriority {
                 id,
@@ -743,7 +798,9 @@ impl ManagerActor {
                 reply,
             } => {
                 let res = self.cmd_set_file_priority(&id, file_index, priority).await;
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, false)
             }
             DownloadCommand::SetSpeedMode {
                 mode,
@@ -765,10 +822,13 @@ impl ManagerActor {
                 let effective = self.refresh_effective_speed_limits();
                 let res = self.persist_state().map(|()| effective);
                 let _ = reply.send(res);
+                (true, false)
             }
             DownloadCommand::PromoteToPermanent { id, reply } => {
                 let res = self.cmd_promote_to_permanent(&id).await;
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, ok)
             }
             DownloadCommand::HardlinkToLibrary {
                 id,
@@ -787,7 +847,9 @@ impl ManagerActor {
                     episode,
                     group.as_deref(),
                 );
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, false)
             }
             DownloadCommand::StartStreaming {
                 id,
@@ -795,14 +857,17 @@ impl ManagerActor {
                 reply,
             } => {
                 let res = self.cmd_start_streaming(&id, file_index);
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, false)
             }
             DownloadCommand::StopStreaming { id, reply } => {
-                self.active_stream_ids.remove(&id);
+                let removed = self.active_stream_ids.remove(&id);
                 if let Some(bridge) = &self.stream_bridge {
                     bridge.unregister_task(&id);
                 }
                 let _ = reply.send(Ok(()));
+                (removed, false)
             }
             DownloadCommand::EvictStreamCache { reply } => {
                 let protected = self.protected_cache_ids();
@@ -811,7 +876,9 @@ impl ManagerActor {
                     self.domains.stream_cache_quota_bytes,
                     &protected,
                 );
+                let freed = res.as_ref().is_ok_and(|r| r.evicted_bytes > 0);
                 let _ = reply.send(res);
+                (freed, true)
             }
             DownloadCommand::Remove {
                 id,
@@ -819,12 +886,15 @@ impl ManagerActor {
                 reply,
             } => {
                 let res = self.cmd_remove(&id, delete_files).await;
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                (ok, ok)
             }
             DownloadCommand::FlushPersistence { reply } => {
                 let _ = reply.send(self.persist_state());
+                (false, false)
             }
-            DownloadCommand::Shutdown => {}
+            DownloadCommand::Shutdown => (false, false),
         }
     }
 
@@ -1190,7 +1260,11 @@ impl ManagerActor {
         limits
     }
 
-    fn publish_snapshot(&mut self) {
+    fn publish_snapshot(&mut self, force: bool) {
+        self.publish_snapshot_inner(force, force);
+    }
+
+    fn publish_snapshot_inner(&mut self, force: bool, rescan_cache_dir: bool) {
         let mut tasks = Vec::new();
         if let Some(bt) = &self.torrent_engine {
             tasks.extend(bt.list_snapshots());
@@ -1250,15 +1324,12 @@ impl ManagerActor {
 
         let global_download_bps: u64 = tasks.iter().map(|t| t.download_bps).sum();
         let global_upload_bps: u64 = tasks.iter().map(|t| t.upload_bps).sum();
-
-        if self.global_speed_history.len() >= MAX_GLOBAL_SPEED_SAMPLES {
-            self.global_speed_history.pop_front();
-        }
-        self.global_speed_history.push_back(SpeedSample {
-            timestamp_ms: unix_now_ms(),
-            download_bps: global_download_bps,
-            upload_bps: global_upload_bps,
-        });
+        let has_active_transfer = global_download_bps > 0
+            || global_upload_bps > 0
+            || tasks.iter().any(|t| {
+                t.state.is_active()
+                    || matches!(t.state, DownloadState::Seeding | DownloadState::Queued)
+            });
 
         let limits = self.speed_limiter.current_limits();
         let dht_nodes = self
@@ -1266,9 +1337,59 @@ impl ManagerActor {
             .as_ref()
             .map(|bt| bt.dht_node_count())
             .unwrap_or(0);
-        let stream_cache_used_bytes = dir_size_bytes(&self.domains.stream_cache_dir).unwrap_or(0);
+        let stream_bridge_base_url = self.stream_bridge.as_ref().map(LocalStreamBridge::base_url);
+
+        let (changed, stream_cache_used_bytes, prev_dl_bps, prev_ul_bps) = {
+            let prev = self.snapshot_tx.borrow();
+            let stream_cache_used_bytes = if force || rescan_cache_dir || has_active_transfer {
+                dir_size_bytes(&self.domains.stream_cache_dir).unwrap_or(0)
+            } else {
+                prev.stream_cache_used_bytes
+            };
+            let manager_changed = prev.dht_nodes != dht_nodes
+                || prev.speed_limit_mode != self.speed_limit_mode
+                || prev.effective_download_limit_bps != limits.download_bps
+                || prev.effective_upload_limit_bps != limits.upload_bps
+                || prev.stream_cache_used_bytes != stream_cache_used_bytes
+                || prev.stream_cache_quota_bytes != self.domains.stream_cache_quota_bytes
+                || prev.stream_bridge_base_url != stream_bridge_base_url
+                || prev.global_download_bps != global_download_bps
+                || prev.global_upload_bps != global_upload_bps;
+            let tasks_changed = !task_snapshots_materially_equal(&prev.tasks, &tasks);
+            (
+                force || has_active_transfer || manager_changed || tasks_changed,
+                stream_cache_used_bytes,
+                prev.global_download_bps,
+                prev.global_upload_bps,
+            )
+        };
+
+        if !changed {
+            return;
+        }
+
+        if has_active_transfer
+            || self.global_speed_history.is_empty()
+            || global_download_bps != prev_dl_bps
+            || global_upload_bps != prev_ul_bps
+        {
+            if self.global_speed_history.len() >= MAX_GLOBAL_SPEED_SAMPLES {
+                self.global_speed_history.pop_front();
+            }
+            self.global_speed_history.push_back(SpeedSample {
+                timestamp_ms: unix_now_ms(),
+                download_bps: global_download_bps,
+                upload_bps: global_upload_bps,
+            });
+        }
+
+        let next_rev = self
+            .snapshot_revision
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
 
         let snap = DownloadManagerSnapshot {
+            revision: next_rev,
             tasks,
             global_download_bps,
             global_upload_bps,
@@ -1279,10 +1400,11 @@ impl ManagerActor {
             effective_upload_limit_bps: limits.upload_bps,
             stream_cache_used_bytes,
             stream_cache_quota_bytes: self.domains.stream_cache_quota_bytes,
-            stream_bridge_base_url: self.stream_bridge.as_ref().map(LocalStreamBridge::base_url),
+            stream_bridge_base_url,
         };
 
         let _ = self.snapshot_tx.send(snap);
+        self.snapshot_revision.store(next_rev, Ordering::Release);
     }
 
     fn persist_state(&self) -> Result<(), DownloadError> {
@@ -1308,6 +1430,44 @@ impl ManagerActor {
             }
         }
     }
+}
+
+fn task_snapshots_materially_equal(a: &[DownloadTaskSnapshot], b: &[DownloadTaskSnapshot]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+        lhs.id == rhs.id
+            && lhs.name == rhs.name
+            && lhs.backend == rhs.backend
+            && lhs.intent == rhs.intent
+            && lhs.state == rhs.state
+            && lhs.subject_id == rhs.subject_id
+            && lhs.episode_number == rhs.episode_number
+            && lhs.info_hash == rhs.info_hash
+            && lhs.source_uri == rhs.source_uri
+            && lhs.save_dir == rhs.save_dir
+            && lhs.hardlink_target == rhs.hardlink_target
+            && lhs.total_bytes == rhs.total_bytes
+            && lhs.downloaded_bytes == rhs.downloaded_bytes
+            && lhs.uploaded_bytes == rhs.uploaded_bytes
+            && lhs.download_bps == rhs.download_bps
+            && lhs.upload_bps == rhs.upload_bps
+            && lhs.progress == rhs.progress
+            && lhs.eta_secs == rhs.eta_secs
+            && lhs.ratio == rhs.ratio
+            && lhs.connected_peers == rhs.connected_peers
+            && lhs.connected_seeds == rhs.connected_seeds
+            && lhs.total_pieces == rhs.total_pieces
+            && lhs.piece_length == rhs.piece_length
+            && lhs.piece_states == rhs.piece_states
+            && lhs.files == rhs.files
+            && lhs.trackers == rhs.trackers
+            && lhs.peers == rhs.peers
+            && lhs.stream_url == rhs.stream_url
+            && lhs.error_message == rhs.error_message
+            && lhs.created_at_unix == rhs.created_at_unix
+    })
 }
 
 fn unix_now_ms() -> u64 {
@@ -1772,6 +1932,102 @@ mod tests {
         assert!(hdrs.starts_with("HTTP/1.1 206 Partial Content"));
         assert!(hdrs.contains("Content-Range: bytes 2048-6143/65536"));
         assert_eq!(&resp[sep + 4..], &payload[2048..=6143]);
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn snapshot_revision_stays_stable_when_idle_and_deduplicates_clones() {
+        let root = unique_temp_root("revision-idle");
+        let paths = AppPaths::from_root(root.clone());
+
+        let mut cfg =
+            DownloadManagerConfig::from_app_paths(paths.clone(), DownloadSettings::default());
+        cfg.enable_torrent_engine = false;
+        cfg.enable_stream_bridge = false;
+        cfg.snapshot_interval = Duration::from_millis(50);
+
+        let handle = DownloadManager::start(cfg).await.expect("start manager");
+        let initial_rev = handle.snapshot_revision();
+        assert_eq!(initial_rev, 1);
+
+        // First poll with last_rev = 0 receives initial snapshot and updates last_rev.
+        let mut last_rev = 0;
+        let snap1 = handle
+            .latest_snapshot_if_newer(&mut last_rev)
+            .expect("initial snapshot must be returned");
+        assert_eq!(snap1.revision, initial_rev);
+        assert_eq!(last_rev, initial_rev);
+        assert!(snap1.tasks.is_empty());
+
+        // Second immediate poll returns None without cloning.
+        assert!(handle.latest_snapshot_if_newer(&mut last_rev).is_none());
+
+        // Multiple periodic ticks while completely idle must NOT bump revision!
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(
+            handle.snapshot_revision(),
+            initial_rev,
+            "idle manager must keep snapshot_revision constant"
+        );
+        assert!(handle.latest_snapshot_if_newer(&mut last_rev).is_none());
+
+        // Speed-limit mutation bumps revision once and delivers the new snapshot.
+        handle
+            .set_speed_mode(SpeedLimitMode::Manual, Some(4096), Some(512), None)
+            .await
+            .expect("set speed mode");
+        let rev_after_speed = handle.snapshot_revision();
+        assert!(rev_after_speed > initial_rev);
+        let snap2 = handle
+            .latest_snapshot_if_newer(&mut last_rev)
+            .expect("speed change must produce newer snapshot");
+        assert_eq!(snap2.revision, rev_after_speed);
+        assert_eq!(last_rev, rev_after_speed);
+        assert_eq!(snap2.speed_limit_mode, SpeedLimitMode::Manual);
+        assert!(handle.latest_snapshot_if_newer(&mut last_rev).is_none());
+
+        // Adding a paused task bumps revision, then staying paused does NOT bump on idle ticks.
+        let task_id = handle
+            .add_http(
+                AddDownloadRequest {
+                    uri: "https://example.invalid/anime/frieren_02.mkv".to_owned(),
+                    save_dir: PathBuf::new(),
+                    intent: StorageIntent::StreamCache,
+                    subject_id: Some(400_602),
+                    episode_number: Some(2.0),
+                    start_paused: true,
+                },
+                Some(2),
+            )
+            .await
+            .expect("add paused http task");
+        let rev_after_add = handle.snapshot_revision();
+        assert!(rev_after_add > rev_after_speed);
+        let snap3 = handle
+            .latest_snapshot_if_newer(&mut last_rev)
+            .expect("add task must produce newer snapshot");
+        assert_eq!(snap3.tasks.len(), 1);
+        assert_eq!(snap3.tasks[0].id, task_id);
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert_eq!(
+            handle.snapshot_revision(),
+            rev_after_add,
+            "paused task with no state changes must not bump revision on idle ticks"
+        );
+        assert!(handle.latest_snapshot_if_newer(&mut last_rev).is_none());
+
+        // Removing the task bumps revision again.
+        handle.remove(task_id, true).await.expect("remove task");
+        let rev_after_remove = handle.snapshot_revision();
+        assert!(rev_after_remove > rev_after_add);
+        let snap4 = handle
+            .latest_snapshot_if_newer(&mut last_rev)
+            .expect("remove task must produce newer snapshot");
+        assert!(snap4.tasks.is_empty());
+        assert_eq!(last_rev, rev_after_remove);
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);

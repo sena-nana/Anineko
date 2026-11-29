@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use anineko_core::storage::{AppPaths, load_json_versioned, save_json_atomic};
 use anineko_core::{
@@ -23,6 +24,9 @@ use crate::{BangumiTracker, TrackerError};
 
 /// Schema version for persisted [`TrackerCache`] files.
 pub const TRACKER_CACHE_SCHEMA_VERSION: u32 = 1;
+
+/// Debounce window for coalescing rapid read-caching disk flushes.
+const CACHE_SAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
 
 /// Persisted local cache of Bangumi calendar, subjects, user profile, and offline pending writes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -57,6 +61,8 @@ struct ServiceState {
     client: BangumiClient,
     cache: TrackerCache,
     offline_mode: bool,
+    cache_dirty: bool,
+    last_disk_save: Option<Instant>,
 }
 
 /// Thread-safe tracker coordinator for `anineko-app` and UI views.
@@ -65,6 +71,12 @@ pub struct TrackerService {
     cache_path: PathBuf,
     token_store: Arc<dyn TokenStore>,
     demo: DemoCatalog,
+}
+
+impl Drop for TrackerService {
+    fn drop(&mut self) {
+        let _ = self.flush_cache_if_dirty();
+    }
 }
 
 impl std::fmt::Debug for TrackerService {
@@ -114,6 +126,8 @@ impl TrackerService {
                 client,
                 cache,
                 offline_mode: false,
+                cache_dirty: false,
+                last_disk_save: None,
             }),
             cache_path,
             token_store,
@@ -180,13 +194,57 @@ impl TrackerService {
             .unwrap_or_default()
     }
 
-    /// Persists the current in-memory cache atomically to disk.
+    /// Persists the current in-memory cache atomically to disk immediately and clears
+    /// any pending dirty flag.
     pub fn save_cache(&self) -> Result<(), TrackerError> {
-        let guard = self
+        let mut guard = self
             .state
-            .read()
+            .write()
             .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
-        guard.cache.save_atomic(&self.cache_path)
+        guard.cache.save_atomic(&self.cache_path)?;
+        guard.cache_dirty = false;
+        guard.last_disk_save = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Flushes any pending debounced cache updates to disk if the cache is dirty.
+    ///
+    /// Returns `Ok(true)` if an atomic write was performed, or `Ok(false)` when the
+    /// in-memory cache was already clean. Also invoked automatically on [`Drop`].
+    pub fn flush_cache_if_dirty(&self) -> Result<bool, TrackerError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+        if !guard.cache_dirty {
+            return Ok(false);
+        }
+        guard.cache.save_atomic(&self.cache_path)?;
+        guard.cache_dirty = false;
+        guard.last_disk_save = Some(Instant::now());
+        Ok(true)
+    }
+
+    /// Marks the in-memory cache dirty and persists immediately if no save has happened
+    /// yet or at least [`CACHE_SAVE_DEBOUNCE`] (1500ms) has elapsed since the last flush.
+    ///
+    /// Rapid bursts of read-caching fetches coalesce into a single atomic disk write.
+    fn mark_cache_dirty_and_maybe_save(&self) -> Result<bool, TrackerError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+        guard.cache_dirty = true;
+        let should_save = guard
+            .last_disk_save
+            .is_none_or(|last| last.elapsed() >= CACHE_SAVE_DEBOUNCE);
+        if !should_save {
+            return Ok(false);
+        }
+        guard.cache.save_atomic(&self.cache_path)?;
+        guard.cache_dirty = false;
+        guard.last_disk_save = Some(Instant::now());
+        Ok(true)
     }
 
     /// Reloads cache state from disk into memory.
@@ -201,6 +259,8 @@ impl TrackerService {
                 .write()
                 .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
             guard.cache = env.payload;
+            guard.cache_dirty = false;
+            guard.last_disk_save = Some(Instant::now());
         }
         Ok(())
     }
@@ -627,7 +687,7 @@ impl TrackerService {
                 }
                 guard.cache.calendar = calendar.clone();
             }
-            let _ = self.save_cache();
+            let _ = self.mark_cache_dirty_and_maybe_save();
             return Ok(calendar);
         }
 
@@ -658,7 +718,7 @@ impl TrackerService {
                     upsert_subject_preserving_local(&mut guard.cache.subjects, sub.clone());
                 }
             }
-            let _ = self.save_cache();
+            let _ = self.mark_cache_dirty_and_maybe_save();
             return Ok(items);
         }
 
@@ -735,7 +795,7 @@ impl TrackerService {
                     upsert_subject_preserving_local(&mut guard.cache.subjects, sub.clone());
                 }
             }
-            let _ = self.save_cache();
+            let _ = self.mark_cache_dirty_and_maybe_save();
             return Ok(result);
         }
 
@@ -868,7 +928,7 @@ impl BangumiTracker for TrackerService {
                 }
                 guard.cache.calendar = calendar.clone();
             }
-            let _ = self.save_cache();
+            let _ = self.mark_cache_dirty_and_maybe_save();
             return Ok(calendar_to_schedule_days(&calendar));
         }
 
@@ -892,7 +952,7 @@ impl BangumiTracker for TrackerService {
                     .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
                 upsert_subject_preserving_local(&mut guard.cache.subjects, remote)
             };
-            let _ = self.save_cache();
+            let _ = self.mark_cache_dirty_and_maybe_save();
             return Ok(merged);
         }
 
@@ -951,7 +1011,7 @@ impl BangumiTracker for TrackerService {
                 }
                 merged
             };
-            let _ = self.save_cache();
+            let _ = self.mark_cache_dirty_and_maybe_save();
             return Ok(synced);
         }
 

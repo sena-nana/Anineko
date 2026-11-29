@@ -729,4 +729,164 @@ mod tests {
         assert_eq!(caps_hdr_surface.vendor_id, caps_default.vendor_id);
         assert_eq!(caps_hdr_surface.adapter_name, caps_default.adapter_name);
     }
+
+    #[test]
+    fn frame_slot_recycles_rgba_buffers_and_preserves_monotonic_generation() {
+        use std::sync::Arc;
+
+        let slot = VideoFrameSlot::new();
+        assert_eq!(slot.generation(), 0);
+
+        // 1. Explicit recycle_buffer -> take_reusable_buffer reuses the exact heap allocation.
+        let mut buf = slot.take_reusable_buffer(64 * 36 * 4);
+        assert_eq!(buf.len(), 64 * 36 * 4);
+        let original_ptr = buf.as_ptr();
+        buf[0] = 42;
+        slot.recycle_buffer(buf);
+
+        let reused = slot.take_reusable_buffer(64 * 36 * 4);
+        assert_eq!(reused.len(), 64 * 36 * 4);
+        assert_eq!(
+            reused.as_ptr(),
+            original_ptr,
+            "spare buffer pool must reuse heap allocation without reallocating"
+        );
+
+        // 2. Publishing a replacement frame automatically reclaims the previous RGBA buffer
+        //    when no consumer still holds a reference to it.
+        let g1 = slot.publish_rgba(
+            64,
+            36,
+            64 * 4,
+            0.0,
+            reused,
+            RenderPipelineMode::SimulatedPreview,
+        );
+        assert_eq!(g1, 1);
+        assert_eq!(slot.generation(), 1);
+
+        let buf2 = slot.take_reusable_buffer(64 * 36 * 4);
+        let ptr2 = buf2.as_ptr();
+        assert_ne!(ptr2, original_ptr, "first buffer is currently held by slot");
+
+        let g2 = slot.publish_rgba(
+            64,
+            36,
+            64 * 4,
+            0.5,
+            buf2,
+            RenderPipelineMode::SimulatedPreview,
+        );
+        assert_eq!(g2, 2);
+        assert_eq!(slot.generation(), 2);
+
+        // Previous frame's buffer (original_ptr) was automatically reclaimed into spare!
+        let reclaimed = slot.take_reusable_buffer(64 * 36 * 4);
+        assert_eq!(
+            reclaimed.as_ptr(),
+            original_ptr,
+            "replacing an unshared frame must recycle its RGBA buffer"
+        );
+
+        // 3. Explicit recycle_frame reclaims the consumer's last Arc<VideoFrame>.
+        let mut last_seen = 0;
+        let held = slot.take_if_newer(&mut last_seen).expect("latest frame");
+        assert_eq!(last_seen, 2);
+        assert!(
+            !slot.recycle_frame(Arc::clone(&held)),
+            "shared Arc cannot be reclaimed yet"
+        );
+        slot.clear();
+        assert!(
+            slot.recycle_frame(held),
+            "last strong reference to RGBA frame must reclaim cleanly"
+        );
+        let after_clear = slot.take_reusable_buffer(64 * 36 * 4);
+        assert_eq!(after_clear.as_ptr(), ptr2);
+
+        // Generation remains strictly monotonic after clear.
+        let g3 = slot.publish_rgba(
+            64,
+            36,
+            64 * 4,
+            1.0,
+            after_clear,
+            RenderPipelineMode::SimulatedPreview,
+        );
+        assert_eq!(g3, 3);
+        assert_eq!(slot.generation(), 3);
+    }
+
+    #[test]
+    fn tick_and_render_renders_at_most_once_clamps_dimensions_and_skips_when_paused() {
+        let cfg = MediaPlayerConfig {
+            simulated_resolution: (320, 180),
+            simulated_duration_secs: 60.0,
+            ..MediaPlayerConfig::default()
+        };
+        let mut player = MediaPlayer::with_simulated_preview(cfg);
+        let slot = player.frame_slot();
+
+        // Idle player never renders.
+        assert_eq!(player.tick_and_render(0.016, 0, 0), None);
+        assert_eq!(slot.generation(), 0);
+
+        // Open publishes initial frame (gen 1).
+        player.open("frieren-ep01.mkv").expect("open");
+        assert_eq!(slot.generation(), 1);
+
+        // Playing: each tick_and_render advances generation by EXACTLY 1 (no double render!).
+        let g2 = player
+            .tick_and_render(0.5, 0, 0)
+            .expect("playing tick renders once");
+        assert_eq!(g2, 2);
+        assert_eq!(slot.generation(), 2);
+        let f2 = slot.latest().expect("frame 2");
+        assert_eq!((f2.width, f2.height), (320, 180));
+
+        // Clamping to smaller target preserves aspect ratio and fits inside target.
+        let g3 = player
+            .tick_and_render(0.5, 160, 120)
+            .expect("clamped render");
+        assert_eq!(g3, 3);
+        assert_eq!(slot.generation(), 3);
+        let f3 = slot.latest().expect("frame 3");
+        assert_eq!((f3.width, f3.height), (160, 90));
+
+        // Target larger than native video does NOT upscale unnecessarily.
+        let g4 = player
+            .tick_and_render(0.5, 960, 540)
+            .expect("native bounded render");
+        assert_eq!(g4, 4);
+        let f4 = slot.latest().expect("frame 4");
+        assert_eq!((f4.width, f4.height), (320, 180));
+
+        // Pause: repeated tick_and_render at the same position & size skips redundant renders!
+        player.pause().expect("pause");
+        assert_eq!(player.tick_and_render(0.5, 960, 540), None);
+        assert_eq!(player.tick_and_render(0.5, 0, 0), None);
+        assert_eq!(slot.generation(), 4);
+
+        // Changing target resolution while paused renders once, then skips again.
+        let g5 = player
+            .tick_and_render(0.5, 160, 90)
+            .expect("resize while paused renders once");
+        assert_eq!(g5, 5);
+        assert_eq!(player.tick_and_render(0.5, 160, 90), None);
+        assert_eq!(slot.generation(), 5);
+
+        // Changing subtitle track while paused forces a single re-render on next tick.
+        player.set_subtitle_track(Some(2)).expect("switch sub");
+        let g6 = player
+            .tick_and_render(0.5, 160, 90)
+            .expect("forced re-render after subtitle change");
+        assert_eq!(g6, 6);
+        assert_eq!(player.tick_and_render(0.5, 160, 90), None);
+
+        // Seek while paused updates frame immediately and subsequent paused ticks skip.
+        player.seek(20.0).expect("seek");
+        assert_eq!(slot.generation(), 7);
+        assert_eq!(player.tick_and_render(0.5, 0, 0), None);
+        assert_eq!(slot.generation(), 7);
+    }
 }

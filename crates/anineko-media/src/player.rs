@@ -150,6 +150,10 @@ pub struct MediaPlayer {
     frame_slot: Arc<VideoFrameSlot>,
     snapshot: PlaybackSnapshot,
     next_external_sub_id: i64,
+    /// Forces the next render even while paused (set after `open`, `seek`, track/enhancement changes).
+    force_render_next: bool,
+    /// Last rendered `(position_secs, width, height)` used to skip redundant paused renders.
+    last_rendered_frame: Option<(f64, u32, u32)>,
 }
 
 impl MediaPlayer {
@@ -234,6 +238,8 @@ impl MediaPlayer {
                             frame_slot: Arc::new(VideoFrameSlot::new()),
                             snapshot,
                             next_external_sub_id: 100,
+                            force_render_next: true,
+                            last_rendered_frame: None,
                         }
                     }
                     Err(err) => {
@@ -284,6 +290,8 @@ impl MediaPlayer {
             frame_slot: Arc::new(VideoFrameSlot::new()),
             snapshot,
             next_external_sub_id: 100,
+            force_render_next: true,
+            last_rendered_frame: None,
         }
     }
 
@@ -318,6 +326,8 @@ impl MediaPlayer {
             frame_slot: Arc::new(VideoFrameSlot::new()),
             snapshot,
             next_external_sub_id: 100,
+            force_render_next: true,
+            last_rendered_frame: None,
         }
     }
 
@@ -369,6 +379,7 @@ impl MediaPlayer {
             }
         };
         self.snapshot.enhancement_status = status.clone();
+        self.force_render_next = true;
         status
     }
 
@@ -398,6 +409,7 @@ impl MediaPlayer {
             }
         };
         self.snapshot.enhancement_status = status.clone();
+        self.force_render_next = true;
         status
     }
 
@@ -428,13 +440,17 @@ impl MediaPlayer {
                 self.snapshot.buffered_until_secs = 0.0;
                 self.snapshot.buffered_secs = 0.0;
                 self.snapshot.error = None;
+                self.force_render_next = true;
+                self.last_rendered_frame = None;
                 Ok(())
             }
             BackendImpl::Simulated { generator } => {
                 let (w, h) = self.config.simulated_resolution;
                 let duration = self.config.simulated_duration_secs.max(1.0);
                 let frame_gen = SimulatedFrameGenerator::from_source(trimmed);
-                let pixels = frame_gen.generate_rgba(w, h, 0.0);
+                let needed = (w.max(1) as usize) * (h.max(1) as usize) * 4;
+                let mut pixels = self.frame_slot.take_reusable_buffer(needed);
+                frame_gen.generate_rgba_into(w, h, 0.0, &mut pixels);
                 self.frame_slot.publish_rgba(
                     w,
                     h,
@@ -458,6 +474,8 @@ impl MediaPlayer {
                 self.snapshot.tracks = default_simulated_tracks();
                 self.snapshot.active_subtitle_track = Some(1);
                 self.snapshot.error = None;
+                self.last_rendered_frame = Some((0.0, w, h));
+                self.force_render_next = false;
                 Ok(())
             }
         }
@@ -531,6 +549,8 @@ impl MediaPlayer {
                 self.snapshot.playing = false;
                 self.snapshot.position_secs = 0.0;
                 self.snapshot.source = None;
+                self.force_render_next = false;
+                self.last_rendered_frame = None;
                 Ok(())
             }
             BackendImpl::Simulated { generator } => {
@@ -542,6 +562,8 @@ impl MediaPlayer {
                 self.snapshot.buffered_until_secs = 0.0;
                 self.snapshot.buffered_secs = 0.0;
                 self.snapshot.source = None;
+                self.force_render_next = false;
+                self.last_rendered_frame = None;
                 Ok(())
             }
         }
@@ -558,6 +580,7 @@ impl MediaPlayer {
             BackendImpl::LiveSoftware(session) => {
                 session.seek(secs)?;
                 self.snapshot.position_secs = secs;
+                self.force_render_next = true;
                 Ok(())
             }
             BackendImpl::Simulated { generator } => {
@@ -578,7 +601,9 @@ impl MediaPlayer {
                 }
                 if let Some(frame_gen) = generator.as_ref() {
                     let (w, h) = self.config.simulated_resolution;
-                    let pixels = frame_gen.generate_rgba(w, h, clamped);
+                    let needed = (w.max(1) as usize) * (h.max(1) as usize) * 4;
+                    let mut pixels = self.frame_slot.take_reusable_buffer(needed);
+                    frame_gen.generate_rgba_into(w, h, clamped, &mut pixels);
                     self.frame_slot.publish_rgba(
                         w,
                         h,
@@ -587,6 +612,8 @@ impl MediaPlayer {
                         pixels,
                         RenderPipelineMode::SimulatedPreview,
                     );
+                    self.last_rendered_frame = Some((clamped, w, h));
+                    self.force_render_next = false;
                 }
                 Ok(())
             }
@@ -637,6 +664,7 @@ impl MediaPlayer {
                 session.set_subtitle_track(track_id)?;
                 self.snapshot.active_subtitle_track = track_id;
                 update_selected_subtitle(&mut self.snapshot.tracks, track_id);
+                self.force_render_next = true;
                 Ok(())
             }
             BackendImpl::Simulated { .. } => {
@@ -653,6 +681,7 @@ impl MediaPlayer {
                 }
                 self.snapshot.active_subtitle_track = track_id;
                 update_selected_subtitle(&mut self.snapshot.tracks, track_id);
+                self.force_render_next = true;
                 Ok(())
             }
         }
@@ -672,6 +701,7 @@ impl MediaPlayer {
                 let id = session.add_external_subtitle(trimmed)?;
                 self.snapshot.active_subtitle_track = Some(id);
                 self.snapshot.tracks = session.tracks();
+                self.force_render_next = true;
                 Ok(id)
             }
             BackendImpl::Simulated { .. } => {
@@ -693,27 +723,52 @@ impl MediaPlayer {
                 });
                 update_selected_subtitle(&mut self.snapshot.tracks, Some(id));
                 self.snapshot.active_subtitle_track = Some(id);
+                self.force_render_next = true;
                 Ok(id)
             }
         }
     }
 
-    /// Advances playback time (for simulated mode) or pumps events & renders a frame into [`VideoFrameSlot`].
+    /// Advances playback time (for simulated mode) or pumps events & renders at most one
+    /// frame into [`VideoFrameSlot`] at the media's natural resolution.
     pub fn tick(&mut self, delta_secs: f64) {
+        let _ = self.tick_and_render(delta_secs, 0, 0);
+    }
+
+    /// Advances playback and renders AT MOST ONCE into [`VideoFrameSlot`], returning the
+    /// newly published frame generation when a frame was rendered.
+    ///
+    /// - When `target_width == 0` or `target_height == 0`, renders at the media's natural
+    ///   `video_width` × `video_height` (falling back to `640×360` until dimensions are known).
+    /// - Otherwise clamps the render dimensions (preserving aspect ratio) to fit within
+    ///   `(target_width, target_height)` without upscaling past native video dimensions.
+    /// - Skips expensive `mpv_render_context_render` (and simulated pixel synthesis) when
+    ///   playback is paused/ended and a frame has already been rendered for the current
+    ///   position and resolution (unless forced after `open`, `seek`, or track/enhancement changes).
+    pub fn tick_and_render(
+        &mut self,
+        delta_secs: f64,
+        target_width: u32,
+        target_height: u32,
+    ) -> Option<u64> {
         let dt = if delta_secs.is_finite() && delta_secs > 0.0 {
             delta_secs
         } else {
             0.0
         };
         match &mut self.backend {
-            BackendImpl::Unavailable(_) => {}
+            BackendImpl::Unavailable(_) => None,
             BackendImpl::LiveSoftware(_) => {
                 let _ = self.poll_snapshot();
-                let w = self.snapshot.video_width.max(640);
-                let h = self.snapshot.video_height.max(360);
-                let _ = self.render_frame_to_slot(w, h);
+                let (w, h) = resolve_render_dimensions(
+                    self.snapshot.video_width,
+                    self.snapshot.video_height,
+                    target_width,
+                    target_height,
+                );
+                self.render_frame_to_slot_inner(w, h, true)
             }
-            BackendImpl::Simulated { generator } => {
+            BackendImpl::Simulated { .. } => {
                 if self.snapshot.playing && self.snapshot.state == PlaybackState::Playing {
                     let next_pos = self.snapshot.position_secs + dt * self.snapshot.speed;
                     if next_pos >= self.snapshot.duration_secs {
@@ -727,52 +782,101 @@ impl MediaPlayer {
                         self.snapshot.buffered_secs =
                             (self.snapshot.buffered_until_secs - next_pos).max(0.0);
                     }
-                    if let Some(frame_gen) = generator.as_ref() {
-                        let (w, h) = self.config.simulated_resolution;
-                        let pixels = frame_gen.generate_rgba(w, h, self.snapshot.position_secs);
-                        self.frame_slot.publish_rgba(
-                            w,
-                            h,
-                            w as usize * 4,
-                            self.snapshot.position_secs,
-                            pixels,
-                            RenderPipelineMode::SimulatedPreview,
-                        );
-                    }
                 }
+                self.snapshot.source.as_ref()?;
+                let (src_w, src_h) =
+                    if self.snapshot.video_width > 0 && self.snapshot.video_height > 0 {
+                        (self.snapshot.video_width, self.snapshot.video_height)
+                    } else {
+                        self.config.simulated_resolution
+                    };
+                let (w, h) = resolve_render_dimensions(src_w, src_h, target_width, target_height);
+                self.render_frame_to_slot_inner(w, h, true)
             }
         }
     }
 
     /// Renders a frame at `(width, height)` into [`VideoFrameSlot`], returning the new generation.
+    ///
+    /// For live `libmpv` software rendering, skips redundant `mpv_render_context_render`
+    /// calls when paused and a frame has already been rendered for the current position and
+    /// dimensions (unless forced after `open`, `seek`, or track/enhancement changes).
     pub fn render_frame_to_slot(&mut self, width: u32, height: u32) -> Option<u64> {
+        let skip_paused = matches!(self.backend, BackendImpl::LiveSoftware(_));
+        self.render_frame_to_slot_inner(width, height, skip_paused)
+    }
+
+    fn should_skip_paused_render(&self, width: u32, height: u32) -> bool {
+        if self.snapshot.source.is_none() || self.snapshot.state == PlaybackState::Idle {
+            return true;
+        }
+        if self.force_render_next || self.snapshot.playing {
+            return false;
+        }
+        matches!(
+            self.last_rendered_frame,
+            Some((last_pos, last_w, last_h))
+                if last_w == width
+                    && last_h == height
+                    && (last_pos - self.snapshot.position_secs).abs() < 1e-4
+        )
+    }
+
+    fn render_frame_to_slot_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        skip_when_paused_unchanged: bool,
+    ) -> Option<u64> {
         if width == 0 || height == 0 {
+            return None;
+        }
+        if skip_when_paused_unchanged && self.should_skip_paused_render(width, height) {
             return None;
         }
         match &mut self.backend {
             BackendImpl::Unavailable(_) => None,
             BackendImpl::LiveSoftware(session) => {
-                let (pixels, stride, pts) = session.render_software_rgba(width, height)?;
-                Some(self.frame_slot.publish_rgba(
+                let slot = &self.frame_slot;
+                let (pixels, stride, pts) =
+                    session.render_software_rgba_with_buffer(width, height, |needed| {
+                        slot.take_reusable_buffer(needed)
+                    })?;
+                let generation = self.frame_slot.publish_rgba(
                     width,
                     height,
                     stride,
                     pts,
                     pixels,
                     RenderPipelineMode::CpuRgbaFallback,
-                ))
+                );
+                self.last_rendered_frame = Some((self.snapshot.position_secs, width, height));
+                self.force_render_next = false;
+                Some(generation)
             }
             BackendImpl::Simulated { generator } => {
                 let frame_gen = generator.as_ref()?;
-                let pixels = frame_gen.generate_rgba(width, height, self.snapshot.position_secs);
-                Some(self.frame_slot.publish_rgba(
+                let needed = (width as usize)
+                    .checked_mul(height as usize)?
+                    .checked_mul(4)?;
+                let mut pixels = self.frame_slot.take_reusable_buffer(needed);
+                frame_gen.generate_rgba_into(
+                    width,
+                    height,
+                    self.snapshot.position_secs,
+                    &mut pixels,
+                );
+                let generation = self.frame_slot.publish_rgba(
                     width,
                     height,
                     width as usize * 4,
                     self.snapshot.position_secs,
                     pixels,
                     RenderPipelineMode::SimulatedPreview,
-                ))
+                );
+                self.last_rendered_frame = Some((self.snapshot.position_secs, width, height));
+                self.force_render_next = false;
+                Some(generation)
             }
         }
     }
@@ -791,6 +895,7 @@ impl MediaPlayer {
                         };
                         self.snapshot.playing = !session.paused();
                         self.snapshot.error = None;
+                        self.force_render_next = true;
                     }
                     MpvSessionEvent::Ended => {
                         self.snapshot.state = PlaybackState::Ended;
@@ -872,6 +977,33 @@ impl PlayerController for MediaPlayer {
 
     fn snapshot(&self) -> PlaybackSnapshot {
         self.snapshot.clone()
+    }
+}
+
+fn resolve_render_dimensions(
+    video_width: u32,
+    video_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> (u32, u32) {
+    let has_video = video_width > 0 && video_height > 0;
+    let has_target = target_width > 0 && target_height > 0;
+
+    match (has_video, has_target) {
+        (true, false) => (video_width, video_height),
+        (false, true) => (target_width, target_height),
+        (false, false) => (640, 360),
+        (true, true) => {
+            if video_width <= target_width && video_height <= target_height {
+                (video_width, video_height)
+            } else {
+                let scale = (f64::from(target_width) / f64::from(video_width))
+                    .min(f64::from(target_height) / f64::from(video_height));
+                let w = ((f64::from(video_width) * scale).round() as u32).clamp(1, target_width);
+                let h = ((f64::from(video_height) * scale).round() as u32).clamp(1, target_height);
+                (w, h)
+            }
+        }
     }
 }
 
