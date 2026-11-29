@@ -1,0 +1,655 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anineko_core::{AirDay, BangumiAccountConfig, CollectionStatus, EpisodeStatus};
+use anineko_tracker::{
+    BangumiClient, BangumiClientConfig, BangumiTracker, CollectionUpdateRequest,
+    DEFAULT_USER_AGENT, EpisodeCollectionType, FileTokenStore, MemoryTokenStore, OAuthConfig,
+    SearchSort, SearchSubjectsRequest, StoredToken, TokenStore, TrackerError, TrackerService,
+    apply_user_episode_collections, calendar_to_schedule_days, parse_calendar_json,
+    parse_episodes_json, parse_search_response_json, parse_subject_json,
+    parse_user_collections_json, parse_user_episodes_json, parse_user_profile_json,
+};
+
+const CALENDAR_FIXTURE: &str = r#"[
+  {
+    "weekday": { "en": "Fri", "cn": "星期五", "ja": "金曜日", "id": 5 },
+    "items": [
+      {
+        "id": 400602,
+        "type": 2,
+        "name": "葬送のフリーレン",
+        "name_cn": "葬送的芙莉莲",
+        "summary": "打倒魔王之后的后日谈奇幻物语。",
+        "air_date": "2023-09-29",
+        "air_weekday": 5,
+        "rating": { "total": 25000, "score": 8.9 },
+        "rank": 12,
+        "eps": 28,
+        "images": {
+          "large": "https://lain.bgm.tv/pic/cover/l/frieren.jpg",
+          "common": "https://lain.bgm.tv/pic/cover/c/frieren.jpg",
+          "medium": "https://lain.bgm.tv/pic/cover/m/frieren.jpg"
+        }
+      }
+    ]
+  },
+  {
+    "weekday": { "en": "Thu", "cn": "星期四", "ja": "木曜日", "id": 4 },
+    "items": [
+      {
+        "id": 395490,
+        "type": 2,
+        "name": "ダンジョン飯",
+        "name_cn": "迷宫饭",
+        "summary": "在迷宫里把魔物做成美味料理。",
+        "air_date": "2024-01-04",
+        "air_weekday": 4,
+        "rating": { "total": 18000, "score": 8.4 },
+        "rank": 48,
+        "eps_count": 24,
+        "images": {
+          "common": "https://lain.bgm.tv/pic/cover/c/dungeon.jpg"
+        }
+      }
+    ]
+  }
+]"#;
+
+const SUBJECT_DETAIL_FIXTURE: &str = r#"{
+  "id": 400602,
+  "type": 2,
+  "name": "葬送のフリーレン",
+  "name_cn": "葬送的芙莉莲",
+  "summary": "勇者一行打倒魔王后，长寿的精灵魔法使芙莉莲踏上理解人类的新旅程。",
+  "date": "2023-09-29",
+  "eps": 28,
+  "total_episodes": 28,
+  "rating": { "rank": 12, "total": 31200, "score": 8.9 },
+  "images": {
+    "large": "https://lain.bgm.tv/pic/cover/l/frieren.jpg",
+    "common": "https://lain.bgm.tv/pic/cover/c/frieren.jpg",
+    "medium": "https://lain.bgm.tv/pic/cover/m/frieren.jpg",
+    "small": "https://lain.bgm.tv/pic/cover/s/frieren.jpg"
+  },
+  "tags": [
+    { "name": "奇幻", "count": 9200 },
+    { "name": "MADHOUSE", "count": 6400 },
+    { "name": "治愈", "count": 7800 }
+  ],
+  "infobox": [
+    { "key": "中文名", "value": "葬送的芙莉莲" },
+    { "key": "放送星期", "value": "星期五" },
+    { "key": "动画制作", "value": [{ "v": "MADHOUSE" }] }
+  ]
+}"#;
+
+const SEARCH_FIXTURE: &str = r#"{
+  "data": [
+    {
+      "id": 400602,
+      "name": "葬送のフリーレン",
+      "name_cn": "葬送的芙莉莲",
+      "summary": "勇者一行打倒魔王后的旅程。",
+      "date": "2023-09-29",
+      "image": "https://lain.bgm.tv/pic/cover/l/frieren.jpg",
+      "score": 8.9,
+      "rank": 12,
+      "eps": 28,
+      "tags": [
+        { "name": "奇幻", "count": 9200 },
+        { "name": "冒险", "count": 5100 }
+      ]
+    }
+  ],
+  "total": 1,
+  "limit": 20,
+  "offset": 0
+}"#;
+
+const EPISODES_FIXTURE: &str = r#"{
+  "data": [
+    {
+      "id": 1200002,
+      "subject_id": 400602,
+      "ep": 2,
+      "sort": 2,
+      "name": "別に魔法じゃなくたって…",
+      "name_cn": "就算不是魔法也没关系",
+      "airdate": "2023-09-29",
+      "duration": "24m",
+      "duration_seconds": 0
+    },
+    {
+      "id": 1200001,
+      "subject_id": 400602,
+      "ep": 1,
+      "sort": 1,
+      "name": "冒険の終わり",
+      "name_cn": "冒险的终点",
+      "airdate": "2023-09-29",
+      "duration": "00:24:10",
+      "duration_seconds": 1450
+    },
+    {
+      "id": 1200012,
+      "subject_id": 400602,
+      "ep": 12.5,
+      "sort": 13,
+      "name": "Recap",
+      "name_cn": "总集篇",
+      "airdate": "2023-12-22",
+      "duration": "23:30",
+      "duration_seconds": 0
+    }
+  ],
+  "total": 3,
+  "limit": 100,
+  "offset": 0
+}"#;
+
+const USER_COLLECTIONS_FIXTURE: &str = r#"{
+  "data": [
+    {
+      "subject_id": 400602,
+      "subject_type": 2,
+      "type": 3,
+      "rate": 9,
+      "ep_status": 7,
+      "subject": {
+        "id": 400602,
+        "name": "葬送のフリーレン",
+        "name_cn": "葬送的芙莉莲",
+        "short_summary": "打倒魔王后的余韵。",
+        "date": "2023-09-29",
+        "eps": 28,
+        "score": 8.9,
+        "rank": 12,
+        "images": {
+          "large": "https://lain.bgm.tv/pic/cover/l/frieren.jpg"
+        }
+      }
+    },
+    {
+      "subject_id": 395490,
+      "subject_type": 2,
+      "type": 1,
+      "rate": 0,
+      "ep_status": 0,
+      "subject": {
+        "id": 395490,
+        "name": "ダンジョン飯",
+        "name_cn": "迷宫饭",
+        "short_summary": "迷宫美食。",
+        "date": "2024-01-04",
+        "eps": 24,
+        "score": 8.4
+      }
+    }
+  ],
+  "total": 2,
+  "limit": 50,
+  "offset": 0
+}"#;
+
+const USER_EPISODES_FIXTURE: &str = r#"{
+  "data": [
+    {
+      "type": 2,
+      "episode": {
+        "id": 1200001,
+        "subject_id": 400602,
+        "ep": 1,
+        "sort": 1,
+        "name": "冒険の終わり",
+        "name_cn": "冒险的终点",
+        "airdate": "2023-09-29",
+        "duration_seconds": 1450
+      }
+    },
+    {
+      "type": 0,
+      "episode": {
+        "id": 1200002,
+        "subject_id": 400602,
+        "ep": 2,
+        "sort": 2,
+        "name": "別に魔法じゃなくたって…",
+        "name_cn": "就算不是魔法也没关系",
+        "airdate": "2023-09-29",
+        "duration_seconds": 1440
+      }
+    }
+  ],
+  "total": 2,
+  "limit": 100,
+  "offset": 0
+}"#;
+
+const USER_PROFILE_FIXTURE: &str = r#"{
+  "id": 88421,
+  "username": "sena_nana",
+  "nickname": "Sena",
+  "avatar": {
+    "large": "https://lain.bgm.tv/pic/user/l/88421.jpg",
+    "medium": "https://lain.bgm.tv/pic/user/m/88421.jpg"
+  }
+}"#;
+
+fn unique_temp_path(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "anineko-tracker-test-{label}-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn parses_calendar_fixture_and_converts_to_schedule() {
+    let calendar = parse_calendar_json(CALENDAR_FIXTURE).expect("parse calendar");
+    assert_eq!(calendar.len(), 2);
+    // Sorted by ISO weekday: Thursday (4) before Friday (5).
+    assert_eq!(calendar[0].0, AirDay::Thursday);
+    assert_eq!(calendar[0].1[0].id, 395490);
+    assert_eq!(calendar[0].1[0].total_episodes, 24);
+    assert_eq!(calendar[1].0, AirDay::Friday);
+    assert_eq!(calendar[1].1[0].name_cn, "葬送的芙莉莲");
+    assert_eq!(calendar[1].1[0].score, 8.9);
+    assert_eq!(calendar[1].1[0].rank, Some(12));
+
+    let schedule = calendar_to_schedule_days(&calendar);
+    assert_eq!(schedule.len(), 2);
+    assert_eq!(schedule[1].day, AirDay::Friday);
+    assert_eq!(schedule[1].items[0].title_cn, "葬送的芙莉莲");
+}
+
+#[test]
+fn parses_subject_detail_infobox_studio_weekday_and_sorted_tags() {
+    let subject = parse_subject_json(SUBJECT_DETAIL_FIXTURE).expect("parse subject");
+    assert_eq!(subject.id, 400602);
+    assert_eq!(subject.studio.as_deref(), Some("MADHOUSE"));
+    assert_eq!(subject.air_day, Some(AirDay::Friday));
+    assert_eq!(subject.rank, Some(12));
+    assert_eq!(subject.total_episodes, 28);
+    // Tags sorted descending by count: 奇幻 (9200), 治愈 (7800), MADHOUSE (6400).
+    assert_eq!(subject.tags, vec!["奇幻", "治愈", "MADHOUSE"]);
+    assert_eq!(
+        subject.images.poster_url,
+        "https://lain.bgm.tv/pic/cover/l/frieren.jpg"
+    );
+}
+
+#[test]
+fn parses_search_response_fixture() {
+    let result = parse_search_response_json(SEARCH_FIXTURE).expect("parse search");
+    assert_eq!(result.total, 1);
+    assert_eq!(result.limit, 20);
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].id, 400602);
+    assert_eq!(
+        result.items[0].images.poster_url,
+        "https://lain.bgm.tv/pic/cover/l/frieren.jpg"
+    );
+}
+
+#[test]
+fn parses_episodes_and_merges_user_watched_state() {
+    let mut episodes = parse_episodes_json(EPISODES_FIXTURE).expect("parse episodes");
+    assert_eq!(episodes.len(), 3);
+    // Sorted by sort_order: ep 1, ep 2, ep 12.5.
+    assert_eq!(episodes[0].number, 1.0);
+    assert_eq!(episodes[0].duration_secs, Some(1450));
+    assert_eq!(episodes[1].number, 2.0);
+    assert_eq!(episodes[1].duration_secs, Some(1440)); // parsed from "24m"
+    assert_eq!(episodes[2].number, 12.5);
+    assert_eq!(episodes[2].duration_secs, Some(1410)); // parsed from "23:30"
+
+    let user_eps = parse_user_episodes_json(USER_EPISODES_FIXTURE).expect("parse user eps");
+    apply_user_episode_collections(&mut episodes, &user_eps);
+    assert_eq!(episodes[0].status, EpisodeStatus::Watched);
+    assert_eq!(episodes[1].status, EpisodeStatus::Unwatched);
+}
+
+#[test]
+fn parses_user_collections_and_profile() {
+    let items = parse_user_collections_json(USER_COLLECTIONS_FIXTURE).expect("parse collections");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].collection, Some(CollectionStatus::Watching));
+    assert_eq!(items[0].watched_episodes, 7);
+    assert_eq!(items[1].collection, Some(CollectionStatus::Wish));
+
+    let profile = parse_user_profile_json(USER_PROFILE_FIXTURE).expect("parse me");
+    let config = BangumiAccountConfig::from(&profile);
+    assert!(config.connected);
+    assert_eq!(config.user_id, Some(88421));
+    assert_eq!(config.username.as_deref(), Some("sena_nana"));
+    assert_eq!(config.nickname.as_deref(), Some("Sena"));
+}
+
+#[test]
+fn builds_bangumi_oauth_authorize_url() {
+    let cfg = OAuthConfig::new("bgm12345", "http://127.0.0.1:48123/callback");
+    let url = cfg.authorize_url(Some("csrf-xyz")).expect("authorize url");
+    assert!(url.starts_with("https://bgm.tv/oauth/authorize?"));
+    assert!(url.contains("client_id=bgm12345"));
+    assert!(url.contains("response_type=code"));
+    assert!(url.contains("state=csrf-xyz"));
+}
+
+#[test]
+fn token_stores_round_trip_and_expiry() {
+    let mem = MemoryTokenStore::default();
+    assert!(mem.load().expect("empty").is_none());
+
+    let token = StoredToken::from_access_token("pat-secret-123")
+        .with_username("sena_nana")
+        .with_refresh("ref-999", Some(2_000_000_000));
+    assert!(!token.is_expired(1_900_000_000));
+    assert!(token.is_expired(2_000_000_001));
+
+    mem.save(&token).expect("save mem");
+    assert_eq!(mem.load().expect("load mem"), Some(token.clone()));
+    mem.delete().expect("delete mem");
+    assert!(mem.load().expect("cleared").is_none());
+
+    let dir = unique_temp_path("token-file");
+    let file_store = FileTokenStore::new(dir.join("token.json"));
+    file_store.save(&token).expect("save file");
+    assert_eq!(file_store.load().expect("load file"), Some(token));
+    file_store.delete().expect("delete file");
+    assert!(file_store.load().expect("deleted").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn offline_service_falls_back_to_demo_and_persists_checkins() {
+    let dir = unique_temp_path("offline-service");
+    let cache_path = dir.join("tracker_cache.json");
+
+    {
+        let service = TrackerService::offline_only(cache_path.clone());
+        let calendar = service.fetch_calendar().expect("demo calendar fallback");
+        assert!(!calendar.is_empty());
+
+        let schedule = service.fetch_schedule().expect("demo schedule fallback");
+        assert!(!schedule.is_empty());
+
+        let watching = service
+            .list_collection(Some(CollectionStatus::Watching))
+            .expect("demo watching");
+        assert!(!watching.is_empty());
+        let frieren_id = watching[0].id;
+        let initial_watched = watching[0].watched_episodes;
+
+        // Offline search works against demo catalog.
+        let search = service
+            .search_subjects("芙莉莲", 10, 0)
+            .expect("offline search");
+        assert!(search.items.iter().any(|s| s.id == frieren_id));
+
+        // Check in next unwatched episode (+1 点格子).
+        let checked_ep = service
+            .check_in_next_episode(frieren_id)
+            .expect("check in")
+            .expect("should find unwatched ep");
+        assert_eq!(checked_ep.status, EpisodeStatus::Watched);
+
+        let updated = service.fetch_subject(frieren_id).expect("updated subject");
+        assert_eq!(updated.watched_episodes, initial_watched + 1);
+
+        // Update collection status.
+        service
+            .set_collection_status(frieren_id, CollectionStatus::Done)
+            .expect("set done");
+        let after_done = service.fetch_subject(frieren_id).expect("after done");
+        assert_eq!(after_done.collection, Some(CollectionStatus::Done));
+    }
+
+    // Reopen from disk cache and verify check-in + collection status survived restart!
+    {
+        let reloaded = TrackerService::offline_only(cache_path.clone());
+        let frieren = reloaded.fetch_subject(400_602).expect("reloaded frieren");
+        assert_eq!(frieren.collection, Some(CollectionStatus::Done));
+        assert_eq!(frieren.watched_episodes, 8); // demo starts with 7 watched -> +1 = 8
+        assert!(cache_path.exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).expect("read headers");
+        assert!(n > 0, "unexpected EOF before headers");
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let header_str = String::from_utf8_lossy(&raw[..header_end]);
+    let content_len: usize = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while raw.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).expect("read body");
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[test]
+fn bangumi_client_sends_user_agent_bearer_and_handles_endpoints_over_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        // Handle 7 sequential requests from this test.
+        for _ in 0..7 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_http_request(&mut stream);
+            let first_line = req.lines().next().unwrap_or("");
+            let lower = req.to_ascii_lowercase();
+
+            assert!(
+                req.contains(DEFAULT_USER_AGENT),
+                "missing Anineko User-Agent in request: {req}"
+            );
+            assert!(
+                lower.contains("authorization: bearer test-pat-token"),
+                "missing Bearer header in request: {req}"
+            );
+
+            let (status, body) = if first_line.starts_with("GET /calendar ") {
+                ("200 OK", CALENDAR_FIXTURE)
+            } else if first_line.starts_with("POST /v0/search/subjects") {
+                ("200 OK", SEARCH_FIXTURE)
+            } else if first_line.starts_with("GET /v0/subjects/400602 ") {
+                ("200 OK", SUBJECT_DETAIL_FIXTURE)
+            } else if first_line.starts_with("GET /v0/episodes?subject_id=400602") {
+                ("200 OK", EPISODES_FIXTURE)
+            } else if first_line.starts_with("GET /v0/users/sena_nana/collections?") {
+                ("200 OK", USER_COLLECTIONS_FIXTURE)
+            } else if first_line.starts_with("PUT /v0/users/-/collections/400602 ") {
+                assert!(
+                    req.contains("\"type\":3"),
+                    "expected Watching type=3: {req}"
+                );
+                ("204 No Content", "")
+            } else if first_line.starts_with("PUT /v0/users/-/collections/-/episodes/1200001 ") {
+                assert!(req.contains("\"type\":2"), "expected Watched type=2: {req}");
+                ("204 No Content", "")
+            } else {
+                ("404 Not Found", "{}")
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write response");
+        }
+    });
+
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        user_agent: DEFAULT_USER_AGENT.to_owned(),
+        access_token: Some("test-pat-token".to_owned()),
+        timeout: Duration::from_secs(5),
+    });
+
+    let cal = client.fetch_calendar().expect("calendar");
+    assert_eq!(cal.len(), 2);
+
+    let search = client
+        .search_subjects(
+            &SearchSubjectsRequest::anime("芙莉莲").with_sort(SearchSort::Score),
+            20,
+            0,
+        )
+        .expect("search");
+    assert_eq!(search.items[0].id, 400602);
+
+    let sub = client.fetch_subject(400602).expect("subject");
+    assert_eq!(sub.studio.as_deref(), Some("MADHOUSE"));
+
+    let eps = client.fetch_episodes(400602, 100, 0).expect("episodes");
+    assert_eq!(eps.len(), 3);
+
+    let colls = client
+        .fetch_user_collections("sena_nana", Some(CollectionStatus::Watching), 50, 0)
+        .expect("user collections");
+    assert_eq!(colls.len(), 2);
+
+    client
+        .update_collection(
+            400602,
+            &CollectionUpdateRequest::status(CollectionStatus::Watching),
+        )
+        .expect("put collection");
+
+    client
+        .update_episode_collection(1200001, EpisodeCollectionType::Watched)
+        .expect("put episode");
+
+    handle.join().expect("server thread finished");
+
+    // Unauthenticated client rejects write endpoints immediately without touching network.
+    let unauth = BangumiClient::with_token(None);
+    assert!(matches!(
+        unauth.update_episode_collection(1200001, EpisodeCollectionType::Watched),
+        Err(TrackerError::Unauthorized)
+    ));
+}
+
+#[test]
+fn service_caches_live_fetch_and_survives_network_outage() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CALENDAR_FIXTURE}",
+            CALENDAR_FIXTURE.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write");
+    });
+
+    let dir = unique_temp_path("live-fallback");
+    let cache_path = dir.join("tracker_cache.json");
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_secs(2),
+        ..BangumiClientConfig::default()
+    });
+    let service = TrackerService::new(
+        client,
+        cache_path.clone(),
+        Arc::new(MemoryTokenStore::default()),
+    );
+
+    let live_cal = service.fetch_calendar().expect("live calendar");
+    assert_eq!(live_cal.len(), 2);
+    handle.join().expect("server done");
+
+    // Server is now shut down; next call gracefully serves from local cache!
+    let cached_cal = service.fetch_calendar().expect("cached fallback");
+    assert_eq!(cached_cal, live_cal);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn service_connect_and_disconnect_persist_token_and_account() {
+    let dir = unique_temp_path("connect-disconnect");
+    let cache_path = dir.join("tracker_cache.json");
+    let token_store = Arc::new(MemoryTokenStore::default());
+
+    let service = TrackerService::new(
+        BangumiClient::default(),
+        cache_path.clone(),
+        token_store.clone(),
+    );
+    service.set_offline_mode(true);
+    assert!(!service.is_authenticated());
+
+    let cfg = service
+        .connect_with_token(StoredToken::from_access_token("pat-demo-42").with_username("neko"))
+        .expect("connect");
+    assert!(cfg.connected);
+    assert_eq!(cfg.username.as_deref(), Some("neko"));
+    assert!(service.is_authenticated());
+    assert!(token_store.load().expect("stored").is_some());
+
+    service.disconnect().expect("disconnect");
+    assert!(!service.is_authenticated());
+    assert!(!service.account_config().connected);
+    assert!(token_store.load().expect("cleared").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_credential_store_round_trip() {
+    use anineko_tracker::WindowsCredentialStore;
+
+    let target = format!(
+        "Anineko/TestToken-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let store = WindowsCredentialStore::new(&target);
+    let token = StoredToken::from_access_token("win-cred-secret").with_username("test_user");
+
+    let save_res = store.save(&token);
+    if let Ok(()) = save_res {
+        let loaded = store.load().expect("load from credential manager");
+        assert_eq!(loaded, Some(token));
+        store.delete().expect("delete from credential manager");
+        assert!(store.load().expect("deleted").is_none());
+    }
+}

@@ -1,8 +1,29 @@
-//! Media source aggregation (Mikan, DMHY, Nyaa, online streams) and deterministic
-//! quality ranking based on parsed release attributes and user preferences.
+//! Media source aggregation (Mikan, DMHY, online HLS streams) and deterministic
+//! quality ranking (`0..=100`) based on parsed release attributes and user preferences.
 
-use anineko_core::{MediaSourceItem, ParsedAnimeTitle, parse_anime_title};
+pub mod aggregator;
+pub mod dmhy;
+pub mod mikan;
+pub mod online;
+pub mod scorer;
+pub mod xml;
+
+use anineko_core::{MediaSourceItem, ParsedAnimeTitle, SourceProtocol};
 use thiserror::Error;
+
+pub use aggregator::{AggregatedSources, ProviderFailure, SourceAggregator};
+pub use dmhy::{DEFAULT_DMHY_BASE, DmhyProvider, parse_dmhy_rss};
+pub use mikan::{DEFAULT_MIKAN_BASE, MikanProvider, parse_mikan_rss};
+pub use online::{
+    MockHlsAdapter, OnlineSourceAdapter, OnlineSourceProvider, OnlineStreamCandidate,
+};
+pub use scorer::{
+    ScoreBreakdown, SourcePreference, apply_score, rank_source_items, score_source_item,
+};
+
+/// Default User-Agent used for external RSS/feed HTTP requests.
+pub const DEFAULT_SOURCE_USER_AGENT: &str =
+    "Anineko/0.1 (Windows; https://github.com/sena-nana/Anineko)";
 
 /// Errors returned while querying or parsing external media sources.
 #[derive(Debug, Error)]
@@ -21,61 +42,65 @@ pub struct SourceQuery {
     pub episode: Option<f32>,
 }
 
+impl SourceQuery {
+    #[must_use]
+    pub fn new(keyword: impl Into<String>) -> Self {
+        Self {
+            keyword: keyword.into(),
+            subject_id: None,
+            episode: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_subject(mut self, subject_id: u64) -> Self {
+        self.subject_id = Some(subject_id);
+        self
+    }
+
+    #[must_use]
+    pub fn with_episode(mut self, episode: f32) -> Self {
+        self.episode = Some(episode);
+        self
+    }
+}
+
 /// Pluggable media source provider contract (Mikan, DMHY, Nyaa, online streams).
 pub trait MediaSourceProvider: Send + Sync {
     fn provider_id(&self) -> &'static str;
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError>;
 }
 
-/// Evaluates a parsed anime release title into a baseline quality score and human-readable reasons.
+/// Convenience helper evaluating a raw anime release title into parsed metadata, a `0..=100`
+/// deterministic score, and human-readable scoring reasons.
 #[must_use]
 pub fn evaluate_release_title(
     title: &str,
     preferred_groups: &[String],
 ) -> (ParsedAnimeTitle, i32, Vec<String>) {
-    let parsed = parse_anime_title(title);
-    let mut score = 0;
-    let mut reasons = Vec::new();
-
-    if let Some(group) = &parsed.fansub_group
-        && preferred_groups.iter().any(|pref| {
-            group
-                .to_ascii_lowercase()
-                .contains(&pref.to_ascii_lowercase())
-        })
-    {
-        score += 30;
-        reasons.push(format!("偏好字幕组 ({group}) +30"));
-    }
-
-    match parsed.resolution.as_deref() {
-        Some("2160p") => {
-            score += 22;
-            reasons.push("2160p UHD +22".into());
-        }
-        Some("1080p") => {
-            score += 20;
-            reasons.push("1080p FHD +20".into());
-        }
-        Some("720p") => {
-            score += 10;
-            reasons.push("720p HD +10".into());
-        }
-        _ => {}
-    }
-
-    if parsed.video_codec.as_deref() == Some("HEVC") && parsed.bit_depth == Some(10) {
-        score += 12;
-        reasons.push("HEVC 10-bit +12".into());
-    }
-
-    if parsed.subtitle_tags.iter().any(|t| t == "CHS") {
-        score += 15;
-        reasons.push("简体字幕 +15".into());
-    } else if parsed.subtitle_tags.iter().any(|t| t == "CHT") {
-        score += 12;
-        reasons.push("繁体字幕 +12".into());
-    }
-
-    (parsed, score, reasons)
+    let pref = SourcePreference {
+        preferred_groups: preferred_groups.to_vec(),
+        ..SourcePreference::default()
+    };
+    let probe = MediaSourceItem {
+        id: String::new(),
+        provider: String::new(),
+        title: title.to_owned(),
+        protocol: SourceProtocol::BitTorrent,
+        uri: String::new(),
+        info_hash: None,
+        fansub_group: None,
+        episode: None,
+        resolution: None,
+        video_codec: None,
+        subtitle_tags: Vec::new(),
+        file_size_bytes: None,
+        seeders: None,
+        leechers: None,
+        published_at: None,
+        quality_score: 0,
+        score_reasons: Vec::new(),
+    };
+    let breakdown = score_source_item(&probe, &pref);
+    (breakdown.parsed, breakdown.score, breakdown.reasons)
 }
