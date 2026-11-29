@@ -71,7 +71,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             group_row(
                 settings_row("色彩主题")
                     .hint(Some(Arc::from(
-                        "切换 Anineko 清新青薄荷浅色 / 深炭青深色外观，所有胶囊与海报即时适配",
+                        "切换 Anineko 晴空蓝浅色 / 深石板深色外观，所有胶囊与海报即时适配",
                     )))
                     .control(theme_pills),
             ),
@@ -151,40 +151,24 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         )
         .inset();
 
-    // 3. DX12 Player & Danmaku Group
+    // 3. DX12 Player Group
     let dx12_sig = signal(app.settings.player.prefer_dx12_zero_copy);
-    let dmk_sig = signal(app.settings.player.danmaku_enabled);
 
     let player_group = settings_group(
-        Some("Windows DX12 播放器管线 (libmpv) 与弹幕".into()),
-        vec![
-            group_row(
-                settings_row("DX12 / ANGLE 零拷贝视频呈现")
-                    .hint(Some(Arc::from(
-                        "将 libmpv 渲染帧直通 HostTexture，不支持时自动回退 CPU 上传",
-                    )))
-                    .control(
-                        switch("")
-                            .model(dx12_sig)
-                            .on_cx::<ToggleChanged>(|_, ev, cx| {
-                                send_action(cx, AppAction::SetDx12ZeroCopy(ev.checked))
-                            }),
-                    ),
-            ),
-            group_row(
-                settings_row("默认开启多源弹幕")
-                    .hint(Some(Arc::from(
-                        "自动计算 16 MiB MD5 匹配弹弹play 与社区弹幕池",
-                    )))
-                    .control(
-                        switch("")
-                            .model(dmk_sig)
-                            .on_cx::<ToggleChanged>(|_, _, cx| {
-                                send_action(cx, AppAction::ToggleDanmaku)
-                            }),
-                    ),
-            ),
-        ],
+        Some("Windows DX12 播放器管线 (libmpv)".into()),
+        vec![group_row(
+            settings_row("DX12 / ANGLE 零拷贝视频呈现")
+                .hint(Some(Arc::from(
+                    "将 libmpv 渲染帧直通 HostTexture，不支持时自动回退 CPU 上传",
+                )))
+                .control(
+                    switch("")
+                        .model(dx12_sig)
+                        .on_cx::<ToggleChanged>(|_, ev, cx| {
+                            send_action(cx, AppAction::SetDx12ZeroCopy(ev.checked))
+                        }),
+                ),
+        )],
     )
     .inset();
 

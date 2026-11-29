@@ -12,20 +12,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anineko_core::{
-    AirDay, AppPaths, AppSettings, BangumiSubject, CollectionStatus, DanmakuComment,
-    DanmakuFilterKind, DanmakuFilterRule, DanmakuMode, DemoCatalog, DownloadBackendKind,
-    DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus,
-    FilePriority, MediaSourceItem, PieceState, ScheduleDay, ScheduleEntry, SpeedLimitMode,
-    StorageError, StorageIntent, ThemePreference, WindowMaterialPreference,
-    format_jellyfin_episode_path,
+    AirDay, AppPaths, AppSettings, BangumiSubject, CollectionStatus, DemoCatalog,
+    DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
+    EpisodeInfo, EpisodeStatus, FilePriority, MediaSourceItem, PieceState, ScheduleDay,
+    ScheduleEntry, SpeedLimitMode, StorageError, StorageIntent, ThemePreference,
+    WindowMaterialPreference, format_jellyfin_episode_path,
 };
-use anineko_danmaku::{DanmakuLayoutConfig, DanmakuLayoutEngine, DanmakuMatchQuery};
 use anineko_download::AddDownloadRequest;
 use anineko_source::SourceQuery;
 use anineko_tracker::SearchSort;
 use serde::{Deserialize, Serialize};
 
-pub use anineko_danmaku::PositionedDanmaku;
 pub use anineko_media::{PlaybackState, VideoBackendKind, VideoFrameSlot};
 pub use live::{LiveRuntimeConfig, LiveServiceHooks};
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
@@ -44,7 +41,7 @@ pub enum Route {
     Tracking,
     /// 找番 (Daily Schedule + Bangumi Hot + Search/Index poster grid).
     Discover,
-    /// Unified Watch page merging Video Player + Episodes + Sources + Danmaku + Metadata/Synopsis.
+    /// Unified Watch page merging Video Player + Episodes + Sources + Metadata/Synopsis.
     Watch(SubjectId),
     /// 缓存 (Pro PC Download Manager, Piece Map, Speed Chart & Local NTFS Hardlink Library).
     Cache,
@@ -128,20 +125,19 @@ impl DiscoverSort {
     }
 }
 
-/// Right 3-tab panel on the unified Watch page (`Route::Watch`).
+/// Right 2-tab panel on the unified Watch page (`Route::Watch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchSideTab {
     #[default]
     Episodes,
     Sources,
-    Danmaku,
 }
 
 impl WatchSideTab {
     #[must_use]
-    pub const fn all() -> [Self; 3] {
-        [Self::Episodes, Self::Sources, Self::Danmaku]
+    pub const fn all() -> [Self; 2] {
+        [Self::Episodes, Self::Sources]
     }
 
     #[must_use]
@@ -149,7 +145,6 @@ impl WatchSideTab {
         match self {
             Self::Episodes => "选集",
             Self::Sources => "数据源",
-            Self::Danmaku => "弹幕",
         }
     }
 }
@@ -377,8 +372,6 @@ pub struct PlaybackSession {
     pub volume: f32,
     pub muted: bool,
     pub backend: VideoBackendKind,
-    pub danmaku_enabled: bool,
-    pub danmaku_opacity: f32,
 }
 
 impl PlaybackSession {
@@ -438,7 +431,7 @@ pub enum AppAction {
     },
     QuickCheckInNext(SubjectId),
 
-    // Unified Watch Page & Danmaku
+    // Unified Watch Page
     PlayEpisode {
         subject_id: SubjectId,
         episode_id: Option<u64>,
@@ -448,12 +441,6 @@ pub enum AppAction {
     SeekPlayback(f64),
     SetVolume(f32),
     ToggleMute,
-    ToggleDanmaku,
-    SetDanmakuOpacity(f32),
-    SendDanmaku(String),
-    AddDanmakuFilter(String),
-    ToggleDanmakuFilter(String),
-    RemoveDanmakuFilter(String),
     SelectWatchSideTab(WatchSideTab),
     MarkCurrentEpisodeWatched,
     PromoteActiveStreamToPermanent,
@@ -600,24 +587,6 @@ impl AninekoApp {
         if settings.download.stream_cache_dir.is_empty() {
             settings.download.stream_cache_dir = r"%LOCALAPPDATA%\Anineko\stream_cache".into();
         }
-        if settings.danmaku_filters.is_empty() {
-            settings.danmaku_filters = vec![
-                DanmakuFilterRule {
-                    id: "flt-1".into(),
-                    enabled: true,
-                    kind: DanmakuFilterKind::Keyword,
-                    pattern: "剧透".into(),
-                    case_sensitive: false,
-                },
-                DanmakuFilterRule {
-                    id: "flt-2".into(),
-                    enabled: false,
-                    kind: DanmakuFilterKind::Keyword,
-                    pattern: "刷屏".into(),
-                    case_sensitive: false,
-                },
-            ];
-        }
         settings.bangumi.connected = true;
         settings.bangumi.username = Some("sena".into());
         settings.bangumi.nickname = Some("Sena".into());
@@ -651,8 +620,6 @@ impl AninekoApp {
             volume: settings.player.volume,
             muted: false,
             backend: VideoBackendKind::Dx12ZeroCopy,
-            danmaku_enabled: settings.player.danmaku_enabled,
-            danmaku_opacity: settings.player.danmaku_opacity,
         };
 
         Self {
@@ -702,8 +669,6 @@ impl AninekoApp {
         if paths.settings_file().exists() {
             app.settings = load_settings(&paths)?;
             app.playback.volume = app.settings.player.volume;
-            app.playback.danmaku_enabled = app.settings.player.danmaku_enabled;
-            app.playback.danmaku_opacity = app.settings.player.danmaku_opacity;
         }
         Ok(app)
     }
@@ -1056,65 +1021,6 @@ impl AninekoApp {
         }
     }
 
-    /// Computes collision-free positioned danmaku items at the current playback timestamp.
-    #[must_use]
-    pub fn positioned_danmaku(&self) -> Vec<PositionedDanmaku> {
-        if !self.playback.danmaku_enabled {
-            return Vec::new();
-        }
-        if let Some(live) = self.services.layout_danmaku_at(self.playback.position_secs)
-            && !live.is_empty()
-        {
-            return self.filter_positioned_danmaku(live);
-        }
-        let filtered_comments: Vec<DanmakuComment> = self
-            .catalog
-            .danmaku
-            .iter()
-            .filter(|c| !self.is_danmaku_blocked(&c.text))
-            .cloned()
-            .collect();
-        let mut engine = DanmakuLayoutEngine::new(DanmakuLayoutConfig {
-            opacity: self.playback.danmaku_opacity,
-            density: self.settings.player.danmaku_density,
-            lane_height_norm: 0.085,
-            horizontal_gap_norm: 0.12,
-            reference_viewport_width_px: 760.0,
-            ..DanmakuLayoutConfig::default()
-        });
-        engine.load_comments(filtered_comments);
-        let target = self.playback.position_secs;
-        engine.seek((target - 5.0).max(0.0));
-        let mut items = Vec::new();
-        for step in 0..=10 {
-            let t = ((target - 5.0).max(0.0)) + f64::from(step) * 0.5;
-            if t <= target + 0.01 {
-                items = engine.layout_at(t);
-            }
-        }
-        items
-    }
-
-    fn is_danmaku_blocked(&self, text: &str) -> bool {
-        let lower = text.to_lowercase();
-        self.settings.danmaku_filters.iter().any(|rule| {
-            rule.enabled
-                && !rule.pattern.trim().is_empty()
-                && if rule.case_sensitive {
-                    text.contains(rule.pattern.trim())
-                } else {
-                    lower.contains(&rule.pattern.trim().to_lowercase())
-                }
-        })
-    }
-
-    fn filter_positioned_danmaku(&self, items: Vec<PositionedDanmaku>) -> Vec<PositionedDanmaku> {
-        items
-            .into_iter()
-            .filter(|d| !self.is_danmaku_blocked(&d.text))
-            .collect()
-    }
-
     /// Convenience helper for direct navigation.
     pub fn navigate(&mut self, route: Route) {
         self.dispatch(AppAction::Navigate(route));
@@ -1276,68 +1182,6 @@ impl AninekoApp {
                     self.playback.volume
                 };
                 self.services.on_playback_volume(effective);
-            }
-            AppAction::ToggleDanmaku => {
-                self.playback.danmaku_enabled = !self.playback.danmaku_enabled;
-                self.settings.player.danmaku_enabled = self.playback.danmaku_enabled;
-            }
-            AppAction::SetDanmakuOpacity(opacity) => {
-                let clamped = opacity.clamp(0.15, 1.0);
-                self.playback.danmaku_opacity = clamped;
-                self.settings.player.danmaku_opacity = clamped;
-            }
-            AppAction::SendDanmaku(text) => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    let comment = DanmakuComment {
-                        id: format!("dmk-user-{}", self.catalog.danmaku.len() + 1),
-                        time_secs: self.playback.position_secs,
-                        mode: DanmakuMode::Scroll,
-                        color_rgb: 0xFF_FF_FF,
-                        font_size: 25,
-                        text: trimmed.to_owned(),
-                        sender_hash: Some("local".into()),
-                        source: "Anineko".into(),
-                    };
-                    self.services.on_danmaku_posted(
-                        self.playback.subject_id,
-                        self.playback.episode_id,
-                        &comment,
-                    );
-                    self.catalog.danmaku.push(comment);
-                    self.push_toast("弹幕已发送", Some(trimmed.to_owned()), ToastSeverity::Info);
-                }
-            }
-            AppAction::AddDanmakuFilter(pattern) => {
-                let trimmed = pattern.trim();
-                if !trimmed.is_empty() {
-                    let id = format!("flt-{}", self.settings.danmaku_filters.len() + 1);
-                    self.settings.danmaku_filters.push(DanmakuFilterRule {
-                        id,
-                        enabled: true,
-                        kind: DanmakuFilterKind::Keyword,
-                        pattern: trimmed.to_owned(),
-                        case_sensitive: false,
-                    });
-                    self.push_toast(
-                        "已添加弹幕屏蔽词",
-                        Some(trimmed.to_owned()),
-                        ToastSeverity::Info,
-                    );
-                }
-            }
-            AppAction::ToggleDanmakuFilter(id) => {
-                if let Some(rule) = self
-                    .settings
-                    .danmaku_filters
-                    .iter_mut()
-                    .find(|r| r.id == id)
-                {
-                    rule.enabled = !rule.enabled;
-                }
-            }
-            AppAction::RemoveDanmakuFilter(id) => {
-                self.settings.danmaku_filters.retain(|r| r.id != id);
             }
             AppAction::SelectWatchSideTab(tab) => {
                 self.watch_side_tab = tab;
@@ -2023,32 +1867,6 @@ impl AninekoApp {
             .collect()
     }
 
-    /// Returns danmaku comments visible near the current playback timestamp.
-    #[must_use]
-    pub fn visible_danmaku(&self) -> Vec<&DanmakuComment> {
-        if !self.playback.danmaku_enabled {
-            return Vec::new();
-        }
-        let now = self.playback.position_secs;
-        let near: Vec<&DanmakuComment> = self
-            .catalog
-            .danmaku
-            .iter()
-            .filter(|c| !self.is_danmaku_blocked(&c.text))
-            .filter(|c| (c.time_secs - now).abs() <= 20.0)
-            .collect();
-        if near.is_empty() {
-            self.catalog
-                .danmaku
-                .iter()
-                .filter(|c| !self.is_danmaku_blocked(&c.text))
-                .take(5)
-                .collect()
-        } else {
-            near
-        }
-    }
-
     // -------------------------------------------------------------------------
     // Internal Helpers
     // -------------------------------------------------------------------------
@@ -2203,21 +2021,9 @@ impl AninekoApp {
             } else {
                 VideoBackendKind::CpuFallback
             },
-            danmaku_enabled: self.settings.player.danmaku_enabled,
-            danmaku_opacity: self.settings.player.danmaku_opacity,
         };
         self.services
             .on_playback_open(&effective_uri, subject_id, ep_id);
-        if let Some(comments) = self.services.query_danmaku(&DanmakuMatchQuery {
-            file_name: effective_uri,
-            file_size_bytes: None,
-            head_16mb_md5: None,
-            subject_id: Some(subject_id),
-            episode: Some(ep_num),
-        }) && !comments.is_empty()
-        {
-            self.catalog.danmaku = comments;
-        }
         if emit_toast {
             self.push_toast(
                 format!(
@@ -2833,7 +2639,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_search_and_danmaku_filters_work() {
+    fn discover_search_and_watch_tabs_work() {
         let mut app = AninekoApp::default();
         app.dispatch(AppAction::SearchBangumi("芙莉莲".into()));
         assert_eq!(app.route, Route::Discover);
@@ -2843,10 +2649,10 @@ mod tests {
                 .iter()
                 .any(|s| s.id == 400_602)
         );
-
-        let before = app.settings.danmaku_filters.len();
-        app.dispatch(AppAction::AddDanmakuFilter("测试屏蔽".into()));
-        assert_eq!(app.settings.danmaku_filters.len(), before + 1);
+        assert_eq!(
+            WatchSideTab::all(),
+            [WatchSideTab::Episodes, WatchSideTab::Sources]
+        );
     }
 
     #[test]
@@ -2867,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn live_service_hooks_wires_all_five_backend_crates_end_to_end() {
+    fn live_service_hooks_wires_backend_crates_end_to_end() {
         let paths = temp_app_paths("live-wiring");
         let settings = AppSettings::default();
         let hooks = LiveServiceHooks::start(LiveRuntimeConfig::offline_for_tests(
@@ -2908,18 +2714,12 @@ mod tests {
         });
         assert_eq!(app.route, Route::Watch(400_602));
         app.dispatch(AppAction::SeekPlayback(12.0));
-        app.dispatch(AppAction::SendDanmaku("实时弹幕测试！".into()));
 
         let slot = app.video_frame_slot().expect("live VideoFrameSlot exposed");
         let _ = app.tick_live_services();
         assert!(
             slot.generation() > 0,
             "live MediaPlayer must publish frames into VideoFrameSlot"
-        );
-        let positioned = app.positioned_danmaku();
-        assert!(
-            positioned.iter().any(|d| d.text == "实时弹幕测试！"),
-            "live DanmakuLayoutEngine must emit user-posted live comment"
         );
 
         app.dispatch(AppAction::DisconnectBangumi);

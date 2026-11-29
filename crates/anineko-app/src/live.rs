@@ -1,21 +1,16 @@
-//! Live production backend runtime wiring all 5 Anineko engine crates into [`crate::AninekoApp`]:
+//! Live production backend runtime wiring all 4 Anineko engine crates into [`crate::AninekoApp`]:
 //! - [`anineko_tracker::TrackerService`] (Bangumi OAuth2 / PAT, 5-state collections, episode check-ins, versioned cache)
 //! - [`anineko_source::SourceAggregator`] (Mikan + DMHY + online HLS + deterministic `0..=100` quality scoring)
 //! - [`anineko_download::DownloadManager`] (`librqbit` + HTTP/HLS + speed limiter + NTFS hardlink + local HTTP Range stream bridge)
 //! - [`anineko_media::MediaPlayer`] (dynamic `libmpv` + DX12/ANGLE zero-copy / CPU RGBA / simulated preview + [`VideoFrameSlot`])
-//! - [`anineko_danmaku::DanmakuLayoutEngine`] + [`FallbackDanmakuProvider`] (Dandanplay + demo fallback + collision-free lanes)
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anineko_core::{
-    AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DanmakuComment,
-    DownloadId, DownloadTaskSnapshot, EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay,
+    AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
+    DownloadTaskSnapshot, EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay,
     SpeedLimitMode, StorageIntent,
-};
-use anineko_danmaku::{
-    DandanplayClient, DanmakuFilter, DanmakuLayoutConfig, DanmakuLayoutEngine, DanmakuMatchQuery,
-    DanmakuProvider, DemoDanmakuProvider, FallbackDanmakuProvider, PositionedDanmaku,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
@@ -36,7 +31,7 @@ use crate::services::AppServiceHooks;
 pub struct LiveRuntimeConfig {
     pub paths: AppPaths,
     pub settings: AppSettings,
-    /// When `true`, skips live HTTP calls in tracker/source/danmaku providers (ideal for offline tests).
+    /// When `true`, skips live HTTP calls in tracker/source providers (ideal for offline tests).
     pub offline_mode: bool,
     /// Enables `librqbit` torrent session inside [`DownloadManager`].
     pub enable_librqbit: bool,
@@ -69,7 +64,7 @@ impl LiveRuntimeConfig {
 }
 
 /// Production implementation of [`AppServiceHooks`] owning the background Tokio runtime
-/// and coordinating all 5 real Anineko backend crates.
+/// and coordinating all 4 real Anineko backend crates.
 pub struct LiveServiceHooks {
     tokio_rt: tokio::runtime::Runtime,
     tracker: Arc<TrackerService>,
@@ -79,15 +74,12 @@ pub struct LiveServiceHooks {
     player: Mutex<MediaPlayer>,
     frame_slot: Arc<VideoFrameSlot>,
     last_player_tick: Mutex<Instant>,
-    danmaku_provider: Arc<dyn DanmakuProvider>,
-    danmaku_layout: Mutex<DanmakuLayoutEngine>,
 }
 
 impl std::fmt::Debug for LiveServiceHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveServiceHooks")
             .field("tracker", &self.tracker)
-            .field("danmaku_provider", &self.danmaku_provider.provider_name())
             .finish()
     }
 }
@@ -158,30 +150,6 @@ impl LiveServiceHooks {
         };
         let frame_slot = player.frame_slot();
 
-        // 5. Multi-source Danmaku provider + collision-free DanmakuLayoutEngine
-        let danmaku_provider: Arc<dyn DanmakuProvider> = if config.offline_mode {
-            Arc::new(DemoDanmakuProvider)
-        } else {
-            Arc::new(FallbackDanmakuProvider::new(
-                vec![Box::new(DandanplayClient::with_default_config())],
-                true,
-            ))
-        };
-        let layout_cfg = DanmakuLayoutConfig {
-            opacity: config.settings.player.danmaku_opacity,
-            density: config.settings.player.danmaku_density,
-            lane_height_norm: 0.085,
-            horizontal_gap_norm: 0.12,
-            reference_viewport_width_px: 760.0,
-            ..DanmakuLayoutConfig::default()
-        };
-        let mut danmaku_layout = DanmakuLayoutEngine::new(layout_cfg);
-        if !config.settings.danmaku_filters.is_empty() {
-            danmaku_layout.set_filter(DanmakuFilter::from_rules_lossy(
-                &config.settings.danmaku_filters,
-            ));
-        }
-
         Ok(Arc::new(Self {
             tokio_rt,
             tracker,
@@ -191,8 +159,6 @@ impl LiveServiceHooks {
             player: Mutex::new(player),
             frame_slot,
             last_player_tick: Mutex::new(Instant::now()),
-            danmaku_provider,
-            danmaku_layout: Mutex::new(danmaku_layout),
         }))
     }
 
@@ -470,7 +436,7 @@ impl AppServiceHooks for LiveServiceHooks {
         Some(self.downloads.latest_snapshot())
     }
 
-    fn on_playback_open(&self, uri: &str, subject_id: u64, episode_id: u64) {
+    fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
         if let Ok(mut player) = self.player.lock() {
             let _ = player.open(uri);
             let _ = player.play();
@@ -478,19 +444,6 @@ impl AppServiceHooks for LiveServiceHooks {
         }
         if let Ok(mut last) = self.last_player_tick.lock() {
             *last = Instant::now();
-        }
-        // Populate danmaku layout engine with matching comments (gracefully falling back to demo pool).
-        let query = DanmakuMatchQuery {
-            file_name: uri.to_owned(),
-            file_size_bytes: None,
-            head_16mb_md5: None,
-            subject_id: Some(subject_id),
-            episode: Some((episode_id % 100) as f32),
-        };
-        if let Ok(comments) = self.danmaku_provider.fetch_comments(&query)
-            && let Ok(mut engine) = self.danmaku_layout.lock()
-        {
-            engine.load_comments(comments);
         }
     }
 
@@ -511,9 +464,6 @@ impl AppServiceHooks for LiveServiceHooks {
         if let Ok(mut player) = self.player.lock() {
             let _ = player.seek(position_secs);
             let _ = player.render_frame_to_slot(960, 540);
-        }
-        if let Ok(mut engine) = self.danmaku_layout.lock() {
-            engine.seek(position_secs);
         }
     }
 
@@ -544,29 +494,5 @@ impl AppServiceHooks for LiveServiceHooks {
 
     fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
         Some(Arc::clone(&self.frame_slot))
-    }
-
-    fn query_danmaku(&self, query: &DanmakuMatchQuery) -> Option<Vec<DanmakuComment>> {
-        let comments = self.danmaku_provider.fetch_comments(query).ok()?;
-        if let Ok(mut engine) = self.danmaku_layout.lock() {
-            engine.load_comments(comments.clone());
-        }
-        Some(comments)
-    }
-
-    fn on_danmaku_posted(&self, _subject_id: u64, _episode_id: u64, comment: &DanmakuComment) {
-        if let Ok(mut engine) = self.danmaku_layout.lock() {
-            let _ = engine.push_live_comment(
-                comment.text.clone(),
-                comment.mode,
-                comment.color_rgb,
-                comment.time_secs,
-            );
-        }
-    }
-
-    fn layout_danmaku_at(&self, time_secs: f64) -> Option<Vec<PositionedDanmaku>> {
-        let mut engine = self.danmaku_layout.lock().ok()?;
-        Some(engine.layout_at(time_secs))
     }
 }

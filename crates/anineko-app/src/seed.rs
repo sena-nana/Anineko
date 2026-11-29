@@ -1,12 +1,11 @@
-//! Enriched offline Bangumi + download + library + danmaku catalog builder
+//! Enriched offline Bangumi + download + library catalog builder
 //! layered directly on top of `anineko_core::demo_catalog()`.
 
 use anineko_core::{
-    AirDay, BangumiSubject, CollectionStatus, DanmakuComment, DanmakuMode, DemoCatalog,
-    DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
-    EpisodeInfo, EpisodeStatus, FilePriority, LibraryEntry, MediaSourceItem, PeerInfo, PieceState,
-    ScheduleDay, ScheduleEntry, SourceProtocol, SpeedSample, StorageIntent, SubjectImages,
-    TrackerInfo, demo_catalog,
+    AirDay, BangumiSubject, CollectionStatus, DemoCatalog, DownloadBackendKind, DownloadFileEntry,
+    DownloadId, DownloadState, DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority,
+    LibraryEntry, MediaSourceItem, PeerInfo, PieceState, ScheduleDay, ScheduleEntry,
+    SourceProtocol, SpeedSample, StorageIntent, SubjectImages, TrackerInfo, demo_catalog,
 };
 
 /// Single daily activity point for the Bangumi check-in heatmap in My Tracking.
@@ -18,7 +17,7 @@ pub struct ActivityDay {
 
 /// Builds a rich, deterministic catalog starting from `anineko_core::demo_catalog()`
 /// and augmenting it with a full 7-day schedule, 8 high-rated seasonal subjects,
-/// multi-state download tasks, 24-point speed curves, and rich danmaku lines.
+/// multi-state download tasks, and 24-point speed curves.
 #[must_use]
 pub fn rich_demo_catalog() -> DemoCatalog {
     let mut catalog = demo_catalog();
@@ -537,60 +536,6 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             size_bytes: 589_000_000,
             added_at_unix: 1_760_700_000,
             last_accessed_unix: 1_760_790_000,
-        },
-    ]);
-
-    // Enrich danmaku stream for the immersive player viewport (cruising across lanes at t=412.5s).
-    catalog.danmaku.extend([
-        DanmakuComment {
-            id: "dmk-3".into(),
-            time_secs: 408.2,
-            mode: DanmakuMode::Scroll,
-            color_rgb: 0xFF_FF_FF,
-            font_size: 24,
-            text: "这一段弦乐进来直接起鸡皮疙瘩了".into(),
-            sender_hash: Some("c9d0e1f2".into()),
-            source: "DanDanPlay".into(),
-        },
-        DanmakuComment {
-            id: "dmk-4".into(),
-            time_secs: 409.4,
-            mode: DanmakuMode::Scroll,
-            color_rgb: 0x67_E8_F9,
-            font_size: 24,
-            text: "纯 Rust librqbit 边下边播一点都不卡！".into(),
-            sender_hash: Some("1122aabb".into()),
-            source: "Bangumi".into(),
-        },
-        DanmakuComment {
-            id: "dmk-5".into(),
-            time_secs: 410.2,
-            mode: DanmakuMode::Top,
-            color_rgb: 0xFD_E0_47,
-            font_size: 25,
-            text: "高能名场面预警 · 前方作画全开".into(),
-            sender_hash: Some("3344ccdd".into()),
-            source: "DanDanPlay".into(),
-        },
-        DanmakuComment {
-            id: "dmk-6".into(),
-            time_secs: 411.1,
-            mode: DanmakuMode::Scroll,
-            color_rgb: 0xFF_FF_FF,
-            font_size: 24,
-            text: "芙莉莲：如果是勇者辛美尔的话一定会这么做".into(),
-            sender_hash: Some("5566eeff".into()),
-            source: "DanDanPlay".into(),
-        },
-        DanmakuComment {
-            id: "dmk-7".into(),
-            time_secs: 411.8,
-            mode: DanmakuMode::Scroll,
-            color_rgb: 0xF9_A8_D4,
-            font_size: 24,
-            text: "MADHOUSE 的光影美术太神了 10/10".into(),
-            sender_hash: Some("778899aa".into()),
-            source: "Bilibili".into(),
         },
     ]);
 

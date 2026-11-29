@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 anineko-core.workspace = true
-anineko-danmaku.workspace = true
 anineko-download.workspace = true
 anineko-media.workspace = true
 anineko-source.workspace = true

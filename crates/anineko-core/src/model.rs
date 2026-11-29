@@ -673,8 +673,9 @@ impl Default for DownloadSettings {
     }
 }
 
-/// Media playback & danmaku preferences.
+/// Media playback preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlayerSettings {
     pub prefer_dx12_zero_copy: bool,
     pub enable_anime4k_wgsl: bool,
@@ -728,6 +729,7 @@ pub struct AppSettings {
     pub download: DownloadSettings,
     pub player: PlayerSettings,
     pub bangumi: BangumiAccountConfig,
+    #[serde(default)]
     pub danmaku_filters: Vec<DanmakuFilterRule>,
 }
 

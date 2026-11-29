@@ -1,7 +1,7 @@
-//! Pluggable service callback/trait hooks for Wave 3 live backend integration.
+//! Pluggable service callback/trait hooks for live backend integration.
 //!
 //! `AninekoApp` delegates side-effectful operations (Bangumi sync, source search,
-//! pure-Rust `librqbit` downloads, `libmpv` playback, and danmaku fetching/layout)
+//! pure-Rust `librqbit` downloads, and `libmpv` playback)
 //! through [`AppServiceHooks`]. Production desktop startup mounts
 //! [`crate::live::LiveServiceHooks`]; offline preview, unit tests, and
 //! `--visual-capture` use [`NoopServiceHooks`] for deterministic zero-I/O execution.
@@ -9,19 +9,17 @@
 use std::sync::Arc;
 
 use anineko_core::{
-    BangumiAccountConfig, BangumiSubject, CollectionStatus, DanmakuComment, DownloadId,
-    DownloadTaskSnapshot, EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay,
-    SpeedLimitMode, StorageIntent,
+    BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId, DownloadTaskSnapshot,
+    EpisodeStatus, FilePriority, MediaSourceItem, ScheduleDay, SpeedLimitMode, StorageIntent,
 };
-use anineko_danmaku::{DanmakuMatchQuery, PositionedDanmaku};
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{PlaybackSnapshot, VideoFrameSlot};
 use anineko_source::SourceQuery;
 use anineko_tracker::SearchSort;
 
-/// Clean service integration boundary connecting all 5 real backend crates
-/// (`TrackerService`, `SourceAggregator`, `DownloadManager`, `MediaPlayer`,
-/// `DanmakuLayoutEngine`) into [`crate::AninekoApp`].
+/// Clean service integration boundary connecting all 4 real backend crates
+/// (`TrackerService`, `SourceAggregator`, `DownloadManager`, `MediaPlayer`)
+/// into [`crate::AninekoApp`].
 pub trait AppServiceHooks: Send + Sync {
     /// Connects a Bangumi account token via `TrackerService`.
     fn on_bangumi_connect(
@@ -160,19 +158,6 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Exposes the lock-free `VideoFrameSlot` for NanaUI `HostTexture` presentation.
     fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
-        None
-    }
-
-    /// Queries danmaku comments for an episode/file fingerprint and loads them into the layout engine.
-    fn query_danmaku(&self, _query: &DanmakuMatchQuery) -> Option<Vec<DanmakuComment>> {
-        None
-    }
-
-    /// Submits a newly posted live danmaku comment into the layout engine.
-    fn on_danmaku_posted(&self, _subject_id: u64, _episode_id: u64, _comment: &DanmakuComment) {}
-
-    /// Computes collision-free normalized danmaku positions at `time_secs`.
-    fn layout_danmaku_at(&self, _time_secs: f64) -> Option<Vec<PositionedDanmaku>> {
         None
     }
 }
