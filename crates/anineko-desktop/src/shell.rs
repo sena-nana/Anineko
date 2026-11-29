@@ -13,16 +13,18 @@
 //!   using a lively full-pill solid azure blue active capsule.
 //! - Full-window `OverlayHost` (`CommandPalette` + New Download / Add Library / Bangumi Account `Dialog`s) and `ToastStack`.
 
+use std::collections::HashSet;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anineko_app::{
-    AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, LiveServiceHooks,
-    NewDownloadDraft, NoopServiceHooks, PlaybackState, Route, ToastSeverity, WatchViewportMode,
-    fetch_bangumi_hydration,
+    AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, DiscoverTab,
+    LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState, Route, ToastSeverity,
+    WatchViewportMode, fetch_bangumi_hydration,
 };
 use anineko_core::{
-    AppPaths, CollectionStatus, StorageIntent, ThemePreference, WindowMaterialPreference,
+    AppPaths, BangumiSubject, CollectionStatus, StorageIntent, ThemePreference,
+    WindowMaterialPreference,
 };
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
@@ -56,12 +58,16 @@ use crate::design::{
 };
 use crate::textures::TextureStore;
 use crate::theme::{self, compile_anineko_theme, paint_rgba};
+use crate::views::watch::WatchPlaybackHandle;
 use crate::views::{self, UiMsg, send_action};
 
 const SEARCH_PILL_HEIGHT: f32 = 32.0;
 const NORMAL_MIN_WINDOW_SIZE: (f64, f64) = (960.0, 640.0);
 const PIP_MIN_WINDOW_SIZE: (f64, f64) = (320.0, 180.0);
 const PIP_WINDOW_SIZE: (f32, f32) = (480.0, 270.0);
+const WAKE_CADENCE_WATCH_PLAYING: Duration = Duration::from_millis(33);
+const WAKE_CADENCE_ACTIVE_WORK: Duration = Duration::from_millis(250);
+const WAKE_CADENCE_IDLE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BangumiDialogSnapshot {
@@ -122,6 +128,8 @@ pub(crate) struct AninekoShell {
     mounted_trailing: Option<MountedView>,
     mounted_sidebar: Option<MountedView>,
     active_page_view: Option<MountedView>,
+    watch_playback_handle: Option<WatchPlaybackHandle>,
+    page_remount_count: u64,
     palette_entity: Entity<CommandPalette>,
     new_dl_dialog: Entity<Dialog>,
     add_lib_dialog: Entity<Dialog>,
@@ -446,6 +454,8 @@ impl AninekoShell {
             mounted_trailing: None,
             mounted_sidebar: None,
             active_page_view: None,
+            watch_playback_handle: None,
+            page_remount_count: 0,
             palette_entity,
             new_dl_dialog: dialog_entity,
             add_lib_dialog: add_lib_dialog_entity,
@@ -468,6 +478,9 @@ impl AninekoShell {
             next_service_tick: Instant::now() + Duration::from_millis(250),
             hydration_rx: None,
         };
+        shell
+            .app
+            .set_watch_surface_active(matches!(shell.app.route, Route::Watch(_)));
         shell.remount_chrome()?;
         shell.remount_active_page()?;
         shell.remount_bangumi_dialog()?;
@@ -481,6 +494,8 @@ impl AninekoShell {
     pub(crate) fn enable_live_polling(&mut self) {
         self.live_polling = true;
         self.next_service_tick = Instant::now() + Duration::from_millis(200);
+        self.app
+            .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
         self.app.request_bangumi_session_restore();
 
         let services = self.app.services();
@@ -511,6 +526,7 @@ impl AninekoShell {
     /// Applies an [`AppAction`], refreshes chrome, remounts the active page view,
     /// synchronizes overlays & toasts, and installs theme updates immediately.
     pub(crate) fn apply_action(&mut self, action: AppAction) -> Result<(), FrameworkError> {
+        let prev_route = self.app.route;
         let prev_theme = self.app.settings.theme;
         let prev_palette = self.app.command_palette_open;
         let prev_dialog = self.app.new_download_dialog_open;
@@ -544,27 +560,38 @@ impl AninekoShell {
                 | AppAction::ConnectBangumiToken { .. }
                 | AppAction::DisconnectBangumi
         );
-        let needs_page_remount = !matches!(
-            action,
-            AppAction::ToggleCommandPalette
-                | AppAction::CloseCommandPalette
-                | AppAction::SetCommandQuery(_)
-                | AppAction::OpenNewDownloadDialog(_)
-                | AppAction::CloseNewDownloadDialog
-                | AppAction::OpenAddLibraryDialog
-                | AppAction::CloseAddLibraryDialog
-                | AppAction::OpenBangumiAccountDialog
-                | AppAction::CloseBangumiAccountDialog
-                | AppAction::SetBangumiAuthMethod(_)
-                | AppAction::SetBangumiTokenInput(_)
-                | AppAction::SetBangumiOAuthClientId(_)
-                | AppAction::SetBangumiOAuthClientSecret(_)
-                | AppAction::DismissToast(_)
-        );
+        let is_in_place_watch_control = matches!(self.app.route, Route::Watch(_))
+            && self.watch_playback_handle.is_some()
+            && matches!(
+                action,
+                AppAction::SeekPlayback(_) | AppAction::SetVolume(_) | AppAction::ToggleMute
+            );
+        let needs_page_remount = !is_in_place_watch_control
+            && !matches!(
+                action,
+                AppAction::ToggleCommandPalette
+                    | AppAction::CloseCommandPalette
+                    | AppAction::SetCommandQuery(_)
+                    | AppAction::OpenNewDownloadDialog(_)
+                    | AppAction::CloseNewDownloadDialog
+                    | AppAction::OpenAddLibraryDialog
+                    | AppAction::CloseAddLibraryDialog
+                    | AppAction::OpenBangumiAccountDialog
+                    | AppAction::CloseBangumiAccountDialog
+                    | AppAction::SetBangumiAuthMethod(_)
+                    | AppAction::SetBangumiTokenInput(_)
+                    | AppAction::SetBangumiOAuthClientId(_)
+                    | AppAction::SetBangumiOAuthClientSecret(_)
+                    | AppAction::DismissToast(_)
+            );
 
         let is_opening_bangumi = matches!(action, AppAction::OpenBangumiAccountDialog);
 
         self.app.dispatch(action);
+        if self.app.route != prev_route {
+            self.app
+                .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
+        }
         self.chrome_visible
             .set(!self.app.is_special_watch_viewport());
 
@@ -584,6 +611,8 @@ impl AninekoShell {
         if needs_page_remount {
             self.remount_chrome()?;
             self.remount_active_page()?;
+        } else if is_in_place_watch_control {
+            self.sync_watch_playback_in_place()?;
         }
 
         if needs_bangumi_dialog_remount && !is_bangumi_text_edit {
@@ -620,16 +649,82 @@ impl AninekoShell {
         Ok(())
     }
 
-    /// Uploads Bangumi cover textures (placeholder + newly decoded real covers),
-    /// active BT Piece Map, and live media frames onto `gpu`.
+    /// Uploads viewport-scoped Bangumi cover textures (shared placeholders + newly decoded real
+    /// covers under VRAM LRU), active BT Piece Map on `Cache`, and live media frames on `Watch`.
     pub(crate) fn sync_textures(&mut self, gpu: &GpuContext) {
-        self.textures
-            .ensure_catalog_textures(gpu, &self.app.catalog.subjects);
-        if let Some(task) = self.app.selected_download() {
+        let visible = collect_visible_subjects(&self.app);
+        self.textures.ensure_visible_textures(gpu, &visible);
+        if matches!(self.app.route, Route::Cache)
+            && let Some(task) = self.app.selected_download()
+        {
             self.textures.sync_piece_map(gpu, &task.piece_states);
         }
-        if let Some(slot) = self.app.video_frame_slot() {
-            self.textures.sync_video_frame(gpu, &slot);
+        if matches!(self.app.route, Route::Watch(_)) {
+            self.textures.ensure_player_frame(gpu);
+            if let Some(slot) = self.app.video_frame_slot() {
+                self.textures.sync_video_frame(gpu, &slot);
+            }
+        }
+    }
+
+    /// Updates the mounted Watch `MediaTransportBar` (or unhovered PiP 3px edge progress fill)
+    /// in-place without unmounting `GpuTextureView`, episode lists, or chrome.
+    pub(crate) fn sync_watch_playback_in_place(&mut self) -> Result<bool, FrameworkError> {
+        let pb = &self.app.playback;
+        match self.watch_playback_handle {
+            Some(WatchPlaybackHandle::Transport(entity)) => {
+                let playing = pb.state == PlaybackState::Playing;
+                let position = pb.position_secs;
+                let duration = pb.duration_secs;
+                let volume = f64::from(pb.volume) * 100.0;
+                let muted = pb.muted;
+                self.document
+                    .context_mut()
+                    .update_component(entity, |bar, _| {
+                        bar.playing = playing;
+                        bar.position = position;
+                        bar.duration = duration;
+                        bar.volume = volume;
+                        bar.muted = muted;
+                    })?;
+                Ok(true)
+            }
+            Some(WatchPlaybackHandle::PipEdgeProgress(entity)) => {
+                let progress_pct = if pb.duration_secs > 0.0 {
+                    ((pb.position_secs / pb.duration_secs) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                };
+                self.document
+                    .context_mut()
+                    .update_component(entity, |stack, _| {
+                        stack.layout_mut().width = Some(LengthSpec::Percent(progress_pct));
+                    })?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Adaptive background wake cadence:
+    /// - `33ms` (~30 FPS) during active Watch playback
+    /// - `250ms` while background downloads, async queries, Bangumi sync, or covers are active
+    /// - `1500ms` when completely idle
+    #[must_use]
+    pub(crate) fn compute_wake_cadence(&self) -> Duration {
+        if matches!(self.app.route, Route::Watch(_))
+            && self.app.playback.state == PlaybackState::Playing
+        {
+            return WAKE_CADENCE_WATCH_PLAYING;
+        }
+        let has_bg_work = self.app.has_active_background_work()
+            || self.hydration_rx.is_some()
+            || self.textures.has_pending_covers()
+            || self.textures.has_ready_covers();
+        if has_bg_work {
+            WAKE_CADENCE_ACTIVE_WORK
+        } else {
+            WAKE_CADENCE_IDLE
         }
     }
 
@@ -664,12 +759,20 @@ impl AninekoShell {
 
     fn remount_active_page(&mut self) -> Result<(), FrameworkError> {
         let cx = self.document.context_mut();
+        self.watch_playback_handle = None;
         if let Some(prev) = self.active_page_view.take() {
             prev.unmount(cx)?;
         }
         let app_ref = &self.app;
-        let mounted = cx.mount_view(self.primary_host, || views::build_page(app_ref))?;
-        self.active_page_view = Some(mounted);
+        if matches!(app_ref.route, Route::Watch(_)) {
+            let (mounted, handle) = views::watch::mount_watch(cx, self.primary_host, app_ref)?;
+            self.active_page_view = Some(mounted);
+            self.watch_playback_handle = Some(handle);
+        } else {
+            let mounted = cx.mount_view(self.primary_host, || views::build_page(app_ref))?;
+            self.active_page_view = Some(mounted);
+        }
+        self.page_remount_count = self.page_remount_count.saturating_add(1);
         Ok(())
     }
 
@@ -1255,13 +1358,7 @@ impl RuntimeProgram for AninekoShell {
         if !self.live_polling {
             return RuntimeProgramUpdate::default();
         }
-        let cadence = if matches!(self.app.route, Route::Watch(_))
-            && self.app.playback.state == PlaybackState::Playing
-        {
-            Duration::from_millis(66)
-        } else {
-            Duration::from_millis(250)
-        };
+        let cadence = self.compute_wake_cadence();
         self.next_service_tick = now + cadence;
 
         let mut needs_redraw = false;
@@ -1279,43 +1376,63 @@ impl RuntimeProgram for AninekoShell {
             }
         }
 
-        // 2. Poll live DownloadManager, MediaPlayer, async Discover & Bangumi Account/Sync events.
+        // 2. Poll live DownloadManager, MediaPlayer, async Discover, RSS Sources, Local Library,
+        //    and Bangumi Account/Sync events with granular `TickChanges` so pure playback time
+        //    ticks update in-place with ZERO page/chrome remounts.
         let prev_bangumi_dialog = self.app.bangumi_dialog_open;
         let prev_bangumi_snap = BangumiDialogSnapshot::capture(&self.app);
-        if self.app.tick_live_services() {
-            let bangumi_changed = BangumiDialogSnapshot::capture(&self.app) != prev_bangumi_snap;
+        let changes = self.app.tick_live_services_detailed();
+        if changes.any() {
+            let bangumi_dialog_changed =
+                BangumiDialogSnapshot::capture(&self.app) != prev_bangumi_snap;
             if self.app.bangumi_dialog_open != prev_bangumi_dialog {
                 if !self.app.bangumi_dialog_open {
                     self.bangumi_token_sig.set(String::new());
                     self.bangumi_oauth_secret_sig.set(String::new());
                 }
                 let _ = self.sync_overlay(self.bangumi_dialog, self.app.bangumi_dialog_open);
+                needs_redraw = true;
             }
-            if self.app.bangumi_dialog_open && bangumi_changed {
+            if self.app.bangumi_dialog_open && bangumi_dialog_changed {
                 let _ = self.remount_bangumi_dialog();
+                needs_redraw = true;
             }
-            let _ = self.remount_chrome();
-            if bangumi_changed
-                || matches!(
-                    self.app.route,
-                    Route::Cache | Route::Watch(_) | Route::Discover
-                )
-            {
+
+            if changes.needs_chrome_remount() || bangumi_dialog_changed {
+                let _ = self.remount_chrome();
+                needs_redraw = true;
+            }
+
+            if changes.needs_page_remount(self.app.route) {
                 let _ = self.remount_active_page();
+                needs_redraw = true;
+            } else if changes.playback_time_only
+                && matches!(self.app.route, Route::Watch(_))
+                && self.sync_watch_playback_in_place().unwrap_or(false)
+            {
+                needs_redraw = true;
             }
+
             self.drain_pending_external_urls();
             let _ = self.sync_toasts();
             let _ = self.document.context_mut().flush_reactive();
+        }
+
+        // 3. Only redraw for covers when at least one newly decoded cover is actually ready to upload.
+        if self.textures.has_ready_covers() {
             needs_redraw = true;
         }
 
-        // 3. Keep redrawing while real Bangumi cover textures finish decoding or async queries finish.
-        if self.textures.has_pending_covers()
-            || self.app.has_pending_discover_queries()
-            || self.app.has_pending_bangumi_activity()
+        // 4. On Watch, redraw immediately when the background player has published a newer video frame.
+        if matches!(self.app.route, Route::Watch(_))
+            && let Some(slot) = self.app.video_frame_slot()
+            && self.textures.has_new_video_frame(&slot)
         {
             needs_redraw = true;
         }
+
+        // Recompute cadence in case playback/background work state transitioned on this tick.
+        self.next_service_tick = now + self.compute_wake_cadence();
 
         if needs_redraw {
             RuntimeProgramUpdate::redraw_all()
@@ -2178,6 +2295,80 @@ fn build_palette_items(app: &AninekoApp, query: &str) -> Vec<CommandPaletteItem>
         .collect()
 }
 
+/// Collects only the Bangumi subjects whose posters are actually rendered by the active route/tab
+/// so cover downloads and GPU uploads stay viewport-scoped instead of downloading the whole catalog.
+fn collect_visible_subjects(app: &AninekoApp) -> Vec<&BangumiSubject> {
+    fn extend_unique<'a>(
+        seen: &mut HashSet<u64>,
+        out: &mut Vec<&'a BangumiSubject>,
+        items: Vec<&'a BangumiSubject>,
+        limit: usize,
+    ) {
+        for s in items.into_iter().take(limit) {
+            if seen.insert(s.id) {
+                out.push(s);
+            }
+        }
+    }
+
+    match app.route {
+        Route::Tracking => {
+            if !app.settings.bangumi.connected {
+                Vec::new()
+            } else {
+                app.subjects_in_collection(app.selected_collection_tab)
+            }
+        }
+        Route::Discover => match app.discover_tab {
+            DiscoverTab::Featured => {
+                let mut seen = HashSet::new();
+                let mut out = Vec::with_capacity(20);
+
+                let mut seasonal =
+                    app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+                if seasonal.is_empty() {
+                    seasonal = app.trending_subjects();
+                }
+                extend_unique(&mut seen, &mut out, seasonal, 5);
+
+                let (_, _, recs) = app.same_type_recommendations_detailed();
+                extend_unique(&mut seen, &mut out, recs, 5);
+
+                let mut genre_items = app.featured_genre_subjects();
+                if genre_items.is_empty() {
+                    genre_items = app.trending_subjects();
+                }
+                extend_unique(&mut seen, &mut out, genre_items, 5);
+
+                extend_unique(&mut seen, &mut out, app.top_ranked_subjects(), 5);
+                out
+            }
+            DiscoverTab::Seasonal => app
+                .seasonal_subjects(app.discover_season_year, app.discover_quarter)
+                .into_iter()
+                .take(25)
+                .collect(),
+            DiscoverTab::Schedule => app
+                .schedule_for_day(app.discover_day)
+                .iter()
+                .filter_map(|entry| app.subject(entry.subject_id))
+                .collect(),
+            DiscoverTab::Index => app.filtered_index_subjects().into_iter().take(25).collect(),
+        },
+        Route::Watch(_) => vec![app.active_watch_subject()],
+        Route::Library => {
+            let mut seen = HashSet::new();
+            app.filtered_local_library_groups()
+                .into_iter()
+                .filter_map(|g| g.subject_id)
+                .filter(|sid| seen.insert(*sid))
+                .filter_map(|sid| app.subject(sid))
+                .collect()
+        }
+        Route::Cache | Route::Settings => Vec::new(),
+    }
+}
+
 pub(crate) fn resolve_theme(pref: ThemePreference) -> ThemeAppearance {
     match pref {
         ThemePreference::Light => ThemeAppearance::Light,
@@ -2260,5 +2451,159 @@ mod tests {
         assert!(!shell.app.bangumi_dialog_open);
         assert!(shell.app.bangumi_token_input.is_empty());
         assert!(shell.app.bangumi_oauth_client_secret.is_empty());
+    }
+
+    #[test]
+    fn watch_playback_updates_in_place_without_remounting_page() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+
+        let bar_entity = match shell.watch_playback_handle {
+            Some(WatchPlaybackHandle::Transport(entity)) => entity,
+            other => panic!("expected Transport handle in Normal watch mode, got {other:?}"),
+        };
+        let remounts_before = shell.page_remount_count;
+
+        // Seeking, volume, mute, and in-place playback ticks must NOT remount the Watch page.
+        shell
+            .apply_action(AppAction::SeekPlayback(125.5))
+            .expect("seek playback");
+        shell
+            .apply_action(AppAction::SetVolume(0.45))
+            .expect("set volume");
+        shell
+            .apply_action(AppAction::ToggleMute)
+            .expect("toggle mute");
+        shell.app.playback.position_secs = 142.0;
+        shell.app.playback.duration_secs = 1440.0;
+        shell.app.playback.state = PlaybackState::Playing;
+        assert!(shell.sync_watch_playback_in_place().expect("in-place sync"));
+
+        assert_eq!(
+            shell.page_remount_count, remounts_before,
+            "playback time/seek/volume updates must NEVER remount the Watch page"
+        );
+        let mut observed = None;
+        shell
+            .document
+            .context_mut()
+            .update_component(bar_entity, |bar, _| {
+                observed = Some((
+                    bar.playing,
+                    bar.position,
+                    bar.duration,
+                    bar.volume,
+                    bar.muted,
+                ));
+            })
+            .expect("read mounted MediaTransportBar");
+        let (playing, pos, dur, vol, muted) = observed.expect("bar state");
+        assert!(playing);
+        assert!((pos - 142.0).abs() < 1e-6);
+        assert!((dur - 1440.0).abs() < 1e-6);
+        assert!((vol - 45.0).abs() < 1e-4);
+        assert!(muted);
+    }
+
+    #[test]
+    fn watch_pip_unhovered_updates_edge_progress_in_place_without_remounting() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+        shell
+            .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+            .expect("enter PiP");
+        if shell.app.playback.state != PlaybackState::Playing {
+            shell
+                .apply_action(AppAction::TogglePlayback)
+                .expect("start playing");
+        }
+        shell
+            .apply_action(AppAction::SetWatchStageHovered(false))
+            .expect("unhover PiP");
+
+        let fill_entity = match shell.watch_playback_handle {
+            Some(WatchPlaybackHandle::PipEdgeProgress(entity)) => entity,
+            other => panic!("expected PipEdgeProgress handle in unhovered PiP, got {other:?}"),
+        };
+        let remounts_before = shell.page_remount_count;
+
+        shell.app.playback.duration_secs = 200.0;
+        shell.app.playback.position_secs = 50.0;
+        assert!(
+            shell
+                .sync_watch_playback_in_place()
+                .expect("in-place PiP edge sync")
+        );
+        assert_eq!(shell.page_remount_count, remounts_before);
+
+        let mut width = None;
+        shell
+            .document
+            .context_mut()
+            .update_component(fill_entity, |stack, _| {
+                width = stack.layout_mut().width;
+            })
+            .expect("read PiP edge progress Stack");
+        assert_eq!(width, Some(LengthSpec::Percent(25.0)));
+    }
+
+    #[test]
+    fn adaptive_wake_cadence_scales_between_playing_active_and_idle() {
+        let mut app = AninekoApp::default();
+        app.catalog.downloads.clear();
+        let mut shell = AninekoShell::mount(app).expect("mount shell");
+
+        // Idle on Tracking with no downloads / pending queries -> 1500ms.
+        assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_IDLE);
+
+        // Watch + Playing -> 33ms (~30 FPS).
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+        shell.app.playback.state = PlaybackState::Playing;
+        assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_WATCH_PLAYING);
+
+        // Watch + Paused with no background work -> 1500ms.
+        shell.app.playback.state = PlaybackState::Paused;
+        assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_IDLE);
+
+        // Active background work (e.g. Bangumi sync busy) -> 250ms.
+        shell.app.bangumi_sync_busy = true;
+        assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_ACTIVE_WORK);
+    }
+
+    #[test]
+    fn visible_subjects_is_viewport_scoped_per_route() {
+        let mut app = AninekoApp::default();
+        app.settings.bangumi.connected = false;
+        app.route = Route::Tracking;
+        assert!(
+            collect_visible_subjects(&app).is_empty(),
+            "unauthenticated Tracking onboarding renders 0 posters"
+        );
+
+        app.route = Route::Cache;
+        assert!(collect_visible_subjects(&app).is_empty());
+
+        app.route = Route::Settings;
+        assert!(collect_visible_subjects(&app).is_empty());
+
+        let first_sid = app.catalog.subjects[0].id;
+        app.dispatch(AppAction::Navigate(Route::Watch(first_sid)));
+        let watch_vis = collect_visible_subjects(&app);
+        assert_eq!(watch_vis.len(), 1);
+        assert_eq!(watch_vis[0].id, first_sid);
+
+        app.dispatch(AppAction::Navigate(Route::Discover));
+        app.discover_tab = DiscoverTab::Featured;
+        let feat_vis = collect_visible_subjects(&app);
+        assert!(feat_vis.len() <= 20);
     }
 }

@@ -1,6 +1,7 @@
 //! GPU `HostTexture` store managing real Bangumi cover artwork (loaded asynchronously via
-//! [`crate::cover_loader::CoverImageLoader`]), subtle loading/offline poster placeholders,
-//! live media playback frames, and the BitTorrent Piece Map visualization.
+//! [`crate::cover_loader::CoverImageLoader`]), a 5-texture shared placeholder pool,
+//! VRAM LRU eviction, in-place `wgpu::Texture` reuse for live media playback frames,
+//! and the BitTorrent Piece Map visualization.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -10,10 +11,24 @@ use nana_ui::{GpuContext, GpuTexture, HostTexture, HostTextureAlphaMode, HostTex
 
 use crate::cover_loader::CoverImageLoader;
 
+/// Number of shared neutral placeholder textures (`placeholder:0..5`).
+pub(crate) const PLACEHOLDER_POOL_SIZE: usize = 5;
+const PLACEHOLDER_WIDTH: u32 = 180;
+const PLACEHOLDER_HEIGHT: u32 = 270;
+
+/// Maximum number of real Bangumi cover textures kept resident in GPU VRAM simultaneously.
+pub(crate) const MAX_RESIDENT_COVER_TEXTURES: usize = 120;
+
 /// Stable texture slot name for a 2:3 vertical anime poster.
 #[must_use]
 pub(crate) fn poster_slot(subject_id: u64) -> String {
     format!("poster:{subject_id}")
+}
+
+/// Maps any `subject_id` deterministically onto one of the 5 shared placeholder slots.
+#[must_use]
+pub(crate) const fn placeholder_slot_index(subject_id: u64) -> usize {
+    (subject_id % PLACEHOLDER_POOL_SIZE as u64) as usize
 }
 
 /// Stable texture slot name for the active cinema player frame.
@@ -22,12 +37,104 @@ pub(crate) const PLAYER_FRAME_SLOT: &str = "player:frame";
 /// Stable texture slot name for the BitTorrent Piece Map inspector visualization.
 pub(crate) const PIECE_MAP_SLOT: &str = "piecemap:active";
 
-/// Owns the `HostTextureRegistry`, keeps `wgpu::Texture` allocations alive, and drives
-/// asynchronous Bangumi cover uploads onto the GPU.
+struct OwnedTexture {
+    texture: nana_gpu::wgpu::Texture,
+    host: HostTexture,
+    width: u32,
+    height: u32,
+    last_used_frame: u64,
+}
+
+/// Deterministic LRU tracker for resident real cover textures in VRAM.
+pub(crate) struct CoverVramLru {
+    max_resident: usize,
+    frame_counter: u64,
+    resident: HashMap<u64, u64>,
+}
+
+impl CoverVramLru {
+    #[must_use]
+    pub(crate) fn new(max_resident: usize) -> Self {
+        Self {
+            max_resident: max_resident.max(1),
+            frame_counter: 0,
+            resident: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn advance_frame(&mut self) -> u64 {
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        self.frame_counter
+    }
+
+    #[must_use]
+    pub(crate) fn current_frame(&self) -> u64 {
+        self.frame_counter
+    }
+
+    #[must_use]
+    pub(crate) fn contains(&self, subject_id: u64) -> bool {
+        self.resident.contains_key(&subject_id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.resident.len()
+    }
+
+    pub(crate) fn touch(&mut self, subject_id: u64) {
+        if let Some(last_used) = self.resident.get_mut(&subject_id) {
+            *last_used = self.frame_counter;
+        }
+    }
+
+    pub(crate) fn mark_resident(&mut self, subject_id: u64) {
+        self.resident.insert(subject_id, self.frame_counter);
+    }
+
+    /// Evicts least-recently-used cover subject IDs until `resident.len() <= max_resident`.
+    /// Prefers evicting subjects not currently visible (`protected`).
+    pub(crate) fn evict_overflow(&mut self, protected: &HashSet<u64>) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        while self.resident.len() > self.max_resident {
+            let victim = self
+                .resident
+                .iter()
+                .filter(|(sid, _)| !protected.contains(sid))
+                .min_by_key(|&(&sid, &frame)| (frame, sid))
+                .or_else(|| {
+                    self.resident
+                        .iter()
+                        .min_by_key(|&(&sid, &frame)| (frame, sid))
+                })
+                .map(|(&sid, _)| sid);
+            let Some(sid) = victim else {
+                break;
+            };
+            self.resident.remove(&sid);
+            evicted.push(sid);
+        }
+        evicted
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.resident.clear();
+        self.frame_counter = 0;
+    }
+}
+
+/// Owns the `HostTextureRegistry`, reuses `wgpu::Texture` allocations in-place, shares a
+/// 5-texture placeholder pool, enforces cover VRAM LRU eviction, and drives asynchronous
+/// Bangumi cover uploads onto the GPU.
 pub(crate) struct TextureStore {
     registry: HostTextureRegistry,
-    owned: HashMap<String, nana_gpu::wgpu::Texture>,
+    owned: HashMap<String, OwnedTexture>,
+    placeholder_pool: Option<[HostTexture; PLACEHOLDER_POOL_SIZE]>,
     registered_placeholders: HashSet<u64>,
+    cover_lru: CoverVramLru,
+    last_visible_ids: Vec<u64>,
+    last_visible_sig: Option<u64>,
     player_frame_initialized: bool,
     last_piece_sig: u64,
     last_video_gen: u64,
@@ -46,7 +153,11 @@ impl TextureStore {
         Self {
             registry: HostTextureRegistry::new(),
             owned: HashMap::new(),
+            placeholder_pool: None,
             registered_placeholders: HashSet::new(),
+            cover_lru: CoverVramLru::new(MAX_RESIDENT_COVER_TEXTURES),
+            last_visible_ids: Vec::new(),
+            last_visible_sig: None,
             player_frame_initialized: false,
             last_piece_sig: 0,
             last_video_gen: 0,
@@ -62,48 +173,112 @@ impl TextureStore {
     /// Invalidates owned GPU textures on device loss so the next frame re-uploads cleanly.
     pub(crate) fn reset_for_device_loss(&mut self) {
         self.owned.clear();
+        self.placeholder_pool = None;
         self.registered_placeholders.clear();
+        self.cover_lru.clear();
+        self.last_visible_ids.clear();
+        self.last_visible_sig = None;
         self.player_frame_initialized = false;
         self.last_piece_sig = 0;
         self.last_video_gen = 0;
         self.covers.reset_for_device_loss();
     }
 
-    /// Ensures every subject has a clean subtle poster placeholder registered immediately,
-    /// enqueues real Bangumi HTTP cover fetches asynchronously, and uploads any newly decoded covers.
+    /// Ensures the active viewport's visible subjects have shared placeholder handles registered
+    /// immediately, enqueues real Bangumi HTTP cover fetches only for visible subjects, uploads
+    /// newly decoded covers, and enforces the VRAM LRU cap (`MAX_RESIDENT_COVER_TEXTURES`).
+    pub(crate) fn ensure_visible_textures(
+        &mut self,
+        gpu: &GpuContext,
+        visible_subjects: &[&BangumiSubject],
+    ) {
+        let sig = hash_visible_subjects(visible_subjects);
+        let unchanged = self.placeholder_pool.is_some()
+            && self.last_visible_sig == Some(sig)
+            && self.last_visible_ids.len() == visible_subjects.len()
+            && self
+                .last_visible_ids
+                .iter()
+                .copied()
+                .eq(visible_subjects.iter().map(|s| s.id));
+        if unchanged && !self.covers.has_ready() {
+            return;
+        }
+
+        self.ensure_placeholder_pool(gpu);
+        let frame = self.cover_lru.advance_frame();
+
+        self.last_visible_ids.clear();
+        self.last_visible_ids.reserve(visible_subjects.len());
+        let mut protected = HashSet::with_capacity(visible_subjects.len());
+
+        for subject in visible_subjects {
+            let sid = subject.id;
+            self.last_visible_ids.push(sid);
+            protected.insert(sid);
+
+            if self.cover_lru.contains(sid) {
+                self.cover_lru.touch(sid);
+                if let Some(owned) = self.owned.get_mut(&poster_slot(sid)) {
+                    owned.last_used_frame = frame;
+                }
+            } else {
+                if !self.registered_placeholders.contains(&sid) {
+                    self.bind_placeholder_for_subject(sid);
+                }
+                let url = subject.cover_url();
+                if !self.covers.has_real_cover(sid)
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    self.covers.enqueue(sid, url);
+                }
+            }
+        }
+        self.last_visible_sig = Some(sig);
+
+        self.poll_cover_uploads_with_protected(gpu, &protected);
+    }
+
+    /// Compatibility helper ensuring textures for an explicit slice of subjects (e.g. visual capture).
+    #[allow(dead_code)]
     pub(crate) fn ensure_catalog_textures(
         &mut self,
         gpu: &GpuContext,
         subjects: &[BangumiSubject],
     ) {
-        for subject in subjects {
-            let sid = subject.id;
-            if self.registered_placeholders.insert(sid) {
-                let (pw, ph, placeholder_rgba) = render_subtle_placeholder(180, 270, sid);
-                self.upload_rgba(gpu, &poster_slot(sid), pw, ph, &placeholder_rgba);
-            }
-            let url = subject.cover_url();
-            if !self.covers.has_real_cover(sid)
-                && (url.starts_with("https://") || url.starts_with("http://"))
-            {
-                self.covers.enqueue(sid, url);
-            }
-        }
+        let refs: Vec<&BangumiSubject> = subjects.iter().collect();
+        self.ensure_visible_textures(gpu, &refs);
+        self.ensure_player_frame(gpu);
+    }
 
+    /// Ensures the Watch cinema fallback frame (`PLAYER_FRAME_SLOT`) is uploaded once.
+    pub(crate) fn ensure_player_frame(&mut self, gpu: &GpuContext) {
         if !self.player_frame_initialized {
             let (fw, fh, player_rgba) = render_cinema_frame(960, 540);
             self.upload_rgba(gpu, PLAYER_FRAME_SLOT, fw, fh, &player_rgba);
             self.player_frame_initialized = true;
         }
-
-        self.poll_cover_uploads(gpu);
     }
 
     /// Non-blocking drain of newly decoded Bangumi covers into `HostTextureRegistry`.
     /// Returns the number of real covers uploaded on this tick.
+    #[allow(dead_code)]
     pub(crate) fn poll_cover_uploads(&mut self, gpu: &GpuContext) -> usize {
+        let protected: HashSet<u64> = self.last_visible_ids.iter().copied().collect();
+        self.poll_cover_uploads_with_protected(gpu, &protected)
+    }
+
+    fn poll_cover_uploads_with_protected(
+        &mut self,
+        gpu: &GpuContext,
+        protected: &HashSet<u64>,
+    ) -> usize {
         let ready = self.covers.drain_ready();
         let count = ready.len();
+        if count == 0 {
+            return 0;
+        }
+        self.ensure_placeholder_pool(gpu);
         for cover in ready {
             self.upload_rgba(
                 gpu,
@@ -112,8 +287,19 @@ impl TextureStore {
                 cover.height,
                 &cover.rgba,
             );
+            self.cover_lru.mark_resident(cover.subject_id);
         }
+        self.evict_cover_overflow(protected);
         count
+    }
+
+    fn evict_cover_overflow(&mut self, protected: &HashSet<u64>) {
+        let evicted = self.cover_lru.evict_overflow(protected);
+        for sid in evicted {
+            self.owned.remove(&poster_slot(sid));
+            self.bind_placeholder_for_subject(sid);
+            self.covers.evict_subject(sid);
+        }
     }
 
     /// Enqueues covers for `subjects` (capped to `max_covers` prioritized items), waits up to
@@ -126,11 +312,14 @@ impl TextureStore {
         max_covers: usize,
         timeout: Duration,
     ) -> usize {
+        self.ensure_placeholder_pool(gpu);
+        self.cover_lru.advance_frame();
+        let mut protected = HashSet::new();
         for subject in subjects.iter().take(max_covers) {
             let sid = subject.id;
-            if self.registered_placeholders.insert(sid) {
-                let (pw, ph, placeholder_rgba) = render_subtle_placeholder(180, 270, sid);
-                self.upload_rgba(gpu, &poster_slot(sid), pw, ph, &placeholder_rgba);
+            protected.insert(sid);
+            if !self.registered_placeholders.contains(&sid) && !self.cover_lru.contains(sid) {
+                self.bind_placeholder_for_subject(sid);
             }
             let url = subject.cover_url();
             if url.starts_with("https://") || url.starts_with("http://") {
@@ -147,14 +336,29 @@ impl TextureStore {
                 cover.height,
                 &cover.rgba,
             );
+            self.cover_lru.mark_resident(cover.subject_id);
         }
+        self.evict_cover_overflow(&protected);
         count
     }
 
-    /// Returns true if cover downloads are still in flight (used to keep wake timer active).
+    /// Returns true if newly decoded covers are queued and ready to upload onto the GPU.
+    #[must_use]
+    pub(crate) fn has_ready_covers(&self) -> bool {
+        self.covers.has_ready()
+    }
+
+    /// Returns true if cover downloads are still in flight (used to keep wake cadence responsive).
     #[must_use]
     pub(crate) fn has_pending_covers(&self) -> bool {
         self.covers.pending_count() > 0
+    }
+
+    /// Cheap lock-free check whether `slot` has published a video frame newer than the last upload.
+    #[must_use]
+    pub(crate) fn has_new_video_frame(&self, slot: &anineko_app::VideoFrameSlot) -> bool {
+        let current = slot.generation();
+        current > 0 && current != self.last_video_gen
     }
 
     /// Uploads or updates the BitTorrent Piece Map texture whenever `piece_states` changes.
@@ -169,22 +373,110 @@ impl TextureStore {
     }
 
     /// Uploads any newly published frame from `anineko-media`'s [`VideoFrameSlot`] onto
-    /// `PLAYER_FRAME_SLOT` (`HostTexture`) without blocking playback.
+    /// `PLAYER_FRAME_SLOT` (`HostTexture`) without blocking playback, and recycles the
+    /// consumed RGBA buffer back into the slot's spare pool.
+    /// Returns `true` when a new frame was uploaded.
     pub(crate) fn sync_video_frame(
         &mut self,
         gpu: &GpuContext,
         slot: &anineko_app::VideoFrameSlot,
-    ) {
-        if let Some(frame) = slot.take_if_newer(&mut self.last_video_gen)
-            && frame.width > 0
-            && frame.height > 0
-            && let Some(rgba) = frame.to_tightly_packed_rgba()
-        {
-            self.upload_rgba(gpu, PLAYER_FRAME_SLOT, frame.width, frame.height, &rgba);
+    ) -> bool {
+        if !self.has_new_video_frame(slot) {
+            return false;
+        }
+        if let Some(frame) = slot.take_if_newer(&mut self.last_video_gen) {
+            let mut uploaded = false;
+            if frame.width > 0 && frame.height > 0 {
+                let row_bytes = (frame.width as usize).saturating_mul(4);
+                let tight_len = row_bytes.saturating_mul(frame.height as usize);
+                if frame.stride() == Some(row_bytes)
+                    && let Some(pixels) = frame.rgba_pixels()
+                    && pixels.len() >= tight_len
+                {
+                    self.upload_rgba(
+                        gpu,
+                        PLAYER_FRAME_SLOT,
+                        frame.width,
+                        frame.height,
+                        &pixels[..tight_len],
+                    );
+                    uploaded = true;
+                } else if let Some(rgba) = frame.to_tightly_packed_rgba() {
+                    self.upload_rgba(gpu, PLAYER_FRAME_SLOT, frame.width, frame.height, &rgba);
+                    uploaded = true;
+                }
+            }
+            let _ = slot.recycle_frame(frame);
+            return uploaded;
+        }
+        false
+    }
+
+    fn ensure_placeholder_pool(&mut self, gpu: &GpuContext) {
+        if self.placeholder_pool.is_some() {
+            return;
+        }
+        let pool: [HostTexture; PLACEHOLDER_POOL_SIZE] = std::array::from_fn(|idx| {
+            let slot = format!("placeholder:{idx}");
+            let (pw, ph, rgba) =
+                render_subtle_placeholder(PLACEHOLDER_WIDTH, PLACEHOLDER_HEIGHT, idx as u64);
+            self.upload_rgba(gpu, &slot, pw, ph, &rgba);
+            self.owned
+                .get(&slot)
+                .expect("shared placeholder texture just uploaded")
+                .host
+                .clone()
+        });
+        self.placeholder_pool = Some(pool);
+    }
+
+    fn bind_placeholder_for_subject(&mut self, subject_id: u64) {
+        if let Some(pool) = &self.placeholder_pool {
+            let idx = placeholder_slot_index(subject_id);
+            self.registry.register(
+                poster_slot(subject_id),
+                pool[idx].clone(),
+                PLACEHOLDER_WIDTH,
+                PLACEHOLDER_HEIGHT,
+                HostTextureAlphaMode::Opaque,
+            );
+            self.registered_placeholders.insert(subject_id);
         }
     }
 
     fn upload_rgba(&mut self, gpu: &GpuContext, slot: &str, width: u32, height: u32, rgba: &[u8]) {
+        let frame = self.cover_lru.current_frame();
+
+        // Fast path: reuse existing wgpu::Texture in-place when dimensions match
+        // (zero device.create_texture() and zero HostTextureRegistry::register()!).
+        if let Some(existing) = self.owned.get_mut(slot)
+            && existing.width == width
+            && existing.height == height
+        {
+            gpu.wgpu().queue().write_texture(
+                nana_gpu::wgpu::TexelCopyTextureInfo {
+                    texture: &existing.texture,
+                    mip_level: 0,
+                    origin: nana_gpu::wgpu::Origin3d::ZERO,
+                    aspect: nana_gpu::wgpu::TextureAspect::All,
+                },
+                rgba,
+                nana_gpu::wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                nana_gpu::wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            existing.host.invalidate();
+            existing.last_used_frame = frame;
+            return;
+        }
+
         let texture = gpu
             .wgpu()
             .device()
@@ -223,21 +515,31 @@ impl TextureStore {
             },
         );
         let wrapped = GpuTexture::from_wgpu(gpu, texture.clone());
+        let host = HostTexture::new(&wrapped);
         self.registry.register(
             slot,
-            HostTexture::new(&wrapped),
+            host.clone(),
             width,
             height,
             HostTextureAlphaMode::Opaque,
         );
-        self.owned.insert(slot.to_owned(), texture);
+        self.owned.insert(
+            slot.to_owned(),
+            OwnedTexture {
+                texture,
+                host,
+                width,
+                height,
+                last_used_frame: frame,
+            },
+        );
     }
 }
 
 /// Clean, calm neutral placeholder shown only while a real Bangumi cover is downloading or offline.
-fn render_subtle_placeholder(width: u32, height: u32, subject_id: u64) -> (u32, u32, Vec<u8>) {
+fn render_subtle_placeholder(width: u32, height: u32, variant: u64) -> (u32, u32, Vec<u8>) {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let tint = (subject_id % 5) as f32;
+    let tint = (variant % PLACEHOLDER_POOL_SIZE as u64) as f32;
     let top = [28.0 + tint * 2.0, 31.0 + tint * 1.5, 38.0 + tint * 2.5];
     let bot = [20.0 + tint * 1.5, 22.0 + tint, 28.0 + tint * 2.0];
     let wf = width as f32;
@@ -431,4 +733,113 @@ fn hash_pieces(pieces: &[PieceState]) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+fn hash_visible_subjects(subjects: &[&BangumiSubject]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for s in subjects {
+        h ^= s.id;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for b in s.cover_url().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_placeholder_pool_maps_subjects_into_five_reusable_variants() {
+        let mut seen = HashSet::new();
+        for sid in 0..250u64 {
+            let idx = placeholder_slot_index(sid);
+            assert!(idx < PLACEHOLDER_POOL_SIZE);
+            seen.insert(idx);
+        }
+        assert_eq!(seen.len(), PLACEHOLDER_POOL_SIZE);
+
+        // Two subjects congruent mod 5 share the exact same placeholder slot & pixel output.
+        assert_eq!(placeholder_slot_index(400_602), placeholder_slot_index(2));
+        let (_, _, a) = render_subtle_placeholder(18, 27, 400_602);
+        let (_, _, b) = render_subtle_placeholder(18, 27, 2);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn cover_vram_lru_evicts_least_recently_used_and_respects_visible_protection() {
+        let mut lru = CoverVramLru::new(3);
+        let empty = HashSet::new();
+
+        lru.advance_frame(); // frame 1
+        lru.mark_resident(101);
+        lru.advance_frame(); // frame 2
+        lru.mark_resident(102);
+        lru.advance_frame(); // frame 3
+        lru.mark_resident(103);
+        assert_eq!(lru.len(), 3);
+        assert!(lru.evict_overflow(&empty).is_empty());
+
+        // Touch 101 so 102 becomes the oldest unused resident cover.
+        lru.advance_frame(); // frame 4
+        lru.touch(101);
+        lru.mark_resident(104);
+
+        let evicted = lru.evict_overflow(&empty);
+        assert_eq!(evicted, vec![102]);
+        assert!(!lru.contains(102));
+        assert!(lru.contains(101));
+        assert!(lru.contains(103));
+        assert!(lru.contains(104));
+
+        // If the oldest cover (103) is currently visible (protected), evict the next-oldest (101).
+        lru.advance_frame(); // frame 5
+        lru.mark_resident(105);
+        let protected = HashSet::from([103]);
+        let evicted2 = lru.evict_overflow(&protected);
+        assert_eq!(evicted2, vec![101]);
+        assert!(lru.contains(103));
+        assert!(!lru.contains(101));
+    }
+
+    #[test]
+    fn texture_store_has_new_video_frame_checks_generation_without_locking() {
+        let store = TextureStore::new();
+        let empty_slot = anineko_app::VideoFrameSlot::new();
+        assert!(!store.has_new_video_frame(&empty_slot));
+
+        let paths = anineko_core::AppPaths::resolve();
+        let live = anineko_app::LiveServiceHooks::start(anineko_app::LiveRuntimeConfig {
+            paths: paths.clone(),
+            settings: anineko_core::AppSettings::default(),
+            offline_mode: true,
+            enable_librqbit: false,
+            force_simulated_player: true,
+        })
+        .expect("start offline simulated live hooks");
+        let mut app = anineko_app::AninekoApp::new(paths, live.clone());
+        let first_sid = app.catalog.subjects[0].id;
+        app.set_watch_surface_active(true);
+        app.dispatch(anineko_app::AppAction::PlayEpisode {
+            subject_id: first_sid,
+            episode_id: None,
+            source_id: None,
+        });
+        let slot = app.video_frame_slot().expect("video frame slot");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !store.has_new_video_frame(&slot) && std::time::Instant::now() < deadline {
+            let _ = app.tick_live_services_detailed();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            store.has_new_video_frame(&slot),
+            "published video frame generation must be detected via lock-free atomic check"
+        );
+        live.shutdown();
+    }
 }

@@ -27,10 +27,11 @@ use anineko_core::{
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, ControlSize, GpuTextureView, IconButton, JustifySpec,
-    LengthSpec, MediaTransportBar, MediaTransportDensity, MediaTransportEvent,
-    MediaTransportPlacement, OverflowSpec, PointerEventsSpec, PointerHoverChanged, PositionSpec,
-    RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
+    Activate, AlignSpec, AppContext, Button, ContentFit, ControlSize, Entity, FrameworkError,
+    GpuTextureView, IconButton, JustifySpec, LengthSpec, MediaTransportBar, MediaTransportDensity,
+    MediaTransportEvent, MediaTransportPlacement, MountedView, OverflowSpec, PointerEventsSpec,
+    PointerHoverChanged, PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole,
+    StableNodeId, Stack, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 
@@ -50,18 +51,61 @@ use crate::textures::{PLAYER_FRAME_SLOT, poster_slot};
 use crate::theme::{paint_color, paint_rgba, palette};
 use crate::views::send_action;
 
+/// Mounted playback widget handle enabling zero-remount in-place progress/state updates
+/// without unmounting `GpuTextureView`, episode lists, or pointer hover state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WatchPlaybackHandle {
+    Transport(Entity<MediaTransportBar>),
+    PipEdgeProgress(Entity<Stack>),
+}
+
+/// Mounts the active Watch page and returns the mounted view together with a lightweight
+/// handle to its `MediaTransportBar` (or unhovered PiP 3px edge progress fill) for in-place
+/// playback updates.
+pub(crate) fn mount_watch(
+    cx: &mut AppContext,
+    host: StableNodeId,
+    app: &AninekoApp,
+) -> Result<(MountedView, WatchPlaybackHandle), FrameworkError> {
+    if app.watch_viewport_mode == WatchViewportMode::Pip && !app.should_show_watch_overlay() {
+        let (mounted, fill_entity) = cx.mount_view(host, || {
+            let fill_ref = view::entity_ref::<Stack>();
+            let root = build_pip_mini_view(app, None, Some(fill_ref));
+            view::with_refs(root, fill_ref)
+        })?;
+        return Ok((mounted, WatchPlaybackHandle::PipEdgeProgress(fill_entity)));
+    }
+
+    let (mounted, bar_entity) = cx.mount_view(host, || {
+        let bar_ref = view::entity_ref::<MediaTransportBar>();
+        let root = match app.watch_viewport_mode {
+            WatchViewportMode::Normal => build_normal_watch_view(app, Some(bar_ref)),
+            WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
+                build_fullscreen_cinema_view(app, Some(bar_ref))
+            }
+            WatchViewportMode::Pip => build_pip_mini_view(app, Some(bar_ref), None),
+        };
+        view::with_refs(root, bar_ref)
+    })?;
+    Ok((mounted, WatchPlaybackHandle::Transport(bar_entity)))
+}
+
+#[allow(dead_code)]
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     match app.watch_viewport_mode {
-        WatchViewportMode::Normal => build_normal_watch_view(app),
+        WatchViewportMode::Normal => build_normal_watch_view(app, None),
         WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
-            build_fullscreen_cinema_view(app)
+            build_fullscreen_cinema_view(app, None)
         }
-        WatchViewportMode::Pip => build_pip_mini_view(app),
+        WatchViewportMode::Pip => build_pip_mini_view(app, None, None),
     }
 }
 
-fn build_normal_watch_view(app: &AninekoApp) -> view::AnyView {
-    let left_col = build_left_column(app);
+fn build_normal_watch_view(
+    app: &AninekoApp,
+    bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+) -> view::AnyView {
+    let left_col = build_left_column(app, bar_ref);
     let right_panel = build_right_panel(app);
 
     view::widget(
@@ -83,7 +127,10 @@ fn build_normal_watch_view(app: &AninekoApp) -> view::AnyView {
 }
 
 /// Full-bleed cinema stage shared by `PageFullscreen` and `MonitorFullscreen`.
-fn build_fullscreen_cinema_view(app: &AninekoApp) -> view::AnyView {
+fn build_fullscreen_cinema_view(
+    app: &AninekoApp,
+    bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
     let is_monitor_fs = app.watch_viewport_mode == WatchViewportMode::MonitorFullscreen;
@@ -193,10 +240,13 @@ fn build_fullscreen_cinema_view(app: &AninekoApp) -> view::AnyView {
     );
     let trailing_controls = build_transport_trailing_controls(app, true);
 
-    let transport = view::widget(bar)
+    let mut transport = view::widget(bar)
         .leading(source_pill)
         .trailing(trailing_controls)
         .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+    if let Some(r) = bar_ref {
+        transport = transport.entity_ref(r);
+    }
 
     let mut stage_children = vec![view::widget(video_tex).into_any()];
     if app.should_show_watch_overlay() {
@@ -224,7 +274,11 @@ fn build_fullscreen_cinema_view(app: &AninekoApp) -> view::AnyView {
 }
 
 /// Compact always-on-top Picture-in-Picture (`480×270`) mini-player view.
-fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
+fn build_pip_mini_view(
+    app: &AninekoApp,
+    bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+    fill_ref: Option<view::EntityRef<Stack>>,
+) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
 
@@ -324,9 +378,12 @@ fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
             |cx| send_action(cx, AppAction::ExitSpecialViewportMode),
         ),));
 
-        let transport = view::widget(bar)
+        let mut transport = view::widget(bar)
             .trailing(pip_trailing)
             .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+        if let Some(r) = bar_ref {
+            transport = transport.entity_ref(r);
+        }
 
         pip_children.push(top_strip.into_any());
         pip_children.push(transport.into_any());
@@ -336,7 +393,7 @@ fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
         } else {
             0.0
         };
-        let fill = view::widget(
+        let mut fill = view::widget(
             Stack::row(0.0)
                 .surface(SemanticColorRole::Accent)
                 .height(LengthSpec::Percent(100.0))
@@ -346,6 +403,9 @@ fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
                     l.pointer_events = Some(PointerEventsSpec::None);
                 }),
         );
+        if let Some(r) = fill_ref {
+            fill = fill.entity_ref(r);
+        }
         let edge_progress = view::widget(Stack::row(0.0).height(LengthSpec::Px(3.0)).with_layout(
             |l| {
                 l.position = PositionSpec::Absolute;
@@ -605,7 +665,10 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
     .into_any()
 }
 
-fn build_left_column(app: &AninekoApp) -> view::AnyView {
+fn build_left_column(
+    app: &AninekoApp,
+    bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
     let subject_id = subject.id;
@@ -707,10 +770,13 @@ fn build_left_column(app: &AninekoApp) -> view::AnyView {
     );
     let trailing_controls = build_transport_trailing_controls(app, false);
 
-    let transport = view::widget(bar)
+    let mut transport = view::widget(bar)
         .leading(source_pill)
         .trailing(trailing_controls)
         .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+    if let Some(r) = bar_ref {
+        transport = transport.entity_ref(r);
+    }
 
     let transport_card = view::widget(surface_panel(0.0).with_layout(|l| {
         l.flex_shrink = Some(0.0);
