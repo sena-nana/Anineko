@@ -11,15 +11,13 @@ use anineko_app::{
     compact_display_path, file_priority_label, format_bytes, format_ep, format_eta, format_speed,
 };
 use anineko_core::{DownloadState, DownloadTaskSnapshot, SpeedLimitMode, StorageIntent};
-use nana_ui::SplitAxis;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
 use nana_ui::runtime::view::{self, IntoView, progress, select, signal, switch};
 use nana_ui::runtime::{
     Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView,
     JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PropertyGrid, PropertyRow, PropertySection,
-    RadiusTier, ScrollAxes, ScrollView, SelectChanged, SelectOption, SemanticColorRole, SplitPane,
-    SplitPaneModel, Stack, Table, TableCell, TableRow, TextChanged, TextInput, ToggleChanged,
-    WhiteSpaceSpec,
+    RadiusTier, ScrollAxes, ScrollView, SelectChanged, SelectOption, SemanticColorRole, Stack,
+    Table, TableCell, TableRow, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
@@ -35,6 +33,11 @@ use crate::design::{
 use crate::textures::PIECE_MAP_SLOT;
 use crate::views::send_action;
 
+/// Fixed compact height for the bottom inspector panel so the speed chart,
+/// BT Piece Map, and PropertyGrid sit snugly without empty void while the
+/// task table above dynamically absorbs all remaining vertical height.
+const INSPECTOR_HEIGHT: f32 = 286.0;
+
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let toolbar = build_toolbar(app);
     let filter_bar = build_filter_tabs(app);
@@ -44,28 +47,22 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     } else if app.cache_inspector_open {
         let table_pane = build_task_table(app);
         let inspector_pane = build_inspector(app);
-        let split_model = SplitPaneModel::new(SplitAxis::Vertical, 260.0, 160.0, 480.0);
-        let split =
-            view::widget(SplitPane::new(&split_model).surface(SemanticColorRole::Background))
-                .first(table_pane)
-                .second(inspector_pane);
-        view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.flex_grow = Some(1.0);
-            l.min_width = Some(LengthSpec::Px(0.0));
-            l.min_height = Some(LengthSpec::Px(0.0));
-            l.align_items = AlignSpec::Stretch;
-        }))
-        .children((split,))
+        view::widget(
+            Stack::column(12.0)
+                .width(LengthSpec::Fill)
+                .height(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.flex_shrink = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.min_height = Some(LengthSpec::Px(0.0));
+                    l.align_items = AlignSpec::Stretch;
+                }),
+        )
+        .children((table_pane, inspector_pane))
         .into_any()
     } else {
-        view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.flex_grow = Some(1.0);
-            l.min_width = Some(LengthSpec::Px(0.0));
-            l.min_height = Some(LengthSpec::Px(0.0));
-            l.align_items = AlignSpec::Stretch;
-        }))
-        .children((build_task_table(app),))
-        .into_any()
+        build_task_table(app)
     };
 
     let status_bar = build_view_local_status_bar(app);
@@ -528,13 +525,14 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         l.min_height = Some(LengthSpec::Px(0.0));
     }
 
-    // Clean rounded Surface panel filling the top pane (or full main area when inspector is closed)
+    // Clean rounded Surface panel absorbing all remaining vertical height above the inspector
+    // (or down to the status bar when the inspector is collapsed).
     view::widget(
         surface_panel(0.0)
             .height(LengthSpec::Fill)
             .with_layout(|l| {
                 l.flex_grow = Some(1.0);
-                l.margin_bottom = Some(LengthSpec::Px(4.0));
+                l.flex_shrink = Some(1.0);
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
                 l.min_height = Some(LengthSpec::Px(0.0));
@@ -701,21 +699,21 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
         l.flex_shrink = Some(0.0);
         l.padding_left = Some(LengthSpec::Px(14.0));
         l.padding_right = Some(LengthSpec::Px(14.0));
-        l.padding_top = Some(LengthSpec::Px(12.0));
-        l.padding_bottom = Some(LengthSpec::Px(14.0));
+        l.padding_top = Some(LengthSpec::Px(10.0));
+        l.padding_bottom = Some(LengthSpec::Px(10.0));
         l.align_items = AlignSpec::Stretch;
     }))
     .children((body,));
 
     view::widget(
         surface_panel(0.0)
-            .height(LengthSpec::Fill)
+            .height(LengthSpec::Px(INSPECTOR_HEIGHT))
             .with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.margin_top = Some(LengthSpec::Px(8.0));
+                l.flex_grow = Some(0.0);
+                l.flex_shrink = Some(0.0);
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
-                l.min_height = Some(LengthSpec::Px(0.0));
+                l.min_height = Some(LengthSpec::Px(INSPECTOR_HEIGHT));
             }),
     )
     .children((header, view::widget(scroll).children((padded,))))
@@ -773,7 +771,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
     {
         let l = Arc::make_mut(&mut chart.style.layout);
         l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Px(176.0));
+        l.height = Some(LengthSpec::Px(168.0));
     }
 
     let chart_col = view::widget(
@@ -806,7 +804,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
     {
         let l = Arc::make_mut(&mut piece_view.style.layout);
         l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Px(112.0));
+        l.height = Some(LengthSpec::Px(128.0));
         piece_view.corner_radius = 10.0;
     }
 
@@ -913,7 +911,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
     .children((prop_grid,));
 
     view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Start;
+        l.align_items = AlignSpec::Stretch;
         l.min_width = Some(LengthSpec::Px(0.0));
     }))
     .children((chart_col, piece_col, prop_col))
