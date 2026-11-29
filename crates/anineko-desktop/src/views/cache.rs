@@ -42,8 +42,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let main_area: view::AnyView = if app.download_filter == DownloadFilter::ArchivedLibrary {
         build_archived_library_body(app)
     } else if app.cache_inspector_open {
-        let table_pane = wrap_content_fit_pane(build_task_table(app));
-        let inspector_pane = wrap_content_fit_pane(build_inspector(app));
+        let table_pane = build_task_table(app);
+        let inspector_pane = build_inspector(app);
         let split_model = SplitPaneModel::new(SplitAxis::Vertical, 260.0, 160.0, 480.0);
         let split =
             view::widget(SplitPane::new(&split_model).surface(SemanticColorRole::Background))
@@ -63,7 +63,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             l.min_width = Some(LengthSpec::Px(0.0));
             l.min_height = Some(LengthSpec::Px(0.0));
             l.align_items = AlignSpec::Stretch;
-            l.justify_content = JustifySpec::Start;
         }))
         .children((build_task_table(app),))
         .into_any()
@@ -86,24 +85,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }),
     )
     .children((toolbar, filter_bar, main_area, status_bar))
-    .into_any()
-}
-
-/// Wraps a content-sized `Surface` card inside a fill-height flex column aligned to the top,
-/// so short cards hug their content snugly while taller cards clamp cleanly and scroll internally.
-fn wrap_content_fit_pane(card: view::AnyView) -> view::AnyView {
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.justify_content = JustifySpec::Start;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.min_height = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((card,))
     .into_any()
 }
 
@@ -541,21 +522,24 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
     {
         let l = Arc::make_mut(&mut scroll.style.layout);
         l.width = Some(LengthSpec::Fill);
-        l.flex_grow = Some(0.0);
-        l.flex_shrink = Some(1.0);
+        l.height = Some(LengthSpec::Fill);
+        l.flex_grow = Some(1.0);
         l.min_width = Some(LengthSpec::Px(0.0));
         l.min_height = Some(LengthSpec::Px(0.0));
     }
 
-    // Clean rounded Surface panel holding the task table (hugs content, clamps & scrolls when tall)
-    view::widget(surface_panel(0.0).with_layout(|l| {
-        l.flex_grow = Some(0.0);
-        l.flex_shrink = Some(1.0);
-        l.margin_bottom = Some(LengthSpec::Px(4.0));
-        l.overflow_x = OverflowSpec::Hidden;
-        l.overflow_y = OverflowSpec::Hidden;
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }))
+    // Clean rounded Surface panel filling the top pane (or full main area when inspector is closed)
+    view::widget(
+        surface_panel(0.0)
+            .height(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.margin_bottom = Some(LengthSpec::Px(4.0));
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.min_height = Some(LengthSpec::Px(0.0));
+            }),
+    )
     .children((view::widget(scroll).children((table,)),))
     .into_any()
 }
@@ -707,8 +691,8 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     {
         let l = Arc::make_mut(&mut scroll.style.layout);
         l.width = Some(LengthSpec::Fill);
-        l.flex_grow = Some(0.0);
-        l.flex_shrink = Some(1.0);
+        l.height = Some(LengthSpec::Fill);
+        l.flex_grow = Some(1.0);
         l.min_width = Some(LengthSpec::Px(0.0));
         l.min_height = Some(LengthSpec::Px(0.0));
     }
@@ -723,14 +707,17 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     }))
     .children((body,));
 
-    view::widget(surface_panel(0.0).with_layout(|l| {
-        l.flex_grow = Some(0.0);
-        l.flex_shrink = Some(1.0);
-        l.margin_top = Some(LengthSpec::Px(8.0));
-        l.overflow_x = OverflowSpec::Hidden;
-        l.overflow_y = OverflowSpec::Hidden;
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }))
+    view::widget(
+        surface_panel(0.0)
+            .height(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.margin_top = Some(LengthSpec::Px(8.0));
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.min_height = Some(LengthSpec::Px(0.0));
+            }),
+    )
     .children((header, view::widget(scroll).children((padded,))))
     .into_any()
 }
