@@ -295,42 +295,71 @@ fn build_pip_mini_view(app: &AninekoApp) -> view::AnyView {
     }))
     .children((drag_badge, top_actions));
 
-    let mut bar = MediaTransportBar::new()
-        .density(MediaTransportDensity::Mini)
-        .placement(MediaTransportPlacement::Overlay)
-        .max_width(480.0)
-        .icons(transport_icons())
-        .show_play(true)
-        .show_fullscreen(false);
-    bar.playing = pb.state == PlaybackState::Playing;
-    bar.position = pb.position_secs;
-    bar.duration = pb.duration_secs;
-    bar.volume = f64::from(pb.volume) * 100.0;
-    bar.muted = pb.muted;
-    bar.seekable = true;
-
-    let pip_trailing = view::widget(Stack::row(4.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children((
-        transport_icon_button(PIP_EXIT_ICON, "还原标准视图 (P)", true, |cx| {
-            send_action(cx, AppAction::ExitSpecialViewportMode)
-        }),
-        transport_icon_button(FULLSCREEN_ICON, "切换显示器全屏 (F)", false, |cx| {
-            send_action(cx, AppAction::ToggleMonitorFullscreen)
-        }),
-    ));
-
-    let transport = view::widget(bar)
-        .trailing(pip_trailing)
-        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+    let show_overlay = app.should_show_watch_overlay();
 
     let mut pip_children = vec![view::widget(video_tex).into_any()];
-    if app.should_show_watch_overlay() {
+    if show_overlay {
+        let mut bar = MediaTransportBar::new()
+            .density(MediaTransportDensity::Stacked)
+            .placement(MediaTransportPlacement::Overlay)
+            .max_width(456.0)
+            .icons(transport_icons())
+            .show_play(true)
+            .show_fullscreen(true);
+        bar.playing = pb.state == PlaybackState::Playing;
+        bar.position = pb.position_secs;
+        bar.duration = pb.duration_secs;
+        bar.volume = f64::from(pb.volume) * 100.0;
+        bar.muted = pb.muted;
+        bar.seekable = true;
+
+        let pip_trailing = view::widget(Stack::row(4.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        }))
+        .children((transport_icon_button(
+            PIP_EXIT_ICON,
+            "还原标准视图 (P)",
+            true,
+            |cx| send_action(cx, AppAction::ExitSpecialViewportMode),
+        ),));
+
+        let transport = view::widget(bar)
+            .trailing(pip_trailing)
+            .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+
         pip_children.push(top_strip.into_any());
+        pip_children.push(transport.into_any());
+    } else {
+        let progress_pct = if pb.duration_secs > 0.0 {
+            ((pb.position_secs / pb.duration_secs) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let fill = view::widget(
+            Stack::row(0.0)
+                .surface(SemanticColorRole::Accent)
+                .height(LengthSpec::Percent(100.0))
+                .with_layout(move |l| {
+                    l.width = Some(LengthSpec::Percent(progress_pct));
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.pointer_events = Some(PointerEventsSpec::None);
+                }),
+        );
+        let edge_progress = view::widget(Stack::row(0.0).height(LengthSpec::Px(3.0)).with_layout(
+            |l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_left = Some(LengthSpec::Px(0.0));
+                l.offset_right = Some(LengthSpec::Px(0.0));
+                l.offset_bottom = Some(LengthSpec::Px(0.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+                l.z_index = Some(20);
+                l.paint_colors.background = Some(paint_rgba([1.0, 1.0, 1.0, 0.18]));
+            },
+        ))
+        .children((fill,));
+        pip_children.push(edge_progress.into_any());
     }
-    pip_children.push(transport.into_any());
 
     view::widget(
         Stack::column(0.0)

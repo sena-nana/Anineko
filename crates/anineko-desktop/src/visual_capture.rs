@@ -237,6 +237,17 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             clear: dark_clear,
         },
         CaptureScenario {
+            filename: "watch-pip-hover-dark.png",
+            route: Route::Watch(watch_subject_id),
+            discover_tab: None,
+            episode_mode: None,
+            viewport_mode: Some(WatchViewportMode::Pip),
+            watch_hovered: true,
+            size: pip_size,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
             filename: "discover-dark.png",
             route: Route::Discover,
             discover_tab: Some(DiscoverTab::Featured),
