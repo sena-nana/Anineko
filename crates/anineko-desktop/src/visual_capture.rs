@@ -2,13 +2,14 @@
 //!
 //! Hydrates live Bangumi online calendar & trending data and preloads real Bangumi cover
 //! artwork (with a bounded timeout and graceful offline fallback), applies Anineko's Clear Azure Blue
-//! `ThemeDefinition` in both Dark & Light modes, then renders 6 crisp 1440×900 desktop PNGs
+//! `ThemeDefinition` in both Dark & Light modes, then renders 7 crisp 1440×900 desktop PNGs
 //! through `nana-ui-devtools` `OffscreenSnapshots`:
 //! - `tracking-dark.png`
 //! - `tracking-light.png`
 //! - `discover-dark.png`
 //! - `discover-light.png`
-//! - `watch-dark.png`
+//! - `watch-dark.png` (single-line List mode with status icons + top-right switcher)
+//! - `watch-grid-dark.png` (5-state pill Grid mode + top-right switcher)
 //! - `cache-dark.png`
 
 use std::error::Error;
@@ -17,7 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_app::{
-    AninekoApp, AppAction, LiveRuntimeConfig, LiveServiceHooks, NoopServiceHooks, Route,
+    AninekoApp, AppAction, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks,
+    NoopServiceHooks, Route,
 };
 use anineko_core::{AppPaths, AppSettings, ThemePreference};
 use nana_ui::NanaTextShaper;
@@ -98,49 +100,73 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let dark_clear = rgba(DARK_PALETTE.background);
     let light_clear = rgba(LIGHT_PALETTE.background);
 
-    let scenarios: [(&str, Route, ThemePreference, [f32; 4]); 6] = [
-        (
-            "tracking-dark.png",
-            Route::Tracking,
-            ThemePreference::Dark,
-            dark_clear,
-        ),
-        (
-            "tracking-light.png",
-            Route::Tracking,
-            ThemePreference::Light,
-            light_clear,
-        ),
-        (
-            "watch-dark.png",
-            Route::Watch(watch_subject_id),
-            ThemePreference::Dark,
-            dark_clear,
-        ),
-        (
-            "discover-dark.png",
-            Route::Discover,
-            ThemePreference::Dark,
-            dark_clear,
-        ),
-        (
-            "discover-light.png",
-            Route::Discover,
-            ThemePreference::Light,
-            light_clear,
-        ),
-        (
-            "cache-dark.png",
-            Route::Cache,
-            ThemePreference::Dark,
-            dark_clear,
-        ),
+    struct CaptureScenario {
+        filename: &'static str,
+        route: Route,
+        episode_mode: Option<EpisodeDisplayMode>,
+        theme_pref: ThemePreference,
+        clear: [f32; 4],
+    }
+
+    let scenarios = [
+        CaptureScenario {
+            filename: "tracking-dark.png",
+            route: Route::Tracking,
+            episode_mode: None,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "tracking-light.png",
+            route: Route::Tracking,
+            episode_mode: None,
+            theme_pref: ThemePreference::Light,
+            clear: light_clear,
+        },
+        CaptureScenario {
+            filename: "watch-dark.png",
+            route: Route::Watch(watch_subject_id),
+            episode_mode: Some(EpisodeDisplayMode::List),
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "watch-grid-dark.png",
+            route: Route::Watch(watch_subject_id),
+            episode_mode: Some(EpisodeDisplayMode::Grid),
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "discover-dark.png",
+            route: Route::Discover,
+            episode_mode: None,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
+        CaptureScenario {
+            filename: "discover-light.png",
+            route: Route::Discover,
+            episode_mode: None,
+            theme_pref: ThemePreference::Light,
+            clear: light_clear,
+        },
+        CaptureScenario {
+            filename: "cache-dark.png",
+            route: Route::Cache,
+            episode_mode: None,
+            theme_pref: ThemePreference::Dark,
+            clear: dark_clear,
+        },
     ];
 
     let mut clock = Duration::ZERO;
-    for (filename, route, theme_pref, clear) in scenarios {
-        shell.apply_action(AppAction::SetTheme(theme_pref))?;
-        shell.apply_action(AppAction::Navigate(route))?;
+    for scenario in scenarios {
+        shell.apply_action(AppAction::SetTheme(scenario.theme_pref))?;
+        if let Some(mode) = scenario.episode_mode {
+            shell.apply_action(AppAction::SetEpisodeDisplayMode(mode))?;
+        }
+        shell.apply_action(AppAction::Navigate(scenario.route))?;
         shell.install_theme()?;
         shell.sync_textures(&gpu.gpu);
 
@@ -155,16 +181,16 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             &[(shell.document.scene(), true)],
             size,
             1.0,
-            clear,
+            scenario.clear,
             Some(&textures),
             None,
         )?;
-        let target_path = out_dir.join(filename);
+        let target_path = out_dir.join(scenario.filename);
         write_png(&target_path, size, &pixels)?;
         println!("Rendered {}", target_path.display());
 
         if let Some(dir) = &copy_dir {
-            copy_snapshot(&target_path, &dir.join(filename))?;
+            copy_snapshot(&target_path, &dir.join(scenario.filename))?;
         }
     }
 

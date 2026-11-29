@@ -9,32 +9,35 @@
 //! - Right column (`376px`):
 //!   - Clean, directly readable **full-pill text tabs** (`选集` | `数据源` — clearly labeled
 //!     with icon + text and active solid azure blue pill!)
-//!   - Clean rounded panel holding the 5-state pill episode grid & crisp episode rows.
+//!   - Clean rounded panel with a top-right capsule mode switcher (`列表` | `格子`) toggling
+//!     mutually exclusively between single-line episode rows (with watch/download status icons)
+//!     and the 5-state pill episode grid.
 
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, NewDownloadDraft, PlaybackState, WatchSideTab, format_bytes,
-    format_episode_heading, format_speed,
+    AninekoApp, AppAction, EpisodeDisplayMode, NewDownloadDraft, PlaybackState, Route,
+    WatchSideTab, format_bytes, format_episode_compact_label, format_episode_heading, format_speed,
 };
 use anineko_core::{CollectionStatus, EpisodeInfo, EpisodeStatus, SourceProtocol, StorageIntent};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, ControlSize, GpuTextureView, LengthSpec,
-    MediaTransportBar, MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement,
-    OverflowSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack,
-    Thumbnail, WhiteSpaceSpec,
+    Activate, AlignSpec, Button, ContentFit, ControlSize, GpuTextureView, IconButton, JustifySpec,
+    LengthSpec, MediaTransportBar, MediaTransportDensity, MediaTransportEvent,
+    MediaTransportPlacement, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes,
+    ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, capsule_tab_bar_fill, subtle_row,
-    surface_panel, warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_strip, capsule_tab_bar, capsule_tab_bar_fill,
+    full_pill_radii, subtle_row, surface_panel, warning_pill_badge,
 };
 use crate::design::{
-    CHECK_ICON, DOWNLOAD_ICON, PLAYLIST_ICON, SERVER_ICON, body_text, ghost_button,
-    hairline_divider, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
+    CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOCK_ICON,
+    CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAYLIST_ICON, SERVER_ICON,
+    body_text, hairline_divider, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
     secondary_button, styled_text, transport_icons,
 };
 use crate::shell::resolve_theme;
@@ -446,10 +449,103 @@ fn build_right_panel(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
-    let pb = &app.playback;
     let subject = app.active_watch_subject();
     let subject_id = subject.id;
     let appearance = resolve_theme(app.settings.theme);
+
+    let total_count = subject.episodes.len();
+    let watched_count = subject
+        .episodes
+        .iter()
+        .filter(|e| e.status == EpisodeStatus::Watched)
+        .count();
+
+    let mut summary = muted_text(format!("共 {total_count} 话 · 已看 {watched_count}"));
+    Arc::make_mut(&mut summary.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+
+    let header_row = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((
+        view::widget(summary),
+        episode_mode_switcher(app.episode_display_mode),
+    ));
+
+    // Strictly mutually exclusive: NEVER show grid and list simultaneously.
+    let mode_body: view::AnyView = match app.episode_display_mode {
+        EpisodeDisplayMode::List => build_episodes_list_view(app, subject_id),
+        EpisodeDisplayMode::Grid => build_episodes_grid_view(app, subject_id, appearance),
+    };
+
+    view::widget(
+        Stack::column(10.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((header_row, mode_body))
+    .into_any()
+}
+
+/// Compact top-right capsule switcher toggling between single-line `列表` and 5-state `格子`.
+fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
+    let make_pill = |target: EpisodeDisplayMode, icon: nana_ui::Icon| {
+        let active = mode == target;
+        let mut btn = Button::new(target.label_zh())
+            .kind(if active {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Ghost
+            })
+            .size(ControlSize::Small)
+            .icon(icon)
+            .icon_size(13.0);
+        btn.style.radius = Some(RadiusTier::Full);
+        if active {
+            btn.style.background = Some(SemanticColorRole::Accent);
+            btn.style.foreground = Some(SemanticColorRole::AccentText);
+        } else {
+            btn.style.foreground = Some(SemanticColorRole::Muted);
+        }
+        {
+            let l = Arc::make_mut(&mut btn.style.layout);
+            l.height = Some(LengthSpec::Px(24.0));
+            l.min_height = Some(LengthSpec::Px(24.0));
+            l.padding_left = Some(LengthSpec::Px(9.0));
+            l.padding_right = Some(LengthSpec::Px(9.0));
+            l.flex_shrink = Some(0.0);
+            l.white_space = WhiteSpaceSpec::Nowrap;
+        }
+        view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, AppAction::SetEpisodeDisplayMode(target));
+        })
+    };
+
+    let plate = capsule_strip(2.0).with_layout(|l| {
+        l.height = Some(LengthSpec::Px(30.0));
+        l.padding_left = Some(LengthSpec::Px(2.0));
+        l.padding_right = Some(LengthSpec::Px(2.0));
+        l.padding_top = Some(LengthSpec::Px(2.0));
+        l.padding_bottom = Some(LengthSpec::Px(2.0));
+    });
+
+    view::widget(plate)
+        .children((
+            make_pill(EpisodeDisplayMode::List, LIST_ICON),
+            make_pill(EpisodeDisplayMode::Grid, LAYOUT_GRID_ICON),
+        ))
+        .into_any()
+}
+
+/// Grid mode (`EpisodeDisplayMode::Grid`): compact 5-state legend + pill episode grid ONLY.
+fn build_episodes_grid_view(
+    app: &AninekoApp,
+    subject_id: u64,
+    appearance: nana_ui::ThemeAppearance,
+) -> view::AnyView {
+    let pb = &app.playback;
+    let subject = app.active_watch_subject();
 
     let legend = view::widget(Stack::row(5.0).with_layout(|l| l.align_items = AlignSpec::Center))
         .children((
@@ -464,7 +560,6 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
             quiet_badge("未播", SemanticColorRole::Subtle, SemanticColorRole::Faint),
         ));
 
-    // Pill-shaped 5-state episode grid chips (6 per row)
     let point_grid = view::widget(
         Stack::column(6.0)
             .width(LengthSpec::Fill)
@@ -490,101 +585,302 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
         }
     });
 
-    // Crisp rounded episode rows (`Md` radius, `4px` gap)
-    let ep_list = view::widget(
+    view::widget(
+        Stack::column(10.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((legend, point_grid))
+    .into_any()
+}
+
+/// List mode (`EpisodeDisplayMode::List`): strictly single-line (`36px`) episode rows ONLY,
+/// with leading watch/download status icon, single-line title, and compact trailing icon buttons.
+fn build_episodes_list_view(app: &AninekoApp, subject_id: u64) -> view::AnyView {
+    let pb = &app.playback;
+    let subject = app.active_watch_subject();
+
+    view::widget(
         Stack::column(4.0)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
     .with(|col| {
         for ep in &subject.episodes {
-            let ep_id = ep.id;
             let active = subject_id == pb.subject_id
                 && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05);
-            let is_watched = ep.status == EpisodeStatus::Watched;
-            let toggle_status = if is_watched {
-                EpisodeStatus::Unwatched
-            } else {
-                EpisodeStatus::Watched
-            };
-            let status_role = match ep.status {
-                EpisodeStatus::Watched => SemanticColorRole::Success,
-                EpisodeStatus::Cached => SemanticColorRole::Accent,
-                EpisodeStatus::Downloading => SemanticColorRole::Warning,
-                EpisodeStatus::Unwatched => SemanticColorRole::Muted,
-                EpisodeStatus::Unaired => SemanticColorRole::Faint,
-            };
+            col.add(episode_single_line_row(subject_id, ep, active));
+        }
+    })
+    .into_any()
+}
 
-            let mut row_stack = subtle_row(6.0, 10.0, 7.0);
-            if active {
-                row_stack = row_stack.surface(SemanticColorRole::Selected);
-            }
+fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::AnyView {
+    let ep_id = ep.id;
+    let is_watched = ep.status == EpisodeStatus::Watched;
+    let is_unaired = ep.status == EpisodeStatus::Unaired;
+    let toggle_status = if is_watched {
+        EpisodeStatus::Unwatched
+    } else {
+        EpisodeStatus::Watched
+    };
 
-            let row = view::widget(row_stack).children((
-                view::widget(Stack::column(2.0).with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.align_items = AlignSpec::Stretch;
-                }))
-                .children((
-                    view::widget(styled_text(
-                        format!(
-                            "{}{}",
-                            if active { "▶ " } else { "" },
-                            format_episode_heading(ep.number, ep.display_title())
-                        ),
-                        TypeRole::Meta,
-                        if active {
-                            TextWeight::Semibold
-                        } else {
-                            TextWeight::Regular
-                        },
-                        if active {
-                            Some(SemanticColorRole::AccentOnSoft)
-                        } else {
-                            None
-                        },
-                        Some(1),
-                    )),
-                    view::widget(meta_text(ep.status.label_zh(), status_role)),
-                )),
-                view::widget(ghost_button(
-                    if is_watched { "已看" } else { "标记已看" },
-                    ControlSize::Small,
-                ))
-                .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(
-                        cx,
-                        AppAction::SetEpisodeStatus {
-                            subject_id,
-                            episode_id: ep_id,
-                            status: toggle_status,
-                        },
-                    );
-                }),
-                view::widget(ghost_button("缓存", ControlSize::Small)).on_cx::<Activate>(
-                    move |_, _, cx| {
-                        send_action(
-                            cx,
-                            AppAction::CacheSingleEpisode {
-                                subject_id,
-                                episode_id: ep_id,
-                            },
-                        );
-                    },
-                ),
-            ));
-            col.add(row);
+    // Leading status icon (semantic color + hover tooltip, zero second text line)
+    let (status_icon, status_role, status_tip) = match ep.status {
+        EpisodeStatus::Watched => (CIRCLE_CHECK_ICON, SemanticColorRole::Success, "状态：已看"),
+        EpisodeStatus::Cached => (
+            CIRCLE_ARROW_DOWN_ICON,
+            SemanticColorRole::Accent,
+            "状态：已缓存（本地离线可播）",
+        ),
+        EpisodeStatus::Downloading => (
+            CLOUD_DOWNLOAD_ICON,
+            SemanticColorRole::Warning,
+            "状态：正在下载缓存",
+        ),
+        EpisodeStatus::Unwatched => (CIRCLE_ICON, SemanticColorRole::Muted, "状态：未看"),
+        EpisodeStatus::Unaired => (CLOCK_ICON, SemanticColorRole::Faint, "状态：尚未放送"),
+    };
+
+    let mut status_indicator = IconButton::new(status_icon, status_tip)
+        .kind(ButtonKind::Ghost)
+        .size(ControlSize::Small)
+        .icon_size(15.0)
+        .with_tooltip(status_tip)
+        .colors_from_style();
+    status_indicator.style.foreground = Some(status_role);
+    status_indicator.style.background = None;
+    status_indicator.style.interaction.hovered.background = None;
+    status_indicator.style.interaction.pressed.background = None;
+    status_indicator.style.radius = Some(RadiusTier::Full);
+    {
+        let l = Arc::make_mut(&mut status_indicator.style.layout);
+        l.width = Some(LengthSpec::Px(22.0));
+        l.min_width = Some(LengthSpec::Px(22.0));
+        l.height = Some(LengthSpec::Px(22.0));
+        l.min_height = Some(LengthSpec::Px(22.0));
+        l.flex_shrink = Some(0.0);
+        l.paint.border_radii = Some(full_pill_radii());
+    }
+    let leading_icon = view::widget(status_indicator).on_cx::<Activate>(move |_, _, cx| {
+        if !is_unaired {
+            send_action(
+                cx,
+                AppAction::PlayEpisode {
+                    subject_id,
+                    episode_id: Some(ep_id),
+                    source_id: None,
+                },
+            );
         }
     });
 
+    // Middle: strictly single-line episode label (clickable to play)
+    let label_str = format!(
+        "{}{}",
+        if active { "▶ " } else { "" },
+        format_episode_compact_label(ep.number, ep.display_title())
+    );
+    let label_color = if active {
+        Some(SemanticColorRole::AccentOnSoft)
+    } else if is_unaired {
+        Some(SemanticColorRole::Faint)
+    } else {
+        None
+    };
+    let mut title_text = styled_text(
+        label_str,
+        TypeRole::Meta,
+        if active {
+            TextWeight::Semibold
+        } else {
+            TextWeight::Regular
+        },
+        label_color,
+        Some(1),
+    );
+    {
+        let l = Arc::make_mut(&mut title_text.style.layout);
+        l.flex_grow = Some(1.0);
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        l.text_overflow_ellipsis = true;
+        l.overflow_x = OverflowSpec::Hidden;
+        l.pointer_events = Some(PointerEventsSpec::None);
+    }
+
+    let middle_slot = view::widget(Stack::row(0.0).height(LengthSpec::Fill).with_layout(|l| {
+        l.position = PositionSpec::Relative;
+        l.flex_grow = Some(1.0);
+        l.flex_basis = Some(LengthSpec::Px(0.0));
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.align_items = AlignSpec::Center;
+        l.overflow_x = OverflowSpec::Hidden;
+        l.overflow_y = OverflowSpec::Hidden;
+    }))
+    .with(|slot| {
+        if !is_unaired {
+            let mut hit_btn = Button::new("")
+                .kind(ButtonKind::Ghost)
+                .size(ControlSize::Small);
+            hit_btn.style.control_padding_x = None;
+            hit_btn.style.interaction.hovered.background = None;
+            hit_btn.style.interaction.pressed.background = None;
+            {
+                let l = Arc::make_mut(&mut hit_btn.style.layout);
+                l.position = PositionSpec::Absolute;
+                l.offset_left = Some(LengthSpec::Px(0.0));
+                l.offset_top = Some(LengthSpec::Px(0.0));
+                l.width = Some(LengthSpec::Percent(100.0));
+                l.height = Some(LengthSpec::Percent(100.0));
+            }
+            slot.add(view::widget(hit_btn).on_cx::<Activate>(move |_, _, cx| {
+                send_action(
+                    cx,
+                    AppAction::PlayEpisode {
+                        subject_id,
+                        episode_id: Some(ep_id),
+                        source_id: None,
+                    },
+                );
+            }));
+        }
+        slot.add(view::widget(title_text));
+    });
+
+    // Trailing compact icon buttons: check-in + cache/download
+    let checkin_tip = if is_unaired {
+        "尚未放送"
+    } else if is_watched {
+        "已看（点击取消已看）"
+    } else {
+        "标记已看"
+    };
+    let checkin_fg = if is_watched {
+        SemanticColorRole::Success
+    } else if is_unaired {
+        SemanticColorRole::Faint
+    } else {
+        SemanticColorRole::Muted
+    };
+    let checkin_btn = view::widget(compact_episode_icon_btn(
+        CHECK_ICON,
+        checkin_tip,
+        checkin_fg,
+        is_unaired,
+    ))
+    .on_cx::<Activate>(move |_, _, cx| {
+        send_action(
+            cx,
+            AppAction::SetEpisodeStatus {
+                subject_id,
+                episode_id: ep_id,
+                status: toggle_status,
+            },
+        );
+    });
+
+    let ep_status = ep.status;
+    let (cache_icon, cache_fg, cache_tip) = match ep_status {
+        EpisodeStatus::Cached => (
+            DOWNLOAD_ICON,
+            SemanticColorRole::Accent,
+            "已缓存至本地 · 查看缓存",
+        ),
+        EpisodeStatus::Downloading => (
+            CLOUD_DOWNLOAD_ICON,
+            SemanticColorRole::Warning,
+            "正在下载缓存 · 查看进度",
+        ),
+        EpisodeStatus::Unaired => (DOWNLOAD_ICON, SemanticColorRole::Faint, "尚未放送"),
+        EpisodeStatus::Watched | EpisodeStatus::Unwatched => {
+            (DOWNLOAD_ICON, SemanticColorRole::Muted, "缓存本集")
+        }
+    };
+    let cache_btn = view::widget(compact_episode_icon_btn(
+        cache_icon, cache_tip, cache_fg, is_unaired,
+    ))
+    .on_cx::<Activate>(move |_, _, cx| match ep_status {
+        EpisodeStatus::Cached | EpisodeStatus::Downloading => {
+            send_action(cx, AppAction::Navigate(Route::Cache));
+        }
+        EpisodeStatus::Watched | EpisodeStatus::Unwatched => {
+            send_action(
+                cx,
+                AppAction::CacheSingleEpisode {
+                    subject_id,
+                    episode_id: ep_id,
+                },
+            );
+        }
+        EpisodeStatus::Unaired => {}
+    });
+
+    let trailing_actions = view::widget(Stack::row(2.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((checkin_btn, cache_btn));
+
+    let row_surface = if active {
+        SemanticColorRole::Selected
+    } else {
+        SemanticColorRole::Subtle
+    };
+
     view::widget(
-        Stack::column(12.0)
+        Stack::row(6.0)
             .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            .height(LengthSpec::Px(36.0))
+            .surface(row_surface)
+            .radius(RadiusTier::Md)
+            .with_layout(|l| {
+                l.min_height = Some(LengthSpec::Px(36.0));
+                l.max_height = Some(LengthSpec::Px(36.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Center;
+                l.padding_left = Some(LengthSpec::Px(7.0));
+                l.padding_right = Some(LengthSpec::Px(6.0));
+                l.padding_top = Some(LengthSpec::Px(0.0));
+                l.padding_bottom = Some(LengthSpec::Px(0.0));
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.flex_shrink = Some(0.0);
+            }),
     )
-    .children((legend, point_grid, hairline_divider(), ep_list))
+    .children((leading_icon, middle_slot, trailing_actions))
     .into_any()
+}
+
+fn compact_episode_icon_btn(
+    icon: nana_ui::Icon,
+    tooltip: &'static str,
+    foreground: SemanticColorRole,
+    disabled: bool,
+) -> IconButton {
+    let mut btn = IconButton::new(icon, tooltip)
+        .kind(ButtonKind::Ghost)
+        .size(ControlSize::Small)
+        .icon_size(14.0)
+        .with_tooltip(tooltip)
+        .disabled(disabled)
+        .colors_from_style();
+    btn.style.radius = Some(RadiusTier::Full);
+    btn.style.foreground = Some(foreground);
+    btn.style.background = None;
+    btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
+    btn.style.interaction.pressed.background = Some(SemanticColorRole::Active);
+    btn.style.interaction.disabled.foreground = Some(SemanticColorRole::Faint);
+    {
+        let l = Arc::make_mut(&mut btn.style.layout);
+        l.width = Some(LengthSpec::Px(26.0));
+        l.min_width = Some(LengthSpec::Px(26.0));
+        l.height = Some(LengthSpec::Px(26.0));
+        l.min_height = Some(LengthSpec::Px(26.0));
+        l.flex_shrink = Some(0.0);
+        l.paint.border_radii = Some(full_pill_radii());
+    }
+    btn
 }
 
 fn episode_grid_chip(

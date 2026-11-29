@@ -149,6 +149,27 @@ impl WatchSideTab {
     }
 }
 
+/// Display mode for the `选集` panel on the unified Watch page (`Route::Watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeDisplayMode {
+    /// Compact single-line episode list with leading watch/download status icons.
+    #[default]
+    List,
+    /// Compact 5-state pill episode number grid (`01..N`).
+    Grid,
+}
+
+impl EpisodeDisplayMode {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::List => "列表",
+            Self::Grid => "格子",
+        }
+    }
+}
+
 /// Download & local library status tabs inside `缓存`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -442,6 +463,7 @@ pub enum AppAction {
     SetVolume(f32),
     ToggleMute,
     SelectWatchSideTab(WatchSideTab),
+    SetEpisodeDisplayMode(EpisodeDisplayMode),
     MarkCurrentEpisodeWatched,
     PromoteActiveStreamToPermanent,
     CacheSingleEpisode {
@@ -532,6 +554,7 @@ pub struct AninekoApp {
     // Unified Watch page state
     pub playback: PlaybackSession,
     pub watch_side_tab: WatchSideTab,
+    pub episode_display_mode: EpisodeDisplayMode,
 
     // 缓存 (Downloads & Local Library) state
     pub selected_download_id: Option<DownloadId>,
@@ -642,6 +665,7 @@ impl AninekoApp {
             tracking_view_mode: TrackingViewMode::PosterGrid,
             playback,
             watch_side_tab: WatchSideTab::Episodes,
+            episode_display_mode: EpisodeDisplayMode::List,
             selected_download_id,
             download_filter: DownloadFilter::All,
             download_search: String::new(),
@@ -1185,6 +1209,9 @@ impl AninekoApp {
             }
             AppAction::SelectWatchSideTab(tab) => {
                 self.watch_side_tab = tab;
+            }
+            AppAction::SetEpisodeDisplayMode(mode) => {
+                self.episode_display_mode = mode;
             }
             AppAction::MarkCurrentEpisodeWatched => {
                 let subject_id = self.playback.subject_id;
@@ -2390,6 +2417,23 @@ pub fn format_episode_heading(episode_number: f32, raw_title: &str) -> String {
     }
 }
 
+/// Formats a compact single-line episode label (`08 · 葬送的芙莉莲`) for the episode list,
+/// zero-padding whole episode numbers below 10 and stripping redundant leading prefixes.
+#[must_use]
+pub fn format_episode_compact_label(episode_number: f32, raw_title: &str) -> String {
+    let num_str = if (episode_number.fract()).abs() < 0.05 {
+        format!("{:02}", episode_number.round() as u32)
+    } else {
+        format_ep(episode_number)
+    };
+    let cleaned = strip_leading_episode_prefix(raw_title);
+    if cleaned.is_empty() {
+        format!("第 {num_str} 话")
+    } else {
+        format!("{num_str} · {cleaned}")
+    }
+}
+
 fn strip_leading_episode_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(after_di) = trimmed.strip_prefix('第') {
@@ -2656,6 +2700,18 @@ mod tests {
     }
 
     #[test]
+    fn episode_display_mode_toggles_between_list_and_grid() {
+        let mut app = AninekoApp::default();
+        assert_eq!(app.episode_display_mode, EpisodeDisplayMode::List);
+
+        app.dispatch(AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::Grid));
+        assert_eq!(app.episode_display_mode, EpisodeDisplayMode::Grid);
+
+        app.dispatch(AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::List));
+        assert_eq!(app.episode_display_mode, EpisodeDisplayMode::List);
+    }
+
+    #[test]
     fn episode_heading_deduplicates_prefix_and_compact_path_stays_readable() {
         assert_eq!(
             format_episode_heading(8.0, "葬送的芙莉莲"),
@@ -2666,6 +2722,15 @@ mod tests {
             "第 8 话 · 葬送的芙莉莲"
         );
         assert_eq!(format_episode_heading(1.0, "第1话"), "第 1 话");
+        assert_eq!(
+            format_episode_compact_label(8.0, "葬送的芙莉莲"),
+            "08 · 葬送的芙莉莲"
+        );
+        assert_eq!(
+            format_episode_compact_label(8.0, "第 8 话 葬送的芙莉莲"),
+            "08 · 葬送的芙莉莲"
+        );
+        assert_eq!(format_episode_compact_label(1.0, "第1话"), "第 01 话");
 
         let compact = compact_display_path(r"C:\Users\Demo\AppData\Local\Anineko\stream_cache", 28);
         assert_eq!(compact, "…/Anineko/stream_cache");
