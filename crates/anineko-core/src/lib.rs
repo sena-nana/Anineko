@@ -1,0 +1,24 @@
+//! Shared domain contracts, anime title parser, Jellyfin/Plex naming utilities,
+//! and versioned atomic JSON storage for the Anineko workspace.
+
+pub mod model;
+pub mod naming;
+pub mod parser;
+pub mod storage;
+
+pub use model::{
+    AirDay, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DanmakuComment,
+    DanmakuFilterKind, DanmakuFilterRule, DanmakuMode, DemoCatalog, DownloadBackendKind,
+    DownloadFileEntry, DownloadId, DownloadSettings, DownloadState, DownloadTaskSnapshot,
+    EpisodeInfo, EpisodeStatus, FilePriority, LibraryEntry, MediaSourceItem, PeerInfo, PieceState,
+    PlayerSettings, ScheduleDay, ScheduleEntry, SourceProtocol, SpeedLimitMode, SpeedLimitSchedule,
+    SpeedSample, StorageIntent, SubjectImages, ThemePreference, TrackerInfo,
+    WindowMaterialPreference, demo_catalog,
+};
+pub use naming::{
+    format_jellyfin_episode_path, format_jellyfin_relative_path, sanitize_windows_filename,
+};
+pub use parser::{ParsedAnimeTitle, parse_anime_title};
+pub use storage::{
+    AppPaths, StorageError, VersionedEnvelope, load_json_versioned, save_json_atomic,
+};

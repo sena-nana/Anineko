@@ -1,0 +1,1314 @@
+//! Core domain models for Bangumi tracking, media sources, danmaku,
+//! pure-Rust downloads, dual-domain media library, and user settings.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Unique identifier for a download task across backends.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DownloadId(pub String);
+
+impl DownloadId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DownloadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for DownloadId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for DownloadId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// 5-state Bangumi collection status (想看 / 在看 / 看过 / 搁置 / 抛弃).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionStatus {
+    Wish,
+    Watching,
+    Done,
+    OnHold,
+    Dropped,
+}
+
+impl CollectionStatus {
+    /// Bangumi v0 API integer code (`1=Wish, 2=Done, 3=Watching, 4=OnHold, 5=Dropped`).
+    #[must_use]
+    pub const fn bangumi_type_id(self) -> u8 {
+        match self {
+            Self::Wish => 1,
+            Self::Done => 2,
+            Self::Watching => 3,
+            Self::OnHold => 4,
+            Self::Dropped => 5,
+        }
+    }
+
+    /// Parses a Bangumi v0 API integer collection type.
+    #[must_use]
+    pub const fn from_bangumi_type_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Wish),
+            2 => Some(Self::Done),
+            3 => Some(Self::Watching),
+            4 => Some(Self::OnHold),
+            5 => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Wish => "想看",
+            Self::Watching => "在看",
+            Self::Done => "看过",
+            Self::OnHold => "搁置",
+            Self::Dropped => "抛弃",
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Watching,
+            Self::Wish,
+            Self::Done,
+            Self::OnHold,
+            Self::Dropped,
+        ]
+    }
+}
+
+/// 5-state episode status for the interactive Bangumi episode grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeStatus {
+    Watched,
+    Cached,
+    Downloading,
+    Unwatched,
+    Unaired,
+}
+
+impl EpisodeStatus {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Watched => "已看过",
+            Self::Cached => "已缓存",
+            Self::Downloading => "下载中",
+            Self::Unwatched => "未看",
+            Self::Unaired => "未放送",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_playable(self) -> bool {
+        !matches!(self, Self::Unaired)
+    }
+}
+
+/// Day of the week for anime airing schedules and speed-limit schedules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AirDay {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+impl AirDay {
+    /// ISO-8601 weekday number (`1 = Monday .. 7 = Sunday`), matching Bangumi's calendar API.
+    #[must_use]
+    pub const fn iso_weekday(self) -> u8 {
+        match self {
+            Self::Monday => 1,
+            Self::Tuesday => 2,
+            Self::Wednesday => 3,
+            Self::Thursday => 4,
+            Self::Friday => 5,
+            Self::Saturday => 6,
+            Self::Sunday => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_iso_weekday(day: u8) -> Option<Self> {
+        match day {
+            1 => Some(Self::Monday),
+            2 => Some(Self::Tuesday),
+            3 => Some(Self::Wednesday),
+            4 => Some(Self::Thursday),
+            5 => Some(Self::Friday),
+            6 => Some(Self::Saturday),
+            7 => Some(Self::Sunday),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Monday => "周一",
+            Self::Tuesday => "周二",
+            Self::Wednesday => "周三",
+            Self::Thursday => "周四",
+            Self::Friday => "周五",
+            Self::Saturday => "周六",
+            Self::Sunday => "周日",
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> [Self; 7] {
+        [
+            Self::Monday,
+            Self::Tuesday,
+            Self::Wednesday,
+            Self::Thursday,
+            Self::Friday,
+            Self::Saturday,
+            Self::Sunday,
+        ]
+    }
+}
+
+/// Artwork URLs associated with a Bangumi subject.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectImages {
+    pub poster_url: String,
+    pub backdrop_url: Option<String>,
+    pub thumbnail_url: Option<String>,
+}
+
+/// Single episode entry for a Bangumi subject.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EpisodeInfo {
+    pub id: u64,
+    pub subject_id: u64,
+    /// Episode number (float supports recap episodes such as `12.5`).
+    pub number: f32,
+    pub sort_order: u32,
+    pub name: String,
+    pub name_cn: String,
+    pub air_date: Option<String>,
+    pub duration_secs: Option<u32>,
+    pub thumbnail_url: Option<String>,
+    pub status: EpisodeStatus,
+    /// Download progress in `0.0..=1.0` when `status == EpisodeStatus::Downloading`.
+    pub download_progress: Option<f32>,
+    /// Local file path when cached or archived in the permanent library.
+    pub local_path: Option<String>,
+    /// Last playback position in seconds for seamless resume.
+    pub resume_position_secs: Option<f64>,
+}
+
+impl EpisodeInfo {
+    #[must_use]
+    pub fn display_title(&self) -> &str {
+        if !self.name_cn.trim().is_empty() {
+            &self.name_cn
+        } else if !self.name.trim().is_empty() {
+            &self.name
+        } else {
+            ""
+        }
+    }
+}
+
+/// Bangumi anime subject with metadata, collection state, and episode list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BangumiSubject {
+    pub id: u64,
+    pub name: String,
+    pub name_cn: String,
+    pub summary: String,
+    pub score: f32,
+    pub rank: Option<u32>,
+    pub air_date: String,
+    pub air_day: Option<AirDay>,
+    pub air_time: Option<String>,
+    pub total_episodes: u32,
+    pub aired_episodes: u32,
+    pub watched_episodes: u32,
+    pub season_number: u32,
+    pub studio: Option<String>,
+    pub tags: Vec<String>,
+    pub images: SubjectImages,
+    pub collection: Option<CollectionStatus>,
+    pub episodes: Vec<EpisodeInfo>,
+}
+
+impl BangumiSubject {
+    /// Returns the preferred localized display title (Chinese first, original fallback).
+    #[must_use]
+    pub fn display_title(&self) -> &str {
+        if !self.name_cn.trim().is_empty() {
+            &self.name_cn
+        } else {
+            &self.name
+        }
+    }
+
+    /// Number of aired episodes not yet marked watched.
+    #[must_use]
+    pub fn unwatched_aired_count(&self) -> u32 {
+        self.aired_episodes.saturating_sub(self.watched_episodes)
+    }
+
+    /// Completion fraction in `0.0..=1.0`.
+    #[must_use]
+    pub fn watch_progress(&self) -> f32 {
+        if self.total_episodes == 0 {
+            return 0.0;
+        }
+        (self.watched_episodes as f32 / self.total_episodes as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Compact item shown inside the weekly airing schedule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleEntry {
+    pub subject_id: u64,
+    pub title: String,
+    pub title_cn: String,
+    pub poster_url: String,
+    pub air_time: String,
+    pub latest_episode: u32,
+    pub score: f32,
+    pub has_source: bool,
+    pub best_fansub: Option<String>,
+}
+
+/// One day's broadcast schedule bucket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleDay {
+    pub day: AirDay,
+    pub items: Vec<ScheduleEntry>,
+}
+
+/// Transport protocol of a discovered media source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceProtocol {
+    BitTorrent,
+    Http,
+    Hls,
+}
+
+/// Playable or downloadable media source candidate (Mikan, DMHY, Nyaa, online stream).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaSourceItem {
+    pub id: String,
+    pub provider: String,
+    pub title: String,
+    pub protocol: SourceProtocol,
+    pub uri: String,
+    pub info_hash: Option<String>,
+    pub fansub_group: Option<String>,
+    pub episode: Option<f32>,
+    pub resolution: Option<String>,
+    pub video_codec: Option<String>,
+    pub subtitle_tags: Vec<String>,
+    pub file_size_bytes: Option<u64>,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub published_at: Option<String>,
+    /// Deterministic quality score computed by `anineko-source` (higher is better).
+    pub quality_score: i32,
+    pub score_reasons: Vec<String>,
+}
+
+/// Danmaku display mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuMode {
+    Scroll,
+    Top,
+    Bottom,
+}
+
+/// Single timed danmaku comment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DanmakuComment {
+    pub id: String,
+    pub time_secs: f64,
+    pub mode: DanmakuMode,
+    /// Packed 24-bit RGB hex color (e.g. `0xFFFFFF`).
+    pub color_rgb: u32,
+    pub font_size: u16,
+    pub text: String,
+    pub sender_hash: Option<String>,
+    pub source: String,
+}
+
+/// Matching strategy for a danmaku block rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuFilterKind {
+    Keyword,
+    Regex,
+    SenderHash,
+    Mode,
+}
+
+/// User-configured danmaku filter rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanmakuFilterRule {
+    pub id: String,
+    pub enabled: bool,
+    pub kind: DanmakuFilterKind,
+    pub pattern: String,
+    pub case_sensitive: bool,
+}
+
+/// Underlying download engine backend handling a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadBackendKind {
+    Librqbit,
+    HttpSegmented,
+    Hls,
+    ExternalQbittorrent,
+    ExternalAria2,
+}
+
+/// Dual-domain storage policy separating ephemeral stream cache from permanent library archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageIntent {
+    /// Written to the LRU quota-managed stream cache directory; promotable to permanent storage.
+    StreamCache,
+    /// Written to the permanent download pool and hardlinked into the Jellyfin/Plex media library.
+    PermanentLibrary,
+}
+
+/// Lifecycle state of a download task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    Queued,
+    ResolvingMetadata,
+    Downloading,
+    Seeding,
+    Paused,
+    Checking,
+    Completed,
+    Error,
+}
+
+impl DownloadState {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Queued => "排队中",
+            Self::ResolvingMetadata => "解析元数据",
+            Self::Downloading => "下载中",
+            Self::Seeding => "做种中",
+            Self::Paused => "已暂停",
+            Self::Checking => "校验中",
+            Self::Completed => "已完成",
+            Self::Error => "出错",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::ResolvingMetadata | Self::Downloading | Self::Checking
+        )
+    }
+}
+
+/// Per-file download priority inside a multi-file torrent or batch task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePriority {
+    Skip,
+    Low,
+    Normal,
+    High,
+    StreamCritical,
+}
+
+/// File entry within a download task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownloadFileEntry {
+    pub index: usize,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub priority: FilePriority,
+    pub is_video: bool,
+    pub parsed_episode: Option<f32>,
+}
+
+impl DownloadFileEntry {
+    #[must_use]
+    pub fn progress(&self) -> f32 {
+        if self.size_bytes == 0 {
+            return 0.0;
+        }
+        (self.downloaded_bytes as f64 / self.size_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// State of a single BitTorrent piece for the Piece Map inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PieceState {
+    Missing,
+    Requested,
+    Downloaded,
+    /// Highlighted sequential sliding-window piece prioritized for active playback.
+    StreamWindow,
+}
+
+/// Tracker status row in the download inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerInfo {
+    pub url: String,
+    pub status: String,
+    pub peers: u32,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub last_announce_secs_ago: Option<u64>,
+}
+
+/// Connected swarm peer row in the download inspector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub addr: String,
+    pub client: String,
+    pub progress: f32,
+    pub download_bps: u64,
+    pub upload_bps: u64,
+    pub flags: String,
+}
+
+/// Timestamped bandwidth sample for the real-time download/upload chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedSample {
+    pub timestamp_ms: u64,
+    pub download_bps: u64,
+    pub upload_bps: u64,
+}
+
+/// Global bandwidth throttling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedLimitMode {
+    #[default]
+    Unlimited,
+    Manual,
+    Scheduled,
+}
+
+/// Time-of-day scheduled bandwidth limit configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedLimitSchedule {
+    pub enabled: bool,
+    /// Inclusive start hour (`0..=23`).
+    pub start_hour: u8,
+    /// Exclusive end hour (`0..=23`). May wrap midnight (e.g. `20` to `2`).
+    pub end_hour: u8,
+    /// Maximum download rate in KiB/s (`0` means unlimited).
+    pub max_download_kib_s: u32,
+    /// Maximum upload rate in KiB/s (`0` means unlimited).
+    pub max_upload_kib_s: u32,
+    pub active_days: Vec<AirDay>,
+}
+
+impl Default for SpeedLimitSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 19,
+            end_hour: 23,
+            max_download_kib_s: 4096,
+            max_upload_kib_s: 512,
+            active_days: AirDay::all().to_vec(),
+        }
+    }
+}
+
+/// Complete UI-ready snapshot of a single download task (pushed on a throttled cadence).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownloadTaskSnapshot {
+    pub id: DownloadId,
+    pub name: String,
+    pub backend: DownloadBackendKind,
+    pub intent: StorageIntent,
+    pub state: DownloadState,
+    pub subject_id: Option<u64>,
+    pub episode_number: Option<f32>,
+    pub info_hash: Option<String>,
+    pub source_uri: String,
+    pub save_dir: String,
+    pub hardlink_target: Option<String>,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub download_bps: u64,
+    pub upload_bps: u64,
+    pub progress: f32,
+    pub eta_secs: Option<u64>,
+    pub ratio: f32,
+    pub connected_peers: u32,
+    pub connected_seeds: u32,
+    pub total_pieces: u32,
+    pub piece_length: u32,
+    pub piece_states: Vec<PieceState>,
+    pub files: Vec<DownloadFileEntry>,
+    pub trackers: Vec<TrackerInfo>,
+    pub peers: Vec<PeerInfo>,
+    pub speed_history: Vec<SpeedSample>,
+    /// Local HTTP Range streaming URL exposed by `anineko-download` while streaming.
+    pub stream_url: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at_unix: u64,
+}
+
+/// Indexed local media file in either the permanent Jellyfin library or the LRU stream cache.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub id: String,
+    pub subject_id: Option<u64>,
+    pub subject_title: String,
+    pub season: u32,
+    pub episode: Option<f32>,
+    pub fansub_group: Option<String>,
+    pub file_path: String,
+    /// Original seeding file path when archived via NTFS hardlink.
+    pub source_seed_path: Option<String>,
+    pub is_hardlinked: bool,
+    pub intent: StorageIntent,
+    pub size_bytes: u64,
+    pub added_at_unix: u64,
+    pub last_accessed_unix: u64,
+}
+
+/// Appearance theme mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Windows backdrop material mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMaterialPreference {
+    #[default]
+    Mica,
+    Acrylic,
+    Solid,
+}
+
+/// Download manager configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadSettings {
+    pub permanent_library_dir: String,
+    pub stream_cache_dir: String,
+    pub stream_cache_quota_gib: u32,
+    pub max_active_downloads: u32,
+    pub enable_dht: bool,
+    pub enable_upnp: bool,
+    pub auto_hardlink_on_complete: bool,
+    pub speed_limit_mode: SpeedLimitMode,
+    pub manual_max_download_kib_s: u32,
+    pub manual_max_upload_kib_s: u32,
+    pub schedule: SpeedLimitSchedule,
+}
+
+impl Default for DownloadSettings {
+    fn default() -> Self {
+        Self {
+            permanent_library_dir: String::new(),
+            stream_cache_dir: String::new(),
+            stream_cache_quota_gib: 20,
+            max_active_downloads: 4,
+            enable_dht: true,
+            enable_upnp: true,
+            auto_hardlink_on_complete: true,
+            speed_limit_mode: SpeedLimitMode::Unlimited,
+            manual_max_download_kib_s: 0,
+            manual_max_upload_kib_s: 0,
+            schedule: SpeedLimitSchedule::default(),
+        }
+    }
+}
+
+/// Media playback & danmaku preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlayerSettings {
+    pub prefer_dx12_zero_copy: bool,
+    pub enable_anime4k_wgsl: bool,
+    pub danmaku_enabled: bool,
+    pub danmaku_opacity: f32,
+    pub danmaku_density: f32,
+    /// Playback fraction (`0.0..=1.0`) at which Anineko offers/performs Bangumi episode check-in.
+    pub auto_mark_watched_threshold: f32,
+    pub volume: f32,
+}
+
+impl Default for PlayerSettings {
+    fn default() -> Self {
+        Self {
+            prefer_dx12_zero_copy: true,
+            enable_anime4k_wgsl: false,
+            danmaku_enabled: true,
+            danmaku_opacity: 0.85,
+            danmaku_density: 0.65,
+            auto_mark_watched_threshold: 0.85,
+            volume: 0.8,
+        }
+    }
+}
+
+/// Non-secret Bangumi account profile cached in settings (tokens live in OS keyring).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BangumiAccountConfig {
+    pub user_id: Option<u64>,
+    pub username: Option<String>,
+    pub nickname: Option<String>,
+    pub avatar_url: Option<String>,
+    pub connected: bool,
+}
+
+/// Top-level persisted application settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub theme: ThemePreference,
+    pub window_material: WindowMaterialPreference,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub preferred_fansub_groups: Vec<String>,
+    pub preferred_subtitle_langs: Vec<String>,
+    pub download: DownloadSettings,
+    pub player: PlayerSettings,
+    pub bangumi: BangumiAccountConfig,
+    pub danmaku_filters: Vec<DanmakuFilterRule>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::System,
+            window_material: WindowMaterialPreference::Mica,
+            window_width: 1280.0,
+            window_height: 820.0,
+            preferred_fansub_groups: vec![
+                "LoliHouse".into(),
+                "Nekomoe kissaten".into(),
+                "ANi".into(),
+                "VCB-Studio".into(),
+            ],
+            preferred_subtitle_langs: vec!["CHS".into(), "CHT".into(), "JP".into()],
+            download: DownloadSettings::default(),
+            player: PlayerSettings::default(),
+            bangumi: BangumiAccountConfig::default(),
+            danmaku_filters: Vec::new(),
+        }
+    }
+}
+
+/// Bundled deterministic seed fixtures for offline previews, tests, and `visual-capture`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DemoCatalog {
+    pub subjects: Vec<BangumiSubject>,
+    pub schedule: Vec<ScheduleDay>,
+    pub sources: Vec<MediaSourceItem>,
+    pub downloads: Vec<DownloadTaskSnapshot>,
+    pub library: Vec<LibraryEntry>,
+    pub danmaku: Vec<DanmakuComment>,
+}
+
+/// Generates realistic, deterministic Bangumi + download + danmaku demo fixtures.
+#[must_use]
+pub fn demo_catalog() -> DemoCatalog {
+    let frieren_episodes = (1..=12u32)
+        .map(|ep| {
+            let status = match ep {
+                1..=7 => EpisodeStatus::Watched,
+                8 => EpisodeStatus::Cached,
+                9 => EpisodeStatus::Downloading,
+                10 => EpisodeStatus::Unwatched,
+                _ => EpisodeStatus::Unaired,
+            };
+            EpisodeInfo {
+                id: 1_200_000 + u64::from(ep),
+                subject_id: 400_602,
+                number: ep as f32,
+                sort_order: ep,
+                name: format!("Episode {ep:02}"),
+                name_cn: format!("第 {ep} 话 旅途的彼端"),
+                air_date: Some(format!("2025-10-{:02}", (ep * 2).min(28))),
+                duration_secs: Some(1440),
+                thumbnail_url: None,
+                status,
+                download_progress: (status == EpisodeStatus::Downloading).then_some(0.62),
+                local_path: (status == EpisodeStatus::Cached).then(|| {
+                    format!(
+                        r"D:\Anime\葬送的芙莉莲\Season 01\葬送的芙莉莲 - S01E{ep:02} [LoliHouse].mkv"
+                    )
+                }),
+                resume_position_secs: (ep == 8).then_some(412.5),
+            }
+        })
+        .collect();
+
+    let dungeon_episodes = (1..=12u32)
+        .map(|ep| {
+            let status = match ep {
+                1..=5 => EpisodeStatus::Watched,
+                6 => EpisodeStatus::Cached,
+                7..=10 => EpisodeStatus::Unwatched,
+                _ => EpisodeStatus::Unaired,
+            };
+            EpisodeInfo {
+                id: 1_300_000 + u64::from(ep),
+                subject_id: 395_490,
+                number: ep as f32,
+                sort_order: ep,
+                name: format!("Episode {ep:02}"),
+                name_cn: format!("第 {ep} 话 迷宫料理"),
+                air_date: Some(format!("2025-10-{:02}", (ep * 2 + 1).min(28))),
+                duration_secs: Some(1470),
+                thumbnail_url: None,
+                status,
+                download_progress: None,
+                local_path: (status == EpisodeStatus::Cached)
+                    .then(|| format!(r"D:\Anime\迷宫饭\Season 01\迷宫饭 - S01E{ep:02} [ANi].mp4")),
+                resume_position_secs: (ep == 6).then_some(185.0),
+            }
+        })
+        .collect();
+
+    let makeine_episodes = (1..=12u32)
+        .map(|ep| {
+            let status = if ep <= 12 {
+                EpisodeStatus::Watched
+            } else {
+                EpisodeStatus::Unwatched
+            };
+            EpisodeInfo {
+                id: 1_400_000 + u64::from(ep),
+                subject_id: 464_376,
+                number: ep as f32,
+                sort_order: ep,
+                name: format!("Episode {ep:02}"),
+                name_cn: format!("第 {ep} 话 败犬女主的夏日"),
+                air_date: Some(format!("2024-07-{:02}", (ep * 2).min(28))),
+                duration_secs: Some(1420),
+                thumbnail_url: None,
+                status,
+                download_progress: None,
+                local_path: None,
+                resume_position_secs: None,
+            }
+        })
+        .collect();
+
+    let subjects = vec![
+        BangumiSubject {
+            id: 400_602,
+            name: "葬送のフリーレン".into(),
+            name_cn: "葬送的芙莉莲".into(),
+            summary: "打倒魔王之后，寿命漫长的精灵魔法使芙莉莲踏上重新认识人类的温柔旅途。".into(),
+            score: 8.8,
+            rank: Some(9),
+            air_date: "2023-09-29".into(),
+            air_day: Some(AirDay::Friday),
+            air_time: Some("23:00".into()),
+            total_episodes: 12,
+            aired_episodes: 10,
+            watched_episodes: 7,
+            season_number: 1,
+            studio: Some("MADHOUSE".into()),
+            tags: vec!["奇幻".into(), "冒险".into(), "治愈".into(), "漫画改".into()],
+            images: SubjectImages {
+                poster_url: "https://lain.bgm.tv/pic/cover/l/13/c5/400602_ZI8Y9.jpg".into(),
+                backdrop_url: Some("https://lain.bgm.tv/pic/cover/l/13/c5/400602_ZI8Y9.jpg".into()),
+                thumbnail_url: Some(
+                    "https://lain.bgm.tv/pic/cover/m/13/c5/400602_ZI8Y9.jpg".into(),
+                ),
+            },
+            collection: Some(CollectionStatus::Watching),
+            episodes: frieren_episodes,
+        },
+        BangumiSubject {
+            id: 395_490,
+            name: "ダンジョン飯".into(),
+            name_cn: "迷宫饭".into(),
+            summary: "为了在迷宫深处救回被炎龙吞下的妹妹，莱欧斯一行决定把魔物做成美味料理。"
+                .into(),
+            score: 8.4,
+            rank: Some(46),
+            air_date: "2024-01-04".into(),
+            air_day: Some(AirDay::Thursday),
+            air_time: Some("22:30".into()),
+            total_episodes: 12,
+            aired_episodes: 10,
+            watched_episodes: 5,
+            season_number: 1,
+            studio: Some("TRIGGER".into()),
+            tags: vec!["奇幻".into(), "美食".into(), "冒险".into()],
+            images: SubjectImages {
+                poster_url: "https://lain.bgm.tv/pic/cover/l/c5/88/395490_7G1z7.jpg".into(),
+                backdrop_url: None,
+                thumbnail_url: None,
+            },
+            collection: Some(CollectionStatus::Watching),
+            episodes: dungeon_episodes,
+        },
+        BangumiSubject {
+            id: 464_376,
+            name: "負けヒロインが多すぎる！".into(),
+            name_cn: "败犬女主太多了！".into(),
+            summary: "平凡高中生温水和彦接连目击校园里的败犬女主失恋现场，日常由此喧闹起来。"
+                .into(),
+            score: 8.2,
+            rank: Some(112),
+            air_date: "2024-07-13".into(),
+            air_day: Some(AirDay::Saturday),
+            air_time: Some("24:30".into()),
+            total_episodes: 12,
+            aired_episodes: 12,
+            watched_episodes: 12,
+            season_number: 1,
+            studio: Some("A-1 Pictures".into()),
+            tags: vec![
+                "校园".into(),
+                "恋爱".into(),
+                "喜剧".into(),
+                "轻小说改".into(),
+            ],
+            images: SubjectImages {
+                poster_url: "https://lain.bgm.tv/pic/cover/l/8f/2a/464376_28992.jpg".into(),
+                backdrop_url: None,
+                thumbnail_url: None,
+            },
+            collection: Some(CollectionStatus::Done),
+            episodes: makeine_episodes,
+        },
+        BangumiSubject {
+            id: 467_461,
+            name: "ダンダダン".into(),
+            name_cn: "胆大党".into(),
+            summary: "相信幽灵的少女与相信外星人的少年，在高速失控的青春怪谈中并肩狂奔。".into(),
+            score: 8.1,
+            rank: Some(158),
+            air_date: "2024-10-03".into(),
+            air_day: Some(AirDay::Thursday),
+            air_time: Some("24:26".into()),
+            total_episodes: 12,
+            aired_episodes: 12,
+            watched_episodes: 0,
+            season_number: 1,
+            studio: Some("Science SARU".into()),
+            tags: vec!["科幻".into(), "奇幻".into(), "动作".into(), "漫画改".into()],
+            images: SubjectImages {
+                poster_url: "https://lain.bgm.tv/pic/cover/l/03/9b/467461_80909.jpg".into(),
+                backdrop_url: None,
+                thumbnail_url: None,
+            },
+            collection: Some(CollectionStatus::Wish),
+            episodes: Vec::new(),
+        },
+    ];
+
+    let schedule = vec![
+        ScheduleDay {
+            day: AirDay::Thursday,
+            items: vec![
+                ScheduleEntry {
+                    subject_id: 395_490,
+                    title: "ダンジョン飯".into(),
+                    title_cn: "迷宫饭".into(),
+                    poster_url: "https://lain.bgm.tv/pic/cover/l/c5/88/395490_7G1z7.jpg".into(),
+                    air_time: "22:30".into(),
+                    latest_episode: 10,
+                    score: 8.4,
+                    has_source: true,
+                    best_fansub: Some("ANi".into()),
+                },
+                ScheduleEntry {
+                    subject_id: 467_461,
+                    title: "ダンダダン".into(),
+                    title_cn: "胆大党".into(),
+                    poster_url: "https://lain.bgm.tv/pic/cover/l/03/9b/467461_80909.jpg".into(),
+                    air_time: "24:26".into(),
+                    latest_episode: 12,
+                    score: 8.1,
+                    has_source: true,
+                    best_fansub: Some("LoliHouse".into()),
+                },
+            ],
+        },
+        ScheduleDay {
+            day: AirDay::Friday,
+            items: vec![ScheduleEntry {
+                subject_id: 400_602,
+                title: "葬送のフリーレン".into(),
+                title_cn: "葬送的芙莉莲".into(),
+                poster_url: "https://lain.bgm.tv/pic/cover/l/13/c5/400602_ZI8Y9.jpg".into(),
+                air_time: "23:00".into(),
+                latest_episode: 10,
+                score: 8.8,
+                has_source: true,
+                best_fansub: Some("LoliHouse".into()),
+            }],
+        },
+        ScheduleDay {
+            day: AirDay::Saturday,
+            items: vec![ScheduleEntry {
+                subject_id: 464_376,
+                title: "負けヒロインが多すぎる！".into(),
+                title_cn: "败犬女主太多了！".into(),
+                poster_url: "https://lain.bgm.tv/pic/cover/l/8f/2a/464376_28992.jpg".into(),
+                air_time: "24:30".into(),
+                latest_episode: 12,
+                score: 8.2,
+                has_source: true,
+                best_fansub: Some("Sakurato".into()),
+            }],
+        },
+    ];
+
+    let sources = vec![
+        MediaSourceItem {
+            id: "mikan-frieren-09-lolihouse".into(),
+            provider: "Mikan".into(),
+            title: "[LoliHouse] 葬送的芙莉莲 / Sousou no Frieren - 09 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]".into(),
+            protocol: SourceProtocol::BitTorrent,
+            uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            fansub_group: Some("LoliHouse".into()),
+            episode: Some(9.0),
+            resolution: Some("1080p".into()),
+            video_codec: Some("HEVC".into()),
+            subtitle_tags: vec!["CHS".into(), "CHT".into(), "SOFT".into()],
+            file_size_bytes: Some(542_183_424),
+            seeders: Some(148),
+            leechers: Some(22),
+            published_at: Some("2025-10-18T16:10:00Z".into()),
+            quality_score: 96,
+            score_reasons: vec![
+                "偏好字幕组 +30".into(),
+                "1080p HEVC 10-bit +25".into(),
+                "简繁内封字幕 +20".into(),
+                "高活跃做种数 +21".into(),
+            ],
+        },
+        MediaSourceItem {
+            id: "dmhy-frieren-09-ani".into(),
+            provider: "DMHY".into(),
+            title: "[ANi] 葬送的芙莉莲 - 09 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4".into(),
+            protocol: SourceProtocol::BitTorrent,
+            uri: "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98".into(),
+            info_hash: Some("fedcba9876543210fedcba9876543210fedcba98".into()),
+            fansub_group: Some("ANi".into()),
+            episode: Some(9.0),
+            resolution: Some("1080p".into()),
+            video_codec: Some("AVC".into()),
+            subtitle_tags: vec!["CHT".into()],
+            file_size_bytes: Some(468_920_320),
+            seeders: Some(94),
+            leechers: Some(15),
+            published_at: Some("2025-10-18T15:35:00Z".into()),
+            quality_score: 84,
+            score_reasons: vec![
+                "偏好字幕组 +25".into(),
+                "1080p WEB-DL +20".into(),
+                "繁体字幕 +15".into(),
+                "稳定做种 +24".into(),
+            ],
+        },
+    ];
+
+    let mut piece_states = Vec::with_capacity(64);
+    for idx in 0..64 {
+        let state = if !(28..62).contains(&idx) {
+            PieceState::Downloaded
+        } else if (28..36).contains(&idx) {
+            PieceState::StreamWindow
+        } else if (36..42).contains(&idx) {
+            PieceState::Requested
+        } else {
+            PieceState::Missing
+        };
+        piece_states.push(state);
+    }
+
+    let downloads = vec![
+        DownloadTaskSnapshot {
+            id: DownloadId::new("dl-frieren-ep09"),
+            name: "[LoliHouse] 葬送的芙莉莲 - 09 [1080p HEVC-10bit]".into(),
+            backend: DownloadBackendKind::Librqbit,
+            intent: StorageIntent::StreamCache,
+            state: DownloadState::Downloading,
+            subject_id: Some(400_602),
+            episode_number: Some(9.0),
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            source_uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            save_dir: r"C:\Users\Demo\AppData\Local\Anineko\stream_cache".into(),
+            hardlink_target: Some(
+                r"D:\Anime\葬送的芙莉莲\Season 01\葬送的芙莉莲 - S01E09 [LoliHouse].mkv".into(),
+            ),
+            total_bytes: 542_183_424,
+            downloaded_bytes: 336_153_722,
+            uploaded_bytes: 48_234_496,
+            download_bps: 8_420_000,
+            upload_bps: 640_000,
+            progress: 0.62,
+            eta_secs: Some(24),
+            ratio: 0.14,
+            connected_peers: 34,
+            connected_seeds: 19,
+            total_pieces: 517,
+            piece_length: 1_048_576,
+            piece_states,
+            files: vec![DownloadFileEntry {
+                index: 0,
+                relative_path:
+                    "[LoliHouse] Sousou no Frieren - 09 [WebRip 1080p HEVC-10bit AAC].mkv".into(),
+                size_bytes: 542_183_424,
+                downloaded_bytes: 336_153_722,
+                priority: FilePriority::StreamCritical,
+                is_video: true,
+                parsed_episode: Some(9.0),
+            }],
+            trackers: vec![
+                TrackerInfo {
+                    url: "udp://tracker.opentrackr.org:1337/announce".into(),
+                    status: "Working".into(),
+                    peers: 112,
+                    seeders: Some(86),
+                    leechers: Some(26),
+                    last_announce_secs_ago: Some(42),
+                },
+                TrackerInfo {
+                    url: "http://t.acg.rip:6699/announce".into(),
+                    status: "Working".into(),
+                    peers: 64,
+                    seeders: Some(49),
+                    leechers: Some(15),
+                    last_announce_secs_ago: Some(18),
+                },
+            ],
+            peers: vec![
+                PeerInfo {
+                    addr: "203.0.113.14:51413".into(),
+                    client: "qBittorrent 5.0.3".into(),
+                    progress: 1.0,
+                    download_bps: 3_620_000,
+                    upload_bps: 0,
+                    flags: "D U E".into(),
+                },
+                PeerInfo {
+                    addr: "198.51.100.88:6881".into(),
+                    client: "librqbit 9.1.0".into(),
+                    progress: 0.88,
+                    download_bps: 2_190_000,
+                    upload_bps: 410_000,
+                    flags: "D U".into(),
+                },
+            ],
+            speed_history: vec![
+                SpeedSample {
+                    timestamp_ms: 1_000,
+                    download_bps: 4_200_000,
+                    upload_bps: 320_000,
+                },
+                SpeedSample {
+                    timestamp_ms: 2_000,
+                    download_bps: 6_850_000,
+                    upload_bps: 510_000,
+                },
+                SpeedSample {
+                    timestamp_ms: 3_000,
+                    download_bps: 8_420_000,
+                    upload_bps: 640_000,
+                },
+            ],
+            stream_url: Some("http://127.0.0.1:18920/stream/dl-frieren-ep09/0".into()),
+            error_message: None,
+            created_at_unix: 1_760_800_000,
+        },
+        DownloadTaskSnapshot {
+            id: DownloadId::new("dl-frieren-ep08"),
+            name: "[LoliHouse] 葬送的芙莉莲 - 08 [1080p HEVC-10bit]".into(),
+            backend: DownloadBackendKind::Librqbit,
+            intent: StorageIntent::PermanentLibrary,
+            state: DownloadState::Seeding,
+            subject_id: Some(400_602),
+            episode_number: Some(8.0),
+            info_hash: Some("11223344556677889900aabbccddeeff11223344".into()),
+            source_uri: "magnet:?xt=urn:btih:11223344556677889900aabbccddeeff11223344".into(),
+            save_dir: r"D:\Anime\_seeding".into(),
+            hardlink_target: Some(
+                r"D:\Anime\葬送的芙莉莲\Season 01\葬送的芙莉莲 - S01E08 [LoliHouse].mkv".into(),
+            ),
+            total_bytes: 518_421_100,
+            downloaded_bytes: 518_421_100,
+            uploaded_bytes: 792_300_000,
+            download_bps: 0,
+            upload_bps: 1_120_000,
+            progress: 1.0,
+            eta_secs: Some(0),
+            ratio: 1.53,
+            connected_peers: 11,
+            connected_seeds: 4,
+            total_pieces: 495,
+            piece_length: 1_048_576,
+            piece_states: vec![PieceState::Downloaded; 64],
+            files: vec![DownloadFileEntry {
+                index: 0,
+                relative_path:
+                    "[LoliHouse] Sousou no Frieren - 08 [WebRip 1080p HEVC-10bit AAC].mkv".into(),
+                size_bytes: 518_421_100,
+                downloaded_bytes: 518_421_100,
+                priority: FilePriority::Normal,
+                is_video: true,
+                parsed_episode: Some(8.0),
+            }],
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            speed_history: vec![SpeedSample {
+                timestamp_ms: 3_000,
+                download_bps: 0,
+                upload_bps: 1_120_000,
+            }],
+            stream_url: None,
+            error_message: None,
+            created_at_unix: 1_760_200_000,
+        },
+    ];
+
+    let library = vec![LibraryEntry {
+        id: "lib-frieren-s01e08".into(),
+        subject_id: Some(400_602),
+        subject_title: "葬送的芙莉莲".into(),
+        season: 1,
+        episode: Some(8.0),
+        fansub_group: Some("LoliHouse".into()),
+        file_path: r"D:\Anime\葬送的芙莉莲\Season 01\葬送的芙莉莲 - S01E08 [LoliHouse].mkv".into(),
+        source_seed_path: Some(
+            r"D:\Anime\_seeding\[LoliHouse] Sousou no Frieren - 08 [WebRip 1080p HEVC-10bit AAC].mkv"
+                .into(),
+        ),
+        is_hardlinked: true,
+        intent: StorageIntent::PermanentLibrary,
+        size_bytes: 518_421_100,
+        added_at_unix: 1_760_205_000,
+        last_accessed_unix: 1_760_810_000,
+    }];
+
+    let danmaku = vec![
+        DanmakuComment {
+            id: "dmk-1".into(),
+            time_secs: 12.4,
+            mode: DanmakuMode::Scroll,
+            color_rgb: 0xFF_FF_FF,
+            font_size: 25,
+            text: "欢迎回来，芙莉莲！".into(),
+            sender_hash: Some("a1b2c3d4".into()),
+            source: "DanDanPlay".into(),
+        },
+        DanmakuComment {
+            id: "dmk-2".into(),
+            time_secs: 88.0,
+            mode: DanmakuMode::Top,
+            color_rgb: 0x93_C5_FD,
+            font_size: 26,
+            text: "OP 画面每一帧都能当壁纸".into(),
+            sender_hash: Some("e5f6a7b8".into()),
+            source: "DanDanPlay".into(),
+        },
+    ];
+
+    DemoCatalog {
+        subjects,
+        schedule,
+        sources,
+        downloads,
+        library,
+        danmaku,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_status_round_trips_bangumi_codes() {
+        for status in CollectionStatus::all() {
+            let code = status.bangumi_type_id();
+            assert_eq!(CollectionStatus::from_bangumi_type_id(code), Some(status));
+        }
+        assert_eq!(CollectionStatus::from_bangumi_type_id(0), None);
+        assert_eq!(CollectionStatus::from_bangumi_type_id(99), None);
+    }
+
+    #[test]
+    fn air_day_round_trips_iso_weekday() {
+        for day in AirDay::all() {
+            let num = day.iso_weekday();
+            assert_eq!(AirDay::from_iso_weekday(num), Some(day));
+        }
+        assert_eq!(AirDay::from_iso_weekday(0), None);
+        assert_eq!(AirDay::from_iso_weekday(8), None);
+    }
+
+    #[test]
+    fn demo_catalog_serializes_and_deserializes_cleanly() {
+        let catalog = demo_catalog();
+        assert!(!catalog.subjects.is_empty());
+        assert!(!catalog.downloads.is_empty());
+        assert!(catalog.subjects[0].unwatched_aired_count() == 3);
+        let json = serde_json::to_string(&catalog).expect("serialize demo catalog");
+        let decoded: DemoCatalog = serde_json::from_str(&json).expect("deserialize demo catalog");
+        assert_eq!(decoded, catalog);
+    }
+
+    #[test]
+    fn app_settings_defaults_are_sane() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.download.stream_cache_quota_gib, 20);
+        assert!(settings.download.auto_hardlink_on_complete);
+        assert!(settings.player.prefer_dx12_zero_copy);
+        let json = serde_json::to_string(&settings).expect("serialize settings");
+        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(parsed, settings);
+    }
+}

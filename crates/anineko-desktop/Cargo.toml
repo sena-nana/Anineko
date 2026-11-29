@@ -1,0 +1,52 @@
+[package]
+name = "anineko-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+visual-capture = ["dep:nana-ui-devtools"]
+
+[dependencies]
+anineko-app.workspace = true
+anineko-core.workspace = true
+directories.workspace = true
+image.workspace = true
+nana-gpu.workspace = true
+nana-ui = { workspace = true, features = [
+    "hosted",
+    "wgpu-interop",
+    "bundled-fonts",
+    "charts",
+    "controls",
+    "icons-tabler",
+    "view-macro",
+    "runtime-wgsl",
+    "wgpu-backends",
+    "image-viewer",
+    "calendar",
+    "property-grid",
+    "qr-code",
+    "http-fetch",
+    "image-codecs-extra",
+    "no-default-app-icon",
+] }
+nana-ui-devtools = { workspace = true, optional = true }
+nana-ui-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+nana-app-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

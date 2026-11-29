@@ -1,0 +1,20 @@
+[package]
+name = "anineko-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anineko-core.workspace = true
+anineko-danmaku.workspace = true
+anineko-download.workspace = true
+anineko-media.workspace = true
+anineko-source.workspace = true
+anineko-tracker.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
