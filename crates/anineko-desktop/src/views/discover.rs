@@ -1,7 +1,7 @@
-//! View 2: 找番 (Discover: 每日放送 / Bangumi 热门 / 番剧检索 — Halo Lavender/Iris Violet Domain).
+//! View 2: 找番 (Discover: 每日放送 / Bangumi 热门 / 番剧检索 — Anineko Cyan-Mint Capsule).
 //!
-//! Floating lavender-accented 38px Horizontal Capsule Tab Bar + floating weekday/filter pills
-//! directly above a full-bleed 6-column real Bangumi 2:3 poster wall (`RadiusTier::Lg` 16px).
+//! Lively cyan-mint capsule sub-tabs + weekday/filter pills directly above a full-width
+//! 5-column real Bangumi 2:3 poster wall (`RadiusTier::Lg` 15px corners).
 
 use std::sync::Arc;
 
@@ -9,20 +9,17 @@ use anineko_app::{AninekoApp, AppAction, DiscoverSort, DiscoverTab};
 use anineko_core::AirDay;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
+    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, RadiusTier, ScrollAxes, ScrollView,
     SemanticColorRole, Stack, WhiteSpaceSpec,
 };
 use nana_ui::theme::{TextWeight, TypeRole};
 
 use crate::capsule::{
-    CapsuleTabItem, capsule_tab_bar, domain_filter_pill, domain_pill_badge, floating_capsule,
-    floating_card, status_dot,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, status_dot, surface_panel,
 };
 use crate::design::{
     CLOCK_ICON, FILTER_ICON, FLAME_ICON, ghost_button, meta_text, muted_text, styled_text,
 };
-use crate::halo_theme::AninekoDomain;
-use crate::shell::resolve_theme;
 use crate::views::{filter_row_label, poster_rows, poster_tile, send_action};
 
 const INDEX_TAGS: [&str; 8] = [
@@ -37,10 +34,7 @@ const INDEX_YEARS: [(&str, &str); 5] = [
 ];
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    let appearance = resolve_theme(app.settings.theme);
-    let colorful = app.settings.colorful_domains;
-
-    // Floating 38px Lavender-accented Horizontal Capsule Tab Bar
+    // Cyan-mint capsule sub-tabs: 每日放送 / Bangumi 热门 / 番剧检索
     let sub_tabs = capsule_tab_bar(
         DiscoverTab::all()
             .into_iter()
@@ -60,9 +54,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }
             })
             .collect(),
-        AninekoDomain::Discover,
-        appearance,
-        colorful,
     );
 
     let source_hint = if app.bangumi_hydrated {
@@ -73,11 +64,19 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let mut hint_text = meta_text(source_hint, SemanticColorRole::Muted);
     Arc::make_mut(&mut hint_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-    let source_capsule = view::widget(floating_capsule(7.0).with_layout(|l| {
-        l.height = Some(LengthSpec::Px(32.0));
-        l.padding_left = Some(LengthSpec::Px(12.0));
-        l.padding_right = Some(LengthSpec::Px(12.0));
-    }))
+    let source_pill = view::widget(
+        Stack::row(7.0)
+            .surface(SemanticColorRole::Surface)
+            .border(SemanticColorRole::BorderSoft, 1.0)
+            .radius(RadiusTier::Full)
+            .with_layout(|l| {
+                l.height = Some(LengthSpec::Px(30.0));
+                l.padding_left = Some(LengthSpec::Px(12.0));
+                l.padding_right = Some(LengthSpec::Px(12.0));
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((
         status_dot(if app.bangumi_hydrated {
             SemanticColorRole::Success
@@ -90,13 +89,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let top_bar = view::widget(Stack::row(16.0).width(LengthSpec::Fill).with_layout(|l| {
         l.justify_content = JustifySpec::SpaceBetween;
         l.align_items = AlignSpec::Center;
-        l.padding_left = Some(LengthSpec::Px(6.0));
-        l.padding_right = Some(LengthSpec::Px(20.0));
-        l.padding_top = Some(LengthSpec::Px(8.0));
+        l.padding_left = Some(LengthSpec::Px(24.0));
+        l.padding_right = Some(LengthSpec::Px(24.0));
+        l.padding_top = Some(LengthSpec::Px(16.0));
         l.padding_bottom = Some(LengthSpec::Px(12.0));
         l.flex_shrink = Some(0.0);
     }))
-    .children((sub_tabs, source_capsule));
+    .children((sub_tabs, source_pill));
 
     let page_content: view::AnyView = match app.discover_tab {
         DiscoverTab::Schedule => build_schedule_view(app),
@@ -109,8 +108,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
-                l.padding_left = Some(LengthSpec::Px(6.0));
-                l.padding_right = Some(LengthSpec::Px(20.0));
+                l.padding_left = Some(LengthSpec::Px(24.0));
+                l.padding_right = Some(LengthSpec::Px(24.0));
                 l.padding_top = Some(LengthSpec::Px(4.0));
                 l.padding_bottom = Some(LengthSpec::Px(28.0));
                 l.min_width = Some(LengthSpec::Px(0.0));
@@ -143,9 +142,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_schedule_view(app: &AninekoApp) -> view::AnyView {
-    let appearance = resolve_theme(app.settings.theme);
-    let colorful = app.settings.colorful_domains;
-
     let day_pills = capsule_tab_bar(
         AirDay::all()
             .into_iter()
@@ -166,9 +162,6 @@ fn build_schedule_view(app: &AninekoApp) -> view::AnyView {
                 }
             })
             .collect(),
-        AninekoDomain::Discover,
-        appearance,
-        colorful,
     );
 
     let schedule_entries = app.schedule_for_day(app.discover_day);
@@ -181,12 +174,12 @@ fn build_schedule_view(app: &AninekoApp) -> view::AnyView {
             } else {
                 format!("{} · 更新中", entry.air_time)
             };
-            Some(poster_tile(app, subject, Some(sub), false))
+            Some(poster_tile(subject, Some(sub), false))
         })
         .collect();
 
     let grid: view::AnyView = if tiles.is_empty() {
-        view::widget(floating_card(8.0).with_layout(|l| {
+        view::widget(surface_panel(8.0).with_layout(|l| {
             l.padding_top = Some(LengthSpec::Px(48.0));
             l.padding_bottom = Some(LengthSpec::Px(48.0));
             l.align_items = AlignSpec::Center;
@@ -194,7 +187,7 @@ fn build_schedule_view(app: &AninekoApp) -> view::AnyView {
         .children((view::widget(muted_text("当日暂无放送记录")),))
         .into_any()
     } else {
-        poster_rows(tiles, 6, 16.0, 22.0)
+        poster_rows(tiles, 5, 18.0, 22.0)
     };
 
     view::widget(
@@ -213,7 +206,7 @@ fn build_hot_view(app: &AninekoApp) -> view::AnyView {
     let subjects = app.trending_subjects();
     let tiles: Vec<view::AnyView> = subjects
         .into_iter()
-        .take(24)
+        .take(25)
         .map(|s| {
             let rank_str = s
                 .rank
@@ -223,62 +216,43 @@ fn build_hot_view(app: &AninekoApp) -> view::AnyView {
             } else {
                 s.air_date.get(0..7).unwrap_or("连载中").to_owned()
             };
-            poster_tile(app, s, Some(format!("{rank_str}{ep_str}")), false)
+            poster_tile(s, Some(format!("{rank_str}{ep_str}")), false)
         })
         .collect();
 
-    poster_rows(tiles, 6, 16.0, 22.0)
+    poster_rows(tiles, 5, 18.0, 22.0)
 }
 
 fn build_index_view(app: &AninekoApp) -> view::AnyView {
-    let appearance = resolve_theme(app.settings.theme);
-    let colorful = app.settings.colorful_domains;
-
     let tag_row = view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
         .with(|row| {
             row.add(filter_row_label("题材"));
-            row.add(domain_filter_pill(
+            row.add(filter_pill(
                 "全部",
                 app.discover_tag_filter.is_none(),
-                AninekoDomain::Discover,
-                appearance,
-                colorful,
                 |cx| send_action(cx, AppAction::SetDiscoverTag(None)),
             ));
             for tag in INDEX_TAGS {
                 let selected = app.discover_tag_filter.as_deref() == Some(tag);
-                row.add(domain_filter_pill(
-                    tag,
-                    selected,
-                    AninekoDomain::Discover,
-                    appearance,
-                    colorful,
-                    move |cx| send_action(cx, AppAction::SetDiscoverTag(Some(tag.to_owned()))),
-                ));
+                row.add(filter_pill(tag, selected, move |cx| {
+                    send_action(cx, AppAction::SetDiscoverTag(Some(tag.to_owned())))
+                }));
             }
         });
 
     let year_row = view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
         .with(|row| {
             row.add(filter_row_label("年份"));
-            row.add(domain_filter_pill(
+            row.add(filter_pill(
                 "全部",
                 app.discover_year_filter.is_none(),
-                AninekoDomain::Discover,
-                appearance,
-                colorful,
                 |cx| send_action(cx, AppAction::SetDiscoverYear(None)),
             ));
             for (val, label) in INDEX_YEARS {
                 let selected = app.discover_year_filter.as_deref() == Some(val);
-                row.add(domain_filter_pill(
-                    label,
-                    selected,
-                    AninekoDomain::Discover,
-                    appearance,
-                    colorful,
-                    move |cx| send_action(cx, AppAction::SetDiscoverYear(Some(val.to_owned()))),
-                ));
+                row.add(filter_pill(label, selected, move |cx| {
+                    send_action(cx, AppAction::SetDiscoverYear(Some(val.to_owned())))
+                }));
             }
         });
 
@@ -287,14 +261,9 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
             row.add(filter_row_label("排序"));
             for sort in DiscoverSort::all() {
                 let selected = app.discover_sort == sort;
-                row.add(domain_filter_pill(
-                    sort.label_zh(),
-                    selected,
-                    AninekoDomain::Discover,
-                    appearance,
-                    colorful,
-                    move |cx| send_action(cx, AppAction::SetDiscoverSort(sort)),
-                ));
+                row.add(filter_pill(sort.label_zh(), selected, move |cx| {
+                    send_action(cx, AppAction::SetDiscoverSort(sort))
+                }));
             }
         });
 
@@ -309,11 +278,8 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
             results.len()
         ))));
         if !app.discover_search_query.trim().is_empty() {
-            row.add(domain_pill_badge(
+            row.add(accent_pill_badge(
                 format!("搜索：{}", app.discover_search_query),
-                AninekoDomain::Discover,
-                appearance,
-                colorful,
                 false,
             ));
             row.add(
@@ -324,7 +290,7 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
         }
     });
 
-    let filters_card = view::widget(floating_card(8.0).with_layout(|l| {
+    let filters_card = view::widget(surface_panel(8.0).with_layout(|l| {
         l.padding_left = Some(LengthSpec::Px(16.0));
         l.padding_right = Some(LengthSpec::Px(16.0));
         l.padding_top = Some(LengthSpec::Px(14.0));
@@ -333,7 +299,7 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
     .children((tag_row, year_row, sort_row, count_line));
 
     let grid: view::AnyView = if results.is_empty() {
-        view::widget(floating_card(8.0).with_layout(|l| {
+        view::widget(surface_panel(8.0).with_layout(|l| {
             l.padding_top = Some(LengthSpec::Px(48.0));
             l.padding_bottom = Some(LengthSpec::Px(48.0));
             l.align_items = AlignSpec::Center;
@@ -349,10 +315,10 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
     } else {
         let tiles = results
             .into_iter()
-            .take(24)
-            .map(|s| poster_tile(app, s, None, false))
+            .take(25)
+            .map(|s| poster_tile(s, None, false))
             .collect();
-        poster_rows(tiles, 6, 16.0, 22.0)
+        poster_rows(tiles, 5, 18.0, 22.0)
     };
 
     view::widget(

@@ -3,9 +3,9 @@
 mod capsule;
 mod cover_loader;
 mod design;
-mod halo_theme;
 mod shell;
 mod textures;
+mod theme;
 mod views;
 #[cfg(feature = "visual-capture")]
 mod visual_capture;

@@ -352,7 +352,7 @@ fn render_cinema_frame(width: u32, height: u32) -> (u32, u32, Vec<u8>) {
 /// Renders a crisp multi-row BitTorrent Piece Map grid texture for the `缓存` Inspector.
 fn render_piece_map(width: u32, height: u32, pieces: &[PieceState]) -> (u32, u32, Vec<u8>) {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let bg = [20u8, 24, 32, 255];
+    let bg = [24u8, 28, 31, 255];
     for px in pixels.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&bg);
     }
@@ -372,10 +372,10 @@ fn render_piece_map(width: u32, height: u32, pieces: &[PieceState]) -> (u32, u32
             break;
         }
         let color: [u8; 4] = match state {
-            PieceState::Downloaded => [52, 211, 153, 255],
-            PieceState::StreamWindow => [56, 189, 248, 255],
-            PieceState::Requested => [251, 191, 36, 255],
-            PieceState::Missing => [45, 52, 66, 255],
+            PieceState::Downloaded => [16, 185, 129, 255],
+            PieceState::StreamWindow => [45, 212, 191, 255],
+            PieceState::Requested => [245, 158, 11, 255],
+            PieceState::Missing => [42, 51, 56, 255],
         };
         let x0 = pad + col * (cell_w + gap);
         let y0 = pad + row * (cell_h + gap);

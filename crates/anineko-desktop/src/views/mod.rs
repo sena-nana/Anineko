@@ -1,9 +1,9 @@
-//! Authentic Animeko desktop views styled with NanaLive's 「光环 Halo」 Capsule Design System:
-//! - `tracking`: 我的追番 (default landing, Sky Blue domain)
-//! - `discover`: 找番 (Daily Schedule / Bangumi Hot / Search & Index, Lavender domain)
-//! - `watch`: Unified Watch Page (Cinema viewport + Floating Metadata + NanaLive Right-Stack Capsule Tabs)
-//! - `cache`: 缓存 (Pro PC Download Manager, Inspector, Local Media Library & Floating Bottom Status Capsule, Teal domain)
-//! - `settings`: 设置 (Floating Surface Lg cards + Subtle capsule rows + Colorful/Monochrome & Light/Dark toggles)
+//! Anineko desktop views styled with Anineko's native Cyan-Mint Capsule identity:
+//! - `tracking`: 我的追番 (default landing, 5-column real Bangumi poster grid / tracking rows)
+//! - `discover`: 找番 (每日放送 / Bangumi 热门 / 番剧检索, 5-column poster wall)
+//! - `watch`: Unified Watch Page (16:9 cinema viewport, metadata, full-pill text tabs `选集`/`数据源`/`弹幕`)
+//! - `cache`: 缓存 (Pro PC Download Center, Inspector, Local Media Library & view-local bottom status bar)
+//! - `settings`: 设置 (Clean rounded `SettingsGroup` sections with cyan-mint pills & toggles)
 
 pub(crate) mod cache;
 pub(crate) mod discover;
@@ -24,10 +24,9 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
 
-use crate::design::{muted_text, on_media_text, styled_text};
-use crate::halo_theme::{AninekoDomain, domain_tone, paint_color, paint_rgba, palette};
-use crate::shell::resolve_theme;
+use crate::design::{muted_text, styled_text};
 use crate::textures::poster_slot;
+use crate::theme::paint_rgba;
 
 /// Program message dispatched from NanaUI view handlers to [`crate::shell::AninekoShell`].
 #[derive(Debug, Clone)]
@@ -56,20 +55,15 @@ pub(crate) fn build_page(app: &AninekoApp) -> view::AnyView {
     }
 }
 
-/// Clean Halo 2:3 Bangumi anime poster tile with `RadiusTier::Lg` (`16px`) corners,
-/// crisp full-pill floating `★ 8.5` & `剩 21 话` corner pills, and 2-line caption.
+/// Clean 2:3 Bangumi anime poster tile with `RadiusTier::Lg` (`15px`) corners,
+/// playful full-pill `★ 8.5` (warm amber) & `剩 21 话` (cyan-mint) corner badges, and 2-line caption.
 /// Clicking anywhere on the poster or title opens the unified Watch page (`Route::Watch`).
 pub(crate) fn poster_tile(
-    app: &AninekoApp,
     subject: &BangumiSubject,
     subtitle_override: Option<String>,
     show_tracking_badge: bool,
 ) -> view::AnyView {
     let subject_id = subject.id;
-    let appearance = resolve_theme(app.settings.theme);
-    let colorful = app.settings.colorful_domains;
-    let tracking_tone = domain_tone(AninekoDomain::Tracking, appearance, colorful);
-    let pal = palette(appearance);
 
     let sub_line = subtitle_override.unwrap_or_else(|| {
         let ep_part = if subject.total_episodes > 0 {
@@ -118,7 +112,7 @@ pub(crate) fn poster_tile(
     let art_box = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(288.0))
+            .height(LengthSpec::Px(308.0))
             .radius(RadiusTier::Lg)
             .elevation(ElevationRole::Surface)
             .with_layout(|l| {
@@ -131,10 +125,11 @@ pub(crate) fn poster_tile(
     .with(|box_el| {
         box_el.add(view::widget(thumb));
         if subject.score > 0.0 {
-            let mut score_text = on_media_text(
+            let mut score_text = styled_text(
                 format!("★ {:.1}", subject.score),
                 TypeRole::Meta,
-                TextWeight::Semibold,
+                TextWeight::Bold,
+                Some(SemanticColorRole::Warning),
                 Some(1),
             );
             Arc::make_mut(&mut score_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
@@ -147,7 +142,7 @@ pub(crate) fn poster_tile(
                     l.padding_right = Some(LengthSpec::Px(8.0));
                     l.padding_top = Some(LengthSpec::Px(2.0));
                     l.padding_bottom = Some(LengthSpec::Px(2.0));
-                    l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.14, 0.78]));
+                    l.paint_colors.background = Some(paint_rgba([0.07, 0.11, 0.12, 0.84]));
                 }))
                 .children((view::widget(score_text),));
             box_el.add(score_pill);
@@ -156,27 +151,25 @@ pub(crate) fn poster_tile(
             let mut badge_text = styled_text(
                 format!("剩 {unwatched} 话"),
                 TypeRole::Meta,
-                TextWeight::Semibold,
-                None,
+                TextWeight::Bold,
+                Some(SemanticColorRole::AccentText),
                 Some(1),
             );
-            {
-                let l = Arc::make_mut(&mut badge_text.style.layout);
-                l.white_space = WhiteSpaceSpec::Nowrap;
-                l.paint_colors.color = Some(paint_color(pal.accent_text));
-            }
-            let badge = view::widget(Stack::row(0.0).radius(RadiusTier::Full).with_layout(
-                move |l| {
-                    l.position = PositionSpec::Absolute;
-                    l.offset_bottom = Some(LengthSpec::Px(8.0));
-                    l.offset_left = Some(LengthSpec::Px(8.0));
-                    l.padding_left = Some(LengthSpec::Px(8.0));
-                    l.padding_right = Some(LengthSpec::Px(8.0));
-                    l.padding_top = Some(LengthSpec::Px(2.0));
-                    l.padding_bottom = Some(LengthSpec::Px(2.0));
-                    l.paint_colors.background = Some(paint_color(tracking_tone.solid));
-                },
-            ))
+            Arc::make_mut(&mut badge_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+            let badge = view::widget(
+                Stack::row(0.0)
+                    .radius(RadiusTier::Full)
+                    .surface(SemanticColorRole::Accent)
+                    .with_layout(|l| {
+                        l.position = PositionSpec::Absolute;
+                        l.offset_bottom = Some(LengthSpec::Px(8.0));
+                        l.offset_left = Some(LengthSpec::Px(8.0));
+                        l.padding_left = Some(LengthSpec::Px(9.0));
+                        l.padding_right = Some(LengthSpec::Px(9.0));
+                        l.padding_top = Some(LengthSpec::Px(2.0));
+                        l.padding_bottom = Some(LengthSpec::Px(2.0));
+                    }),
+            )
             .children((view::widget(badge_text),));
             box_el.add(badge);
         }

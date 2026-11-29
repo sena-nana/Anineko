@@ -1,7 +1,7 @@
 //! Opt-in headless visual capture host (`--features visual-capture -- --visual-capture <dir>`).
 //!
 //! Hydrates live Bangumi online calendar & trending data and preloads real Bangumi cover
-//! artwork (with a bounded timeout and graceful offline fallback), applies the full Halo
+//! artwork (with a bounded timeout and graceful offline fallback), applies Anineko's Cyan-Mint
 //! `ThemeDefinition` in both Dark & Light modes, then renders 6 crisp 1440×900 desktop PNGs
 //! through `nana-ui-devtools` `OffscreenSnapshots`:
 //! - `tracking-dark.png`
@@ -24,8 +24,8 @@ use nana_ui::NanaTextShaper;
 use nana_ui::runtime::LayoutViewport;
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, write_png};
 
-use crate::halo_theme::{DARK_PALETTE, LIGHT_PALETTE, rgba};
 use crate::shell::AninekoShell;
+use crate::theme::{DARK_PALETTE, LIGHT_PALETTE, rgba};
 
 pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -141,7 +141,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     for (filename, route, theme_pref, clear) in scenarios {
         shell.apply_action(AppAction::SetTheme(theme_pref))?;
         shell.apply_action(AppAction::Navigate(route))?;
-        shell.install_halo_theme()?;
+        shell.install_theme()?;
         shell.sync_textures(&gpu.gpu);
 
         for _ in 0..3 {

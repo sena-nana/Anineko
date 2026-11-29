@@ -1,5 +1,5 @@
-//! Halo desktop typography helpers, hairline dividers, pill badges,
-//! and Tabler icons for Anineko.
+//! Anineko desktop typography helpers, hairline dividers, pill badges,
+//! and Tabler icons.
 
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ pub(crate) use nana_ui::icons_tabler::{
     CHART_LINE as CHART_LINE_ICON, CHECK as CHECK_ICON, CLOCK as CLOCK_ICON,
     COMPASS as DISCOVER_ICON, DOWNLOAD as DOWNLOAD_ICON, FILES as FILES_ICON,
     FILTER as FILTER_ICON, FLAME as FLAME_ICON, LAYOUT_GRID as LAYOUT_GRID_ICON, LINK as LINK_ICON,
-    LIST as LIST_ICON, MESSAGE_CIRCLE as DANMAKU_ICON, MOON as MOON_ICON, PALETTE as PALETTE_ICON,
+    LIST as LIST_ICON, MESSAGE_CIRCLE as DANMAKU_ICON, MOON as MOON_ICON,
     PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON, PLAYLIST as PLAYLIST_ICON,
     PLUS as PLUS_ICON, SEARCH as SEARCH_ICON, SEND as SEND_ICON, SERVER as SERVER_ICON,
     SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, SUN as SUN_ICON, TRASH as TRASH_ICON,
@@ -144,7 +144,7 @@ pub(crate) fn section_header(
     .into_any()
 }
 
-/// Halo full-pill tag (`RadiusTier::Full` everywhere!).
+/// Full-pill tag (`RadiusTier::Full` everywhere).
 pub(crate) fn quiet_badge(
     label: impl Into<String>,
     bg: SemanticColorRole,
@@ -174,14 +174,14 @@ pub(crate) fn ghost_button(label: impl Into<String>, size: ControlSize) -> Butto
     Button::new(label.into()).kind(ButtonKind::Ghost).size(size)
 }
 
-/// Halo Step-1 solid accent pill CTA button (`AccentText` on `Accent`).
+/// Step-1 solid cyan-mint pill CTA button (`AccentText` on `Accent`).
 pub(crate) fn primary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Primary)
         .size(size)
 }
 
-/// Halo Step-2 soft sky-blue/tinted pill button (`AccentOnSoft` on `Selected`).
+/// Step-2 soft mint-tinted pill button (`AccentOnSoft` on `Selected`).
 pub(crate) fn secondary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Subtle)
