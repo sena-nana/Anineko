@@ -5,6 +5,7 @@
 //! - [`anineko_media::MediaPlayer`] (dynamic `libmpv` + DX12/ANGLE zero-copy / CPU RGBA / simulated preview + [`VideoFrameSlot`])
 
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
@@ -14,7 +15,7 @@ use anineko_core::{
     AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
     DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
     MediaSourceItem, PlayerSettings, ScheduleDay, SpeedLimitMode, StorageIntent,
-    SuperResolutionPreference,
+    SuperResolutionPreference, parse_anime_title,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
@@ -22,7 +23,8 @@ use anineko_download::{
 };
 use anineko_media::{
     DisplayCapabilities, EnhancementStatus, HdrMode, MediaPlayer, MediaPlayerConfig,
-    PlaybackSnapshot, SuperResolutionMode, VideoEnhancementConfig, VideoFrameSlot,
+    PlaybackSnapshot, PlayerBackendState, SuperResolutionMode, VideoEnhancementConfig,
+    VideoFrameSlot,
 };
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
@@ -35,7 +37,7 @@ use anineko_tracker::{
 use crate::SubjectId;
 use crate::services::{
     AppServiceHooks, BangumiAsyncEvent, DiscoverQueryRequest, DiscoverQueryResponse,
-    DownloadAsyncEvent, SourcesQueryResponse,
+    DownloadAsyncEvent, LocalLibraryScanResult, SourcesQueryResponse,
 };
 
 /// Target cadence for the dedicated background video playback pump (~30 FPS).
@@ -70,6 +72,8 @@ pub struct LiveRuntimeConfig {
     pub enable_librqbit: bool,
     /// Forces deterministic simulated playback frames even if `libmpv` is installed.
     pub force_simulated_player: bool,
+    /// Allows falling back to simulated preview frames when `libmpv` is missing.
+    pub allow_simulated_player_fallback: bool,
 }
 
 impl LiveRuntimeConfig {
@@ -81,6 +85,7 @@ impl LiveRuntimeConfig {
             offline_mode: false,
             enable_librqbit: true,
             force_simulated_player: false,
+            allow_simulated_player_fallback: false,
         }
     }
 
@@ -92,6 +97,7 @@ impl LiveRuntimeConfig {
             offline_mode: true,
             enable_librqbit: false,
             force_simulated_player: true,
+            allow_simulated_player_fallback: true,
         }
     }
 }
@@ -110,6 +116,7 @@ pub struct LiveServiceHooks {
     player_thread: Mutex<Option<JoinHandle<()>>>,
     latest_playback_snapshot: Arc<RwLock<Option<PlaybackSnapshot>>>,
     latest_enhancement: Arc<RwLock<crate::EnhancementTelemetry>>,
+    player_unavailable_reason: Arc<RwLock<Option<String>>>,
     frame_slot: Arc<VideoFrameSlot>,
     discover_tx: mpsc::Sender<DiscoverQueryResponse>,
     discover_rx: Mutex<mpsc::Receiver<DiscoverQueryResponse>>,
@@ -121,6 +128,8 @@ pub struct LiveServiceHooks {
     download_events_rx: Mutex<mpsc::Receiver<DownloadAsyncEvent>>,
     library_scan_tx: mpsc::Sender<Vec<LocalMediaItem>>,
     library_scan_rx: Mutex<mpsc::Receiver<Vec<LocalMediaItem>>>,
+    library_scan_full_tx: mpsc::Sender<LocalLibraryScanResult>,
+    library_scan_full_rx: Mutex<mpsc::Receiver<LocalLibraryScanResult>>,
     oauth_cancel: Mutex<Option<Arc<AtomicBool>>>,
     shut_down: AtomicBool,
 }
@@ -183,10 +192,11 @@ impl LiveServiceHooks {
             .block_on(DownloadManager::start(dl_cfg))
             .map_err(|err| format!("failed to start DownloadManager: {err}"))?;
 
-        // 4. MediaPlayer (dynamic libmpv + DX12/ANGLE / CPU fallback / SimulatedPreview)
+        // 4. MediaPlayer (dynamic libmpv + DX12/ANGLE zero-copy / CPU RGBA fallback / unavailable)
         let player_cfg = MediaPlayerConfig {
             prefer_dx12_zero_copy: config.settings.player.prefer_dx12_zero_copy,
-            allow_simulated_fallback: true,
+            allow_simulated_fallback: config.allow_simulated_player_fallback
+                || config.force_simulated_player,
             default_volume: config.settings.player.volume,
             simulated_resolution: (960, 540),
             simulated_duration_secs: 1440.0,
@@ -199,6 +209,10 @@ impl LiveServiceHooks {
         } else {
             MediaPlayer::new(player_cfg)
         };
+        let player_unavailable_reason = match player.backend_state() {
+            PlayerBackendState::Unavailable { reason } => Some(reason.clone()),
+            _ => None,
+        };
         let frame_slot = player.frame_slot();
         let initial_enhancement = enhancement_telemetry_from_media(
             player.display_capabilities(),
@@ -206,6 +220,7 @@ impl LiveServiceHooks {
         );
         let latest_playback_snapshot = Arc::new(RwLock::new(None));
         let latest_enhancement = Arc::new(RwLock::new(initial_enhancement));
+        let player_unavailable_reason = Arc::new(RwLock::new(player_unavailable_reason));
         let player_pump = Arc::new((Mutex::new(PlayerPumpQueue::default()), Condvar::new()));
 
         let pump_queue = Arc::clone(&player_pump);
@@ -223,6 +238,7 @@ impl LiveServiceHooks {
         let (sources_tx, sources_rx) = mpsc::channel();
         let (download_events_tx, download_events_rx) = mpsc::channel();
         let (library_scan_tx, library_scan_rx) = mpsc::channel();
+        let (library_scan_full_tx, library_scan_full_rx) = mpsc::channel();
 
         Ok(Arc::new(Self {
             tokio_rt,
@@ -236,6 +252,7 @@ impl LiveServiceHooks {
             player_thread: Mutex::new(Some(player_thread)),
             latest_playback_snapshot,
             latest_enhancement,
+            player_unavailable_reason,
             frame_slot,
             discover_tx,
             discover_rx: Mutex::new(discover_rx),
@@ -247,6 +264,8 @@ impl LiveServiceHooks {
             download_events_rx: Mutex::new(download_events_rx),
             library_scan_tx,
             library_scan_rx: Mutex::new(library_scan_rx),
+            library_scan_full_tx,
+            library_scan_full_rx: Mutex::new(library_scan_full_rx),
             oauth_cancel: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         }))
@@ -910,6 +929,123 @@ impl AppServiceHooks for LiveServiceHooks {
         });
     }
 
+    fn on_clear_stream_cache(&self) {
+        let handle = self.downloads.clone();
+        self.tokio_rt.spawn(async move {
+            let _ = handle.clear_stream_cache().await;
+        });
+    }
+
+    fn submit_cache_episodes(
+        &self,
+        subject_id: SubjectId,
+        subject_title: String,
+        episodes: Vec<(u64, f32)>,
+        intent: StorageIntent,
+        save_dir: PathBuf,
+    ) -> bool {
+        if episodes.is_empty() {
+            return false;
+        }
+        let sources = Arc::clone(&self.sources);
+        let pref = self
+            .source_pref
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        let handle = self.downloads.clone();
+        let tx = self.download_events_tx.clone();
+        let rt_handle = self.tokio_rt.handle().clone();
+
+        self.tokio_rt.spawn(async move {
+            let query_title = subject_title.clone();
+            let search_res = tokio::task::spawn_blocking(move || {
+                let query = SourceQuery::new(&query_title).with_subject(subject_id);
+                sources.search(&query, &pref)
+            })
+            .await;
+
+            let candidates = match search_res {
+                Ok(Ok(items)) => items,
+                Ok(Err(err)) => {
+                    let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(format!(
+                        "检索《{subject_title}》资源失败：{err}"
+                    )));
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(format!(
+                        "检索《{subject_title}》资源任务异常：{err}"
+                    )));
+                    return;
+                }
+            };
+
+            let mut queued_uris = HashSet::new();
+            let mut matched_requests: Vec<AddDownloadRequest> = Vec::new();
+            for (_ep_id, ep_num) in &episodes {
+                let matched = candidates
+                    .iter()
+                    .find(|item| source_matches_episode(item, *ep_num));
+                if let Some(src) = matched {
+                    let uri_key = src.uri.trim().to_owned();
+                    if queued_uris.insert(uri_key.clone()) {
+                        matched_requests.push(AddDownloadRequest {
+                            uri: uri_key,
+                            save_dir: save_dir.clone(),
+                            intent,
+                            subject_id: Some(subject_id),
+                            episode_number: Some(*ep_num),
+                            start_paused: false,
+                        });
+                    }
+                }
+            }
+
+            if matched_requests.is_empty() {
+                let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(format!(
+                    "未在 Mikan / DMHY 找到《{subject_title}》的可用下载源，请在「缓存 → 新建任务」手动粘贴磁力链"
+                )));
+                return;
+            }
+
+            for req in matched_requests {
+                let uri_lower = req.uri.trim().to_ascii_lowercase();
+                let is_torrent =
+                    uri_lower.starts_with("magnet:") || uri_lower.ends_with(".torrent");
+                let fut = async {
+                    if is_torrent {
+                        handle.add_magnet(req, None).await
+                    } else {
+                        handle.add_http(req, None).await
+                    }
+                };
+                match tokio::time::timeout(Duration::from_secs(5), fut).await {
+                    Ok(Ok(added_id)) => {
+                        let snap = handle.latest_snapshot();
+                        if let Some(task) = snap.tasks.into_iter().find(|t| t.id == added_id) {
+                            let _ = tx.send(DownloadAsyncEvent::Enqueued(Box::new(task)));
+                        } else {
+                            let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(format!(
+                                "任务 {added_id} 已提交但暂未返回快照"
+                            )));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(err.to_string()));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(DownloadAsyncEvent::EnqueueFailed(
+                            "添加下载任务超时，请检查磁力链或网络连接".into(),
+                        ));
+                    }
+                }
+            }
+            drop(rt_handle);
+        });
+        true
+    }
+
     fn on_start_streaming(&self, _id: &DownloadId, _file_index: usize) -> Option<String> {
         None
     }
@@ -982,6 +1118,42 @@ impl AppServiceHooks for LiveServiceHooks {
         out
     }
 
+    fn submit_local_library_scan_full(
+        &self,
+        user_dirs: Vec<String>,
+        permanent_dir: String,
+        stream_cache_dir: String,
+    ) -> bool {
+        let tx = self.library_scan_full_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let user_items = crate::library::scan_user_library_dirs(&user_dirs, &[]);
+            let cached_disk_items =
+                crate::library::scan_cached_storage_dirs(&permanent_dir, &stream_cache_dir, &[]);
+            let archived_entries = crate::library::scan_archived_library_entries(
+                &permanent_dir,
+                &stream_cache_dir,
+                &[],
+            );
+            let _ = tx.send(LocalLibraryScanResult {
+                user_items,
+                cached_disk_items,
+                archived_entries,
+            });
+        });
+        true
+    }
+
+    fn poll_local_library_scan_results(&self) -> Vec<LocalLibraryScanResult> {
+        let Ok(rx) = self.library_scan_full_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(res) = rx.try_recv() {
+            out.push(res);
+        }
+        out
+    }
+
     fn on_file_priority_changed(&self, id: &DownloadId, file_index: usize, priority: FilePriority) {
         let handle = self.downloads.clone();
         let id = id.clone();
@@ -1036,6 +1208,13 @@ impl AppServiceHooks for LiveServiceHooks {
             .read()
             .ok()
             .map(|guard| guard.clone())
+    }
+
+    fn query_player_unavailable_reason(&self) -> Option<String> {
+        self.player_unavailable_reason
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn set_watch_surface_active(&self, active: bool) {
@@ -1254,6 +1433,22 @@ fn enhancement_telemetry_from_media(
         hdr_effective_label,
         fallback_reason: status.fallback_reason.clone(),
     }
+}
+
+fn source_matches_episode(item: &MediaSourceItem, target_ep: f32) -> bool {
+    if let Some(ep) = item.episode
+        && (ep - target_ep).abs() < 0.05
+    {
+        return true;
+    }
+    let parsed = parse_anime_title(&item.title);
+    if let Some(ep) = parsed.episode {
+        return (ep - target_ep).abs() < 0.05;
+    }
+    if let Some((start, end)) = parsed.episode_range {
+        return target_ep >= start as f32 && target_ep <= end as f32;
+    }
+    false
 }
 
 fn now_unix_secs() -> u64 {

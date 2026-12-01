@@ -6,12 +6,13 @@
 //! [`crate::live::LiveServiceHooks`]; offline preview, unit tests, and
 //! `--visual-capture` use [`NoopServiceHooks`] for deterministic zero-I/O execution.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anineko_core::{
     BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId, DownloadTaskSnapshot,
-    EpisodeStatus, FilePriority, LocalMediaItem, MediaSourceItem, PlayerSettings, ScheduleDay,
-    SpeedLimitMode, StorageIntent,
+    EpisodeStatus, FilePriority, LibraryEntry, LocalMediaItem, MediaSourceItem, PlayerSettings,
+    ScheduleDay, SpeedLimitMode, StorageIntent,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{PlaybackSnapshot, VideoFrameSlot};
@@ -87,6 +88,14 @@ pub struct SourcesQueryResponse {
     pub items: Vec<MediaSourceItem>,
 }
 
+/// Completed asynchronous local library & archived media scan result.
+#[derive(Debug, Clone, Default)]
+pub struct LocalLibraryScanResult {
+    pub user_items: Vec<LocalMediaItem>,
+    pub cached_disk_items: Vec<LocalMediaItem>,
+    pub archived_entries: Vec<LibraryEntry>,
+}
+
 /// Asynchronous download enqueue / local HTTP streaming event delivered off the UI thread
 /// and polled via [`AppServiceHooks::poll_download_events`].
 #[derive(Debug, Clone)]
@@ -118,6 +127,11 @@ pub trait AppServiceHooks: Send + Sync {
     /// offline deterministic `NoopServiceHooks` or unit test stubs).
     fn is_live_bangumi_service(&self) -> bool {
         false
+    }
+
+    /// Returns `true` when running in real production live mode (no demo/mock catalog seeding).
+    fn is_live_runtime(&self) -> bool {
+        self.is_live_bangumi_service()
     }
 
     /// Connects a Bangumi account token via `TrackerService`.
@@ -304,8 +318,26 @@ pub trait AppServiceHooks: Send + Sync {
     ) {
     }
 
+    /// Submits a non-blocking episode-caching request that resolves real sources (Mikan/DMHY)
+    /// and enqueues real downloads off the UI thread.
+    fn submit_cache_episodes(
+        &self,
+        _subject_id: SubjectId,
+        _subject_title: String,
+        _episodes: Vec<(u64, f32)>,
+        _intent: StorageIntent,
+        _save_dir: PathBuf,
+    ) -> bool {
+        false
+    }
+
     /// Runs LRU eviction on the ephemeral stream cache domain.
     fn on_evict_stream_cache(&self) {}
+
+    /// Clears all unprotected entries in the ephemeral stream cache domain.
+    fn on_clear_stream_cache(&self) {
+        self.on_evict_stream_cache();
+    }
 
     /// Activates local HTTP Byte-Range streaming for a download task file and returns
     /// its `http://127.0.0.1:<port>/stream/{task_id}/{file_index}` URL.
@@ -343,6 +375,22 @@ pub trait AppServiceHooks: Send + Sync {
         Vec::new()
     }
 
+    /// Submits a non-blocking full scan of user-added local directories as well as
+    /// `permanent_dir` / `stream_cache_dir` on disk.
+    fn submit_local_library_scan_full(
+        &self,
+        _user_dirs: Vec<String>,
+        _permanent_dir: String,
+        _stream_cache_dir: String,
+    ) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed full local library & archive scans.
+    fn poll_local_library_scan_results(&self) -> Vec<LocalLibraryScanResult> {
+        Vec::new()
+    }
+
     /// Updates a torrent file priority.
     fn on_file_priority_changed(
         &self,
@@ -377,6 +425,11 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Queries live GPU/display enhancement capabilities and active VSR/HDR telemetry.
     fn query_enhancement_telemetry(&self) -> Option<crate::EnhancementTelemetry> {
+        None
+    }
+
+    /// Returns a human-readable reason if the native media player backend (e.g. `libmpv`) is unavailable.
+    fn query_player_unavailable_reason(&self) -> Option<String> {
         None
     }
 

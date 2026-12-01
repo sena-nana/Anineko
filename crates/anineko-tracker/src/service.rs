@@ -698,11 +698,14 @@ impl TrackerService {
         if !guard.cache.calendar.is_empty() {
             return Ok(guard.cache.calendar.clone());
         }
-        Ok(demo_calendar(&self.demo))
+        if offline {
+            return Ok(demo_calendar(&self.demo));
+        }
+        Ok(Vec::new())
     }
 
     /// Fetches popular/trending Bangumi anime (`POST /v0/search/subjects` with `sort = heat`),
-    /// falling back to local cached & demo subjects when offline.
+    /// falling back to local cached subjects (or demo subjects in offline mode).
     pub fn fetch_trending(&self, limit: usize) -> Result<Vec<BangumiSubject>, TrackerError> {
         let (client, offline) = self.client_and_mode()?;
         if !offline
@@ -728,8 +731,10 @@ impl TrackerService {
             .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
         let mut items: Vec<BangumiSubject> = if !guard.cache.subjects.is_empty() {
             guard.cache.subjects.values().cloned().collect()
-        } else {
+        } else if offline {
             self.demo.subjects.clone()
+        } else {
+            Vec::new()
         };
         items.sort_by(|a, b| b.score.total_cmp(&a.score));
         items.truncate(limit);
@@ -813,12 +818,15 @@ impl TrackerService {
             .read()
             .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
 
-        let mut pool: BTreeMap<u64, BangumiSubject> = self
-            .demo
-            .subjects
-            .iter()
-            .map(|s| (s.id, s.clone()))
-            .collect();
+        let mut pool: BTreeMap<u64, BangumiSubject> = if offline {
+            self.demo
+                .subjects
+                .iter()
+                .map(|s| (s.id, s.clone()))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         for (id, sub) in &guard.cache.subjects {
             pool.insert(*id, sub.clone());
         }
@@ -901,7 +909,9 @@ impl TrackerService {
         if guard.cache.subjects.contains_key(&subject_id) {
             return Ok(());
         }
-        if let Some(demo_sub) = self.demo.subjects.iter().find(|s| s.id == subject_id) {
+        if guard.offline_mode
+            && let Some(demo_sub) = self.demo.subjects.iter().find(|s| s.id == subject_id)
+        {
             guard.cache.subjects.insert(subject_id, demo_sub.clone());
             return Ok(());
         }
@@ -939,7 +949,10 @@ impl BangumiTracker for TrackerService {
         if !guard.cache.calendar.is_empty() {
             return Ok(calendar_to_schedule_days(&guard.cache.calendar));
         }
-        Ok(self.demo.schedule.clone())
+        if offline {
+            return Ok(self.demo.schedule.clone());
+        }
+        Ok(Vec::new())
     }
 
     fn fetch_subject(&self, subject_id: u64) -> Result<BangumiSubject, TrackerError> {
@@ -963,12 +976,16 @@ impl BangumiTracker for TrackerService {
         if let Some(cached) = guard.cache.subjects.get(&subject_id) {
             return Ok(cached.clone());
         }
-        self.demo
-            .subjects
-            .iter()
-            .find(|s| s.id == subject_id)
-            .cloned()
-            .ok_or(TrackerError::NotFound(subject_id))
+        if offline {
+            return self
+                .demo
+                .subjects
+                .iter()
+                .find(|s| s.id == subject_id)
+                .cloned()
+                .ok_or(TrackerError::NotFound(subject_id));
+        }
+        Err(TrackerError::NotFound(subject_id))
     }
 
     fn list_collection(

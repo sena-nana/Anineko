@@ -43,8 +43,8 @@ use crate::design::{
     CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON,
     CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON,
     LAYOUT_GRID_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAYLIST_ICON,
-    SERVER_ICON, VSR_ICON, body_text, hairline_divider, meta_text, muted_text, on_media_text,
-    overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
+    REFRESH_ICON, SERVER_ICON, VSR_ICON, body_text, hairline_divider, meta_text, muted_text,
+    on_media_text, overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
     transport_icons,
 };
 use crate::shell::resolve_theme;
@@ -686,6 +686,27 @@ fn build_left_column(
         l.height = Some(LengthSpec::Percent(100.0));
     }
 
+    let title_display = if subject.display_title().trim().is_empty() {
+        "未选择番剧".to_owned()
+    } else {
+        format!(
+            "{} · {}",
+            subject.display_title(),
+            format_episode_heading(pb.episode_number, &pb.episode_title)
+        )
+    };
+    let status_display = if pb.state == PlaybackState::Idle {
+        "待机 · 未加载视频".to_owned()
+    } else if pb.download_id.is_none() && pb.buffer_speed_bps == 0 {
+        "本地文件 · 已就绪".to_owned()
+    } else {
+        format!(
+            "缓冲 +{}s (↓ {})",
+            pb.buffer_ahead_secs(),
+            format_speed(pb.buffer_speed_bps)
+        )
+    };
+
     let playing_overlay =
         view::widget(Stack::row(10.0).radius(RadiusTier::Full).with_layout(|l| {
             l.position = PositionSpec::Absolute;
@@ -701,25 +722,13 @@ fn build_left_column(
         }))
         .children((
             view::widget(on_media_text(
-                format!(
-                    "{} · {}",
-                    subject.display_title(),
-                    format_episode_heading(pb.episode_number, &pb.episode_title)
-                ),
+                title_display,
                 TypeRole::Meta,
                 TextWeight::Semibold,
                 Some(1),
             )),
             view::widget(on_media_text(
-                if pb.download_id.is_none() && pb.buffer_speed_bps == 0 {
-                    "本地文件 · 已就绪".to_owned()
-                } else {
-                    format!(
-                        "缓冲 +{}s (↓ {})",
-                        pb.buffer_ahead_secs(),
-                        format_speed(pb.buffer_speed_bps)
-                    )
-                },
+                status_display,
                 TypeRole::Meta,
                 TextWeight::Regular,
                 Some(1),
@@ -727,6 +736,17 @@ fn build_left_column(
         ));
 
     let mut stage_children = vec![view::widget(video_tex).into_any()];
+    if let Some(reason) = &app.player_unavailable_reason
+        && pb.state != PlaybackState::Idle
+    {
+        stage_children.push(stage_center_notice(format!(
+            "未检测到 libmpv 解码引擎：{reason}"
+        )));
+    } else if pb.state == PlaybackState::Idle {
+        stage_children.push(stage_center_notice(
+            "请在右侧「数据源」选择播放源，或在「本地库」打开本地视频".to_owned(),
+        ));
+    }
     if app.should_show_watch_overlay() {
         stage_children.push(playing_overlay.into_any());
     }
@@ -816,8 +836,61 @@ fn build_left_column(
     view::widget(scroll).children((flow,)).into_any()
 }
 
+fn stage_center_notice(message: String) -> view::AnyView {
+    let badge = view::widget(Stack::row(8.0).radius(RadiusTier::Full).with_layout(|l| {
+        l.padding_left = Some(LengthSpec::Px(16.0));
+        l.padding_right = Some(LengthSpec::Px(16.0));
+        l.padding_top = Some(LengthSpec::Px(8.0));
+        l.padding_bottom = Some(LengthSpec::Px(8.0));
+        l.align_items = AlignSpec::Center;
+        l.border_width = Some(1.0);
+        l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.13, 0.86]));
+        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.14]));
+    }))
+    .children((view::widget(on_media_text(
+        message,
+        TypeRole::Meta,
+        TextWeight::Medium,
+        Some(2),
+    )),));
+
+    view::widget(Stack::column(0.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(24.0));
+        l.offset_right = Some(LengthSpec::Px(24.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.offset_bottom = Some(LengthSpec::Px(0.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::Center;
+        l.pointer_events = Some(PointerEventsSpec::None);
+    }))
+    .children((badge,))
+    .into_any()
+}
+
 fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
-    let subject = app.active_watch_subject();
+    let Some(subject) = app.active_watch_subject_opt() else {
+        return view::widget(surface_panel(12.0).with_layout(|l| {
+            l.padding_left = Some(LengthSpec::Px(24.0));
+            l.padding_right = Some(LengthSpec::Px(24.0));
+            l.padding_top = Some(LengthSpec::Px(28.0));
+            l.padding_bottom = Some(LengthSpec::Px(28.0));
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(styled_text(
+                "尚未选择播放番剧",
+                TypeRole::Section,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            view::widget(muted_text("前往「找番」或「本地库」选择番剧即可开始观看")),
+            view::widget(secondary_button("返回上一页", ControlSize::Small))
+                .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::GoBack)),
+        ))
+        .into_any();
+    };
     let unwatched = subject.unwatched_aired_count();
 
     let linked_is_stream_cache = app
@@ -1090,9 +1163,17 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     ));
 
     // Strictly mutually exclusive: NEVER show grid and list simultaneously.
-    let mode_body: view::AnyView = match app.episode_display_mode {
-        EpisodeDisplayMode::List => build_episodes_list_view(app, subject_id),
-        EpisodeDisplayMode::Grid => build_episodes_grid_view(app, subject_id, appearance),
+    let mode_body: view::AnyView = if subject.episodes.is_empty() {
+        view::widget(subtle_row(12.0, 14.0, 14.0))
+            .children((view::widget(muted_text(
+                "正在从 Bangumi 加载真实剧集列表…",
+            )),))
+            .into_any()
+    } else {
+        match app.episode_display_mode {
+            EpisodeDisplayMode::List => build_episodes_list_view(app, subject_id),
+            EpisodeDisplayMode::Grid => build_episodes_grid_view(app, subject_id, appearance),
+        }
     };
 
     view::widget(
@@ -1588,15 +1669,39 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
     let ep_num = pb.episode_number;
     let sources = app.sources_for_episode(subject_id, Some(ep_num));
 
+    let refresh_btn =
+        view::widget(secondary_button("重新检索", ControlSize::Small).icon(REFRESH_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+            });
+
+    let header_row = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::SpaceBetween;
+    }))
+    .children((
+        view::widget(muted_text("Mikan / DMHY 实时检索与评分排序")),
+        refresh_btn,
+    ));
+
     view::widget(
         Stack::column(6.0)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
     .with(|col| {
-        col.add(view::widget(muted_text(
-            "按偏好字幕组、画质编码与做种健康度自动排序",
-        )));
+        col.add(header_row);
+        if sources.is_empty() {
+            let empty_msg = if app.has_pending_sources_queries() {
+                "正在从 Mikan / DMHY 检索真实资源…"
+            } else {
+                "暂未在 Mikan / DMHY 找到本话可用资源，可在「缓存 → 新建任务」手动添加磁力链"
+            };
+            col.add(view::widget(subtle_row(12.0, 14.0, 14.0)).children((view::widget(
+                muted_text(empty_msg),
+            ),)));
+            return;
+        }
         for src in sources {
             let sid = src.id.clone();
             let src_uri = src.uri.clone();

@@ -1480,3 +1480,40 @@ fn debounced_cache_coalesces_rapid_fetches_and_flushes_on_demand_and_drop() {
     handle.join().expect("server thread finished");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn online_service_with_empty_cache_never_leaks_demo_catalog() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener); // Unreachable loopback port simulating offline/network error.
+
+    let dir = unique_temp_path("online-no-demo-leak");
+    let cache_path = dir.join("tracker_cache.json");
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_millis(300),
+        ..BangumiClientConfig::default()
+    });
+    let service = TrackerService::new(
+        client,
+        cache_path,
+        Arc::new(MemoryTokenStore::default()),
+    );
+
+    assert!(service.fetch_calendar().expect("calendar").is_empty());
+    assert!(service.fetch_schedule().expect("schedule").is_empty());
+    assert!(service.fetch_trending(10).expect("trending").is_empty());
+    assert!(
+        service
+            .search_subjects("芙莉莲", 10, 0)
+            .expect("search")
+            .items
+            .is_empty()
+    );
+    assert!(matches!(
+        service.fetch_subject(400_602),
+        Err(TrackerError::NotFound(400_602))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

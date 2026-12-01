@@ -70,6 +70,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         offline_mode: false,
         enable_librqbit: false,
         force_simulated_player: true,
+        allow_simulated_player_fallback: true,
     };
     let live_hooks = LiveServiceHooks::start(live_cfg).ok();
     let services: Arc<dyn anineko_app::AppServiceHooks> = match &live_hooks {

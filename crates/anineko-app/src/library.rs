@@ -15,11 +15,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anineko_core::{
-    AppSettings, BangumiSubject, DemoCatalog, DownloadState, EpisodeStatus, LocalEpisodeFile,
-    LocalLibraryGroup, LocalLibraryOrigin, LocalMediaItem, parse_anime_title,
+    AppSettings, BangumiSubject, DemoCatalog, DownloadState, EpisodeStatus, LibraryEntry,
+    LocalEpisodeFile, LocalLibraryGroup, LocalLibraryOrigin, LocalMediaItem, StorageIntent,
+    parse_anime_title,
 };
+use anineko_download::is_ntfs_hardlinked;
 
 use crate::SubjectId;
 
@@ -117,36 +120,68 @@ pub fn build_cached_local_items(
     catalog: &DemoCatalog,
     settings: &AppSettings,
 ) -> Vec<LocalMediaItem> {
+    build_cached_local_items_strict(catalog, settings, false)
+}
+
+/// Scans `permanent_library_dir` and `stream_cache_dir` on disk for real cached video files.
+#[must_use]
+pub fn scan_cached_storage_dirs(
+    permanent_dir: &str,
+    stream_cache_dir: &str,
+    subjects: &[BangumiSubject],
+) -> Vec<LocalMediaItem> {
     let mut items = Vec::new();
     let mut seen_paths = HashSet::new();
-    let mut seen_subject_eps: HashSet<(SubjectId, i32)> = HashSet::new();
-
-    // 1. Real files found on disk inside permanent_library_dir & stream_cache_dir.
-    for dir_str in [
-        settings.download.permanent_library_dir.as_str(),
-        settings.download.stream_cache_dir.as_str(),
-    ] {
+    for dir_str in [permanent_dir, stream_cache_dir] {
         let trimmed = dir_str.trim();
         if trimmed.is_empty() || trimmed.contains('%') {
             continue;
         }
         let dir_path = Path::new(trimmed);
         if dir_path.is_dir() {
-            for item in scan_path_for_media(dir_path, LocalLibraryOrigin::Cached, &catalog.subjects)
-            {
+            for item in scan_path_for_media(dir_path, LocalLibraryOrigin::Cached, subjects) {
                 let key = normalize_path_key(&item.path);
                 if seen_paths.insert(key) {
-                    if let Some(sid) = item.subject_id {
-                        seen_subject_eps.insert((sid, (item.episode_number * 10.0).round() as i32));
-                    }
                     items.push(item);
                 }
             }
         }
     }
+    items
+}
+
+/// Variant of [`build_cached_local_items`] that can require referenced files to exist on disk
+/// (`require_existing_files = true` in live mode).
+#[must_use]
+pub fn build_cached_local_items_strict(
+    catalog: &DemoCatalog,
+    settings: &AppSettings,
+    require_existing_files: bool,
+) -> Vec<LocalMediaItem> {
+    let mut items = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut seen_subject_eps: HashSet<(SubjectId, i32)> = HashSet::new();
+
+    // 1. Real files found on disk inside permanent_library_dir & stream_cache_dir.
+    for item in scan_cached_storage_dirs(
+        &settings.download.permanent_library_dir,
+        &settings.download.stream_cache_dir,
+        &catalog.subjects,
+    ) {
+        let key = normalize_path_key(&item.path);
+        if seen_paths.insert(key) {
+            if let Some(sid) = item.subject_id {
+                seen_subject_eps.insert((sid, (item.episode_number * 10.0).round() as i32));
+            }
+            items.push(item);
+        }
+    }
 
     // 2. Indexed LibraryEntry records (permanent hardlinks & cached streams).
     for entry in &catalog.library {
+        if require_existing_files && !Path::new(&entry.file_path).is_file() {
+            continue;
+        }
         let path_key = normalize_path_key(&entry.file_path);
         if !seen_paths.insert(path_key) {
             continue;
@@ -257,6 +292,9 @@ pub fn build_cached_local_items(
                     .to_string_lossy()
                     .into_owned()
             };
+            if require_existing_files && !Path::new(&path).is_file() {
+                continue;
+            }
 
             let path_key = normalize_path_key(&path);
             if !seen_paths.insert(path_key) {
@@ -322,17 +360,25 @@ pub fn build_cached_local_items(
             if seen_subject_eps.contains(&ep_key) {
                 continue;
             }
-            let path = ep.local_path.clone().unwrap_or_else(|| {
-                format!(
-                    r"{}\{}\Season {:02}\{} - S{:02}E{:02}.mkv",
-                    settings.download.permanent_library_dir,
-                    subject.display_title(),
-                    subject.season_number.max(1),
-                    subject.display_title(),
-                    subject.season_number.max(1),
-                    ep.number.round() as u32
-                )
-            });
+            let path = if require_existing_files {
+                let Some(local_path) = ep.local_path.as_ref().filter(|p| Path::new(p).is_file())
+                else {
+                    continue;
+                };
+                local_path.clone()
+            } else {
+                ep.local_path.clone().unwrap_or_else(|| {
+                    format!(
+                        r"{}\{}\Season {:02}\{} - S{:02}E{:02}.mkv",
+                        settings.download.permanent_library_dir,
+                        subject.display_title(),
+                        subject.season_number.max(1),
+                        subject.display_title(),
+                        subject.season_number.max(1),
+                        ep.number.round() as u32
+                    )
+                })
+            };
             let path_key = normalize_path_key(&path);
             if !seen_paths.insert(path_key) {
                 continue;
@@ -348,6 +394,11 @@ pub fn build_cached_local_items(
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| settings.download.permanent_library_dir.clone());
+            let size_bytes = if require_existing_files {
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            } else {
+                536_870_912
+            };
 
             items.push(LocalMediaItem {
                 id: format!("cached-ep-{}-{}", subject.id, ep.id),
@@ -360,7 +411,7 @@ pub fn build_cached_local_items(
                 resolution: parsed.resolution.or_else(|| Some("1080p".into())),
                 codec: parsed.video_codec.or_else(|| Some("HEVC".into())),
                 fansub_group: parsed.fansub_group,
-                size_bytes: 536_870_912,
+                size_bytes,
             });
         }
     }
@@ -390,6 +441,125 @@ pub fn scan_user_library_dirs(
         }
     }
     items
+}
+
+/// Scans real video files inside `permanent_dir` and `stream_cache_dir` to produce
+/// [`LibraryEntry`] records for `缓存 -> 已归档媒体库`.
+#[must_use]
+pub fn scan_archived_library_entries(
+    permanent_dir: &str,
+    stream_cache_dir: &str,
+    subjects: &[BangumiSubject],
+) -> Vec<LibraryEntry> {
+    let mut entries = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for (dir_str, intent) in [
+        (permanent_dir, StorageIntent::PermanentLibrary),
+        (stream_cache_dir, StorageIntent::StreamCache),
+    ] {
+        let trimmed = dir_str.trim();
+        if trimmed.is_empty() || trimmed.contains('%') {
+            continue;
+        }
+        let dir_path = Path::new(trimmed);
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_video_files(dir_path, 0, &mut files);
+        files.sort();
+        for file_path in files {
+            let path_str = file_path.to_string_lossy().into_owned();
+            if !seen_paths.insert(normalize_path_key(&path_str)) {
+                continue;
+            }
+            let filename = file_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video");
+            let parsed = parse_anime_title(filename);
+            let raw_title = if parsed.title.trim().is_empty() {
+                file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(filename)
+                    .to_owned()
+            } else {
+                parsed.title.clone()
+            };
+            let subject_id = match_subject_id(&raw_title, &parsed.alt_titles, subjects);
+            let subject_title = subject_id
+                .and_then(|sid| subjects.iter().find(|s| s.id == sid))
+                .map(|s| s.display_title().to_owned())
+                .unwrap_or(raw_title);
+            let meta = std::fs::metadata(&file_path).ok();
+            let size_bytes = meta.as_ref().map_or(0, std::fs::Metadata::len);
+            let modified_unix = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            let created_unix = meta
+                .as_ref()
+                .and_then(|m| m.created().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(modified_unix, |d| d.as_secs());
+            let is_hardlinked = intent == StorageIntent::PermanentLibrary
+                && is_ntfs_hardlinked(&file_path);
+
+            entries.push(LibraryEntry {
+                id: format!("lib-disk-{:016x}", fnv1a_64(&normalize_path_key(&path_str))),
+                subject_id,
+                subject_title,
+                season: parsed.season.unwrap_or(1),
+                episode: parsed.episode,
+                fansub_group: parsed.fansub_group,
+                file_path: path_str,
+                source_seed_path: None,
+                is_hardlinked,
+                intent,
+                size_bytes,
+                added_at_unix: created_unix,
+                last_accessed_unix: modified_unix,
+            });
+        }
+    }
+
+    entries
+}
+
+/// Resolves Bangumi subject IDs and canonical titles for scanned [`LibraryEntry`] records.
+pub fn resolve_library_entry_matches(entries: &mut [LibraryEntry], subjects: &[BangumiSubject]) {
+    if subjects.is_empty() || entries.is_empty() {
+        return;
+    }
+    let subject_by_id: HashMap<SubjectId, &BangumiSubject> =
+        subjects.iter().map(|s| (s.id, s)).collect();
+    for entry in entries {
+        if entry
+            .subject_id
+            .is_some_and(|sid| subject_by_id.contains_key(&sid))
+        {
+            continue;
+        }
+        let filename = Path::new(&entry.file_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&entry.subject_title);
+        let parsed = parse_anime_title(filename);
+        let candidate_title = if parsed.title.trim().is_empty() {
+            entry.subject_title.as_str()
+        } else {
+            parsed.title.as_str()
+        };
+        if let Some(sid) = match_subject_id(candidate_title, &parsed.alt_titles, subjects) {
+            entry.subject_id = Some(sid);
+            if let Some(sub) = subject_by_id.get(&sid) {
+                entry.subject_title = sub.display_title().to_owned();
+            }
+        }
+    }
 }
 
 /// Resolves Bangumi subject IDs and canonical titles in memory for items scanned on a

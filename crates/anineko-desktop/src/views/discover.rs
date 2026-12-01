@@ -58,17 +58,19 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     );
 
     let count = app.catalog.subjects.len();
-    let source_hint = if app.has_pending_discover_queries() {
+    let source_hint = if app.bangumi_hydrating || app.has_pending_discover_queries() {
         format!("Bangumi 同步中… · {count} 部")
     } else if app.bangumi_hydrated {
         format!("Bangumi 实时在线 · {count} 部")
+    } else if count == 0 {
+        "Bangumi 暂未加载（请检查网络）".to_owned()
     } else {
         format!("Bangumi 本地缓存 · {count} 部")
     };
     let mut hint_text = meta_text(source_hint, SemanticColorRole::Muted);
     Arc::make_mut(&mut hint_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-    let dot_role = if app.has_pending_discover_queries() {
+    let dot_role = if app.bangumi_hydrating || app.has_pending_discover_queries() {
         SemanticColorRole::Accent
     } else if app.bangumi_hydrated {
         SemanticColorRole::Success
@@ -218,7 +220,17 @@ fn build_featured_seasonal_shelf(app: &AninekoApp) -> view::AnyView {
         .map(|s| poster_tile(s, Some(format_seasonal_subtitle(s)), false))
         .collect();
 
-    shelf_block(header, tiles_or_empty(tiles, "该季度暂无番剧记录"))
+    shelf_block(
+        header,
+        tiles_or_empty(
+            tiles,
+            if app.bangumi_hydrating {
+                "正在从 Bangumi 获取实时数据…"
+            } else {
+                "该季度暂无番剧记录"
+            },
+        ),
+    )
 }
 
 /// Shelf 2: 「同类型推荐 · 因为你在看《…》」 with matched genre chips + 5-column row.
@@ -334,7 +346,17 @@ fn build_featured_top_ranked_shelf(app: &AninekoApp) -> view::AnyView {
         .map(|s| poster_tile(s, Some(format_rank_subtitle(s)), false))
         .collect();
 
-    shelf_block(header, tiles_or_empty(tiles, "暂无排名数据"))
+    shelf_block(
+        header,
+        tiles_or_empty(
+            tiles,
+            if app.bangumi_hydrating {
+                "正在从 Bangumi 获取实时数据…"
+            } else {
+                "暂无排名数据"
+            },
+        ),
+    )
 }
 
 // ============================================================================

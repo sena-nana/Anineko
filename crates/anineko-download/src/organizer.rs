@@ -460,6 +460,77 @@ pub fn touch_cache_entry(path: &Path) -> Result<(), DownloadError> {
     Ok(())
 }
 
+/// Queries available disk space in bytes on the volume containing `path`
+/// (walking up to the nearest existing ancestor directory when `path` does not exist yet).
+#[must_use]
+pub fn available_disk_space_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::core::PCWSTR;
+
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_available = 0u64;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `free_available` is a valid mutable stack u64.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                Some(&mut free_available),
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        ok.then_some(free_available)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+/// Returns `true` when `path` exists as a regular file with more than one hard link
+/// (`nNumberOfLinks > 1` on Windows NTFS).
+#[must_use]
+pub fn is_ntfs_hardlinked(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+
+        let Ok(file) = fs::File::open(path) else {
+            return false;
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` owns an open OS file handle for the duration of the call and `info` is valid.
+        let ok = unsafe {
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).is_ok()
+        };
+        ok && info.nNumberOfLinks > 1
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +705,30 @@ mod tests {
             fs::read(promoted.join("ep01.mkv")).expect("read promoted"),
             b"episode data"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn available_disk_space_and_hardlink_probe_work_on_real_paths() {
+        let root = unique_temp_dir("disk-probe");
+        let missing_child = root.join("nested").join("future_dir");
+        fs::create_dir_all(&root).expect("create root");
+
+        let free = available_disk_space_bytes(&missing_child);
+        #[cfg(windows)]
+        assert!(free.is_some_and(|bytes| bytes > 0));
+        #[cfg(not(windows))]
+        let _ = free;
+
+        let src = root.join("src.mkv");
+        let link = root.join("link.mkv");
+        fs::write(&src, b"data").expect("write src");
+        assert!(!is_ntfs_hardlinked(&src));
+
+        fs::hard_link(&src, &link).expect("create hardlink");
+        #[cfg(windows)]
+        assert!(is_ntfs_hardlinked(&link));
 
         let _ = fs::remove_dir_all(&root);
     }

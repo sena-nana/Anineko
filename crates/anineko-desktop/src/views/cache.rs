@@ -221,6 +221,19 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
     let quota_bytes = u64::from(app.settings.download.stream_cache_quota_gib) * 1024 * 1024 * 1024;
     let cache_ratio = (cache_bytes as f64 / quota_bytes.max(1) as f64).clamp(0.0, 1.0);
 
+    let perm_ratio = if perm_bytes == 0 {
+        0.0
+    } else if app.free_disk_bytes > 0 {
+        (perm_bytes as f64 / perm_bytes.saturating_add(app.free_disk_bytes) as f64).clamp(0.02, 1.0)
+    } else {
+        1.0
+    };
+    let cache_fill = if cache_bytes == 0 {
+        0.0
+    } else {
+        cache_ratio.max(0.02)
+    };
+
     let storage_card = view::widget(surface_panel(0.0).with_layout(|l| {
         l.padding_left = Some(LengthSpec::Px(20.0));
         l.padding_right = Some(LengthSpec::Px(20.0));
@@ -248,7 +261,7 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                     Some(1),
                 )),
                 progress(1.0)
-                    .value(0.58)
+                    .value(perm_ratio)
                     .thickness(5.0)
                     .track(SemanticColorRole::Subtle)
                     .fill(SemanticColorRole::Success),
@@ -275,7 +288,7 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                     Some(1),
                 )),
                 progress(1.0)
-                    .value(cache_ratio.max(0.06))
+                    .value(cache_fill)
                     .thickness(5.0)
                     .track(SemanticColorRole::Subtle)
                     .fill(SemanticColorRole::Warning),
@@ -298,8 +311,17 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
     .with(|col| {
+        if app.catalog.library.is_empty() {
+            col.add(view::widget(subtle_row(14.0, 14.0, 14.0)).children((
+                view::widget(muted_text("暂无已归档或缓存的本地媒体文件")),
+            )));
+            return;
+        }
         for entry in &app.catalog.library {
             let sid = entry.subject_id;
+            let entry_title = entry.subject_title.clone();
+            let entry_ep = entry.episode.unwrap_or(1.0);
+            let entry_path = entry.file_path.clone();
             let ep_label = entry.episode.map_or_else(
                 || "合集".into(),
                 |e| format!("S{:02}E{}", entry.season, format_ep(e)),
@@ -358,6 +380,16 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                                     subject_id,
                                     episode_id: None,
                                     source_id: None,
+                                },
+                            );
+                        } else {
+                            send_action(
+                                cx,
+                                AppAction::PlayLocalFile {
+                                    subject_id: None,
+                                    title: entry_title.clone(),
+                                    episode_number: entry_ep,
+                                    path: entry_path.clone(),
                                 },
                             );
                         }
@@ -453,9 +485,41 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
 
     let table = view::widget(table_widget).with(|tbl| {
         tbl.add(header_row);
+        if tasks.is_empty() {
+            let empty_row = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.justify_content = JustifySpec::Center;
+                        l.align_items = AlignSpec::Center;
+                        l.padding_top = Some(LengthSpec::Px(48.0));
+                        l.padding_bottom = Some(LengthSpec::Px(48.0));
+                        l.padding_left = Some(LengthSpec::Px(24.0));
+                        l.padding_right = Some(LengthSpec::Px(24.0));
+                    }),
+            )
+            .children((view::widget(muted_text(
+                "当前暂无缓存任务 · 可在「找番 / 观看页数据源」点击缓存，或点击「新建任务」粘贴磁力链 / HTTP / HLS 地址",
+            )),));
+            tbl.add(empty_row);
+            return;
+        }
         for task in tasks {
             let tid = task.id.clone();
             let sid = task.subject_id;
+            let task_name = task.name.clone();
+            let task_ep = task.episode_number.unwrap_or(1.0);
+            let local_video_path = task.hardlink_target.clone().or_else(|| {
+                task.files
+                    .iter()
+                    .find(|f| f.is_video)
+                    .map(|f| {
+                        std::path::Path::new(&task.save_dir)
+                            .join(&f.relative_path)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+            });
             let selected = selected_id == Some(&task.id);
             let intent_tag = match task.intent {
                 StorageIntent::StreamCache => " [流缓存]",
@@ -466,11 +530,14 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             let peers = format!("{}/{}", task.connected_peers, task.connected_seeds);
 
             let tid_click = tid.clone();
-            let play_btn = if selected {
+            let mut play_btn = if selected {
                 primary_button("播放", ControlSize::Small).icon(PLAY_ICON)
             } else {
                 secondary_button("播放", ControlSize::Small).icon(PLAY_ICON)
             };
+            if sid.is_none() && local_video_path.is_none() {
+                play_btn.disabled = true;
+            }
             let play_wrap = view::widget(Stack::row(0.0).width(LengthSpec::Px(68.0)).with_layout(
                 |l| {
                     l.flex_shrink = Some(0.0);
@@ -478,8 +545,19 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 },
             ))
             .children((view::widget(play_btn).on_cx::<Activate>(move |_, _, cx| {
-                let target_id = sid.unwrap_or(400_602);
-                send_action(cx, AppAction::Navigate(Route::Watch(target_id)));
+                if let Some(target_id) = sid {
+                    send_action(cx, AppAction::Navigate(Route::Watch(target_id)));
+                } else if let Some(path) = local_video_path.clone() {
+                    send_action(
+                        cx,
+                        AppAction::PlayLocalFile {
+                            subject_id: None,
+                            title: task_name.clone(),
+                            episode_number: task_ep,
+                            path,
+                        },
+                    );
+                }
             }),));
 
             let row = view::widget(
@@ -676,10 +754,14 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
 
     let body: view::AnyView = if let Some(t) = task {
         match app.download_inspector_tab {
-            DownloadInspectorTab::Overview => build_inspector_overview(t),
+            DownloadInspectorTab::Overview => {
+                build_inspector_overview(t, app.settings.download.stream_cache_quota_gib)
+            }
             DownloadInspectorTab::Files => build_inspector_files(t),
             DownloadInspectorTab::Peers => build_inspector_peers(t),
-            DownloadInspectorTab::Archive => build_inspector_archive(t),
+            DownloadInspectorTab::Archive => {
+                build_inspector_archive(t, app.sequential_download_enabled)
+            }
         }
     } else {
         view::widget(muted_text("请在上方任务表中选择一个下载任务")).into_any()
@@ -720,7 +802,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
-fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
+fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view::AnyView {
     let labels: Vec<String> = if task.speed_history.is_empty() {
         vec!["0s".into(), "2s".into(), "4s".into(), "6s".into()]
     } else {
@@ -862,8 +944,8 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot) -> view::AnyView {
     ));
 
     let intent_str = match task.intent {
-        StorageIntent::StreamCache => "流缓存 (LRU 20 GiB)",
-        StorageIntent::PermanentLibrary => "永久媒体库 (Hardlink)",
+        StorageIntent::StreamCache => format!("流缓存 (LRU {quota_gib} GiB)"),
+        StorageIntent::PermanentLibrary => "永久媒体库 (Hardlink)".to_owned(),
     };
     let hash_short = task
         .info_hash
@@ -1034,13 +1116,13 @@ fn build_inspector_peers(task: &DownloadTaskSnapshot) -> view::AnyView {
     .into_any()
 }
 
-fn build_inspector_archive(task: &DownloadTaskSnapshot) -> view::AnyView {
+fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool) -> view::AnyView {
     let tid = task.id.clone();
     let link_target = task
         .hardlink_target
         .as_deref()
-        .unwrap_or(r"D:\Anime\Library\<番剧名>\Season 01\<规范文件名>.mkv");
-    let seq_sig = signal(true);
+        .unwrap_or(r"<永久媒体库>\<番剧名>\Season 01\<规范文件名>.mkv");
+    let seq_sig = signal(sequential_enabled);
 
     let left =
         view::widget(
@@ -1110,7 +1192,9 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot) -> view::AnyView {
         )),
         switch("顺序下载模式（边下边播优先头尾分片）")
             .model(seq_sig)
-            .on_cx::<ToggleChanged>(|_, _, _| {}),
+            .on_cx::<ToggleChanged>(|_, ev, cx| {
+                send_action(cx, AppAction::SetSequentialDownload(ev.checked));
+            }),
         hairline_divider(),
         view::widget(muted_text(
             "完成后继续做种直至分享率达到 2.0，硬链接归档不移动原文件。",
@@ -1171,7 +1255,11 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
             SemanticColorRole::Success,
         ),
         capsule_v_divider(14.0),
-        nowrap(muted_text(format!("磁盘剩余 {:.1} GiB", app.free_disk_gib))),
+        nowrap(muted_text(if app.free_disk_gib > 0.0 {
+            format!("磁盘剩余 {:.1} GiB", app.free_disk_gib)
+        } else {
+            "磁盘剩余 --".into()
+        })),
     ));
 
     view::widget(

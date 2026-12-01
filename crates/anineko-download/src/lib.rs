@@ -21,8 +21,9 @@ pub use manager::{
     DownloadManagerConfig, DownloadManagerSnapshot, PersistedDownloadState, PersistedTaskRecord,
 };
 pub use organizer::{
-    ArchiveOutcome, EvictionReport, StorageDomainConfig, dir_size_bytes, evict_stream_cache_lru,
-    hardlink_to_library, promote_to_permanent, sanitize_task_dir_name, touch_cache_entry,
+    ArchiveOutcome, EvictionReport, StorageDomainConfig, available_disk_space_bytes,
+    dir_size_bytes, evict_stream_cache_lru, hardlink_to_library, is_ntfs_hardlinked,
+    promote_to_permanent, sanitize_task_dir_name, touch_cache_entry,
 };
 pub use speed::{
     EffectiveRateLimit, SpeedLimitPreset, SpeedLimiter, current_day_and_hour, evaluate_preset,

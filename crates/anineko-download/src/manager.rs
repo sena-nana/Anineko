@@ -3,8 +3,8 @@
 
 use crate::http_hls::HttpHlsDownloader;
 use crate::organizer::{
-    ArchiveOutcome, EvictionReport, StorageDomainConfig, dir_size_bytes, evict_stream_cache_lru,
-    hardlink_to_library, promote_to_permanent,
+    ArchiveOutcome, EvictionReport, StorageDomainConfig, available_disk_space_bytes,
+    dir_size_bytes, evict_stream_cache_lru, hardlink_to_library, promote_to_permanent,
 };
 use crate::speed::{
     EffectiveRateLimit, SpeedLimitPreset, SpeedLimiter, current_day_and_hour, evaluate_speed_mode,
@@ -87,15 +87,17 @@ impl DownloadManagerConfig {
 
     #[must_use]
     pub fn storage_domains(&self) -> StorageDomainConfig {
-        let stream_cache_dir = if self.settings.stream_cache_dir.trim().is_empty() {
+        let raw_cache = self.settings.stream_cache_dir.trim();
+        let stream_cache_dir = if raw_cache.is_empty() || raw_cache.contains('%') {
             self.paths.stream_cache_dir()
         } else {
-            PathBuf::from(&self.settings.stream_cache_dir)
+            PathBuf::from(raw_cache)
         };
-        let permanent_library_dir = if self.settings.permanent_library_dir.trim().is_empty() {
+        let raw_perm = self.settings.permanent_library_dir.trim();
+        let permanent_library_dir = if raw_perm.is_empty() || raw_perm.contains('%') {
             self.paths.default_permanent_library_dir()
         } else {
-            PathBuf::from(&self.settings.permanent_library_dir)
+            PathBuf::from(raw_perm)
         };
         let quota_gib = u64::from(self.settings.stream_cache_quota_gib.max(1));
         StorageDomainConfig {
@@ -123,6 +125,10 @@ pub struct DownloadManagerSnapshot {
     pub effective_upload_limit_bps: Option<u64>,
     pub stream_cache_used_bytes: u64,
     pub stream_cache_quota_bytes: u64,
+    #[serde(default)]
+    pub permanent_library_used_bytes: u64,
+    #[serde(default)]
+    pub free_disk_bytes: u64,
     pub stream_bridge_base_url: Option<String>,
 }
 
@@ -194,6 +200,9 @@ pub enum DownloadCommand {
         reply: oneshot::Sender<Result<(), DownloadError>>,
     },
     EvictStreamCache {
+        reply: oneshot::Sender<Result<EvictionReport, DownloadError>>,
+    },
+    ClearStreamCache {
         reply: oneshot::Sender<Result<EvictionReport, DownloadError>>,
     },
     Remove {
@@ -455,6 +464,15 @@ impl DownloadHandle {
             .map_err(|_| DownloadError::Engine("download manager dropped reply".to_owned()))?
     }
 
+    /// Evicts all unprotected entries inside the stream cache directory (used by manual clear).
+    pub async fn clear_stream_cache(&self) -> Result<EvictionReport, DownloadError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(DownloadCommand::ClearStreamCache { reply })
+            .await?;
+        rx.await
+            .map_err(|_| DownloadError::Engine("download manager dropped reply".to_owned()))?
+    }
+
     pub async fn remove(&self, id: DownloadId, delete_files: bool) -> Result<(), DownloadError> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd(DownloadCommand::Remove {
@@ -637,6 +655,11 @@ impl DownloadManager {
             effective_upload_limit_bps: initial_limits.upload_bps,
             stream_cache_used_bytes: dir_size_bytes(&domains.stream_cache_dir).unwrap_or(0),
             stream_cache_quota_bytes: domains.stream_cache_quota_bytes,
+            permanent_library_used_bytes: dir_size_bytes(&domains.permanent_library_dir)
+                .unwrap_or(0),
+            free_disk_bytes: available_disk_space_bytes(&domains.permanent_library_dir)
+                .or_else(|| available_disk_space_bytes(&domains.stream_cache_dir))
+                .unwrap_or(0),
             stream_bridge_base_url: stream_bridge.as_ref().map(LocalStreamBridge::base_url),
         };
 
@@ -876,6 +899,13 @@ impl ManagerActor {
                     self.domains.stream_cache_quota_bytes,
                     &protected,
                 );
+                let freed = res.as_ref().is_ok_and(|r| r.evicted_bytes > 0);
+                let _ = reply.send(res);
+                (freed, true)
+            }
+            DownloadCommand::ClearStreamCache { reply } => {
+                let protected = self.protected_cache_ids();
+                let res = evict_stream_cache_lru(&self.domains.stream_cache_dir, 0, &protected);
                 let freed = res.as_ref().is_ok_and(|r| r.evicted_bytes > 0);
                 let _ = reply.send(res);
                 (freed, true)
@@ -1339,12 +1369,32 @@ impl ManagerActor {
             .unwrap_or(0);
         let stream_bridge_base_url = self.stream_bridge.as_ref().map(LocalStreamBridge::base_url);
 
-        let (changed, stream_cache_used_bytes, prev_dl_bps, prev_ul_bps) = {
+        let (
+            changed,
+            stream_cache_used_bytes,
+            permanent_library_used_bytes,
+            free_disk_bytes,
+            prev_dl_bps,
+            prev_ul_bps,
+        ) = {
             let prev = self.snapshot_tx.borrow();
-            let stream_cache_used_bytes = if force || rescan_cache_dir || has_active_transfer {
+            let refresh_disk = force || rescan_cache_dir || has_active_transfer;
+            let stream_cache_used_bytes = if refresh_disk {
                 dir_size_bytes(&self.domains.stream_cache_dir).unwrap_or(0)
             } else {
                 prev.stream_cache_used_bytes
+            };
+            let permanent_library_used_bytes = if refresh_disk {
+                dir_size_bytes(&self.domains.permanent_library_dir).unwrap_or(0)
+            } else {
+                prev.permanent_library_used_bytes
+            };
+            let free_disk_bytes = if refresh_disk {
+                available_disk_space_bytes(&self.domains.permanent_library_dir)
+                    .or_else(|| available_disk_space_bytes(&self.domains.stream_cache_dir))
+                    .unwrap_or(0)
+            } else {
+                prev.free_disk_bytes
             };
             let manager_changed = prev.dht_nodes != dht_nodes
                 || prev.speed_limit_mode != self.speed_limit_mode
@@ -1352,6 +1402,8 @@ impl ManagerActor {
                 || prev.effective_upload_limit_bps != limits.upload_bps
                 || prev.stream_cache_used_bytes != stream_cache_used_bytes
                 || prev.stream_cache_quota_bytes != self.domains.stream_cache_quota_bytes
+                || prev.permanent_library_used_bytes != permanent_library_used_bytes
+                || prev.free_disk_bytes != free_disk_bytes
                 || prev.stream_bridge_base_url != stream_bridge_base_url
                 || prev.global_download_bps != global_download_bps
                 || prev.global_upload_bps != global_upload_bps;
@@ -1359,6 +1411,8 @@ impl ManagerActor {
             (
                 force || has_active_transfer || manager_changed || tasks_changed,
                 stream_cache_used_bytes,
+                permanent_library_used_bytes,
+                free_disk_bytes,
                 prev.global_download_bps,
                 prev.global_upload_bps,
             )
@@ -1400,6 +1454,8 @@ impl ManagerActor {
             effective_upload_limit_bps: limits.upload_bps,
             stream_cache_used_bytes,
             stream_cache_quota_bytes: self.domains.stream_cache_quota_bytes,
+            permanent_library_used_bytes,
+            free_disk_bytes,
             stream_bridge_base_url,
         };
 
@@ -2028,6 +2084,45 @@ mod tests {
             .expect("remove task must produce newer snapshot");
         assert!(snap4.tasks.is_empty());
         assert_eq!(last_rev, rev_after_remove);
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn storage_domains_ignores_unexpanded_env_paths_and_clear_stream_cache_evicts_all() {
+        let root = std::env::temp_dir().join(format!(
+            "anineko-dl-clear-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = AppPaths::from_root(root.clone());
+        let settings = DownloadSettings {
+            stream_cache_dir: r"%LOCALAPPDATA%\Anineko\stream_cache".into(),
+            permanent_library_dir: r"%USERPROFILE%\Anime".into(),
+            ..Default::default()
+        };
+
+        let mut cfg = DownloadManagerConfig::from_app_paths(paths.clone(), settings);
+        cfg.enable_torrent_engine = false;
+        cfg.enable_stream_bridge = false;
+        let domains = cfg.storage_domains();
+        assert_eq!(domains.stream_cache_dir, paths.stream_cache_dir());
+        assert_eq!(
+            domains.permanent_library_dir,
+            paths.default_permanent_library_dir()
+        );
+
+        let handle = DownloadManager::start(cfg).await.expect("start manager");
+        let stale_cache = paths.stream_cache_dir().join("stale-ep01.mkv");
+        std::fs::write(&stale_cache, vec![1u8; 4096]).expect("write cache file");
+        assert!(stale_cache.exists());
+
+        let report = handle.clear_stream_cache().await.expect("clear stream cache");
+        assert_eq!(report.evicted_bytes, 4096);
+        assert!(!stale_cache.exists());
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);

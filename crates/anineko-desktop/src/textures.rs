@@ -563,88 +563,27 @@ fn render_subtle_placeholder(width: u32, height: u32, variant: u64) -> (u32, u32
     (width, height, pixels)
 }
 
-/// Renders a clean atmospheric 16:9 anime scene for the Watch viewport before `libmpv` pushes frames.
+/// Renders a clean, neutral dark cinema backdrop when no video frame has been pushed yet.
 fn render_cinema_frame(width: u32, height: u32) -> (u32, u32, Vec<u8>) {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let wf = width as f32;
-    let hf = height as f32;
+    let wf = width.max(1) as f32;
+    let hf = height.max(1) as f32;
 
     for y in 0..height {
         let ny = y as f32 / hf;
         for x in 0..width {
             let nx = x as f32 / wf;
-
-            let mut col = if ny < 0.58 {
-                lerp3([10.0, 16.0, 38.0], [26.0, 52.0, 96.0], ny / 0.58)
-            } else {
-                lerp3([26.0, 52.0, 96.0], [66.0, 122.0, 162.0], (ny - 0.58) / 0.42)
-            };
-
-            let a1 = 0.34 + 0.09 * (nx * 5.4).sin() + 0.04 * (nx * 11.0).cos();
-            col = lerp3(
-                col,
-                [92.0, 178.0, 255.0],
-                (-(ny - a1).powi(2) * 36.0).exp() * 0.48,
-            );
-            let a2 = 0.48 + 0.06 * (nx * 4.2 + 1.8).cos();
-            col = lerp3(
-                col,
-                [164.0, 198.0, 255.0],
-                (-(ny - a2).powi(2) * 48.0).exp() * 0.35,
-            );
-
-            let dx = (nx - 0.62) * (wf / hf);
-            let dy = ny - 0.30;
-            let dist = (dx * dx + dy * dy).sqrt();
-            col = lerp3(
-                col,
-                [175.0, 232.0, 255.0],
-                (-dist * dist * 11.0).exp() * 0.55,
-            );
-            if dist < 0.105 {
-                col = lerp3(
-                    col,
-                    [252.0, 253.0, 255.0],
-                    smoothstep(0.105, 0.08, dist) * 0.94,
-                );
-            }
-
-            let gx = x / 22;
-            let gy = y / 22;
-            let h = hash_u32((gx * 73856093) ^ (gy * 19349663) ^ 400_602);
-            if h.is_multiple_of(5) {
-                let cx = gx as f32 * 22.0 + ((h >> 4) % 14 + 4) as f32;
-                let cy = gy as f32 * 22.0 + ((h >> 10) % 14 + 4) as f32;
-                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-                let r = if ny > 0.72 { 3.5 } else { 2.0 };
-                if d < r {
-                    let particle = if ny > 0.72 {
-                        [142.0, 218.0, 255.0]
-                    } else {
-                        [240.0, 248.0, 255.0]
-                    };
-                    col = lerp3(col, particle, (1.0 - d / r).powi(2) * 0.85);
-                }
-            }
-
-            let mountain = 0.68 + 0.06 * (nx * 4.8 + 0.7).sin() + 0.025 * (nx * 12.0).cos();
-            let cliff = 0.78 + 0.04 * (nx * 3.2 - 0.6).cos();
-            if ny > mountain && ny <= cliff {
-                col = lerp3(col, [18.0, 30.0, 52.0], 0.80);
-            }
-            if ny > cliff {
-                let rim = smoothstep(cliff + 0.03, cliff, ny) * 0.28;
-                col = lerp3([12.0, 18.0, 32.0], [112.0, 186.0, 224.0], rim);
-            }
-
-            let top_fade = smoothstep(0.22, 0.0, ny) * 0.25;
-            let bottom_fade = smoothstep(0.80, 1.0, ny) * 0.45;
-            col = lerp3(col, [6.0, 8.0, 14.0], top_fade.max(bottom_fade));
-
+            let dx = nx - 0.5;
+            let dy = ny - 0.5;
+            let radial = (dx * dx + dy * dy).sqrt().clamp(0.0, 0.8);
+            let vignette = 1.0 - radial * 0.45;
+            let r = (14.0 * vignette).clamp(0.0, 255.0) as u8;
+            let g = (18.0 * vignette).clamp(0.0, 255.0) as u8;
+            let b = (26.0 * vignette).clamp(0.0, 255.0) as u8;
             let idx = ((y * width + x) * 4) as usize;
-            pixels[idx] = col[0].clamp(0.0, 255.0) as u8;
-            pixels[idx + 1] = col[1].clamp(0.0, 255.0) as u8;
-            pixels[idx + 2] = col[2].clamp(0.0, 255.0) as u8;
+            pixels[idx] = r;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = b;
             pixels[idx + 3] = 255;
         }
     }
@@ -707,23 +646,6 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
-}
-
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    if (edge1 - edge0).abs() < f32::EPSILON {
-        return 0.0;
-    }
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn hash_u32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^= x >> 16;
-    x
 }
 
 fn hash_pieces(pieces: &[PieceState]) -> u64 {
@@ -820,6 +742,7 @@ mod tests {
             offline_mode: true,
             enable_librqbit: false,
             force_simulated_player: true,
+            allow_simulated_player_fallback: true,
         })
         .expect("start offline simulated live hooks");
         let mut app = anineko_app::AninekoApp::new(paths, live.clone());

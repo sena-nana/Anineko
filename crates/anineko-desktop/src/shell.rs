@@ -496,6 +496,7 @@ impl AninekoShell {
         self.app
             .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
         self.app.request_bangumi_session_restore();
+        self.app.bangumi_hydrating = true;
 
         let services = self.app.services();
         let (tx, rx) = mpsc::channel();
@@ -503,10 +504,7 @@ impl AninekoShell {
         let _ = std::thread::Builder::new()
             .name("anineko-bangumi-hydrate".into())
             .spawn(move || {
-                let payload = fetch_bangumi_hydration(
-                    services.as_ref(),
-                    &[400_602, 464_376, 467_461, 328_609, 431_767],
-                );
+                let payload = fetch_bangumi_hydration(services.as_ref(), &[]);
                 let _ = tx.send(payload);
             });
     }
@@ -1130,7 +1128,13 @@ impl RuntimeProgram for AninekoShell {
                     Arc::new(NoopServiceHooks)
                 }
             };
-        let app = AninekoApp::load_or_default(paths, services).unwrap_or_default();
+        let app = match AninekoApp::load_or_default(paths.clone(), Arc::clone(&services)) {
+            Ok(app) => app,
+            Err(err) => {
+                eprintln!("Anineko settings load error (using defaults): {err}");
+                AninekoApp::new(paths, services)
+            }
+        };
         let mut shell = Self::mount(app)?;
         shell.enable_live_polling();
         Ok((shell, Vec::new()))
@@ -1363,15 +1367,25 @@ impl RuntimeProgram for AninekoShell {
         let mut needs_redraw = false;
 
         // 1. Check if background live Bangumi hydration completed.
-        if let Some(rx) = &self.hydration_rx
-            && let Ok(payload) = rx.try_recv()
-        {
-            self.hydration_rx = None;
-            if self.app.apply_bangumi_hydration(payload) {
-                let _ = self.remount_chrome();
-                let _ = self.remount_active_page();
-                let _ = self.document.context_mut().flush_reactive();
-                needs_redraw = true;
+        if let Some(rx) = &self.hydration_rx {
+            match rx.try_recv() {
+                Ok(payload) => {
+                    self.hydration_rx = None;
+                    self.app.bangumi_hydrating = false;
+                    let _ = self.app.apply_bangumi_hydration(payload);
+                    let _ = self.remount_chrome();
+                    let _ = self.remount_active_page();
+                    let _ = self.document.context_mut().flush_reactive();
+                    needs_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.hydration_rx = None;
+                    self.app.bangumi_hydrating = false;
+                    let _ = self.remount_active_page();
+                    let _ = self.document.context_mut().flush_reactive();
+                    needs_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -1480,7 +1494,11 @@ impl RuntimeProgram for AninekoShell {
 /// - Watch view: soft azure pill `← 返回` + active anime title
 fn build_top_leading(app: &AninekoApp) -> view::AnyView {
     if matches!(app.route, Route::Watch(_)) {
-        let title = app.active_watch_subject().display_title().to_owned();
+        let title = app
+            .active_watch_subject_opt()
+            .map(|s| s.display_title().to_owned())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "观看".to_owned());
         let mut back_btn = secondary_button("返回", ControlSize::Small).icon(BACK_ICON);
         back_btn.style.radius = Some(RadiusTier::Full);
         {
@@ -1705,12 +1723,6 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
         l.align_items = AlignSpec::Center;
     }))
     .children((
-        view::widget(ghost_button("填入示例磁链", ControlSize::Small)).on_cx::<Activate>(
-            move |_, _, _| {
-                uri_sig.set("magnet:?xt=urn:btih:778899aabbccddeeff00112233445566778899aa".into());
-                title_sig.set("[LoliHouse] 葬送的芙莉莲 - 10 [1080p HEVC-10bit]".into());
-            },
-        ),
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, AppAction::CloseNewDownloadDialog);
         }),
@@ -1725,8 +1737,8 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
                     AppAction::EnqueueDownload(NewDownloadDraft {
                         uri,
                         title_hint,
-                        subject_id: Some(400_602),
-                        episode_number: Some(10),
+                        subject_id: None,
+                        episode_number: None,
                         intent: StorageIntent::PermanentLibrary,
                         start_paused: false,
                     }),
@@ -2356,7 +2368,7 @@ fn collect_visible_subjects(app: &AninekoApp) -> Vec<&BangumiSubject> {
                 .collect(),
             DiscoverTab::Index => app.filtered_index_subjects().into_iter().take(25).collect(),
         },
-        Route::Watch(_) => vec![app.active_watch_subject()],
+        Route::Watch(_) => app.active_watch_subject_opt().into_iter().collect(),
         Route::Library => {
             let mut seen = HashSet::new();
             app.filtered_local_library_groups()

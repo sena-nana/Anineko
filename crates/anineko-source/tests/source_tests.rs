@@ -425,3 +425,11 @@ fn mikan_and_dmhy_providers_fetch_rss_over_loopback_http() {
 
     handle.join().expect("server thread done");
 }
+
+#[test]
+fn default_aggregator_registers_only_real_providers_without_mock_hls() {
+    let agg = SourceAggregator::with_default_providers();
+    let ids = agg.provider_ids();
+    assert_eq!(ids, vec!["mikan", "dmhy"]);
+    assert!(!ids.contains(&"online-hls-mock"));
+}

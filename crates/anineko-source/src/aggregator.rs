@@ -7,7 +7,6 @@ use anineko_core::{MediaSourceItem, parse_anime_title};
 
 use crate::dmhy::DmhyProvider;
 use crate::mikan::MikanProvider;
-use crate::online::{MockHlsAdapter, OnlineSourceProvider};
 use crate::scorer::{SourcePreference, rank_source_items};
 use crate::{MediaSourceProvider, SourceError, SourceQuery};
 
@@ -54,15 +53,12 @@ impl SourceAggregator {
         }
     }
 
-    /// Creates an aggregator pre-populated with Mikan Project, DMHY, and the stub HLS provider.
+    /// Creates an aggregator pre-populated with real RSS providers (Mikan Project and DMHY).
     #[must_use]
     pub fn with_default_providers() -> Self {
         Self::new()
             .with_provider(Box::new(MikanProvider::default()))
             .with_provider(Box::new(DmhyProvider::default()))
-            .with_provider(Box::new(OnlineSourceProvider::new(
-                MockHlsAdapter::default(),
-            )))
     }
 
     /// Registers a provider in place.
