@@ -13,17 +13,18 @@
 //!   using a lively full-pill solid azure blue active capsule.
 //! - Full-window `OverlayHost` (`CommandPalette` + New Download / Add Library / Bangumi Account `Dialog`s) and `ToastStack`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anineko_app::{
-    AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, DiscoverTab,
-    LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState, Route, ToastSeverity,
-    WatchViewportMode, fetch_bangumi_hydration,
+    AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, DeleteConfirmTarget,
+    DiscoverTab, LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState, Route,
+    ToastSeverity, WatchViewportMode, compact_display_path, fetch_bangumi_hydration,
 };
 use anineko_core::{AppPaths, BangumiSubject, CollectionStatus, StorageIntent, ThemePreference};
-use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
+use nana_ui::runtime::view::{self, IntoView, Signal, signal, switch, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
     ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
@@ -105,6 +106,14 @@ impl BangumiDialogSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileDialogPurpose {
+    LocalLibraryFolder,
+    LocalLibraryFile,
+    StreamCacheDir,
+    PermanentLibraryDir,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SavedWindowBounds {
     position: (f32, f32),
@@ -141,9 +150,16 @@ pub(crate) struct AninekoShell {
     bangumi_token_sig: Signal<String>,
     bangumi_oauth_id_sig: Signal<String>,
     bangumi_oauth_secret_sig: Signal<String>,
+    delete_dialog: Entity<Dialog>,
+    delete_dialog_body_host: StableNodeId,
+    delete_dialog_footer_host: StableNodeId,
+    mounted_delete_body: Option<MountedView>,
+    mounted_delete_footer: Option<MountedView>,
+    delete_files_sig: Signal<bool>,
     toast_stack: Entity<ToastStack>,
     last_toast_id: u64,
     file_dialog_req_id: u64,
+    pending_file_dialogs: HashMap<u64, FileDialogPurpose>,
     viewport_size: (f32, f32),
     last_window_geometry: Option<WindowGeometry>,
     saved_normal_bounds: Option<SavedWindowBounds>,
@@ -170,6 +186,7 @@ impl AninekoShell {
         let bangumi_token_sig = signal(String::new());
         let bangumi_oauth_id_sig = signal(app.bangumi_oauth_client_id.clone());
         let bangumi_oauth_secret_sig = signal(String::new());
+        let delete_files_sig = signal(app.delete_confirm_remove_files);
 
         let (
             _,
@@ -181,6 +198,8 @@ impl AninekoShell {
                     primary_host,
                     bangumi_body_host,
                     bangumi_footer_host,
+                    delete_body_host,
+                    delete_footer_host,
                 ),
                 (
                     overlay_entity,
@@ -188,6 +207,7 @@ impl AninekoShell {
                     dialog_entity,
                     add_lib_dialog_entity,
                     bangumi_dialog_entity,
+                    delete_dialog_entity,
                     toast_entity,
                 ),
             ),
@@ -198,11 +218,14 @@ impl AninekoShell {
             let primary_ref = view::node_ref();
             let bangumi_body_ref = view::node_ref();
             let bangumi_footer_ref = view::node_ref();
+            let delete_body_ref = view::node_ref();
+            let delete_footer_ref = view::node_ref();
             let overlay_ref = view::entity_ref::<OverlayHost>();
             let palette_ref = view::entity_ref::<CommandPalette>();
             let dialog_ref = view::entity_ref::<Dialog>();
             let add_lib_dialog_ref = view::entity_ref::<Dialog>();
             let bangumi_dialog_ref = view::entity_ref::<Dialog>();
+            let delete_dialog_ref = view::entity_ref::<Dialog>();
             let toast_ref = view::entity_ref::<ToastStack>();
 
             let leading_slot = view::widget(Stack::row(0.0).with_layout(|l| {
@@ -388,6 +411,29 @@ impl AninekoShell {
                         }
                     });
 
+            let delete_body_slot = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            )
+            .node_ref(delete_body_ref);
+            let delete_footer_slot = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .node_ref(delete_footer_ref);
+            let delete_dialog_view =
+                view::widget(Dialog::new("确认移除 / 删除").size(DialogSize::Medium))
+                    .entity_ref(delete_dialog_ref)
+                    .body(delete_body_slot)
+                    .footer(delete_footer_slot)
+                    .on_cx::<DialogToggled>(|_, ev, cx| {
+                        if !ev.open {
+                            send_action(cx, AppAction::CloseDeleteConfirmDialog);
+                        }
+                    });
+
             let mut overlay_host = OverlayHost::new();
             {
                 let l = Arc::make_mut(&mut overlay_host.style.layout);
@@ -396,7 +442,13 @@ impl AninekoShell {
             }
             let overlay_view = view::widget(overlay_host)
                 .entity_ref(overlay_ref)
-                .children((palette_view, new_dl_view, add_lib_view, bangumi_dialog_view));
+                .children((
+                    palette_view,
+                    new_dl_view,
+                    add_lib_view,
+                    bangumi_dialog_view,
+                    delete_dialog_view,
+                ));
 
             // Toast stack
             let mut toast_corner = ToastStack::new().max_visible(3).label("Anineko 通知");
@@ -426,6 +478,8 @@ impl AninekoShell {
                         primary_ref,
                         bangumi_body_ref,
                         bangumi_footer_ref,
+                        delete_body_ref,
+                        delete_footer_ref,
                     ),
                     (
                         overlay_ref,
@@ -433,6 +487,7 @@ impl AninekoShell {
                         dialog_ref,
                         add_lib_dialog_ref,
                         bangumi_dialog_ref,
+                        delete_dialog_ref,
                         toast_ref,
                     ),
                 ),
@@ -467,9 +522,16 @@ impl AninekoShell {
             bangumi_token_sig,
             bangumi_oauth_id_sig,
             bangumi_oauth_secret_sig,
+            delete_dialog: delete_dialog_entity,
+            delete_dialog_body_host: delete_body_host,
+            delete_dialog_footer_host: delete_footer_host,
+            mounted_delete_body: None,
+            mounted_delete_footer: None,
+            delete_files_sig,
             toast_stack: toast_entity,
             last_toast_id: 0,
             file_dialog_req_id: 0,
+            pending_file_dialogs: HashMap::new(),
             viewport_size: (1440.0, 900.0),
             last_window_geometry: None,
             saved_normal_bounds: None,
@@ -484,6 +546,7 @@ impl AninekoShell {
         shell.remount_chrome()?;
         shell.remount_active_page()?;
         shell.remount_bangumi_dialog()?;
+        shell.remount_delete_dialog()?;
         shell.place_toast_stack();
         Ok(shell)
     }
@@ -536,6 +599,7 @@ impl AninekoShell {
         let prev_dialog = self.app.new_download_dialog_open;
         let prev_add_lib_dialog = self.app.add_library_dialog_open;
         let prev_bangumi_dialog = self.app.bangumi_dialog_open;
+        let prev_delete_dialog = self.app.delete_confirm_target.is_some();
 
         let is_bangumi_text_edit = matches!(
             action,
@@ -586,8 +650,20 @@ impl AninekoShell {
                     | AppAction::SetBangumiTokenInput(_)
                     | AppAction::SetBangumiOAuthClientId(_)
                     | AppAction::SetBangumiOAuthClientSecret(_)
+                    | AppAction::OpenDeleteDownloadDialog(_)
+                    | AppAction::OpenDeleteLibraryEntryDialog(_)
+                    | AppAction::SetDeleteConfirmRemoveFiles(_)
+                    | AppAction::CloseDeleteConfirmDialog
                     | AppAction::DismissToast(_)
             );
+        let needs_delete_dialog_remount = matches!(
+            action,
+            AppAction::OpenDeleteDownloadDialog(_)
+                | AppAction::OpenDeleteLibraryEntryDialog(_)
+                | AppAction::SetDeleteConfirmRemoveFiles(_)
+                | AppAction::CloseDeleteConfirmDialog
+                | AppAction::ConfirmDeleteDialog
+        );
 
         let is_opening_bangumi = matches!(action, AppAction::OpenBangumiAccountDialog);
 
@@ -623,6 +699,13 @@ impl AninekoShell {
             self.remount_bangumi_dialog()?;
         }
 
+        let delete_dialog_open = self.app.delete_confirm_target.is_some();
+        if needs_delete_dialog_remount {
+            self.delete_files_sig
+                .set(self.app.delete_confirm_remove_files);
+            self.remount_delete_dialog()?;
+        }
+
         if self.app.command_palette_open != prev_palette {
             self.sync_overlay(self.palette_entity, self.app.command_palette_open)?;
         }
@@ -645,6 +728,10 @@ impl AninekoShell {
 
         if self.app.bangumi_dialog_open != prev_bangumi_dialog {
             self.sync_overlay(self.bangumi_dialog, self.app.bangumi_dialog_open)?;
+        }
+
+        if delete_dialog_open != prev_delete_dialog {
+            self.sync_overlay(self.delete_dialog, delete_dialog_open)?;
         }
 
         self.drain_pending_external_urls();
@@ -803,6 +890,23 @@ impl AninekoShell {
             Some(cx.mount_view(self.bangumi_dialog_body_host, || body_view)?);
         self.mounted_bangumi_footer =
             Some(cx.mount_view(self.bangumi_dialog_footer_host, || footer_view)?);
+        Ok(())
+    }
+
+    fn remount_delete_dialog(&mut self) -> Result<(), FrameworkError> {
+        let body_view = build_delete_dialog_body(&self.app, self.delete_files_sig);
+        let footer_view = build_delete_dialog_footer(&self.app);
+        let cx = self.document.context_mut();
+        if let Some(prev) = self.mounted_delete_body.take() {
+            prev.unmount(cx)?;
+        }
+        if let Some(prev) = self.mounted_delete_footer.take() {
+            prev.unmount(cx)?;
+        }
+        self.mounted_delete_body =
+            Some(cx.mount_view(self.delete_dialog_body_host, || body_view)?);
+        self.mounted_delete_footer =
+            Some(cx.mount_view(self.delete_dialog_footer_host, || footer_view)?);
         Ok(())
     }
 
@@ -1108,10 +1212,23 @@ impl AninekoShell {
                 id: WindowId::PRIMARY,
                 result,
             } => {
+                let purpose = self.pending_file_dialogs.remove(&result.id);
                 if let Some(picked) = result.paths.into_iter().next() {
                     let path_str = picked.to_string_lossy().into_owned();
-                    if let Err(err) = self.apply_action(AppAction::AddUserLibraryPath(path_str)) {
-                        eprintln!("Anineko local library folder pick error: {err}");
+                    let action = match purpose {
+                        Some(FileDialogPurpose::StreamCacheDir) => {
+                            AppAction::SetStreamCacheDir(path_str)
+                        }
+                        Some(FileDialogPurpose::PermanentLibraryDir) => {
+                            AppAction::SetPermanentLibraryDir(path_str)
+                        }
+                        Some(
+                            FileDialogPurpose::LocalLibraryFolder | FileDialogPurpose::LocalLibraryFile,
+                        )
+                        | None => AppAction::AddUserLibraryPath(path_str),
+                    };
+                    if let Err(err) = self.apply_action(action) {
+                        eprintln!("Anineko folder pick error: {err}");
                     }
                     return self.redraw_with_viewport_sync();
                 }
@@ -1210,6 +1327,126 @@ impl AninekoShell {
 
         needs_redraw
     }
+    fn handle_ui_msg(&mut self, message: UiMsg) -> RuntimeProgramUpdate {
+        match message {
+            UiMsg::RemoveToast { id, entity } => {
+                let _ = self
+                    .document
+                    .context_mut()
+                    .remove_toast(self.toast_stack, entity);
+                let _ = self.apply_action(AppAction::DismissToast(id));
+                return RuntimeProgramUpdate::redraw_all();
+            }
+            UiMsg::Action(action) => {
+                if let AppAction::SetWatchStageHovered(hovered) = action
+                    && self.app.watch_stage_hovered == hovered
+                {
+                    return RuntimeProgramUpdate::default();
+                }
+                if let Err(err) = self.apply_action(action) {
+                    eprintln!("Anineko UI update error: {err}");
+                }
+            }
+            UiMsg::ToggleThemeQuick => {
+                let next = match self.app.settings.theme {
+                    ThemePreference::Light => ThemePreference::Dark,
+                    ThemePreference::Dark | ThemePreference::System => ThemePreference::Light,
+                };
+                if let Err(err) = self.apply_action(AppAction::SetTheme(next)) {
+                    eprintln!("Anineko theme switch error: {err}");
+                }
+            }
+            UiMsg::PickLocalLibraryFolder => {
+                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
+                let req_id = self.file_dialog_req_id;
+                self.pending_file_dialogs
+                    .insert(req_id, FileDialogPurpose::LocalLibraryFolder);
+                let request = FileDialogRequest::new(req_id, FileDialogKind::PickFolder)
+                    .title("选择本地番剧目录");
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::OpenFileDialog {
+                        id: WindowId::PRIMARY,
+                        request,
+                    }],
+                    ..Default::default()
+                };
+            }
+            UiMsg::PickLocalLibraryFile => {
+                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
+                let req_id = self.file_dialog_req_id;
+                self.pending_file_dialogs
+                    .insert(req_id, FileDialogPurpose::LocalLibraryFile);
+                let request = FileDialogRequest::new(req_id, FileDialogKind::OpenFile)
+                    .title("选择本地动画视频文件")
+                    .filters([FileFilter::new(
+                        "视频文件",
+                        ["mkv", "mp4", "webm", "avi", "mov", "m4v"],
+                    )]);
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::OpenFileDialog {
+                        id: WindowId::PRIMARY,
+                        request,
+                    }],
+                    ..Default::default()
+                };
+            }
+            UiMsg::PickStreamCacheDir => {
+                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
+                let req_id = self.file_dialog_req_id;
+                self.pending_file_dialogs
+                    .insert(req_id, FileDialogPurpose::StreamCacheDir);
+                let mut request = FileDialogRequest::new(req_id, FileDialogKind::PickFolder)
+                    .title("选择临时流缓存文件夹");
+                let cur = Path::new(&self.app.settings.download.stream_cache_dir);
+                if cur.is_dir() {
+                    request = request.directory(cur);
+                }
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::OpenFileDialog {
+                        id: WindowId::PRIMARY,
+                        request,
+                    }],
+                    ..Default::default()
+                };
+            }
+            UiMsg::PickPermanentLibraryDir => {
+                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
+                let req_id = self.file_dialog_req_id;
+                self.pending_file_dialogs
+                    .insert(req_id, FileDialogPurpose::PermanentLibraryDir);
+                let mut request = FileDialogRequest::new(req_id, FileDialogKind::PickFolder)
+                    .title("选择永久媒体库根目录");
+                let cur = Path::new(&self.app.settings.download.permanent_library_dir);
+                if cur.is_dir() {
+                    request = request.directory(cur);
+                }
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::OpenFileDialog {
+                        id: WindowId::PRIMARY,
+                        request,
+                    }],
+                    ..Default::default()
+                };
+            }
+            UiMsg::OpenLocalPath(path) => {
+                if let Err(err) = open_local_path_in_explorer(&path) {
+                    self.app
+                        .push_toast("无法打开本地目录", Some(err), ToastSeverity::Error);
+                    let _ = self.sync_toasts();
+                    let _ = self.document.context_mut().flush_reactive();
+                }
+            }
+            UiMsg::OpenExternalUrl(url) => {
+                if let Err(err) = open_external_https_url(&url) {
+                    self.app
+                        .push_toast("无法打开外部链接", Some(err), ToastSeverity::Error);
+                    let _ = self.sync_toasts();
+                    let _ = self.document.context_mut().flush_reactive();
+                }
+            }
+        }
+        self.redraw_with_viewport_sync()
+    }
 }
 
 impl RuntimeProgram for AninekoShell {
@@ -1265,74 +1502,7 @@ impl RuntimeProgram for AninekoShell {
         message: Self::Message,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        match message {
-            UiMsg::RemoveToast { id, entity } => {
-                let _ = self
-                    .document
-                    .context_mut()
-                    .remove_toast(self.toast_stack, entity);
-                let _ = self.apply_action(AppAction::DismissToast(id));
-                return RuntimeProgramUpdate::redraw_all();
-            }
-            UiMsg::Action(action) => {
-                if let AppAction::SetWatchStageHovered(hovered) = action
-                    && self.app.watch_stage_hovered == hovered
-                {
-                    return RuntimeProgramUpdate::default();
-                }
-                if let Err(err) = self.apply_action(action) {
-                    eprintln!("Anineko UI update error: {err}");
-                }
-            }
-            UiMsg::ToggleThemeQuick => {
-                let next = match self.app.settings.theme {
-                    ThemePreference::Light => ThemePreference::Dark,
-                    ThemePreference::Dark | ThemePreference::System => ThemePreference::Light,
-                };
-                if let Err(err) = self.apply_action(AppAction::SetTheme(next)) {
-                    eprintln!("Anineko theme switch error: {err}");
-                }
-            }
-            UiMsg::PickLocalLibraryFolder => {
-                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
-                let request =
-                    FileDialogRequest::new(self.file_dialog_req_id, FileDialogKind::PickFolder)
-                        .title("选择本地番剧目录");
-                return RuntimeProgramUpdate {
-                    window_commands: vec![WindowCommand::OpenFileDialog {
-                        id: WindowId::PRIMARY,
-                        request,
-                    }],
-                    ..Default::default()
-                };
-            }
-            UiMsg::PickLocalLibraryFile => {
-                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
-                let request =
-                    FileDialogRequest::new(self.file_dialog_req_id, FileDialogKind::OpenFile)
-                        .title("选择本地动画视频文件")
-                        .filters([FileFilter::new(
-                            "视频文件",
-                            ["mkv", "mp4", "webm", "avi", "mov", "m4v"],
-                        )]);
-                return RuntimeProgramUpdate {
-                    window_commands: vec![WindowCommand::OpenFileDialog {
-                        id: WindowId::PRIMARY,
-                        request,
-                    }],
-                    ..Default::default()
-                };
-            }
-            UiMsg::OpenExternalUrl(url) => {
-                if let Err(err) = open_external_https_url(&url) {
-                    self.app
-                        .push_toast("无法打开外部链接", Some(err), ToastSeverity::Error);
-                    let _ = self.sync_toasts();
-                    let _ = self.document.context_mut().flush_reactive();
-                }
-            }
-        }
-        self.redraw_with_viewport_sync()
+        self.handle_ui_msg(message)
     }
 
     fn input_event(
@@ -1383,6 +1553,10 @@ impl RuntimeProgram for AninekoShell {
                     self.apply_action(AppAction::CloseBangumiAccountDialog)?;
                     return Ok(self.redraw_with_viewport_sync());
                 }
+                if self.app.delete_confirm_target.is_some() {
+                    self.apply_action(AppAction::CloseDeleteConfirmDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
                 if self.app.is_special_watch_viewport() {
                     self.apply_action(AppAction::ExitSpecialViewportMode)?;
                     return Ok(self.redraw_with_viewport_sync());
@@ -1393,10 +1567,22 @@ impl RuntimeProgram for AninekoShell {
             let modal_open = self.app.command_palette_open
                 || self.app.new_download_dialog_open
                 || self.app.add_library_dialog_open
-                || self.app.bangumi_dialog_open;
+                || self.app.bangumi_dialog_open
+                || self.app.delete_confirm_target.is_some();
             let doc_id = DocumentId::new(1).expect("non-zero document id");
             let text_focused = self.document.context().focused_text_input(doc_id).is_some();
             let plain_key = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.meta;
+
+            if matches!(self.app.route, Route::Cache)
+                && !modal_open
+                && !text_focused
+                && plain_key
+                && key.logical.0.eq_ignore_ascii_case("delete")
+                && let Some(selected_id) = self.app.selected_download_id.clone()
+            {
+                self.apply_action(AppAction::OpenDeleteDownloadDialog(selected_id))?;
+                return Ok(self.redraw_with_viewport_sync());
+            }
 
             if matches!(self.app.route, Route::Watch(_))
                 && !modal_open
@@ -2335,6 +2521,185 @@ fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
     }
 }
 
+fn build_delete_dialog_body(app: &AninekoApp, delete_files_sig: Signal<bool>) -> view::AnyView {
+    let Some(target) = &app.delete_confirm_target else {
+        return view::widget(Stack::column(0.0)).into_any();
+    };
+    let (heading, path_str, extra_note) = match target {
+        DeleteConfirmTarget::Download {
+            name,
+            intent,
+            save_dir,
+            ..
+        } => {
+            let domain = match intent {
+                StorageIntent::StreamCache => "临时流缓存任务",
+                StorageIntent::PermanentLibrary => "永久媒体库下载任务",
+            };
+            (
+                format!("移除{domain}：{name}"),
+                save_dir.as_str(),
+                "若不勾选删除磁盘文件，已下载的视频和做种目录将保留在磁盘上。",
+            )
+        }
+        DeleteConfirmTarget::ArchivedFile {
+            title,
+            file_path,
+            intent,
+        } => {
+            let domain = match intent {
+                StorageIntent::StreamCache => "流缓存文件",
+                StorageIntent::PermanentLibrary => "已归档媒体文件",
+            };
+            (
+                format!("移除{domain}：{title}"),
+                file_path.as_str(),
+                "若不勾选删除磁盘文件，仅从当前列表移除显示（下次扫描目录时会自动重新索引）。",
+            )
+        }
+    };
+
+    let info_card = view::widget(
+        Stack::column(6.0)
+            .width(LengthSpec::Fill)
+            .surface(SemanticColorRole::Subtle)
+            .border(SemanticColorRole::BorderSoft, 1.0)
+            .radius(RadiusTier::Md)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.padding_left = Some(LengthSpec::Px(12.0));
+                l.padding_right = Some(LengthSpec::Px(12.0));
+                l.padding_top = Some(LengthSpec::Px(10.0));
+                l.padding_bottom = Some(LengthSpec::Px(10.0));
+            }),
+    )
+    .children((
+        view::widget(styled_text(
+            heading,
+            TypeRole::Body,
+            TextWeight::Semibold,
+            None,
+            Some(2),
+        )),
+        view::widget(muted_text(format!(
+            "路径：{}",
+            compact_display_path(path_str, 52)
+        ))),
+    ));
+
+    let delete_toggle = switch("同时删除本地磁盘文件（不可恢复）")
+        .model(delete_files_sig)
+        .on_cx::<nana_ui::runtime::ToggleChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetDeleteConfirmRemoveFiles(ev.checked));
+        });
+
+    view::widget(
+        Stack::column(12.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((
+        info_card,
+        delete_toggle,
+        view::widget(muted_text(extra_note)),
+    ))
+    .into_any()
+}
+
+fn build_delete_dialog_footer(app: &AninekoApp) -> view::AnyView {
+    let remove_files = app.delete_confirm_remove_files;
+    let confirm_label = if remove_files {
+        "确认删除本地文件"
+    } else {
+        "仅移除任务"
+    };
+    let confirm_btn = nana_ui::runtime::Button::new(confirm_label)
+        .kind(if remove_files {
+            ButtonKind::Danger
+        } else {
+            ButtonKind::Primary
+        })
+        .size(ControlSize::Small);
+
+    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::End;
+        l.align_items = AlignSpec::Center;
+    }))
+    .children((
+        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::CloseDeleteConfirmDialog);
+        }),
+        view::widget(confirm_btn).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::ConfirmDeleteDialog);
+        }),
+    ))
+    .into_any()
+}
+
+/// Opens a directory in the OS file manager, or reveals a specific file when `raw_path` is a file.
+fn open_local_path_in_explorer(raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("路径包含非法控制字符".into());
+    }
+    let path = Path::new(trimmed);
+    let target = if path.is_file() {
+        (true, path.to_path_buf())
+    } else if path.is_dir() {
+        (false, path.to_path_buf())
+    } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+        (false, parent.to_path_buf())
+    } else {
+        return Err(format!("目标路径不存在：{trimmed}"));
+    };
+
+    #[cfg(windows)]
+    {
+        if target.0 {
+            use std::os::windows::process::CommandExt;
+            let sanitized = target.1.to_string_lossy().replace('"', "");
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{sanitized}\""))
+                .spawn()
+                .map_err(|e| format!("无法启动资源管理器：{e}"))?;
+            return Ok(());
+        }
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{PCWSTR, w};
+
+        let wide: Vec<u16> = OsStr::new(target.1.as_os_str())
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the synchronous ShellExecuteW call.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result.0 as isize) <= 32 {
+            return Err(format!("ShellExecuteW 返回错误码 {}", result.0 as isize));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Err("当前平台暂不支持打开本地文件夹".into())
+    }
+}
+
 /// Strictly validates an HTTPS URL and launches it in the OS default browser.
 fn open_external_https_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
@@ -2979,5 +3344,93 @@ mod tests {
             after_texts.iter().any(|t| t == "登录 Bangumi"),
             "disconnected top pill should appear after SessionMissing"
         );
+    }
+
+    #[test]
+    fn cache_task_selection_delete_dialog_and_file_dialog_purpose_routing() {
+        let root = std::env::temp_dir().join(format!(
+            "anineko-shell-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = AppPaths::from_root(root.clone());
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let app = AninekoApp::new(paths.clone(), Arc::new(anineko_app::NoopServiceHooks));
+        let mut shell = AninekoShell::mount(app).expect("mount shell");
+        shell
+            .apply_action(AppAction::Navigate(Route::Cache))
+            .expect("navigate to Cache");
+
+        let first_id = shell.app.catalog.downloads[0].id.clone();
+        let second_id = shell.app.catalog.downloads[1].id.clone();
+        shell
+            .apply_action(AppAction::SelectDownload(second_id.clone()))
+            .expect("select second download");
+        assert_eq!(shell.app.selected_download_id.as_ref(), Some(&second_id));
+
+        let active_overlay = |shell: &AninekoShell| {
+            shell
+                .document
+                .context()
+                .world()
+                .overlay_host(shell.overlay_host.stable_id())
+                .and_then(|state| state.active)
+        };
+
+        // Open delete confirm dialog -> activates delete_dialog overlay, defaults to keeping files.
+        shell
+            .apply_action(AppAction::OpenDeleteDownloadDialog(first_id.clone()))
+            .expect("open delete dialog");
+        assert_eq!(active_overlay(&shell), Some(shell.delete_dialog.stable_id()));
+        assert!(!shell.app.delete_confirm_remove_files);
+
+        shell
+            .apply_action(AppAction::SetDeleteConfirmRemoveFiles(true))
+            .expect("toggle delete local files");
+        assert!(shell.app.delete_confirm_remove_files);
+
+        shell
+            .apply_action(AppAction::ConfirmDeleteDialog)
+            .expect("confirm delete dialog");
+        assert!(shell.app.delete_confirm_target.is_none());
+        let dialog_open = shell
+            .document
+            .context()
+            .read(shell.delete_dialog, |d| d.open)
+            .expect("read delete dialog");
+        assert!(!dialog_open);
+        assert!(!shell.app.catalog.downloads.iter().any(|t| t.id == first_id));
+
+        // Multi-purpose FileDialogCompleted routing updates cache/library dirs without polluting user_library_dirs.
+        let picked_cache = root.join("picked_cache");
+        let picked_perm = root.join("picked_perm");
+        let _ = shell.handle_ui_msg(UiMsg::PickStreamCacheDir);
+        let cache_req_id = shell.file_dialog_req_id;
+        let _ = shell.handle_window_event(WindowEvent::FileDialogCompleted {
+            id: WindowId::PRIMARY,
+            result: nana_ui::FileDialogResult::selected(cache_req_id, vec![picked_cache.clone()]),
+        });
+        assert_eq!(
+            shell.app.settings.download.stream_cache_dir,
+            picked_cache.to_string_lossy().as_ref()
+        );
+        assert!(shell.app.settings.user_library_dirs.is_empty());
+
+        let _ = shell.handle_ui_msg(UiMsg::PickPermanentLibraryDir);
+        let perm_req_id = shell.file_dialog_req_id;
+        let _ = shell.handle_window_event(WindowEvent::FileDialogCompleted {
+            id: WindowId::PRIMARY,
+            result: nana_ui::FileDialogResult::selected(perm_req_id, vec![picked_perm.clone()]),
+        });
+        assert_eq!(
+            shell.app.settings.download.permanent_library_dir,
+            picked_perm.to_string_lossy().as_ref()
+        );
+        assert!(shell.app.settings.user_library_dirs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

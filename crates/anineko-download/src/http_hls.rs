@@ -455,6 +455,7 @@ impl HttpHlsDownloader {
             if delete_files {
                 let _ = fs::remove_file(&g.output_file);
                 let _ = fs::remove_file(&g.resume_meta_file);
+                let _ = fs::remove_dir(&g.save_dir);
             }
         }
         Ok(())

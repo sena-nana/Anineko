@@ -35,6 +35,9 @@ pub(crate) enum UiMsg {
     ToggleThemeQuick,
     PickLocalLibraryFolder,
     PickLocalLibraryFile,
+    PickStreamCacheDir,
+    PickPermanentLibraryDir,
+    OpenLocalPath(String),
     OpenExternalUrl(String),
     RemoveToast { id: u64, entity: Entity<Toast> },
 }

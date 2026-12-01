@@ -339,7 +339,8 @@ impl LibrqbitEngine {
             .session
             .get(TorrentIdOrHash::Id(librqbit_id))
             .ok_or_else(|| DownloadError::NotFound(id.clone()))?;
-        if !handle.is_paused() {
+        let is_errored = handle.stats().error.is_some();
+        if !handle.is_paused() && !is_errored {
             return Ok(());
         }
         self.session

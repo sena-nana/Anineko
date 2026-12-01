@@ -403,6 +403,15 @@ pub trait AppServiceHooks: Send + Sync {
     /// Updates global download speed limit mode.
     fn on_speed_limit_changed(&self, _mode: SpeedLimitMode) {}
 
+    /// Updates runtime download storage domain folders and/or stream cache quota.
+    fn on_storage_domains_changed(
+        &self,
+        _stream_cache_dir: &str,
+        _permanent_library_dir: &str,
+        _stream_cache_quota_gib: u32,
+    ) {
+    }
+
     /// Non-blocking poll of the latest throttled `DownloadManagerSnapshot`.
     fn poll_download_manager_snapshot(&self) -> Option<DownloadManagerSnapshot> {
         None

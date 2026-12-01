@@ -7,17 +7,20 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, DownloadFilter, DownloadInspectorTab, Route, backend_short_label,
+    AninekoApp, AppAction, DownloadFilter, DownloadInspectorTab, backend_short_label,
     compact_display_path, file_priority_label, format_bytes, format_ep, format_eta, format_speed,
+    resolve_task_local_video_path,
 };
 use anineko_core::{DownloadState, DownloadTaskSnapshot, SpeedLimitMode, StorageIntent};
+use nana_ui::ButtonKind;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
 use nana_ui::runtime::view::{self, IntoView, progress, select, signal, switch};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView,
-    JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PropertyGrid, PropertyRow, PropertySection,
-    RadiusTier, ScrollAxes, ScrollView, SelectChanged, SelectOption, SemanticColorRole, Stack,
-    Table, TableCell, TableRow, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
+    Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView, IconButton,
+    JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec,
+    PropertyGrid, PropertyRow, PropertySection, RadiusTier, ScrollAxes, ScrollView, SelectChanged,
+    SelectOption, SemanticColorRole, Stack, Table, TableCell, TableRow, TextChanged, TextInput,
+    ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
@@ -26,12 +29,14 @@ use crate::capsule::{
     status_dot, subtle_row, surface_panel, warning_pill_badge,
 };
 use crate::design::{
-    ARCHIVE_ICON, CHART_LINE_ICON, FILES_ICON, HAIRLINE, LINK_ICON, PAUSE_ICON, PLAY_ICON,
-    PLUS_ICON, TRASH_ICON, USERS_ICON, body_text, ghost_button, hairline_divider, meta_text,
-    muted_text, primary_button, quiet_badge, secondary_button, section_header, styled_text,
+    ARCHIVE_ICON, CHART_LINE_ICON, FILES_ICON, FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON, PAUSE_ICON,
+    PLAY_ICON, PLUS_ICON, REFRESH_ICON, TRASH_ICON, USERS_ICON, body_text, ghost_button,
+    hairline_divider, meta_text, muted_text, overlay_hit_button, primary_button, quiet_badge,
+    secondary_button, section_header, styled_text,
 };
 use crate::textures::PIECE_MAP_SLOT;
-use crate::views::send_action;
+use crate::theme::paint_rgba;
+use crate::views::{UiMsg, send_action};
 
 /// Fixed compact height for the bottom inspector panel so the speed chart,
 /// BT Piece Map, and PropertyGrid sit snugly without empty void while the
@@ -167,6 +172,13 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
                 format!("流缓存 {} / {} GiB", format_bytes(cache_bytes), quota_gib),
                 false,
             ),
+            view::widget(ghost_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+                .on_cx::<Activate>({
+                    let dir = app.settings.download.stream_cache_dir.clone();
+                    move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+                }),
+            view::widget(ghost_button("更改目录", ControlSize::Small))
+                .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir)),
             view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))),
             search_box,
         ))
@@ -252,7 +264,29 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                 l.align_items = AlignSpec::Stretch;
             }))
             .children((
-                view::widget(muted_text("永久媒体库 (Windows NTFS Hardlink)")),
+                view::widget(Stack::row(8.0).with_layout(|l| {
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((
+                    view::widget(muted_text("永久媒体库 (Windows NTFS Hardlink)")),
+                    view::widget(Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                        .children((
+                            view::widget(
+                                ghost_button("打开", ControlSize::Small).icon(FOLDER_OPEN_ICON),
+                            )
+                            .on_cx::<Activate>({
+                                let dir = app.settings.download.permanent_library_dir.clone();
+                                move |_, _, cx| {
+                                    cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()));
+                                }
+                            }),
+                            view::widget(ghost_button("更改", ControlSize::Small))
+                                .on_cx::<Activate>(|_, _, cx| {
+                                    cx.dispatch_program_all(UiMsg::PickPermanentLibraryDir);
+                                }),
+                        )),
+                )),
                 view::widget(styled_text(
                     format!("{} · 同卷零冗余保做种", format_bytes(perm_bytes)),
                     TypeRole::Section,
@@ -260,6 +294,10 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                     None,
                     Some(1),
                 )),
+                view::widget(muted_text(compact_display_path(
+                    &app.settings.download.permanent_library_dir,
+                    44,
+                ))),
                 progress(1.0)
                     .value(perm_ratio)
                     .thickness(5.0)
@@ -272,10 +310,32 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                 l.align_items = AlignSpec::Stretch;
             }))
             .children((
-                view::widget(muted_text(format!(
-                    "边下边播临时流缓存 (LRU 配额 {} GiB)",
-                    app.settings.download.stream_cache_quota_gib
-                ))),
+                view::widget(Stack::row(8.0).with_layout(|l| {
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((
+                    view::widget(muted_text(format!(
+                        "边下边播临时流缓存 (LRU 配额 {} GiB)",
+                        app.settings.download.stream_cache_quota_gib
+                    ))),
+                    view::widget(Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                        .children((
+                            view::widget(
+                                ghost_button("打开", ControlSize::Small).icon(FOLDER_OPEN_ICON),
+                            )
+                            .on_cx::<Activate>({
+                                let dir = app.settings.download.stream_cache_dir.clone();
+                                move |_, _, cx| {
+                                    cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()));
+                                }
+                            }),
+                            view::widget(ghost_button("更改", ControlSize::Small))
+                                .on_cx::<Activate>(|_, _, cx| {
+                                    cx.dispatch_program_all(UiMsg::PickStreamCacheDir);
+                                }),
+                        )),
+                )),
                 view::widget(styled_text(
                     format!(
                         "{} / {} GiB",
@@ -287,6 +347,10 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                     None,
                     Some(1),
                 )),
+                view::widget(muted_text(compact_display_path(
+                    &app.settings.download.stream_cache_dir,
+                    44,
+                ))),
                 progress(1.0)
                     .value(cache_fill)
                     .thickness(5.0)
@@ -395,6 +459,35 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                             );
                         }
                     }),
+                view::widget({
+                    let mut btn = IconButton::new(FOLDER_OPEN_ICON, "打开所在目录")
+                        .kind(ButtonKind::Ghost)
+                        .size(ControlSize::Small)
+                        .with_tooltip("在资源管理器中定位文件");
+                    btn.icon_size = Some(15.0);
+                    btn
+                })
+                .on_cx::<Activate>({
+                    let path = entry.file_path.clone();
+                    move |_, _, cx| {
+                        cx.dispatch_program_all(UiMsg::OpenLocalPath(path.clone()));
+                    }
+                }),
+                view::widget({
+                    let mut btn = IconButton::new(TRASH_ICON, "删除归档文件")
+                        .kind(ButtonKind::Ghost)
+                        .size(ControlSize::Small)
+                        .with_tooltip("移除列表或删除本地文件");
+                    btn.icon_size = Some(15.0);
+                    btn.style.foreground = Some(SemanticColorRole::Danger);
+                    btn
+                })
+                .on_cx::<Activate>({
+                    let path = entry.file_path.clone();
+                    move |_, _, cx| {
+                        send_action(cx, AppAction::OpenDeleteLibraryEntryDialog(path.clone()));
+                    }
+                }),
             ));
             col.add(row);
         }
@@ -438,6 +531,7 @@ fn table_row_style(is_header: bool) -> NodeStyle {
     }
     style.border = Some(SemanticColorRole::BorderSoft);
     let l = Arc::make_mut(&mut style.layout);
+    l.position = PositionSpec::Relative;
     l.display = Some(DisplaySpec::Flex);
     l.direction = Some(FlexDirection::Row);
     l.align_items = AlignSpec::Center;
@@ -462,18 +556,18 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
 
     let header_row = view::widget(TableRow::new().style(table_row_style(true))).children((
         table_header_cell("任务名称 / 字幕组 / 存储域", None),
-        table_header_cell("协议", Some(48.0)),
-        table_header_cell("状态", Some(62.0)),
-        table_header_cell("进度", Some(52.0)),
-        table_header_cell("大小", Some(88.0)),
-        table_header_cell("下载速率", Some(82.0)),
-        table_header_cell("上传速率", Some(78.0)),
-        table_header_cell("Peers", Some(54.0)),
-        table_header_cell("ETA", Some(70.0)),
-        table_header_cell("操作", Some(68.0)),
+        table_header_cell("协议", Some(44.0)),
+        table_header_cell("状态", Some(58.0)),
+        table_header_cell("进度", Some(46.0)),
+        table_header_cell("大小", Some(76.0)),
+        table_header_cell("下载速率", Some(74.0)),
+        table_header_cell("上传速率", Some(70.0)),
+        table_header_cell("Peers", Some(50.0)),
+        table_header_cell("ETA", Some(62.0)),
+        table_header_cell("操作", Some(164.0)),
     ));
 
-    let mut table_widget = Table::new().label("缓存任务队列");
+    let mut table_widget = Table::new().label("缓存任务列表");
     {
         let l = Arc::make_mut(&mut table_widget.style.layout);
         l.display = Some(DisplaySpec::Flex);
@@ -507,20 +601,6 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         }
         for task in tasks {
             let tid = task.id.clone();
-            let sid = task.subject_id;
-            let task_name = task.name.clone();
-            let task_ep = task.episode_number.unwrap_or(1.0);
-            let local_video_path = task.hardlink_target.clone().or_else(|| {
-                task.files
-                    .iter()
-                    .find(|f| f.is_video)
-                    .map(|f| {
-                        std::path::Path::new(&task.save_dir)
-                            .join(&f.relative_path)
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-            });
             let selected = selected_id == Some(&task.id);
             let intent_tag = match task.intent {
                 StorageIntent::StreamCache => " [流缓存]",
@@ -530,36 +610,154 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             let pct = format!("{:.0}%", task.progress * 100.0);
             let peers = format!("{}/{}", task.connected_peers, task.connected_seeds);
 
-            let tid_click = tid.clone();
+            let local_video_path = resolve_task_local_video_path(task);
+            let open_target = local_video_path
+                .clone()
+                .unwrap_or_else(|| task.save_dir.clone());
+
+            let row_hit = overlay_hit_button(None, |s| {
+                s.interaction.hovered.background = Some(if selected {
+                    SemanticColorRole::SelectedHover
+                } else {
+                    SemanticColorRole::Hover
+                });
+                s.interaction.pressed.background = Some(if selected {
+                    SemanticColorRole::SelectedPressed
+                } else {
+                    SemanticColorRole::Active
+                });
+            });
+
+            let name_col = view::widget(Stack::column(2.0).with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.flex_basis = Some(LengthSpec::Px(0.0));
+                l.min_width = Some(LengthSpec::Px(180.0));
+                l.align_items = AlignSpec::Stretch;
+                l.pointer_events = Some(PointerEventsSpec::None);
+            }))
+            .with(|col| {
+                col.add(view::widget(styled_text(
+                    name_display,
+                    TypeRole::Body,
+                    if selected {
+                        TextWeight::Semibold
+                    } else {
+                        TextWeight::Regular
+                    },
+                    None,
+                    Some(1),
+                )));
+                if task.state == DownloadState::Error
+                    && let Some(err) = task.error_message.as_deref()
+                {
+                    col.add(view::widget(meta_text(err, SemanticColorRole::Danger)));
+                }
+            });
+
+            let state_color = match task.state {
+                DownloadState::Error => Some(SemanticColorRole::Danger),
+                DownloadState::Downloading | DownloadState::ResolvingMetadata => {
+                    Some(SemanticColorRole::Accent)
+                }
+                DownloadState::Completed | DownloadState::Seeding => {
+                    Some(SemanticColorRole::Success)
+                }
+                _ => None,
+            };
+
             let mut play_btn = if selected {
                 primary_button("播放", ControlSize::Small).icon(PLAY_ICON)
             } else {
                 secondary_button("播放", ControlSize::Small).icon(PLAY_ICON)
             };
-            if sid.is_none() && local_video_path.is_none() {
+            if task.subject_id.is_none()
+                && local_video_path.is_none()
+                && task.state == DownloadState::Error
+            {
                 play_btn.disabled = true;
             }
-            let play_wrap = view::widget(Stack::row(0.0).width(LengthSpec::Px(68.0)).with_layout(
-                |l| {
-                    l.flex_shrink = Some(0.0);
-                    l.align_items = AlignSpec::Center;
+
+            let is_error = task.state == DownloadState::Error;
+            let is_paused = task.state == DownloadState::Paused;
+            let is_completed = task.state == DownloadState::Completed;
+            let mut toggle_btn = IconButton::new(
+                if is_error {
+                    REFRESH_ICON
+                } else if is_paused || is_completed {
+                    PLAY_ICON
+                } else {
+                    PAUSE_ICON
                 },
-            ))
-            .children((view::widget(play_btn).on_cx::<Activate>(move |_, _, cx| {
-                if let Some(target_id) = sid {
-                    send_action(cx, AppAction::Navigate(Route::Watch(target_id)));
-                } else if let Some(path) = local_video_path.clone() {
-                    send_action(
-                        cx,
-                        AppAction::PlayLocalFile {
-                            subject_id: None,
-                            title: task_name.clone(),
-                            episode_number: task_ep,
-                            path,
-                        },
-                    );
-                }
-            }),));
+                if is_error {
+                    "重试任务"
+                } else if is_paused {
+                    "恢复任务"
+                } else {
+                    "暂停任务"
+                },
+            )
+            .kind(ButtonKind::Ghost)
+            .size(ControlSize::Small)
+            .with_tooltip(if is_error {
+                "重试"
+            } else if is_paused {
+                "恢复"
+            } else if is_completed {
+                "已完成"
+            } else {
+                "暂停"
+            });
+            toggle_btn.icon_size = Some(15.0);
+            if is_completed {
+                toggle_btn.disabled = true;
+            }
+
+            let mut open_dir_btn = IconButton::new(FOLDER_OPEN_ICON, "打开所在目录")
+                .kind(ButtonKind::Ghost)
+                .size(ControlSize::Small)
+                .with_tooltip("打开所在文件夹");
+            open_dir_btn.icon_size = Some(15.0);
+
+            let mut delete_btn = IconButton::new(TRASH_ICON, "删除任务")
+                .kind(ButtonKind::Ghost)
+                .size(ControlSize::Small)
+                .with_tooltip("移除或删除任务");
+            delete_btn.icon_size = Some(15.0);
+            delete_btn.style.foreground = Some(SemanticColorRole::Danger);
+
+            let actions_wrap = view::widget(
+                Stack::row(4.0)
+                    .width(LengthSpec::Px(164.0))
+                    .with_layout(|l| {
+                        l.flex_shrink = Some(0.0);
+                        l.align_items = AlignSpec::Center;
+                    }),
+            )
+            .children((
+                view::widget(play_btn).on_cx::<Activate>({
+                    let tid = tid.clone();
+                    move |_, _, cx| send_action(cx, AppAction::PlayDownloadTask(tid.clone()))
+                }),
+                view::widget(toggle_btn).on_cx::<Activate>({
+                    let tid = tid.clone();
+                    move |_, _, cx| {
+                        if is_error || is_paused {
+                            send_action(cx, AppAction::ResumeDownload(tid.clone()));
+                        } else {
+                            send_action(cx, AppAction::PauseDownload(tid.clone()));
+                        }
+                    }
+                }),
+                view::widget(open_dir_btn).on_cx::<Activate>(move |_, _, cx| {
+                    cx.dispatch_program_all(UiMsg::OpenLocalPath(open_target.clone()));
+                }),
+                view::widget(delete_btn).on_cx::<Activate>({
+                    let tid = tid.clone();
+                    move |_, _, cx| {
+                        send_action(cx, AppAction::OpenDeleteDownloadDialog(tid.clone()));
+                    }
+                }),
+            ));
 
             let row = view::widget(
                 TableRow::new()
@@ -567,28 +765,20 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                     .style(table_row_style(false)),
             )
             .children((
-                table_body_cell(name_display, None, tid_click.clone()),
-                table_body_cell(
-                    backend_short_label(task.backend),
-                    Some(48.0),
-                    tid_click.clone(),
-                ),
-                table_body_cell(task.state.label_zh(), Some(62.0), tid_click.clone()),
-                table_body_cell(pct, Some(52.0), tid_click.clone()),
-                table_body_cell(
-                    format_bytes(task.total_bytes),
-                    Some(88.0),
-                    tid_click.clone(),
-                ),
-                table_body_cell(
-                    format_speed(task.download_bps),
-                    Some(82.0),
-                    tid_click.clone(),
-                ),
-                table_body_cell(format_speed(task.upload_bps), Some(78.0), tid_click.clone()),
-                table_body_cell(peers, Some(54.0), tid_click.clone()),
-                table_body_cell(format_eta(task.eta_secs), Some(70.0), tid_click),
-                play_wrap,
+                view::widget(row_hit).on_cx::<Activate>({
+                    let tid = tid.clone();
+                    move |_, _, cx| send_action(cx, AppAction::SelectDownload(tid.clone()))
+                }),
+                name_col,
+                table_passive_cell(backend_short_label(task.backend), 44.0, None),
+                table_passive_cell(task.state.label_zh(), 58.0, state_color),
+                table_passive_cell(pct, 46.0, None),
+                table_passive_cell(format_bytes(task.total_bytes), 76.0, None),
+                table_passive_cell(format_speed(task.download_bps), 74.0, None),
+                table_passive_cell(format_speed(task.upload_bps), 70.0, None),
+                table_passive_cell(peers, 50.0, None),
+                table_passive_cell(format_eta(task.eta_secs), 62.0, None),
+                actions_wrap,
             ));
             tbl.add(row);
         }
@@ -631,29 +821,34 @@ fn table_header_cell(label: &str, width_px: Option<f32>) -> view::El<TableCell> 
     } else {
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(200.0));
+        l.min_width = Some(LengthSpec::Px(180.0));
     }
     view::widget(cell)
 }
 
-fn table_body_cell(
+fn table_passive_cell(
     value: impl Into<String>,
-    width_px: Option<f32>,
-    task_id: anineko_core::DownloadId,
-) -> view::El<TableCell> {
-    let mut cell = TableCell::new(value.into());
-    let l = Arc::make_mut(&mut cell.style.layout);
-    if let Some(w) = width_px {
-        l.width = Some(LengthSpec::Px(w));
-        l.flex_shrink = Some(0.0);
-    } else {
-        l.flex_grow = Some(1.0);
-        l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(200.0));
+    width_px: f32,
+    color: Option<SemanticColorRole>,
+) -> view::AnyView {
+    let mut txt = styled_text(value, TypeRole::Meta, TextWeight::Medium, color, Some(1));
+    {
+        let l = Arc::make_mut(&mut txt.style.layout);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        l.pointer_events = Some(PointerEventsSpec::None);
     }
-    view::widget(cell).on_cx::<Activate>(move |_, _, cx| {
-        send_action(cx, AppAction::SelectDownload(task_id.clone()));
-    })
+    view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(width_px))
+            .with_layout(|l| {
+                l.flex_shrink = Some(0.0);
+                l.align_items = AlignSpec::Center;
+                l.overflow_x = OverflowSpec::Hidden;
+                l.pointer_events = Some(PointerEventsSpec::None);
+            }),
+    )
+    .children((view::widget(txt),))
+    .into_any()
 }
 
 fn build_inspector(app: &AninekoApp) -> view::AnyView {
@@ -685,35 +880,87 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     let quick_actions: view::AnyView = if let Some(t) = task {
         let tid = t.id.clone();
         let is_paused = t.state == DownloadState::Paused;
-        let sub_id = t.subject_id;
+        let is_error = t.state == DownloadState::Error;
+        let is_completed = t.state == DownloadState::Completed;
+        let open_target = resolve_task_local_video_path(t).unwrap_or_else(|| t.save_dir.clone());
+        let mut toggle_btn = secondary_button(
+            if is_error {
+                "重试"
+            } else if is_paused {
+                "恢复"
+            } else {
+                "暂停"
+            },
+            ControlSize::Small,
+        );
+        Arc::make_mut(&mut toggle_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+        if is_completed {
+            toggle_btn.disabled = true;
+        }
+
+        let mut watch_btn = ghost_button("立即观看", ControlSize::Small);
+        Arc::make_mut(&mut watch_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+
+        let mut open_dir_btn = IconButton::new(FOLDER_OPEN_ICON, "打开所在目录")
+            .kind(ButtonKind::Ghost)
+            .size(ControlSize::Small)
+            .with_tooltip("打开所在文件夹");
+        open_dir_btn.icon_size = Some(15.0);
+
+        let mut del_btn = IconButton::new(TRASH_ICON, "删除任务")
+            .kind(ButtonKind::Ghost)
+            .size(ControlSize::Small)
+            .with_tooltip("移除或删除任务");
+        del_btn.icon_size = Some(15.0);
+        del_btn.style.foreground = Some(SemanticColorRole::Danger);
+
         view::widget(Stack::row(6.0).with_layout(|l| {
             l.align_items = AlignSpec::Center;
             l.flex_shrink = Some(0.0);
         }))
         .children((
-            view::widget(secondary_button(
-                if is_paused { "恢复" } else { "暂停" },
-                ControlSize::Small,
-            ))
-            .on_cx::<Activate>(move |_, _, cx| {
-                if is_paused {
-                    send_action(cx, AppAction::ResumeDownload(tid.clone()));
-                } else {
-                    send_action(cx, AppAction::PauseDownload(tid.clone()));
+            view::widget(toggle_btn).on_cx::<Activate>({
+                let tid = tid.clone();
+                move |_, _, cx| {
+                    if is_paused || is_error {
+                        send_action(cx, AppAction::ResumeDownload(tid.clone()));
+                    } else {
+                        send_action(cx, AppAction::PauseDownload(tid.clone()));
+                    }
                 }
             }),
-            view::widget(ghost_button("立即观看", ControlSize::Small)).on_cx::<Activate>(
-                move |_, _, cx| {
-                    if let Some(sid) = sub_id {
-                        send_action(cx, AppAction::Navigate(Route::Watch(sid)));
-                    }
-                },
-            ),
+            view::widget(watch_btn).on_cx::<Activate>({
+                let tid = tid.clone();
+                move |_, _, cx| send_action(cx, AppAction::PlayDownloadTask(tid.clone()))
+            }),
+            view::widget(open_dir_btn).on_cx::<Activate>(move |_, _, cx| {
+                cx.dispatch_program_all(UiMsg::OpenLocalPath(open_target.clone()));
+            }),
+            view::widget(del_btn).on_cx::<Activate>(move |_, _, cx| {
+                send_action(cx, AppAction::OpenDeleteDownloadDialog(tid.clone()));
+            }),
         ))
         .into_any()
     } else {
         view::widget(Stack::row(0.0)).into_any()
     };
+
+    let mut title_txt = styled_text(
+        title_str,
+        TypeRole::Body,
+        TextWeight::Semibold,
+        None,
+        Some(1),
+    );
+    {
+        let l = Arc::make_mut(&mut title_txt.style.layout);
+        l.flex_grow = Some(1.0);
+        l.flex_shrink = Some(1.0);
+        l.flex_basis = Some(LengthSpec::Px(0.0));
+        l.min_width = Some(LengthSpec::Px(60.0));
+        l.overflow_x = OverflowSpec::Hidden;
+        l.white_space = WhiteSpaceSpec::Nowrap;
+    }
 
     let header = view::widget(
         Stack::row(12.0)
@@ -738,18 +985,11 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
         view::widget(Stack::row(10.0).with_layout(|l| {
             l.align_items = AlignSpec::Center;
             l.flex_grow = Some(1.0);
+            l.flex_shrink = Some(1.0);
             l.min_width = Some(LengthSpec::Px(0.0));
+            l.overflow_x = OverflowSpec::Hidden;
         }))
-        .children((
-            view::widget(styled_text(
-                title_str,
-                TypeRole::Body,
-                TextWeight::Semibold,
-                None,
-                Some(1),
-            )),
-            quick_actions,
-        )),
+        .children((view::widget(title_txt), quick_actions)),
         insp_tabs,
     ));
 
@@ -993,12 +1233,53 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
     )
     .children((prop_grid,));
 
-    view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
+    let grid = view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
         l.align_items = AlignSpec::Stretch;
         l.min_width = Some(LengthSpec::Px(0.0));
     }))
-    .children((chart_col, piece_col, prop_col))
-    .into_any()
+    .children((chart_col, piece_col, prop_col));
+
+    if let Some(err) = task.error_message.as_deref() {
+        let tid = task.id.clone();
+        let banner = view::widget(
+            Stack::row(10.0)
+                .width(LengthSpec::Fill)
+                .radius(RadiusTier::Md)
+                .border(SemanticColorRole::Danger, 1.0)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.padding_left = Some(LengthSpec::Px(12.0));
+                    l.padding_right = Some(LengthSpec::Px(12.0));
+                    l.padding_top = Some(LengthSpec::Px(8.0));
+                    l.padding_bottom = Some(LengthSpec::Px(8.0));
+                    l.paint_colors.background = Some(paint_rgba([0.90, 0.28, 0.43, 0.14]));
+                }),
+        )
+        .children((
+            view::widget(styled_text(
+                format!("任务异常：{err}"),
+                TypeRole::Meta,
+                TextWeight::Medium,
+                Some(SemanticColorRole::Danger),
+                Some(2),
+            )),
+            view::widget(secondary_button("重试任务", ControlSize::Small).icon(REFRESH_ICON))
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(cx, AppAction::ResumeDownload(tid.clone()));
+                }),
+        ));
+
+        return view::widget(
+            Stack::column(10.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| l.align_items = AlignSpec::Stretch),
+        )
+        .children((banner, grid))
+        .into_any();
+    }
+
+    grid.into_any()
 }
 
 fn build_inspector_files(task: &DownloadTaskSnapshot) -> view::AnyView {

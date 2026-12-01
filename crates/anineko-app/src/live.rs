@@ -1175,6 +1175,23 @@ impl AppServiceHooks for LiveServiceHooks {
         });
     }
 
+    fn on_storage_domains_changed(
+        &self,
+        stream_cache_dir: &str,
+        permanent_library_dir: &str,
+        stream_cache_quota_gib: u32,
+    ) {
+        let handle = self.downloads.clone();
+        let cache_dir = PathBuf::from(stream_cache_dir);
+        let perm_dir = PathBuf::from(permanent_library_dir);
+        let quota_bytes = u64::from(stream_cache_quota_gib.max(1)) * 1024 * 1024 * 1024;
+        self.tokio_rt.spawn(async move {
+            let _ = handle
+                .update_storage_domains(Some(cache_dir), Some(perm_dir), Some(quota_bytes))
+                .await;
+        });
+    }
+
     fn poll_download_manager_snapshot(&self) -> Option<DownloadManagerSnapshot> {
         let mut last_rev = self.last_dl_revision.lock().ok()?;
         self.downloads.latest_snapshot_if_newer(&mut last_rev)

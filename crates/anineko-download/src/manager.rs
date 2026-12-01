@@ -210,6 +210,12 @@ pub enum DownloadCommand {
         delete_files: bool,
         reply: oneshot::Sender<Result<(), DownloadError>>,
     },
+    UpdateStorageDomains {
+        stream_cache_dir: Option<PathBuf>,
+        permanent_library_dir: Option<PathBuf>,
+        stream_cache_quota_bytes: Option<u64>,
+        reply: oneshot::Sender<Result<(), DownloadError>>,
+    },
     FlushPersistence {
         reply: oneshot::Sender<Result<(), DownloadError>>,
     },
@@ -478,6 +484,25 @@ impl DownloadHandle {
         self.send_cmd(DownloadCommand::Remove {
             id,
             delete_files,
+            reply,
+        })
+        .await?;
+        rx.await
+            .map_err(|_| DownloadError::Engine("download manager dropped reply".to_owned()))?
+    }
+
+    /// Updates runtime storage domain roots and/or stream cache quota without restarting.
+    pub async fn update_storage_domains(
+        &self,
+        stream_cache_dir: Option<PathBuf>,
+        permanent_library_dir: Option<PathBuf>,
+        stream_cache_quota_bytes: Option<u64>,
+    ) -> Result<(), DownloadError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(DownloadCommand::UpdateStorageDomains {
+            stream_cache_dir,
+            permanent_library_dir,
+            stream_cache_quota_bytes,
             reply,
         })
         .await?;
@@ -920,6 +945,21 @@ impl ManagerActor {
                 let _ = reply.send(res);
                 (ok, ok)
             }
+            DownloadCommand::UpdateStorageDomains {
+                stream_cache_dir,
+                permanent_library_dir,
+                stream_cache_quota_bytes,
+                reply,
+            } => {
+                let res = self.cmd_update_storage_domains(
+                    stream_cache_dir,
+                    permanent_library_dir,
+                    stream_cache_quota_bytes,
+                );
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                (ok, ok)
+            }
             DownloadCommand::FlushPersistence { reply } => {
                 let _ = reply.send(self.persist_state());
                 (false, false)
@@ -1241,6 +1281,7 @@ impl ManagerActor {
             bridge.unregister_task(id);
         }
 
+        let record_save_dir = self.records.get(id).map(|r| r.save_dir.clone());
         let mut removed_any = false;
         if let Some(bt) = &self.torrent_engine
             && bt.contains_task(id)
@@ -1259,7 +1300,42 @@ impl ManagerActor {
         if !removed_any {
             return Err(DownloadError::NotFound(id.clone()));
         }
+
+        if delete_files
+            && let Some(save_dir) = record_save_dir
+            && save_dir
+                .parent()
+                .is_some_and(|p| p == self.domains.stream_cache_dir || p == self.domains.permanent_library_dir)
+        {
+            // Only remove if now empty so unrelated files are never deleted.
+            let _ = std::fs::remove_dir(&save_dir);
+        }
+
         self.persist_state()?;
+        Ok(())
+    }
+
+    fn cmd_update_storage_domains(
+        &mut self,
+        stream_cache_dir: Option<PathBuf>,
+        permanent_library_dir: Option<PathBuf>,
+        stream_cache_quota_bytes: Option<u64>,
+    ) -> Result<(), DownloadError> {
+        if let Some(dir) = &stream_cache_dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Some(dir) = &permanent_library_dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Some(dir) = stream_cache_dir {
+            self.domains.stream_cache_dir = dir;
+        }
+        if let Some(dir) = permanent_library_dir {
+            self.domains.permanent_library_dir = dir;
+        }
+        if let Some(quota) = stream_cache_quota_bytes {
+            self.domains.stream_cache_quota_bytes = quota.max(1024 * 1024);
+        }
         Ok(())
     }
 
@@ -2126,6 +2202,67 @@ mod tests {
             .expect("clear stream cache");
         assert_eq!(report.evicted_bytes, 4096);
         assert!(!stale_cache.exists());
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_storage_domains_routes_new_tasks_and_updates_quota() {
+        let root = unique_temp_root("update-domains");
+        let paths = AppPaths::from_root(root.clone());
+        let mut cfg =
+            DownloadManagerConfig::from_app_paths(paths.clone(), DownloadSettings::default());
+        cfg.enable_torrent_engine = false;
+        cfg.enable_stream_bridge = false;
+
+        let handle = DownloadManager::start(cfg).await.expect("start manager");
+
+        let new_cache = root.join("custom_cache");
+        let new_perm = root.join("custom_perm");
+        let custom_quota = 50u64 * 1024 * 1024 * 1024;
+        handle
+            .update_storage_domains(
+                Some(new_cache.clone()),
+                Some(new_perm.clone()),
+                Some(custom_quota),
+            )
+            .await
+            .expect("update storage domains");
+
+        assert!(new_cache.is_dir());
+        assert!(new_perm.is_dir());
+
+        let snap = handle.latest_snapshot();
+        assert_eq!(snap.stream_cache_quota_bytes, custom_quota);
+
+        let task_id = handle
+            .add_http(
+                AddDownloadRequest {
+                    uri: "https://example.invalid/anime/ep01.mkv".to_owned(),
+                    save_dir: PathBuf::new(),
+                    intent: StorageIntent::StreamCache,
+                    subject_id: Some(400_602),
+                    episode_number: Some(1.0),
+                    start_paused: true,
+                },
+                Some(2),
+            )
+            .await
+            .expect("add http task");
+
+        let snap2 = handle.latest_snapshot();
+        let task = snap2
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .expect("added task present");
+        assert!(
+            PathBuf::from(&task.save_dir).starts_with(&new_cache),
+            "new task save_dir {:?} should be inside updated cache dir {:?}",
+            task.save_dir,
+            new_cache
+        );
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);

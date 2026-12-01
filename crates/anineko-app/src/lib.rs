@@ -873,6 +873,22 @@ impl PlaybackSession {
     }
 }
 
+/// Target queued for the delete confirmation dialog in `缓存`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteConfirmTarget {
+    Download {
+        id: DownloadId,
+        name: String,
+        intent: StorageIntent,
+        save_dir: String,
+    },
+    ArchivedFile {
+        title: String,
+        file_path: String,
+        intent: StorageIntent,
+    },
+}
+
 /// All user and system actions dispatched through [`AninekoApp::dispatch`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppAction {
@@ -955,6 +971,16 @@ pub enum AppAction {
         id: DownloadId,
         delete_files: bool,
     },
+    PlayDownloadTask(DownloadId),
+    OpenDeleteDownloadDialog(DownloadId),
+    OpenDeleteLibraryEntryDialog(String),
+    SetDeleteConfirmRemoveFiles(bool),
+    CloseDeleteConfirmDialog,
+    ConfirmDeleteDialog,
+    RemoveLibraryEntry {
+        file_path: String,
+        delete_file: bool,
+    },
     PromoteDownloadToPermanent(DownloadId),
     SetFilePriority {
         id: DownloadId,
@@ -1022,6 +1048,9 @@ pub enum AppAction {
     CycleHdrMode,
     SetDhtEnabled(bool),
     SetStreamCacheQuota(u32),
+    SetStreamCacheDir(String),
+    SetPermanentLibraryDir(String),
+    ResetDownloadDirsToDefault,
     SaveSettings,
     ReloadSettings,
 }
@@ -1176,6 +1205,8 @@ pub struct AninekoApp {
     pub download_inspector_tab: DownloadInspectorTab,
     pub cache_inspector_open: bool,
     pub sequential_download_enabled: bool,
+    pub delete_confirm_target: Option<DeleteConfirmTarget>,
+    pub delete_confirm_remove_files: bool,
     pub dht_nodes: u32,
     pub free_disk_gib: f32,
     pub free_disk_bytes: u64,
@@ -1416,6 +1447,8 @@ impl AninekoApp {
             download_inspector_tab: DownloadInspectorTab::Overview,
             cache_inspector_open: true,
             sequential_download_enabled: true,
+            delete_confirm_target: None,
+            delete_confirm_remove_files: false,
             dht_nodes,
             free_disk_gib,
             free_disk_bytes,
@@ -2882,6 +2915,8 @@ impl AninekoApp {
                 let is_live = self.services.is_live_runtime();
                 if let Some(task) = self.catalog.downloads.iter_mut().find(|t| t.id == id) {
                     let was_done = task.progress >= 0.999;
+                    let was_error = task.state == DownloadState::Error;
+                    task.error_message = None;
                     task.state = if was_done {
                         DownloadState::Seeding
                     } else {
@@ -2895,7 +2930,15 @@ impl AninekoApp {
                     }
                     let name = task.name.clone();
                     self.services.on_download_resumed(&id);
-                    self.push_toast("已恢复任务", Some(name), ToastSeverity::Success);
+                    self.push_toast(
+                        if was_error {
+                            "正在重试任务"
+                        } else {
+                            "已恢复任务"
+                        },
+                        Some(name),
+                        ToastSeverity::Success,
+                    );
                 }
             }
             AppAction::PauseAllDownloads => {
@@ -2940,7 +2983,110 @@ impl AninekoApp {
                         self.selected_download_id =
                             self.catalog.downloads.first().map(|t| t.id.clone());
                     }
-                    self.push_toast("已移除下载任务", Some(removed.name), ToastSeverity::Info);
+                    if delete_files {
+                        self.request_local_library_rescan(false);
+                    }
+                    self.push_toast(
+                        if delete_files {
+                            "已移除任务并删除本地文件"
+                        } else {
+                            "已移除下载任务（保留本地文件）"
+                        },
+                        Some(removed.name),
+                        ToastSeverity::Info,
+                    );
+                }
+            }
+            AppAction::PlayDownloadTask(id) => {
+                self.play_download_task(&id);
+            }
+            AppAction::OpenDeleteDownloadDialog(id) => {
+                if let Some(task) = self.catalog.downloads.iter().find(|t| t.id == id) {
+                    self.delete_confirm_target = Some(DeleteConfirmTarget::Download {
+                        id: task.id.clone(),
+                        name: task.name.clone(),
+                        intent: task.intent,
+                        save_dir: task.save_dir.clone(),
+                    });
+                    self.delete_confirm_remove_files = false;
+                }
+            }
+            AppAction::OpenDeleteLibraryEntryDialog(file_path) => {
+                if let Some(entry) = self
+                    .catalog
+                    .library
+                    .iter()
+                    .find(|e| e.file_path == file_path)
+                {
+                    let ep_part = entry
+                        .episode
+                        .map_or_else(|| "合集".into(), |e| format!("第 {} 话", format_ep(e)));
+                    self.delete_confirm_target = Some(DeleteConfirmTarget::ArchivedFile {
+                        title: format!("{} · {ep_part}", entry.subject_title),
+                        file_path: entry.file_path.clone(),
+                        intent: entry.intent,
+                    });
+                    self.delete_confirm_remove_files = false;
+                }
+            }
+            AppAction::SetDeleteConfirmRemoveFiles(remove) => {
+                self.delete_confirm_remove_files = remove;
+            }
+            AppAction::CloseDeleteConfirmDialog => {
+                self.delete_confirm_target = None;
+                self.delete_confirm_remove_files = false;
+            }
+            AppAction::ConfirmDeleteDialog => {
+                let target = self.delete_confirm_target.take();
+                let delete_files = self.delete_confirm_remove_files;
+                self.delete_confirm_remove_files = false;
+                if let Some(target) = target {
+                    match target {
+                        DeleteConfirmTarget::Download { id, .. } => {
+                            self.dispatch(AppAction::RemoveDownload { id, delete_files });
+                        }
+                        DeleteConfirmTarget::ArchivedFile { file_path, .. } => {
+                            self.dispatch(AppAction::RemoveLibraryEntry {
+                                file_path,
+                                delete_file: delete_files,
+                            });
+                        }
+                    }
+                }
+            }
+            AppAction::RemoveLibraryEntry {
+                file_path,
+                delete_file,
+            } => {
+                if delete_file {
+                    match std::fs::remove_file(&file_path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            self.push_toast(
+                                "删除本地文件失败",
+                                Some(err.to_string()),
+                                ToastSeverity::Error,
+                            );
+                            return;
+                        }
+                    }
+                }
+                let before = self.catalog.library.len();
+                self.catalog.library.retain(|e| e.file_path != file_path);
+                if self.catalog.library.len() < before || delete_file {
+                    self.push_toast(
+                        if delete_file {
+                            "已删除归档文件"
+                        } else {
+                            "已从列表移除（保留本地文件）"
+                        },
+                        Some(compact_display_path(&file_path, 48)),
+                        ToastSeverity::Info,
+                    );
+                }
+                if delete_file {
+                    self.request_local_library_rescan(false);
                 }
             }
             AppAction::PromoteDownloadToPermanent(id) => {
@@ -3373,7 +3519,46 @@ impl AninekoApp {
                 self.settings.download.enable_dht = enabled;
             }
             AppAction::SetStreamCacheQuota(gib) => {
-                self.settings.download.stream_cache_quota_gib = gib.clamp(4, 200);
+                let clamped = gib.clamp(4, 512);
+                self.settings.download.stream_cache_quota_gib = clamped;
+                self.apply_storage_domain_change(
+                    &format!("已更新流缓存配额为 {clamped} GiB"),
+                    self.settings.download.stream_cache_dir.clone(),
+                );
+            }
+            AppAction::SetStreamCacheDir(raw_path) => {
+                self.update_download_dir(true, &raw_path);
+            }
+            AppAction::SetPermanentLibraryDir(raw_path) => {
+                self.update_download_dir(false, &raw_path);
+            }
+            AppAction::ResetDownloadDirsToDefault => {
+                let default_cache = self
+                    .paths
+                    .stream_cache_dir()
+                    .to_string_lossy()
+                    .into_owned();
+                let default_perm = self
+                    .paths
+                    .default_permanent_library_dir()
+                    .to_string_lossy()
+                    .into_owned();
+                if let Err(err) = std::fs::create_dir_all(&default_cache)
+                    .and_then(|()| std::fs::create_dir_all(&default_perm))
+                {
+                    self.push_toast(
+                        "恢复默认目录失败",
+                        Some(err.to_string()),
+                        ToastSeverity::Error,
+                    );
+                } else {
+                    self.settings.download.stream_cache_dir = default_cache;
+                    self.settings.download.permanent_library_dir = default_perm;
+                    self.apply_storage_domain_change(
+                        "已恢复默认缓存与媒体库目录",
+                        self.settings.download.stream_cache_dir.clone(),
+                    );
+                }
             }
             AppAction::SaveSettings => match save_settings(&self.paths, &self.settings) {
                 Ok(()) => self.push_toast(
@@ -5744,6 +5929,236 @@ impl AninekoApp {
         );
     }
 
+    fn play_download_task(&mut self, id: &DownloadId) {
+        let Some(task) = self.catalog.downloads.iter().find(|t| t.id == *id).cloned() else {
+            return;
+        };
+
+        let local_file = resolve_task_local_video_path(&task);
+        let parsed = parse_anime_title(&task.name);
+        let ep_num = task.episode_number.or(parsed.episode).unwrap_or(1.0);
+        let display_title = task
+            .subject_id
+            .and_then(|sid| self.subject(sid))
+            .map(|s| s.display_title().to_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if parsed.title.trim().is_empty() {
+                    task.name.clone()
+                } else {
+                    parsed.title.clone()
+                }
+            });
+
+        let is_complete =
+            matches!(task.state, DownloadState::Completed | DownloadState::Seeding)
+                || task.progress >= 0.999;
+
+        if is_complete && let Some(path) = local_file.as_deref() {
+            self.play_local_file(task.subject_id, &display_title, ep_num, path);
+            return;
+        }
+
+        if let Some(sid) = task.subject_id {
+            let ep_id = self
+                .subject(sid)
+                .and_then(|sub| {
+                    sub.episodes
+                        .iter()
+                        .find(|ep| (ep.number - ep_num).abs() < 0.05)
+                        .or_else(|| sub.episodes.first())
+                        .map(|ep| ep.id)
+                })
+                .unwrap_or_else(|| {
+                    sid.saturating_mul(1000)
+                        .saturating_add(ep_num.max(1.0).round() as u64)
+                });
+
+            if matches!(task.state, DownloadState::Paused | DownloadState::Error) {
+                self.dispatch(AppAction::ResumeDownload(task.id.clone()));
+            }
+
+            let file_idx = preferred_video_file_index(&task.files);
+            if self
+                .services
+                .submit_start_streaming(&task.id, file_idx, sid, ep_id)
+            {
+                self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                if !matches!(self.route, Route::Watch(_)) {
+                    self.previous_route = self.route;
+                }
+                let ep_title = self
+                    .subject(sid)
+                    .and_then(|sub| {
+                        sub.episodes
+                            .iter()
+                            .find(|ep| ep.id == ep_id)
+                            .map(|ep| ep.display_title().to_owned())
+                    })
+                    .unwrap_or_else(|| format!("第 {} 话", format_ep(ep_num)));
+                self.playback = PlaybackSession {
+                    subject_id: sid,
+                    episode_id: ep_id,
+                    episode_number: ep_num,
+                    episode_title: ep_title,
+                    source_label: format!("本地边下边播 · {}", compact_display_path(&task.name, 28)),
+                    stream_uri: String::new(),
+                    download_id: Some(task.id.clone()),
+                    state: PlaybackState::Buffering,
+                    position_secs: 0.0,
+                    duration_secs: 1440.0,
+                    buffered_until_secs: 0.0,
+                    buffer_speed_bps: task.download_bps,
+                    volume: self.settings.player.volume,
+                    muted: false,
+                    backend: if self.settings.player.prefer_dx12_zero_copy {
+                        VideoBackendKind::Dx12ZeroCopy
+                    } else {
+                        VideoBackendKind::CpuFallback
+                    },
+                    enhancement: self.playback.enhancement.clone(),
+                };
+                self.route = Route::Watch(sid);
+                self.push_toast(
+                    "正在启动本地边下边播",
+                    Some(display_title),
+                    ToastSeverity::Info,
+                );
+            } else if let Some(path) = local_file.as_deref() {
+                self.play_local_file(Some(sid), &display_title, ep_num, path);
+            } else {
+                if !matches!(self.route, Route::Watch(_)) {
+                    self.previous_route = self.route;
+                }
+                self.activate_watch_subject(sid, Some(ep_id), None, true);
+                self.route = Route::Watch(sid);
+            }
+            return;
+        }
+
+        if let Some(path) = local_file.as_deref() {
+            self.play_local_file(None, &display_title, ep_num, path);
+            return;
+        }
+
+        let synthetic_sid =
+            self.ensure_local_watch_subject(&display_title, ep_num, &task.save_dir);
+        let ep_id = self
+            .subject(synthetic_sid)
+            .and_then(|sub| sub.episodes.first().map(|ep| ep.id))
+            .unwrap_or_else(|| {
+                synthetic_sid
+                    .saturating_mul(1000)
+                    .saturating_add(ep_num.max(1.0).round() as u64)
+            });
+
+        if matches!(task.state, DownloadState::Paused | DownloadState::Error) {
+            self.dispatch(AppAction::ResumeDownload(task.id.clone()));
+        }
+
+        let file_idx = preferred_video_file_index(&task.files);
+        if self
+            .services
+            .submit_start_streaming(&task.id, file_idx, synthetic_sid, ep_id)
+        {
+            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+            if !matches!(self.route, Route::Watch(_)) {
+                self.previous_route = self.route;
+            }
+            self.playback = PlaybackSession {
+                subject_id: synthetic_sid,
+                episode_id: ep_id,
+                episode_number: ep_num,
+                episode_title: format!("第 {} 话", format_ep(ep_num)),
+                source_label: format!("本地边下边播 · {}", compact_display_path(&task.name, 28)),
+                stream_uri: String::new(),
+                download_id: Some(task.id.clone()),
+                state: PlaybackState::Buffering,
+                position_secs: 0.0,
+                duration_secs: 1440.0,
+                buffered_until_secs: 0.0,
+                buffer_speed_bps: task.download_bps,
+                volume: self.settings.player.volume,
+                muted: false,
+                backend: if self.settings.player.prefer_dx12_zero_copy {
+                    VideoBackendKind::Dx12ZeroCopy
+                } else {
+                    VideoBackendKind::CpuFallback
+                },
+                enhancement: self.playback.enhancement.clone(),
+            };
+            self.route = Route::Watch(synthetic_sid);
+            self.push_toast(
+                "正在启动本地边下边播",
+                Some(display_title),
+                ToastSeverity::Info,
+            );
+        } else {
+            self.push_toast(
+                "任务尚未下载完成或正在解析元数据，暂无法播放",
+                Some(task.name),
+                ToastSeverity::Warning,
+            );
+        }
+    }
+
+    fn update_download_dir(&mut self, is_stream_cache: bool, raw_path: &str) {
+        let trimmed = raw_path.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            self.push_toast("目录路径不能为空", None, ToastSeverity::Warning);
+            return;
+        }
+        let target = PathBuf::from(trimmed);
+        if let Err(err) = std::fs::create_dir_all(&target) {
+            self.push_toast(
+                "无法创建或访问所选目录",
+                Some(format!("{trimmed}（{err}）")),
+                ToastSeverity::Error,
+            );
+            return;
+        }
+        let normalized = target.to_string_lossy().into_owned();
+        if is_stream_cache {
+            self.settings.download.stream_cache_dir = normalized.clone();
+            self.apply_storage_domain_change("已更新临时流缓存目录", normalized);
+        } else {
+            self.settings.download.permanent_library_dir = normalized.clone();
+            self.apply_storage_domain_change("已更新永久媒体库目录", normalized);
+        }
+    }
+
+    fn apply_storage_domain_change(&mut self, toast_title: &str, detail: String) {
+        self.services.on_storage_domains_changed(
+            &self.settings.download.stream_cache_dir,
+            &self.settings.download.permanent_library_dir,
+            self.settings.download.stream_cache_quota_gib,
+        );
+        if self.services.is_live_runtime() {
+            self.free_disk_bytes =
+                available_disk_space_bytes(Path::new(&self.settings.download.permanent_library_dir))
+                    .or_else(|| {
+                        available_disk_space_bytes(Path::new(
+                            &self.settings.download.stream_cache_dir,
+                        ))
+                    })
+                    .unwrap_or(0);
+            self.free_disk_gib = self.free_disk_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+        }
+        match save_settings(&self.paths, &self.settings) {
+            Ok(()) => {
+                self.push_toast(toast_title, Some(detail), ToastSeverity::Success);
+            }
+            Err(err) => {
+                self.push_toast(
+                    "已更新当前运行目录，但保存设置失败",
+                    Some(err.to_string()),
+                    ToastSeverity::Warning,
+                );
+            }
+        }
+        self.request_local_library_rescan(false);
+    }
+
     fn ensure_local_watch_subject(
         &mut self,
         title: &str,
@@ -5895,6 +6310,30 @@ fn preferred_video_file_index(files: &[DownloadFileEntry]) -> usize {
         })
         .max_by_key(|f| f.size_bytes)
         .map_or(0, |f| f.index)
+}
+
+/// Resolves an existing local video file path for a download task (preferring hardlink target).
+#[must_use]
+pub fn resolve_task_local_video_path(task: &DownloadTaskSnapshot) -> Option<String> {
+    if let Some(hl) = task.hardlink_target.as_deref()
+        && Path::new(hl).is_file()
+    {
+        return Some(hl.to_owned());
+    }
+    let save_dir = Path::new(&task.save_dir);
+    for file in task.files.iter().filter(|f| f.is_video) {
+        let candidate = save_dir.join(&file.relative_path);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    for file in &task.files {
+        let candidate = save_dir.join(&file.relative_path);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn is_meaningful_genre_tag(tag: &str) -> bool {
@@ -8210,5 +8649,265 @@ mod tests {
         assert!(!app.bangumi_sync_busy);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn delete_confirm_dialog_and_library_removal_respect_delete_files_flag() {
+        let root = std::env::temp_dir().join(format!(
+            "anineko-app-delete-confirm-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = AppPaths::from_root(root.clone());
+        paths.ensure_dirs().expect("ensure dirs");
+
+        #[derive(Default)]
+        struct DeleteHook {
+            removed: std::sync::Mutex<Vec<(DownloadId, bool)>>,
+        }
+        impl AppServiceHooks for DeleteHook {
+            fn on_download_removed(&self, id: &DownloadId, delete_files: bool) {
+                self.removed
+                    .lock()
+                    .unwrap()
+                    .push((id.clone(), delete_files));
+            }
+        }
+
+        let hook = Arc::new(DeleteHook::default());
+        let mut app = AninekoApp::new(paths.clone(), hook.clone());
+        let first_id = app.catalog.downloads[0].id.clone();
+        let second_id = app.catalog.downloads[1].id.clone();
+
+        // Default is keep local files (false).
+        app.dispatch(AppAction::OpenDeleteDownloadDialog(first_id.clone()));
+        assert!(matches!(
+            app.delete_confirm_target,
+            Some(DeleteConfirmTarget::Download { .. })
+        ));
+        assert!(!app.delete_confirm_remove_files);
+
+        app.dispatch(AppAction::ConfirmDeleteDialog);
+        assert!(app.delete_confirm_target.is_none());
+        assert!(!app.catalog.downloads.iter().any(|t| t.id == first_id));
+        assert_eq!(*hook.removed.lock().unwrap(), vec![(first_id, false)]);
+
+        // Explicit toggle true deletes local files too.
+        app.dispatch(AppAction::OpenDeleteDownloadDialog(second_id.clone()));
+        app.dispatch(AppAction::SetDeleteConfirmRemoveFiles(true));
+        app.dispatch(AppAction::ConfirmDeleteDialog);
+        assert!(!app.catalog.downloads.iter().any(|t| t.id == second_id));
+        assert_eq!(hook.removed.lock().unwrap().last(), Some(&(second_id, true)));
+
+        // Archived library entry deletion: keep file vs delete real file on disk.
+        let kept_file = root.join("kept.mkv");
+        let deleted_file = root.join("deleted.mkv");
+        std::fs::write(&kept_file, b"keep").unwrap();
+        std::fs::write(&deleted_file, b"delete").unwrap();
+
+        app.catalog.library.push(anineko_core::LibraryEntry {
+            id: "lib-kept".into(),
+            subject_id: None,
+            subject_title: "Kept".into(),
+            season: 1,
+            episode: Some(1.0),
+            fansub_group: None,
+            file_path: kept_file.to_string_lossy().into_owned(),
+            source_seed_path: None,
+            size_bytes: 4,
+            is_hardlinked: false,
+            intent: StorageIntent::PermanentLibrary,
+            added_at_unix: 0,
+            last_accessed_unix: 0,
+        });
+        app.catalog.library.push(anineko_core::LibraryEntry {
+            id: "lib-del".into(),
+            subject_id: None,
+            subject_title: "Del".into(),
+            season: 1,
+            episode: Some(2.0),
+            fansub_group: None,
+            file_path: deleted_file.to_string_lossy().into_owned(),
+            source_seed_path: None,
+            size_bytes: 6,
+            is_hardlinked: false,
+            intent: StorageIntent::StreamCache,
+            added_at_unix: 0,
+            last_accessed_unix: 0,
+        });
+
+        app.dispatch(AppAction::OpenDeleteLibraryEntryDialog(
+            kept_file.to_string_lossy().into_owned(),
+        ));
+        app.dispatch(AppAction::ConfirmDeleteDialog);
+        assert!(kept_file.exists(), "kept file must stay on disk");
+        assert!(!app.catalog.library.iter().any(|e| e.id == "lib-kept"));
+
+        app.dispatch(AppAction::OpenDeleteLibraryEntryDialog(
+            deleted_file.to_string_lossy().into_owned(),
+        ));
+        app.dispatch(AppAction::SetDeleteConfirmRemoveFiles(true));
+        app.dispatch(AppAction::ConfirmDeleteDialog);
+        assert!(!deleted_file.exists(), "deleted file must be removed from disk");
+        assert!(!app.catalog.library.iter().any(|e| e.id == "lib-del"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_folder_actions_create_dirs_notify_hook_and_save_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "anineko-app-storage-dirs-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = AppPaths::from_root(root.clone());
+        paths.ensure_dirs().expect("ensure dirs");
+
+        #[derive(Default)]
+        struct StorageHook {
+            updates: std::sync::Mutex<Vec<(String, String, u32)>>,
+        }
+        impl AppServiceHooks for StorageHook {
+            fn on_storage_domains_changed(
+                &self,
+                stream_cache_dir: &str,
+                permanent_library_dir: &str,
+                stream_cache_quota_gib: u32,
+            ) {
+                self.updates.lock().unwrap().push((
+                    stream_cache_dir.to_owned(),
+                    permanent_library_dir.to_owned(),
+                    stream_cache_quota_gib,
+                ));
+            }
+        }
+
+        let hook = Arc::new(StorageHook::default());
+        let mut app = AninekoApp::new(paths.clone(), hook.clone());
+
+        let new_cache = root.join("my_cache");
+        let new_perm = root.join("my_library");
+        app.dispatch(AppAction::SetStreamCacheDir(
+            new_cache.to_string_lossy().into_owned(),
+        ));
+        assert!(new_cache.is_dir());
+        assert_eq!(
+            app.settings.download.stream_cache_dir,
+            new_cache.to_string_lossy().as_ref()
+        );
+
+        app.dispatch(AppAction::SetPermanentLibraryDir(
+            new_perm.to_string_lossy().into_owned(),
+        ));
+        assert!(new_perm.is_dir());
+        assert_eq!(
+            app.settings.download.permanent_library_dir,
+            new_perm.to_string_lossy().as_ref()
+        );
+
+        app.dispatch(AppAction::SetStreamCacheQuota(50));
+        assert_eq!(app.settings.download.stream_cache_quota_gib, 50);
+
+        // Settings must have been persisted automatically.
+        let reloaded = load_settings(&paths).expect("reload persisted settings");
+        assert_eq!(
+            reloaded.download.stream_cache_dir,
+            new_cache.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            reloaded.download.permanent_library_dir,
+            new_perm.to_string_lossy().as_ref()
+        );
+        assert_eq!(reloaded.download.stream_cache_quota_gib, 50);
+        assert_eq!(hook.updates.lock().unwrap().len(), 3);
+
+        // Reset restores default AppPaths folders.
+        app.dispatch(AppAction::ResetDownloadDirsToDefault);
+        assert_eq!(
+            app.settings.download.stream_cache_dir,
+            paths.stream_cache_dir().to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            app.settings.download.permanent_library_dir,
+            paths.default_permanent_library_dir().to_string_lossy().as_ref()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_download_task_and_resume_clear_error() {
+        let root = std::env::temp_dir().join(format!(
+            "anineko-app-play-task-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = AppPaths::from_root(root.clone());
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let mut app = AninekoApp::new(paths.clone(), Arc::new(NoopServiceHooks));
+        let video_file = root.join("ep07.mkv");
+        std::fs::write(&video_file, b"video").unwrap();
+
+        let task_id = DownloadId::new("dl-err-test");
+        app.catalog.downloads.push(DownloadTaskSnapshot {
+            id: task_id.clone(),
+            name: "[LoliHouse] Frieren - 07 [1080p].mkv".into(),
+            backend: DownloadBackendKind::HttpSegmented,
+            intent: StorageIntent::StreamCache,
+            state: DownloadState::Error,
+            subject_id: Some(400_602),
+            episode_number: Some(7.0),
+            info_hash: None,
+            source_uri: "https://example.invalid/ep07.mkv".into(),
+            save_dir: root.to_string_lossy().into_owned(),
+            hardlink_target: None,
+            total_bytes: 1000,
+            downloaded_bytes: 1000,
+            uploaded_bytes: 0,
+            download_bps: 0,
+            upload_bps: 0,
+            progress: 1.0,
+            eta_secs: None,
+            ratio: 0.0,
+            connected_peers: 0,
+            connected_seeds: 0,
+            total_pieces: 0,
+            piece_length: 0,
+            piece_states: Vec::new(),
+            files: vec![DownloadFileEntry {
+                index: 0,
+                relative_path: "ep07.mkv".into(),
+                size_bytes: 1000,
+                downloaded_bytes: 1000,
+                priority: FilePriority::Normal,
+                is_video: true,
+                parsed_episode: Some(7.0),
+            }],
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            speed_history: Vec::new(),
+            stream_url: None,
+            error_message: Some("HTTP 503".into()),
+            created_at_unix: 0,
+        });
+
+        app.dispatch(AppAction::ResumeDownload(task_id.clone()));
+        let resumed = app.catalog.downloads.iter().find(|t| t.id == task_id).unwrap();
+        assert!(resumed.error_message.is_none());
+        assert_ne!(resumed.state, DownloadState::Error);
+
+        app.dispatch(AppAction::PlayDownloadTask(task_id));
+        assert_eq!(app.route, Route::Watch(400_602));
+        assert!((app.playback.episode_number - 7.0).abs() < 0.05);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

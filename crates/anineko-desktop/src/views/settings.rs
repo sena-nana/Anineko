@@ -20,10 +20,10 @@ use crate::capsule::{
     warning_pill_badge,
 };
 use crate::design::{
-    GPU_ICON, MOON_ICON, REFRESH_ICON, SETTINGS_ICON, SUN_ICON, VSR_ICON, muted_text,
-    primary_button, quiet_badge, secondary_button, styled_text,
+    FOLDER_OPEN_ICON, GPU_ICON, MOON_ICON, REFRESH_ICON, SETTINGS_ICON, SUN_ICON, VSR_ICON,
+    muted_text, primary_button, quiet_badge, secondary_button, styled_text,
 };
-use crate::views::send_action;
+use crate::views::{UiMsg, send_action};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     // 1. Appearance & Windows Material Group
@@ -158,55 +158,124 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let hardlink_sig = signal(app.settings.download.auto_hardlink_on_complete);
     let dht_sig = signal(app.settings.download.enable_dht);
 
-    let download_group =
-        settings_group(
-            Some("纯 Rust 下载引擎 (librqbit) 与双域存储".into()),
-            vec![
-                group_row(
-                    settings_row("永久媒体库根目录")
-                        .hint(Some(Arc::from(
-                            app.settings.download.permanent_library_dir.as_str(),
-                        )))
-                        .control(accent_pill_badge("Jellyfin 规范", false)),
-                ),
-                group_row(
-                    settings_row("边下边播临时缓存配额")
-                        .hint(Some(Arc::from(
-                            app.settings.download.stream_cache_dir.as_str(),
-                        )))
-                        .control(view::widget(styled_text(
-                            format!("{} GiB (LRU)", app.settings.download.stream_cache_quota_gib),
-                            TypeRole::Body,
-                            TextWeight::Semibold,
-                            None,
-                            Some(1),
-                        ))),
-                ),
-                group_row(
-                    settings_row("下载完成自动创建 NTFS 硬链接")
-                        .hint(Some(Arc::from(
-                            "同卷调用 CreateHardLinkW 归档，原始做种文件零移动、零双倍占用",
-                        )))
-                        .control(switch("").model(hardlink_sig).on_cx::<ToggleChanged>(
-                            |_, ev, cx| send_action(cx, AppAction::SetAutoHardlink(ev.checked)),
-                        )),
-                ),
-                group_row(
-                    settings_row("启用 DHT 与 UPnP 节点发现")
-                        .hint(Some(Arc::from(
-                            "纯 Rust librqbit 分布式节点网络，提升冷门番剧连接速度",
-                        )))
-                        .control(
-                            switch("")
-                                .model(dht_sig)
-                                .on_cx::<ToggleChanged>(|_, ev, cx| {
-                                    send_action(cx, AppAction::SetDhtEnabled(ev.checked))
-                                }),
-                        ),
-                ),
-            ],
-        )
-        .inset();
+    let perm_dir = app.settings.download.permanent_library_dir.clone();
+    let perm_controls = view::widget(Stack::row(8.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((
+        view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+            .on_cx::<Activate>({
+                let dir = perm_dir.clone();
+                move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+            }),
+        view::widget(primary_button("更改目录", ControlSize::Small)).on_cx::<Activate>(
+            |_, _, cx| cx.dispatch_program_all(UiMsg::PickPermanentLibraryDir),
+        ),
+    ));
+
+    let cache_dir = app.settings.download.stream_cache_dir.clone();
+    let cache_controls = view::widget(Stack::row(8.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((
+        view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+            .on_cx::<Activate>({
+                let dir = cache_dir.clone();
+                move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+            }),
+        view::widget(primary_button("更改目录", ControlSize::Small)).on_cx::<Activate>(
+            |_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir),
+        ),
+    ));
+
+    let quota_gib = app.settings.download.stream_cache_quota_gib;
+    let quota_val: Arc<str> = quota_gib.to_string().into();
+    let quota_sig = signal(Some(quota_val));
+    let mut quota_options = vec![
+        SelectOption::new("10", "10 GiB"),
+        SelectOption::new("20", "20 GiB (默认)"),
+        SelectOption::new("50", "50 GiB"),
+        SelectOption::new("100", "100 GiB"),
+        SelectOption::new("200", "200 GiB"),
+    ];
+    if ![10, 20, 50, 100, 200].contains(&quota_gib) {
+        quota_options.insert(
+            0,
+            SelectOption::new(quota_gib.to_string(), format!("{quota_gib} GiB (自定义)")),
+        );
+    }
+    let quota_select = select()
+        .label("临时流缓存配额")
+        .fit_options(true)
+        .options(quota_options)
+        .model(quota_sig)
+        .on_cx::<SelectChanged>(|_, ev, cx| {
+            if let Ok(gib) = ev.value.as_ref().parse::<u32>() {
+                send_action(cx, AppAction::SetStreamCacheQuota(gib));
+            }
+        });
+
+    let reset_dirs_btn =
+        view::widget(secondary_button("恢复默认", ControlSize::Small).icon(REFRESH_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::ResetDownloadDirsToDefault);
+            });
+
+    let download_group = settings_group(
+        Some("纯 Rust 下载引擎 (librqbit) 与双域存储".into()),
+        vec![
+            group_row(
+                settings_row("永久媒体库根目录")
+                    .hint(Some(Arc::from(perm_dir)))
+                    .control(perm_controls),
+            ),
+            group_row(
+                settings_row("边下边播临时流缓存目录")
+                    .hint(Some(Arc::from(cache_dir)))
+                    .control(cache_controls),
+            ),
+            group_row(
+                settings_row("临时流缓存配额 (LRU)")
+                    .hint(Some(Arc::from(
+                        "超出配额时按 LRU 自动淘汰未保护的临时流缓存，不影响永久媒体库；更改目录立即生效并自动保存（已有任务保留原路径）",
+                    )))
+                    .control(quota_select),
+            ),
+            group_row(
+                settings_row("重置默认存储位置")
+                    .hint(Some(Arc::from(format!(
+                        "恢复至应用默认目录：{}",
+                        app.paths.stream_cache_dir().display()
+                    ))))
+                    .control(reset_dirs_btn),
+            ),
+            group_row(
+                settings_row("下载完成自动创建 NTFS 硬链接")
+                    .hint(Some(Arc::from(
+                        "同卷调用 CreateHardLinkW 归档，原始做种文件零移动、零双倍占用",
+                    )))
+                    .control(switch("").model(hardlink_sig).on_cx::<ToggleChanged>(
+                        |_, ev, cx| send_action(cx, AppAction::SetAutoHardlink(ev.checked)),
+                    )),
+            ),
+            group_row(
+                settings_row("启用 DHT 与 UPnP 节点发现")
+                    .hint(Some(Arc::from(
+                        "纯 Rust librqbit 分布式节点网络，提升冷门番剧连接速度",
+                    )))
+                    .control(
+                        switch("")
+                            .model(dht_sig)
+                            .on_cx::<ToggleChanged>(|_, ev, cx| {
+                                send_action(cx, AppAction::SetDhtEnabled(ev.checked))
+                            }),
+                    ),
+            ),
+        ],
+    )
+    .inset();
 
     // 3. DX12 Player & Video Enhancement Group (VSR + Auto HDR)
     let dx12_sig = signal(app.settings.player.prefer_dx12_zero_copy);
