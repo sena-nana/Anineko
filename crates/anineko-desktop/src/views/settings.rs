@@ -110,6 +110,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .hint(Some(Arc::from(hint_text)))
                 .control(controls),
         )
+    } else if app.bangumi_session_checking {
+        group_row(
+            settings_row("Bangumi 账号同步")
+                .hint(Some(Arc::from(
+                    "正在检查 Windows 凭据管理器中的已保存令牌并同步追番状态…",
+                )))
+                .control(accent_pill_badge("验证凭据中…", false)),
+        )
     } else {
         let login_btn = view::widget(primary_button("登录 Bangumi", ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| {

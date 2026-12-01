@@ -1135,6 +1135,7 @@ pub struct AninekoApp {
     pub bangumi_oauth_waiting: bool,
     pub bangumi_auth_error: Option<String>,
     pub bangumi_sync_busy: bool,
+    pub bangumi_session_checking: bool,
     pending_external_urls: Vec<String>,
 
     // 找番 (Discover) state
@@ -1382,6 +1383,7 @@ impl AninekoApp {
             bangumi_oauth_waiting: false,
             bangumi_auth_error: None,
             bangumi_sync_busy: false,
+            bangumi_session_checking: false,
             pending_external_urls: Vec::new(),
             discover_tab: DiscoverTab::Featured,
             discover_day: AirDay::Friday,
@@ -1518,10 +1520,26 @@ impl AninekoApp {
         Ok(app)
     }
 
+    /// Returns `true` when Bangumi is connected or startup session verification is still in flight,
+    /// allowing the UI to optimistically present the logged-in layout until proven unauthenticated.
+    #[must_use]
+    pub const fn is_bangumi_assumed_logged_in(&self) -> bool {
+        self.settings.bangumi.connected || self.bangumi_session_checking
+    }
+
     /// Triggers asynchronous startup restoration of any saved Bangumi credential from the OS keyring.
-    pub fn request_bangumi_session_restore(&mut self) {
+    ///
+    /// Returns `true` when a new background check was started. Idempotent while connected or checking.
+    pub fn request_bangumi_session_restore(&mut self) -> bool {
+        if self.settings.bangumi.connected || self.bangumi_session_checking {
+            return false;
+        }
         if self.services.request_restore_bangumi_session() {
+            self.bangumi_session_checking = true;
             self.bangumi_sync_busy = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -2199,7 +2217,10 @@ impl AninekoApp {
     /// Returns true while any Bangumi authentication, OAuth2 callback wait, or collection sync is active.
     #[must_use]
     pub fn has_pending_bangumi_activity(&self) -> bool {
-        self.bangumi_auth_busy || self.bangumi_oauth_waiting || self.bangumi_sync_busy
+        self.bangumi_session_checking
+            || self.bangumi_auth_busy
+            || self.bangumi_oauth_waiting
+            || self.bangumi_sync_busy
     }
 
     /// Returns true while any asynchronous RSS/online media source query is still in flight.
@@ -3199,15 +3220,15 @@ impl AninekoApp {
                 self.bangumi_auth_error = Some("已取消浏览器授权".into());
             }
             AppAction::SyncBangumiCollections => {
+                if self.bangumi_session_checking || self.bangumi_sync_busy {
+                    return;
+                }
                 if !self.settings.bangumi.connected {
                     self.push_toast(
                         "请先登录 Bangumi 账号",
                         Some("登录后即可拉取真实追番列表".into()),
                         ToastSeverity::Warning,
                     );
-                    return;
-                }
-                if self.bangumi_sync_busy {
                     return;
                 }
                 if self.services.request_sync_bangumi_collections() {
@@ -3256,6 +3277,7 @@ impl AninekoApp {
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
                 self.bangumi_sync_busy = false;
+                self.bangumi_session_checking = false;
                 self.bangumi_auth_error = None;
                 self.bangumi_token_input.clear();
                 self.bangumi_oauth_client_secret.clear();
@@ -4436,9 +4458,24 @@ impl AninekoApp {
         self.bump_catalog_revision();
     }
 
+    fn open_bangumi_login_dialog(&mut self, error: Option<String>) {
+        if !self.bangumi_dialog_open {
+            self.bangumi_dialog_open = true;
+            if self.bangumi_oauth_client_id.is_empty()
+                && let Some(saved_id) = &self.settings.bangumi_oauth_client_id
+            {
+                self.bangumi_oauth_client_id = saved_id.clone();
+            }
+            self.bangumi_auth_error = error;
+        } else if error.is_some() {
+            self.bangumi_auth_error = error;
+        }
+    }
+
     fn apply_bangumi_event(&mut self, event: BangumiAsyncEvent) {
         match event {
             BangumiAsyncEvent::SessionMissing => {
+                self.bangumi_session_checking = false;
                 self.bangumi_sync_busy = false;
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
@@ -4449,8 +4486,10 @@ impl AninekoApp {
                 if was_connected {
                     let _ = save_settings(&self.paths, &self.settings);
                 }
+                self.open_bangumi_login_dialog(None);
             }
             BangumiAsyncEvent::SessionExpired(msg) => {
+                self.bangumi_session_checking = false;
                 self.bangumi_sync_busy = false;
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
@@ -4458,7 +4497,12 @@ impl AninekoApp {
                 self.settings.bangumi_last_sync_unix = None;
                 self.clear_all_collection_flags();
                 let _ = save_settings(&self.paths, &self.settings);
-                self.push_toast("Bangumi 登录凭据已过期", Some(msg), ToastSeverity::Warning);
+                self.push_toast(
+                    "Bangumi 登录凭据已过期",
+                    Some(msg.clone()),
+                    ToastSeverity::Warning,
+                );
+                self.open_bangumi_login_dialog(Some(msg));
             }
             BangumiAsyncEvent::AuthSucceeded {
                 account,
@@ -4476,6 +4520,7 @@ impl AninekoApp {
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
                 self.bangumi_sync_busy = false;
+                self.bangumi_session_checking = false;
                 self.bangumi_auth_error = None;
                 self.bangumi_token_input.clear();
                 self.bangumi_oauth_client_secret.clear();
@@ -4490,6 +4535,7 @@ impl AninekoApp {
                 }
             }
             BangumiAsyncEvent::AuthFailed(message) => {
+                self.bangumi_session_checking = false;
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
                 self.bangumi_sync_busy = false;
@@ -4511,6 +4557,7 @@ impl AninekoApp {
                 silent,
             } => {
                 let count = collections.len();
+                self.bangumi_session_checking = false;
                 self.bangumi_sync_busy = false;
                 self.apply_bangumi_collections(collections, synced_at_unix);
                 if !silent {
@@ -4525,6 +4572,7 @@ impl AninekoApp {
                 self.apply_subject_detail_refresh(incoming);
             }
             BangumiAsyncEvent::SyncError { operation, message } => {
+                self.bangumi_session_checking = false;
                 self.bangumi_sync_busy = false;
                 self.push_toast(
                     format!("Bangumi {operation}失败"),
@@ -8040,6 +8088,126 @@ mod tests {
         let _ = app.tick_live_services_detailed();
         assert_eq!(app.playback.state, PlaybackState::Playing);
         assert_eq!(app.playback.stream_uri, "https://cdn.example/master.m3u8");
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn startup_bangumi_session_check_assumes_logged_in_and_opens_login_on_missing_or_expired() {
+        struct RestoreStub {
+            events: std::sync::Mutex<Vec<BangumiAsyncEvent>>,
+            restore_calls: AtomicUsize,
+        }
+
+        impl AppServiceHooks for RestoreStub {
+            fn is_live_bangumi_service(&self) -> bool {
+                true
+            }
+            fn request_restore_bangumi_session(&self) -> bool {
+                self.restore_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+            fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let stub = Arc::new(RestoreStub {
+            events: std::sync::Mutex::new(Vec::new()),
+            restore_calls: AtomicUsize::new(0),
+        });
+        let paths = temp_app_paths("bangumi-startup-restore");
+        let mut app = AninekoApp::new(paths.clone(), stub.clone());
+        app.settings.bangumi_oauth_client_id = Some("saved-oauth-id".into());
+
+        // Starting session restore assumes logged-in state immediately without opening login dialog yet.
+        assert!(app.request_bangumi_session_restore());
+        assert!(!app.request_bangumi_session_restore());
+        assert_eq!(stub.restore_calls.load(Ordering::SeqCst), 1);
+        assert!(app.bangumi_session_checking);
+        assert!(app.bangumi_sync_busy);
+        assert!(app.is_bangumi_assumed_logged_in());
+        assert!(app.has_pending_bangumi_activity());
+        assert!(!app.bangumi_dialog_open);
+
+        // Clicking Sync while checking is a silent no-op (no unauthenticated warning toast).
+        let toasts_before = app.toasts.len();
+        app.dispatch(AppAction::SyncBangumiCollections);
+        assert_eq!(app.toasts.len(), toasts_before);
+
+        // Missing credentials -> stop checking and pop up login dialog automatically.
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::SessionMissing);
+        assert!(app.tick_live_services());
+        assert!(!app.bangumi_session_checking);
+        assert!(!app.bangumi_sync_busy);
+        assert!(!app.is_bangumi_assumed_logged_in());
+        assert!(app.bangumi_dialog_open);
+        assert_eq!(app.bangumi_oauth_client_id, "saved-oauth-id");
+        assert!(app.bangumi_auth_error.is_none());
+
+        // Close dialog, re-run check, and receive SessionExpired -> pops up dialog with expiry reason.
+        app.dispatch(AppAction::CloseBangumiAccountDialog);
+        assert!(!app.bangumi_dialog_open);
+        assert!(app.request_bangumi_session_restore());
+        assert!(app.bangumi_session_checking);
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::SessionExpired(
+                "保存的 Bangumi 令牌已失效 (HTTP 401)，请重新登录".into(),
+            ));
+        assert!(app.tick_live_services());
+        assert!(!app.bangumi_session_checking);
+        assert!(!app.bangumi_sync_busy);
+        assert!(app.bangumi_dialog_open);
+        assert!(
+            app.bangumi_auth_error
+                .as_deref()
+                .is_some_and(|e| e.contains("401"))
+        );
+
+        // Close dialog, re-run check, and receive silent AuthSucceeded -> connected without dialog.
+        app.dispatch(AppAction::CloseBangumiAccountDialog);
+        assert!(app.request_bangumi_session_restore());
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::AuthSucceeded {
+                account: BangumiAccountConfig {
+                    user_id: Some(123),
+                    username: Some("bgm_user".into()),
+                    nickname: Some("测试用户".into()),
+                    avatar_url: None,
+                    connected: true,
+                },
+                collections: Vec::new(),
+                synced_at_unix: 1_800_000_000,
+                silent: true,
+            });
+        assert!(app.tick_live_services());
+        assert!(!app.bangumi_session_checking);
+        assert!(!app.bangumi_sync_busy);
+        assert!(app.settings.bangumi.connected);
+        assert!(app.is_bangumi_assumed_logged_in());
+        assert!(!app.bangumi_dialog_open);
+
+        // SyncError during startup check must clear bangumi_session_checking so UI never gets stuck.
+        app.settings.bangumi = BangumiAccountConfig::default();
+        assert!(app.request_bangumi_session_restore());
+        assert!(app.bangumi_session_checking);
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::SyncError {
+                operation: "会话恢复".into(),
+                message: "网络超时".into(),
+            });
+        assert!(app.tick_live_services());
+        assert!(!app.bangumi_session_checking);
+        assert!(!app.bangumi_sync_busy);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

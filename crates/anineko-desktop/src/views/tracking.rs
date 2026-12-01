@@ -15,7 +15,9 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{TextWeight, TypeRole};
 
-use crate::capsule::{CAPSULE_HEIGHT, CapsuleTabItem, capsule_tab_bar, subtle_row, surface_panel};
+use crate::capsule::{
+    CAPSULE_HEIGHT, CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_panel,
+};
 use crate::design::{
     DISCOVER_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, SPARKLES_ICON, meta_text,
     muted_text, primary_button, secondary_button, styled_text,
@@ -24,7 +26,7 @@ use crate::textures::poster_slot;
 use crate::views::{poster_rows, poster_tile, send_action};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    if !app.settings.bangumi.connected {
+    if !app.is_bangumi_assumed_logged_in() {
         return build_unauthenticated_onboarding(app);
     }
 
@@ -33,9 +35,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         CollectionStatus::all()
             .into_iter()
             .map(|st| {
-                let count = app.subjects_in_collection(st).len();
+                let label = if app.bangumi_session_checking {
+                    st.label_zh().to_owned()
+                } else {
+                    let count = app.subjects_in_collection(st).len();
+                    format!("{} ({count})", st.label_zh())
+                };
                 CapsuleTabItem {
-                    label: format!("{} ({count})", st.label_zh()),
+                    label,
                     icon: None,
                     active: app.selected_collection_tab == st,
                     on_select: Box::new(move |cx| {
@@ -113,7 +120,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((state_tabs, right_controls));
 
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
-    let content: view::AnyView = if subjects.is_empty() {
+    let content: view::AnyView = if app.bangumi_session_checking
+        || (app.bangumi_sync_busy && subjects.is_empty())
+    {
+        build_loading_placeholder(app.tracking_view_mode)
+    } else if subjects.is_empty() {
         view::widget(surface_panel(12.0).with_layout(|l| {
             l.padding_top = Some(LengthSpec::Px(56.0));
             l.padding_bottom = Some(LengthSpec::Px(56.0));
@@ -228,9 +239,9 @@ fn build_unauthenticated_onboarding(app: &AninekoApp) -> view::AnyView {
         l.max_width = Some(LengthSpec::Px(520.0));
     }
 
-    let status_hint = if app.bangumi_sync_busy || app.bangumi_auth_busy {
+    let status_hint = if app.bangumi_auth_busy || app.bangumi_oauth_waiting {
         Some(view::widget(meta_text(
-            "正在检查已保存的 Bangumi 凭据…",
+            "正在登录 Bangumi…",
             SemanticColorRole::AccentOnSoft,
         )))
     } else {
@@ -286,6 +297,124 @@ fn build_unauthenticated_onboarding(app: &AninekoApp) -> view::AnyView {
             }),
     )
     .children((card,))
+    .into_any()
+}
+
+fn build_loading_placeholder(mode: TrackingViewMode) -> view::AnyView {
+    let status_row = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.padding_bottom = Some(LengthSpec::Px(14.0));
+    }))
+    .children((
+        status_dot(SemanticColorRole::Accent),
+        view::widget(muted_text("正在同步 Bangumi 追番列表…")),
+    ));
+
+    let body = match mode {
+        TrackingViewMode::PosterGrid => {
+            let tiles = (0..10).map(|_| placeholder_poster_tile()).collect();
+            poster_rows(tiles, 5, 18.0, 22.0)
+        }
+        TrackingViewMode::TrackingRows => build_placeholder_rows(),
+    };
+
+    view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Stretch;
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
+    .children((status_row, body))
+    .into_any()
+}
+
+fn skeleton_bar(width: LengthSpec, height: f32) -> view::AnyView {
+    view::widget(
+        Stack::row(0.0)
+            .width(width)
+            .height(LengthSpec::Px(height))
+            .radius(RadiusTier::Full)
+            .surface(SemanticColorRole::Hover),
+    )
+    .into_any()
+}
+
+fn placeholder_poster_tile() -> view::AnyView {
+    let art_box = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Px(308.0))
+            .radius(RadiusTier::Lg)
+            .surface(SemanticColorRole::Surface)
+            .border(SemanticColorRole::BorderSoft, 1.0)
+            .with_layout(|l| {
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    );
+
+    let meta_block = view::widget(Stack::column(6.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Start;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.padding_left = Some(LengthSpec::Px(2.0));
+        l.padding_right = Some(LengthSpec::Px(2.0));
+        l.padding_top = Some(LengthSpec::Px(4.0));
+    }))
+    .children((
+        skeleton_bar(LengthSpec::Percent(78.0), 14.0),
+        skeleton_bar(LengthSpec::Percent(48.0), 11.0),
+    ));
+
+    view::widget(Stack::column(7.0).with_layout(|l| {
+        l.flex_grow = Some(1.0);
+        l.flex_basis = Some(LengthSpec::Px(0.0));
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.align_items = AlignSpec::Stretch;
+    }))
+    .children((art_box, meta_block))
+    .into_any()
+}
+
+fn build_placeholder_rows() -> view::AnyView {
+    view::widget(surface_panel(6.0).with_layout(|l| {
+        l.padding_left = Some(LengthSpec::Px(12.0));
+        l.padding_right = Some(LengthSpec::Px(12.0));
+        l.padding_top = Some(LengthSpec::Px(12.0));
+        l.padding_bottom = Some(LengthSpec::Px(12.0));
+    }))
+    .with(|list| {
+        for _ in 0..5 {
+            let thumb = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Px(54.0))
+                    .height(LengthSpec::Px(80.0))
+                    .radius(RadiusTier::Md)
+                    .surface(SemanticColorRole::Hover)
+                    .with_layout(|l| {
+                        l.flex_shrink = Some(0.0);
+                    }),
+            );
+
+            let mid = view::widget(Stack::column(8.0).with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Start;
+            }))
+            .children((
+                skeleton_bar(LengthSpec::Percent(42.0), 14.0),
+                skeleton_bar(LengthSpec::Percent(60.0), 11.0),
+                skeleton_bar(LengthSpec::Percent(100.0), 4.0),
+            ));
+
+            let right = view::widget(Stack::row(8.0).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }))
+            .children((
+                skeleton_bar(LengthSpec::Px(88.0), 28.0),
+                skeleton_bar(LengthSpec::Px(68.0), 28.0),
+            ));
+
+            list.add(view::widget(subtle_row(16.0, 12.0, 10.0)).children((thumb, mid, right)));
+        }
+    })
     .into_any()
 }
 

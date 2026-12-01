@@ -63,12 +63,14 @@ const NORMAL_MIN_WINDOW_SIZE: (f64, f64) = (960.0, 640.0);
 const PIP_MIN_WINDOW_SIZE: (f64, f64) = (320.0, 180.0);
 const PIP_WINDOW_SIZE: (f32, f32) = (480.0, 270.0);
 const WAKE_CADENCE_WATCH_PLAYING: Duration = Duration::from_millis(33);
+const WAKE_CADENCE_SESSION_CHECK: Duration = Duration::from_millis(50);
 const WAKE_CADENCE_ACTIVE_WORK: Duration = Duration::from_millis(250);
 const WAKE_CADENCE_IDLE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BangumiDialogSnapshot {
     connected: bool,
+    session_checking: bool,
     user_id: Option<u64>,
     username: Option<String>,
     nickname: Option<String>,
@@ -86,6 +88,7 @@ impl BangumiDialogSnapshot {
         let statuses = CollectionStatus::all();
         Self {
             connected: app.settings.bangumi.connected,
+            session_checking: app.bangumi_session_checking,
             user_id: app.settings.bangumi.user_id,
             username: app.settings.bangumi.username.clone(),
             nickname: app.settings.bangumi.nickname.clone(),
@@ -487,14 +490,20 @@ impl AninekoShell {
 
     /// Enables throttled background polling (`DownloadManager`, `MediaPlayer`, async cover uploads)
     /// and starts asynchronous live Bangumi calendar/trending hydration plus saved session restore
-    /// off the UI thread.
+    /// off the UI thread (idempotent if startup session restore was already started before mount).
     pub(crate) fn enable_live_polling(&mut self) {
         self.live_polling = true;
-        self.next_service_tick = Instant::now() + Duration::from_millis(200);
+        self.next_service_tick = Instant::now() + Duration::from_millis(16);
         self.app
             .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
-        self.app.request_bangumi_session_restore();
+        let started_restore = self.app.request_bangumi_session_restore();
         self.app.bangumi_hydrating = true;
+        if started_restore {
+            let _ = self.remount_chrome();
+            let _ = self.remount_active_page();
+            let _ = self.remount_bangumi_dialog();
+            let _ = self.document.context_mut().flush_reactive();
+        }
 
         let services = self.app.services();
         let (tx, rx) = mpsc::channel();
@@ -703,6 +712,7 @@ impl AninekoShell {
 
     /// Adaptive background wake cadence:
     /// - `33ms` (~30 FPS) during active Watch playback
+    /// - `50ms` during startup Bangumi credential verification
     /// - `250ms` while background downloads, async queries, Bangumi sync, or covers are active
     /// - `1500ms` when completely idle
     #[must_use]
@@ -711,6 +721,9 @@ impl AninekoShell {
             && self.app.playback.state == PlaybackState::Playing
         {
             return WAKE_CADENCE_WATCH_PLAYING;
+        }
+        if self.app.bangumi_session_checking {
+            return WAKE_CADENCE_SESSION_CHECK;
         }
         let has_bg_work = self.app.has_active_background_work()
             || self.hydration_rx.is_some()
@@ -1107,6 +1120,96 @@ impl AninekoShell {
         }
         RuntimeProgramUpdate::default()
     }
+
+    pub(crate) fn tick_background_work(&mut self) -> bool {
+        let mut needs_redraw = false;
+
+        // 1. Check if background live Bangumi hydration completed.
+        if let Some(rx) = &self.hydration_rx {
+            match rx.try_recv() {
+                Ok(payload) => {
+                    self.hydration_rx = None;
+                    self.app.bangumi_hydrating = false;
+                    let _ = self.app.apply_bangumi_hydration(payload);
+                    let _ = self.remount_chrome();
+                    let _ = self.remount_active_page();
+                    let _ = self.document.context_mut().flush_reactive();
+                    needs_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.hydration_rx = None;
+                    self.app.bangumi_hydrating = false;
+                    let _ = self.remount_active_page();
+                    let _ = self.document.context_mut().flush_reactive();
+                    needs_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 2. Poll live DownloadManager, MediaPlayer, async Discover, RSS Sources, Local Library,
+        //    and Bangumi Account/Sync events with granular `TickChanges` so pure playback time
+        //    ticks update in-place with ZERO page/chrome remounts.
+        let prev_bangumi_dialog = self.app.bangumi_dialog_open;
+        let prev_bangumi_snap = BangumiDialogSnapshot::capture(&self.app);
+        let changes = self.app.tick_live_services_detailed();
+        if changes.any() {
+            let bangumi_dialog_changed =
+                BangumiDialogSnapshot::capture(&self.app) != prev_bangumi_snap;
+            let bangumi_dialog_toggled = self.app.bangumi_dialog_open != prev_bangumi_dialog;
+            if bangumi_dialog_toggled {
+                if self.app.bangumi_dialog_open {
+                    self.bangumi_oauth_id_sig
+                        .set(self.app.bangumi_oauth_client_id.clone());
+                } else {
+                    self.bangumi_token_sig.set(String::new());
+                    self.bangumi_oauth_secret_sig.set(String::new());
+                }
+            }
+            if self.app.bangumi_dialog_open && (bangumi_dialog_changed || bangumi_dialog_toggled) {
+                let _ = self.remount_bangumi_dialog();
+                needs_redraw = true;
+            }
+            if bangumi_dialog_toggled {
+                let _ = self.sync_overlay(self.bangumi_dialog, self.app.bangumi_dialog_open);
+                needs_redraw = true;
+            }
+
+            if changes.needs_chrome_remount() || bangumi_dialog_changed {
+                let _ = self.remount_chrome();
+                needs_redraw = true;
+            }
+
+            if changes.needs_page_remount(self.app.route) {
+                let _ = self.remount_active_page();
+                needs_redraw = true;
+            } else if changes.playback_time_only
+                && matches!(self.app.route, Route::Watch(_))
+                && self.sync_watch_playback_in_place().unwrap_or(false)
+            {
+                needs_redraw = true;
+            }
+
+            self.drain_pending_external_urls();
+            let _ = self.sync_toasts();
+            let _ = self.document.context_mut().flush_reactive();
+        }
+
+        // 3. Only redraw for covers when at least one newly decoded cover is actually ready to upload.
+        if self.textures.has_ready_covers() {
+            needs_redraw = true;
+        }
+
+        // 4. On Watch, redraw immediately when the background player has published a newer video frame.
+        if matches!(self.app.route, Route::Watch(_))
+            && let Some(slot) = self.app.video_frame_slot()
+            && self.textures.has_new_video_frame(&slot)
+        {
+            needs_redraw = true;
+        }
+
+        needs_redraw
+    }
 }
 
 impl RuntimeProgram for AninekoShell {
@@ -1126,13 +1229,16 @@ impl RuntimeProgram for AninekoShell {
                     Arc::new(NoopServiceHooks)
                 }
             };
-        let app = match AninekoApp::load_or_default(paths.clone(), Arc::clone(&services)) {
+        let mut app = match AninekoApp::load_or_default(paths.clone(), Arc::clone(&services)) {
             Ok(app) => app,
             Err(err) => {
                 eprintln!("Anineko settings load error (using defaults): {err}");
                 AninekoApp::new(paths, services)
             }
         };
+        // Start checking Bangumi credentials immediately before mounting frame 0 so the UI
+        // optimistically renders the logged-in placeholder without flashing "未登录".
+        app.request_bangumi_session_restore();
         let mut shell = Self::mount(app)?;
         shell.enable_live_polling();
         Ok((shell, Vec::new()))
@@ -1362,85 +1468,7 @@ impl RuntimeProgram for AninekoShell {
         let cadence = self.compute_wake_cadence();
         self.next_service_tick = now + cadence;
 
-        let mut needs_redraw = false;
-
-        // 1. Check if background live Bangumi hydration completed.
-        if let Some(rx) = &self.hydration_rx {
-            match rx.try_recv() {
-                Ok(payload) => {
-                    self.hydration_rx = None;
-                    self.app.bangumi_hydrating = false;
-                    let _ = self.app.apply_bangumi_hydration(payload);
-                    let _ = self.remount_chrome();
-                    let _ = self.remount_active_page();
-                    let _ = self.document.context_mut().flush_reactive();
-                    needs_redraw = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.hydration_rx = None;
-                    self.app.bangumi_hydrating = false;
-                    let _ = self.remount_active_page();
-                    let _ = self.document.context_mut().flush_reactive();
-                    needs_redraw = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-
-        // 2. Poll live DownloadManager, MediaPlayer, async Discover, RSS Sources, Local Library,
-        //    and Bangumi Account/Sync events with granular `TickChanges` so pure playback time
-        //    ticks update in-place with ZERO page/chrome remounts.
-        let prev_bangumi_dialog = self.app.bangumi_dialog_open;
-        let prev_bangumi_snap = BangumiDialogSnapshot::capture(&self.app);
-        let changes = self.app.tick_live_services_detailed();
-        if changes.any() {
-            let bangumi_dialog_changed =
-                BangumiDialogSnapshot::capture(&self.app) != prev_bangumi_snap;
-            if self.app.bangumi_dialog_open != prev_bangumi_dialog {
-                if !self.app.bangumi_dialog_open {
-                    self.bangumi_token_sig.set(String::new());
-                    self.bangumi_oauth_secret_sig.set(String::new());
-                }
-                let _ = self.sync_overlay(self.bangumi_dialog, self.app.bangumi_dialog_open);
-                needs_redraw = true;
-            }
-            if self.app.bangumi_dialog_open && bangumi_dialog_changed {
-                let _ = self.remount_bangumi_dialog();
-                needs_redraw = true;
-            }
-
-            if changes.needs_chrome_remount() || bangumi_dialog_changed {
-                let _ = self.remount_chrome();
-                needs_redraw = true;
-            }
-
-            if changes.needs_page_remount(self.app.route) {
-                let _ = self.remount_active_page();
-                needs_redraw = true;
-            } else if changes.playback_time_only
-                && matches!(self.app.route, Route::Watch(_))
-                && self.sync_watch_playback_in_place().unwrap_or(false)
-            {
-                needs_redraw = true;
-            }
-
-            self.drain_pending_external_urls();
-            let _ = self.sync_toasts();
-            let _ = self.document.context_mut().flush_reactive();
-        }
-
-        // 3. Only redraw for covers when at least one newly decoded cover is actually ready to upload.
-        if self.textures.has_ready_covers() {
-            needs_redraw = true;
-        }
-
-        // 4. On Watch, redraw immediately when the background player has published a newer video frame.
-        if matches!(self.app.route, Route::Watch(_))
-            && let Some(slot) = self.app.video_frame_slot()
-            && self.textures.has_new_video_frame(&slot)
-        {
-            needs_redraw = true;
-        }
+        let needs_redraw = self.tick_background_work();
 
         // Recompute cadence in case playback/background work state transitioned on this tick.
         self.next_service_tick = now + self.compute_wake_cadence();
@@ -1570,6 +1598,7 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
 fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::AnyView {
     let is_dark = appearance == ThemeAppearance::Dark;
     let connected = app.settings.bangumi.connected;
+    let assumed_logged_in = app.is_bangumi_assumed_logged_in();
     let badge_text = if connected {
         let name = app
             .settings
@@ -1583,6 +1612,8 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
         } else {
             format!("Bangumi · {name}")
         }
+    } else if app.bangumi_session_checking {
+        "Bangumi · 同步中…".into()
     } else if app.bangumi_auth_busy || app.bangumi_oauth_waiting {
         "Bangumi 登录中…".into()
     } else {
@@ -1591,7 +1622,7 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
 
     let mut status_label = meta_text(
         badge_text,
-        if connected {
+        if assumed_logged_in {
             SemanticColorRole::AccentOnSoft
         } else {
             SemanticColorRole::Text
@@ -1604,12 +1635,12 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
     }
 
     let account_hit = overlay_hit_button(Some(RadiusTier::Full), |s| {
-        s.interaction.hovered.background = Some(if connected {
+        s.interaction.hovered.background = Some(if assumed_logged_in {
             SemanticColorRole::SelectedHover
         } else {
             SemanticColorRole::Hover
         });
-        s.interaction.pressed.background = Some(if connected {
+        s.interaction.pressed.background = Some(if assumed_logged_in {
             SemanticColorRole::SelectedPressed
         } else {
             SemanticColorRole::Active
@@ -1623,6 +1654,8 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
             .radius(RadiusTier::Full)
             .surface(if connected {
                 SemanticColorRole::Success
+            } else if app.bangumi_session_checking {
+                SemanticColorRole::Accent
             } else {
                 SemanticColorRole::Muted
             })
@@ -1635,7 +1668,7 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
     let account_pill = view::widget(
         Stack::row(7.0)
             .radius(RadiusTier::Full)
-            .surface(if connected {
+            .surface(if assumed_logged_in {
                 SemanticColorRole::Selected
             } else {
                 SemanticColorRole::Subtle
@@ -1936,6 +1969,47 @@ fn build_bangumi_dialog_body(
         .into_any();
     }
 
+    if app.bangumi_session_checking {
+        let checking_card = view::widget(
+            Stack::column(8.0)
+                .width(LengthSpec::Fill)
+                .surface(SemanticColorRole::Subtle)
+                .border(SemanticColorRole::BorderSoft, 1.0)
+                .radius(RadiusTier::Md)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Stretch;
+                    l.padding_left = Some(LengthSpec::Px(16.0));
+                    l.padding_right = Some(LengthSpec::Px(16.0));
+                    l.padding_top = Some(LengthSpec::Px(14.0));
+                    l.padding_bottom = Some(LengthSpec::Px(14.0));
+                }),
+        )
+        .children((
+            view::widget(Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                .children((
+                    status_dot(SemanticColorRole::Accent),
+                    view::widget(styled_text(
+                        "正在验证 Bangumi 账号凭据…",
+                        TypeRole::Section,
+                        TextWeight::Semibold,
+                        None,
+                        Some(1),
+                    )),
+                )),
+            view::widget(muted_text(
+                "正在检查 Windows 凭据管理器中的已保存令牌并同步追番进度，请稍候。",
+            )),
+        ));
+
+        return view::widget(
+            Stack::column(12.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| l.align_items = AlignSpec::Stretch),
+        )
+        .children((checking_card,))
+        .into_any();
+    }
+
     // Disconnected state: capsule tab bar (AccessToken vs OAuth2)
     let method_tabs = capsule_tab_bar_fill(vec![
         CapsuleTabItem {
@@ -2177,6 +2251,21 @@ fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
                             send_action(cx, AppAction::SyncBangumiCollections);
                         }),
                 )),
+        ))
+        .into_any();
+    }
+
+    if app.bangumi_session_checking {
+        return view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.justify_content = JustifySpec::End;
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| {
+                    send_action(cx, AppAction::CloseBangumiAccountDialog);
+                },
+            ),
         ))
         .into_any();
     }
@@ -2784,5 +2873,111 @@ mod tests {
             geometry: WindowGeometry::default(),
         });
         assert_eq!(moved, RuntimeProgramUpdate::default());
+    }
+
+    #[test]
+    fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_session() {
+        use anineko_app::{AppServiceHooks, BangumiAsyncEvent, TrackingViewMode};
+        use std::sync::Mutex;
+
+        struct StartupRestoreStub {
+            events: Mutex<Vec<BangumiAsyncEvent>>,
+        }
+
+        impl AppServiceHooks for StartupRestoreStub {
+            fn is_live_bangumi_service(&self) -> bool {
+                true
+            }
+            fn request_restore_bangumi_session(&self) -> bool {
+                true
+            }
+            fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+
+        let stub = Arc::new(StartupRestoreStub {
+            events: Mutex::new(Vec::new()),
+        });
+        let paths = AppPaths::resolve();
+        let mut app = AninekoApp::new(paths, stub.clone());
+        assert!(app.request_bangumi_session_restore());
+
+        let mut shell = AninekoShell::mount(app).expect("mount shell");
+        assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_SESSION_CHECK);
+
+        let collect_texts = |shell: &AninekoShell| -> Vec<String> {
+            let world = shell.document.context().world();
+            world
+                .extract_document(shell.document.document())
+                .into_iter()
+                .filter_map(|node| node.text.as_ref().map(|t| t.value.as_str().to_owned()))
+                .collect()
+        };
+
+        let texts = collect_texts(&shell);
+        assert!(
+            texts.iter().any(|t| t == "正在同步 Bangumi 追番列表…"),
+            "startup placeholder should render checking status: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Bangumi · 同步中…"),
+            "top-right pill should assume logged-in sync during startup check: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "登录 Bangumi 账号，开启真实追番同步"),
+            "must NOT show unauthenticated onboarding during startup check"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "登录 Bangumi"),
+            "must NOT show disconnected pill during startup check"
+        );
+
+        let active_overlay = |shell: &AninekoShell| {
+            shell
+                .document
+                .context()
+                .world()
+                .overlay_host(shell.overlay_host.stable_id())
+                .and_then(|state| state.active)
+        };
+        assert_eq!(active_overlay(&shell), None);
+
+        // TrackingRows view mode also renders cleanly during startup checking.
+        shell
+            .apply_action(AppAction::SetTrackingViewMode(
+                TrackingViewMode::TrackingRows,
+            ))
+            .expect("switch to TrackingRows while checking");
+        assert!(
+            collect_texts(&shell)
+                .iter()
+                .any(|t| t == "正在同步 Bangumi 追番列表…")
+        );
+
+        // Once SessionMissing arrives, background tick ends checking and pops up Bangumi login dialog.
+        stub.events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::SessionMissing);
+        assert!(shell.tick_background_work());
+        assert!(!shell.app.bangumi_session_checking);
+        assert!(shell.app.bangumi_dialog_open);
+        assert_eq!(
+            active_overlay(&shell),
+            Some(shell.bangumi_dialog.stable_id())
+        );
+
+        let after_texts = collect_texts(&shell);
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t == "登录 Bangumi 账号，开启真实追番同步"),
+            "unauthenticated onboarding should appear only after SessionMissing"
+        );
+        assert!(
+            after_texts.iter().any(|t| t == "登录 Bangumi"),
+            "disconnected top pill should appear after SessionMissing"
+        );
     }
 }
