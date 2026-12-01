@@ -36,6 +36,7 @@ struct SharedQueue {
 
 /// Non-blocking background cover fetcher with persistent pre-resized disk caching.
 pub(crate) struct CoverImageLoader {
+    cache_dir: PathBuf,
     queue: Arc<SharedQueue>,
     rx: mpsc::Receiver<DecodedCover>,
     ready_count: Arc<AtomicUsize>,
@@ -82,6 +83,7 @@ impl CoverImageLoader {
         }
 
         Self {
+            cache_dir,
             queue,
             rx,
             ready_count,
@@ -143,6 +145,17 @@ impl CoverImageLoader {
     #[must_use]
     pub(crate) fn has_real_cover(&self, subject_id: u64) -> bool {
         self.loaded_subjects.contains(&subject_id)
+    }
+
+    /// Returns the disk cache path for `(subject_id, url)` if the cached image file exists.
+    #[must_use]
+    pub(crate) fn cached_cover_path(&self, subject_id: u64, url: &str) -> Option<PathBuf> {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            return None;
+        }
+        let path = cache_file_path(&self.cache_dir, subject_id, trimmed);
+        path.is_file().then_some(path)
     }
 
     /// Number of cover downloads/decodes currently queued or running.

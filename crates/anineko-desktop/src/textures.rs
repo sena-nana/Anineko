@@ -268,6 +268,16 @@ impl TextureStore {
         self.poll_cover_uploads_with_protected(gpu, &protected)
     }
 
+    /// Returns the pre-resized disk cache path for `(subject_id, url)` if available.
+    #[must_use]
+    pub(crate) fn cached_cover_path(
+        &self,
+        subject_id: u64,
+        url: &str,
+    ) -> Option<std::path::PathBuf> {
+        self.covers.cached_cover_path(subject_id, url)
+    }
+
     fn poll_cover_uploads_with_protected(
         &mut self,
         gpu: &GpuContext,

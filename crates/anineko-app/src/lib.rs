@@ -939,9 +939,15 @@ pub enum AppAction {
         source_id: Option<String>,
     },
     TogglePlayback,
+    SetPlaybackPlaying(bool),
+    StopPlayback,
     SeekPlayback(f64),
+    SeekRelative(f64),
     SetVolume(f32),
+    AdjustVolume(f32),
     ToggleMute,
+    PlayNextEpisode,
+    PlayPreviousEpisode,
     SelectWatchSideTab(WatchSideTab),
     SetEpisodeDisplayMode(EpisodeDisplayMode),
     SetWatchViewportMode(WatchViewportMode),
@@ -949,6 +955,7 @@ pub enum AppAction {
     ToggleMonitorFullscreen,
     TogglePip,
     ExitSpecialViewportMode,
+    ClosePipAndPause,
     SetWatchStageHovered(bool),
     MarkCurrentEpisodeWatched,
     PromoteActiveStreamToPermanent,
@@ -2694,41 +2701,34 @@ impl AninekoApp {
                 }
             }
             AppAction::TogglePlayback => {
-                if self.services.is_live_runtime()
-                    && self.playback.state == PlaybackState::Idle
-                    && self.playback.stream_uri.is_empty()
-                    && let Route::Watch(subject_id) = self.route
-                    && subject_id > 0
-                {
-                    let ep = self.playback.episode_number;
-                    self.pending_autoplay_target = Some((subject_id, ep));
-                    self.playback.state = PlaybackState::Buffering;
-                    self.playback.source_label = "正在自动检索最佳数据源…".into();
-                    let _ = self.request_episode_sources(subject_id, (ep > 0.0).then_some(ep));
-                    return;
-                }
-                self.playback.state = match self.playback.state {
-                    PlaybackState::Playing => PlaybackState::Paused,
-                    _ => PlaybackState::Playing,
-                };
-                self.services
-                    .on_playback_set_playing(self.playback.state == PlaybackState::Playing);
+                let target_playing = self.playback.state != PlaybackState::Playing;
+                self.set_playback_playing(target_playing);
+            }
+            AppAction::SetPlaybackPlaying(playing) => {
+                self.set_playback_playing(playing);
+            }
+            AppAction::StopPlayback => {
+                self.playback.state = PlaybackState::Paused;
+                self.services.on_playback_set_playing(false);
+                self.seek_playback_to(0.0);
             }
             AppAction::SeekPlayback(pos) => {
-                let clamped = pos.clamp(0.0, self.playback.duration_secs.max(1.0));
-                self.playback.position_secs = clamped;
-                if self.playback.buffered_until_secs < clamped + 60.0 {
-                    self.playback.buffered_until_secs =
-                        (clamped + 180.0).min(self.playback.duration_secs);
-                }
-                self.services.on_playback_seek(clamped);
+                self.seek_playback_to(pos);
+            }
+            AppAction::SeekRelative(delta) => {
+                let target = self.playback.position_secs + delta;
+                self.seek_playback_to(target);
             }
             AppAction::SetVolume(vol) => {
-                let clamped = vol.clamp(0.0, 1.0);
-                self.playback.volume = clamped;
-                self.settings.player.volume = clamped;
-                self.playback.muted = clamped <= 0.001;
-                self.services.on_playback_volume(clamped);
+                self.set_playback_volume(vol);
+            }
+            AppAction::AdjustVolume(delta) => {
+                let base = if self.playback.muted {
+                    0.0
+                } else {
+                    self.playback.volume
+                };
+                self.set_playback_volume(base + delta);
             }
             AppAction::ToggleMute => {
                 self.playback.muted = !self.playback.muted;
@@ -2738,6 +2738,24 @@ impl AninekoApp {
                     self.playback.volume
                 };
                 self.services.on_playback_volume(effective);
+            }
+            AppAction::PlayNextEpisode => {
+                if let Some((subject_id, episode_id)) = self.adjacent_episode_target(1) {
+                    self.dispatch(AppAction::PlayEpisode {
+                        subject_id,
+                        episode_id: Some(episode_id),
+                        source_id: None,
+                    });
+                }
+            }
+            AppAction::PlayPreviousEpisode => {
+                if let Some((subject_id, episode_id)) = self.adjacent_episode_target(-1) {
+                    self.dispatch(AppAction::PlayEpisode {
+                        subject_id,
+                        episode_id: Some(episode_id),
+                        source_id: None,
+                    });
+                }
             }
             AppAction::SelectWatchSideTab(tab) => {
                 self.watch_side_tab = tab;
@@ -2780,6 +2798,13 @@ impl AninekoApp {
             AppAction::ExitSpecialViewportMode => {
                 self.watch_viewport_mode = WatchViewportMode::Normal;
                 self.watch_stage_hovered = false;
+            }
+            AppAction::ClosePipAndPause => {
+                self.watch_viewport_mode = WatchViewportMode::Normal;
+                self.watch_stage_hovered = false;
+                if self.playback.state == PlaybackState::Playing {
+                    self.set_playback_playing(false);
+                }
             }
             AppAction::SetWatchStageHovered(hovered) => {
                 self.watch_stage_hovered = hovered;
@@ -3629,6 +3654,87 @@ impl AninekoApp {
     #[must_use]
     pub fn should_show_watch_overlay(&self) -> bool {
         self.watch_stage_hovered || self.playback.state != PlaybackState::Playing
+    }
+
+    fn set_playback_playing(&mut self, playing: bool) {
+        if playing
+            && self.services.is_live_runtime()
+            && self.playback.state == PlaybackState::Idle
+            && self.playback.stream_uri.is_empty()
+            && let Route::Watch(subject_id) = self.route
+            && subject_id > 0
+        {
+            let ep = self.playback.episode_number;
+            self.pending_autoplay_target = Some((subject_id, ep));
+            self.playback.state = PlaybackState::Buffering;
+            self.playback.source_label = "正在自动检索最佳数据源…".into();
+            let _ = self.request_episode_sources(subject_id, (ep > 0.0).then_some(ep));
+            return;
+        }
+        self.playback.state = if playing {
+            PlaybackState::Playing
+        } else {
+            PlaybackState::Paused
+        };
+        self.services.on_playback_set_playing(playing);
+    }
+
+    fn seek_playback_to(&mut self, pos: f64) {
+        let clamped = if self.playback.duration_secs > 0.0 {
+            pos.clamp(0.0, self.playback.duration_secs)
+        } else {
+            pos.max(0.0)
+        };
+        self.playback.position_secs = clamped;
+        if self.playback.buffered_until_secs < clamped + 60.0 {
+            self.playback.buffered_until_secs =
+                (clamped + 180.0).min(self.playback.duration_secs);
+        }
+        self.services.on_playback_seek(clamped);
+    }
+
+    fn set_playback_volume(&mut self, vol: f32) {
+        let clamped = vol.clamp(0.0, 1.0);
+        self.playback.volume = clamped;
+        self.settings.player.volume = clamped;
+        self.playback.muted = clamped <= 0.001;
+        self.services.on_playback_volume(clamped);
+    }
+
+    /// Returns `(subject_id, episode_id)` for the episode `delta` steps from the current playback
+    /// episode (`-1` = previous, `+1` = next), if one exists.
+    #[must_use]
+    pub fn adjacent_episode_target(&self, delta: isize) -> Option<(SubjectId, u64)> {
+        let subject_id = match self.route {
+            Route::Watch(id) if id > 0 => id,
+            _ => self.playback.subject_id,
+        };
+        if subject_id == 0 {
+            return None;
+        }
+        let subject = self.subject(subject_id)?;
+        if subject.episodes.is_empty() {
+            return None;
+        }
+        let cur_idx = subject
+            .episodes
+            .iter()
+            .position(|ep| ep.id == self.playback.episode_id)
+            .or_else(|| {
+                subject
+                    .episodes
+                    .iter()
+                    .position(|ep| (ep.number - self.playback.episode_number).abs() < 0.01)
+            })?;
+        let target_idx = cur_idx.checked_add_signed(delta)?;
+        let target_ep = subject.episodes.get(target_idx)?;
+        Some((subject.id, target_ep.id))
+    }
+
+    /// Returns `true` when stepping `delta` episodes from the current playback episode is valid.
+    #[must_use]
+    pub fn can_step_episode(&self, delta: isize) -> bool {
+        self.adjacent_episode_target(delta).is_some()
     }
 
     // -------------------------------------------------------------------------
@@ -7462,6 +7568,82 @@ mod tests {
         app.dispatch(AppAction::SetWatchStageHovered(true));
         app.dispatch(AppAction::Navigate(Route::Tracking));
         assert!(!app.watch_stage_hovered);
+    }
+
+    #[test]
+    fn watch_playback_controls_and_episode_stepping_work() {
+        let mut app = AninekoApp::new(temp_app_paths("watch-controls"), Arc::new(NoopServiceHooks));
+        let subject_id = app
+            .catalog
+            .subjects
+            .iter()
+            .find(|s| s.episodes.len() >= 3)
+            .expect("subject with >= 3 episodes")
+            .id;
+        let ep_ids: Vec<u64> = app
+            .subject(subject_id)
+            .unwrap()
+            .episodes
+            .iter()
+            .map(|e| e.id)
+            .collect();
+
+        app.dispatch(AppAction::PlayEpisode {
+            subject_id,
+            episode_id: Some(ep_ids[0]),
+            source_id: None,
+        });
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+        assert!(!app.can_step_episode(-1));
+        assert!(app.can_step_episode(1));
+
+        // Idempotent SetPlaybackPlaying + StopPlayback.
+        app.dispatch(AppAction::SetPlaybackPlaying(false));
+        assert_eq!(app.playback.state, PlaybackState::Paused);
+        app.dispatch(AppAction::SetPlaybackPlaying(false));
+        assert_eq!(app.playback.state, PlaybackState::Paused);
+        app.dispatch(AppAction::SetPlaybackPlaying(true));
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+
+        app.dispatch(AppAction::SeekPlayback(42.0));
+        assert!((app.playback.position_secs - 42.0).abs() < 1e-6);
+        app.dispatch(AppAction::SeekRelative(5.0));
+        assert!((app.playback.position_secs - 47.0).abs() < 1e-6);
+        app.dispatch(AppAction::SeekRelative(-100.0));
+        assert!((app.playback.position_secs - 0.0).abs() < 1e-6);
+
+        app.dispatch(AppAction::SeekPlayback(25.0));
+        app.dispatch(AppAction::StopPlayback);
+        assert_eq!(app.playback.state, PlaybackState::Paused);
+        assert!((app.playback.position_secs - 0.0).abs() < 1e-6);
+
+        // AdjustVolume unmutes on positive delta and clamps cleanly.
+        app.dispatch(AppAction::SetVolume(0.4));
+        app.dispatch(AppAction::ToggleMute);
+        assert!(app.playback.muted);
+        app.dispatch(AppAction::AdjustVolume(0.05));
+        assert!(!app.playback.muted);
+        assert!((app.playback.volume - 0.05).abs() < 1e-5);
+        app.dispatch(AppAction::AdjustVolume(0.10));
+        assert!((app.playback.volume - 0.15).abs() < 1e-5);
+        app.dispatch(AppAction::AdjustVolume(-0.50));
+        assert!(app.playback.muted);
+        assert!((app.playback.volume - 0.0).abs() < 1e-5);
+
+        // Next / Previous episode stepping.
+        app.dispatch(AppAction::PlayNextEpisode);
+        assert_eq!(app.playback.episode_id, ep_ids[1]);
+        assert!(app.can_step_episode(-1));
+        app.dispatch(AppAction::PlayPreviousEpisode);
+        assert_eq!(app.playback.episode_id, ep_ids[0]);
+
+        // ClosePipAndPause exits PiP and pauses playback.
+        app.dispatch(AppAction::SetPlaybackPlaying(true));
+        app.dispatch(AppAction::SetWatchViewportMode(WatchViewportMode::Pip));
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Pip);
+        app.dispatch(AppAction::ClosePipAndPause);
+        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.playback.state, PlaybackState::Paused);
     }
 
     #[test]

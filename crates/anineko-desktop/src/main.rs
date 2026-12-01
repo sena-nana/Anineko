@@ -4,6 +4,7 @@ mod capsule;
 mod cover_loader;
 mod design;
 mod shell;
+mod smtc;
 mod textures;
 mod theme;
 mod views;
@@ -13,7 +14,7 @@ mod visual_capture;
 use anineko_core::AppPaths;
 use nana_ui::{WindowDescriptor, WindowSurfacePreference};
 
-const APP_ICON_PNG: &[u8] =
+pub(crate) const APP_ICON_PNG: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/app-icon.png"));
 
 fn main() -> Result<(), nana_ui::HostedRunError> {

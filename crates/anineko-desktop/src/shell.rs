@@ -54,6 +54,7 @@ use crate::design::{
     SPARKLES_ICON, SUN_ICON, VIDEO_ICON, body_text, ghost_button, meta_text, muted_text,
     overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
 };
+use crate::smtc::{SmtcController, SmtcSnapshot, build_smtc_snapshot, should_push_smtc_update};
 use crate::textures::TextureStore;
 use crate::theme::{self, compile_anineko_theme, paint_rgba};
 use crate::views::watch::WatchPlaybackHandle;
@@ -63,6 +64,12 @@ const SEARCH_PILL_HEIGHT: f32 = 32.0;
 const NORMAL_MIN_WINDOW_SIZE: (f64, f64) = (960.0, 640.0);
 const PIP_MIN_WINDOW_SIZE: (f64, f64) = (320.0, 180.0);
 const PIP_WINDOW_SIZE: (f32, f32) = (480.0, 270.0);
+const WATCH_OVERLAY_IDLE_HIDE: Duration = Duration::from_secs(3);
+const WATCH_OVERLAY_LEAVE_DEBOUNCE: Duration = Duration::from_millis(120);
+const PIP_DRAG_THRESHOLD_PX: f32 = 5.0;
+const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_MAX_DISTANCE_PX: f32 = 6.0;
+const POINTER_MOVE_EPSILON_PX: f32 = 1.0;
 const WAKE_CADENCE_WATCH_PLAYING: Duration = Duration::from_millis(33);
 const WAKE_CADENCE_SESSION_CHECK: Duration = Duration::from_millis(50);
 const WAKE_CADENCE_ACTIVE_WORK: Duration = Duration::from_millis(250);
@@ -121,6 +128,27 @@ struct SavedWindowBounds {
     maximized: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SavedPipBounds {
+    position: (f32, f32),
+    size: (f32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StagePress {
+    down_pos: (f32, f32),
+    in_pip: bool,
+    drag_started: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StageClick {
+    at: Instant,
+    pos: (f32, f32),
+    in_pip: bool,
+    pre_click_playing: bool,
+}
+
 /// Top-level desktop shell & NanaUI `RuntimeProgram`.
 pub(crate) struct AninekoShell {
     pub(crate) app: AninekoApp,
@@ -163,10 +191,21 @@ pub(crate) struct AninekoShell {
     viewport_size: (f32, f32),
     last_window_geometry: Option<WindowGeometry>,
     saved_normal_bounds: Option<SavedWindowBounds>,
+    saved_pip_bounds: Option<SavedPipBounds>,
     applied_viewport_mode: WatchViewportMode,
+    watch_overlay_revealed: bool,
+    watch_overlay_hide_at: Option<Instant>,
+    watch_overlay_leave_hide_at: Option<Instant>,
+    watch_last_pointer_pos: Option<(f32, f32)>,
+    watch_control_pointer_down: bool,
+    stage_pending_press: Option<StagePress>,
+    stage_last_click: Option<StageClick>,
     live_polling: bool,
     next_service_tick: Instant,
     hydration_rx: Option<mpsc::Receiver<BangumiHydrationPayload>>,
+    smtc: Option<SmtcController>,
+    last_smtc_pushed_at: Option<Instant>,
+    last_smtc_snapshot: Option<SmtcSnapshot>,
 }
 
 impl AninekoShell {
@@ -535,10 +574,21 @@ impl AninekoShell {
             viewport_size: (1440.0, 900.0),
             last_window_geometry: None,
             saved_normal_bounds: None,
+            saved_pip_bounds: None,
             applied_viewport_mode: WatchViewportMode::Normal,
+            watch_overlay_revealed: false,
+            watch_overlay_hide_at: None,
+            watch_overlay_leave_hide_at: None,
+            watch_last_pointer_pos: None,
+            watch_control_pointer_down: false,
+            stage_pending_press: None,
+            stage_last_click: None,
             live_polling: false,
             next_service_tick: Instant::now() + Duration::from_millis(250),
             hydration_rx: None,
+            smtc: None,
+            last_smtc_pushed_at: None,
+            last_smtc_snapshot: None,
         };
         shell
             .app
@@ -594,6 +644,8 @@ impl AninekoShell {
     /// synchronizes overlays & toasts, and installs theme updates immediately.
     pub(crate) fn apply_action(&mut self, action: AppAction) -> Result<(), FrameworkError> {
         let prev_route = self.app.route;
+        let prev_viewport_mode = self.app.watch_viewport_mode;
+        let prev_playback_state = self.app.playback.state;
         let prev_theme = self.app.settings.theme;
         let prev_palette = self.app.command_palette_open;
         let prev_dialog = self.app.new_download_dialog_open;
@@ -628,34 +680,47 @@ impl AninekoShell {
                 | AppAction::ConnectBangumiToken { .. }
                 | AppAction::DisconnectBangumi
         );
+        let is_hover_action = matches!(action, AppAction::SetWatchStageHovered(_));
+        let is_in_place_playback_action = matches!(
+            action,
+            AppAction::SeekPlayback(_)
+                | AppAction::SeekRelative(_)
+                | AppAction::SetVolume(_)
+                | AppAction::AdjustVolume(_)
+                | AppAction::ToggleMute
+                | AppAction::TogglePlayback
+                | AppAction::SetPlaybackPlaying(_)
+                | AppAction::StopPlayback
+        );
         let is_in_place_watch_control = matches!(self.app.route, Route::Watch(_))
             && self.watch_playback_handle.is_some()
-            && matches!(
-                action,
-                AppAction::SeekPlayback(_) | AppAction::SetVolume(_) | AppAction::ToggleMute
-            );
-        let needs_page_remount = !is_in_place_watch_control
-            && !matches!(
-                action,
-                AppAction::ToggleCommandPalette
-                    | AppAction::CloseCommandPalette
-                    | AppAction::SetCommandQuery(_)
-                    | AppAction::OpenNewDownloadDialog(_)
-                    | AppAction::CloseNewDownloadDialog
-                    | AppAction::OpenAddLibraryDialog
-                    | AppAction::CloseAddLibraryDialog
-                    | AppAction::OpenBangumiAccountDialog
-                    | AppAction::CloseBangumiAccountDialog
-                    | AppAction::SetBangumiAuthMethod(_)
-                    | AppAction::SetBangumiTokenInput(_)
-                    | AppAction::SetBangumiOAuthClientId(_)
-                    | AppAction::SetBangumiOAuthClientSecret(_)
-                    | AppAction::OpenDeleteDownloadDialog(_)
-                    | AppAction::OpenDeleteLibraryEntryDialog(_)
-                    | AppAction::SetDeleteConfirmRemoveFiles(_)
-                    | AppAction::CloseDeleteConfirmDialog
-                    | AppAction::DismissToast(_)
-            );
+            && (is_hover_action
+                || (is_in_place_playback_action
+                    && !matches!(
+                        prev_playback_state,
+                        PlaybackState::Idle | PlaybackState::Buffering
+                    )));
+        let is_non_page_overlay_action = matches!(
+            action,
+            AppAction::ToggleCommandPalette
+                | AppAction::CloseCommandPalette
+                | AppAction::SetCommandQuery(_)
+                | AppAction::OpenNewDownloadDialog(_)
+                | AppAction::CloseNewDownloadDialog
+                | AppAction::OpenAddLibraryDialog
+                | AppAction::CloseAddLibraryDialog
+                | AppAction::OpenBangumiAccountDialog
+                | AppAction::CloseBangumiAccountDialog
+                | AppAction::SetBangumiAuthMethod(_)
+                | AppAction::SetBangumiTokenInput(_)
+                | AppAction::SetBangumiOAuthClientId(_)
+                | AppAction::SetBangumiOAuthClientSecret(_)
+                | AppAction::OpenDeleteDownloadDialog(_)
+                | AppAction::OpenDeleteLibraryEntryDialog(_)
+                | AppAction::SetDeleteConfirmRemoveFiles(_)
+                | AppAction::CloseDeleteConfirmDialog
+                | AppAction::DismissToast(_)
+        );
         let needs_delete_dialog_remount = matches!(
             action,
             AppAction::OpenDeleteDownloadDialog(_)
@@ -667,13 +732,45 @@ impl AninekoShell {
 
         let is_opening_bangumi = matches!(action, AppAction::OpenBangumiAccountDialog);
 
+        if let AppAction::SetWatchStageHovered(hovered) = action
+            && self.app.is_special_watch_viewport()
+        {
+            self.watch_overlay_revealed = hovered;
+            if !hovered {
+                self.watch_overlay_hide_at = None;
+                self.watch_overlay_leave_hide_at = None;
+            }
+        }
         self.app.dispatch(action);
         if self.app.route != prev_route {
             self.app
                 .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
         }
+        if self.app.route != prev_route || self.app.watch_viewport_mode != prev_viewport_mode {
+            self.reset_watch_overlay_interaction();
+        }
+        if self.app.playback.state != prev_playback_state && self.app.is_special_watch_viewport() {
+            if self.app.playback.state != PlaybackState::Playing {
+                self.watch_overlay_hide_at = None;
+                self.watch_overlay_leave_hide_at = None;
+            } else if self.watch_overlay_revealed && !self.watch_control_pointer_down {
+                self.watch_overlay_hide_at = Some(Instant::now() + WATCH_OVERLAY_IDLE_HIDE);
+            }
+        }
         self.chrome_visible
             .set(!self.app.is_special_watch_viewport());
+
+        let state_crossed_notice_boundary = (prev_playback_state
+            != self.app.playback.state)
+            && (matches!(
+                prev_playback_state,
+                PlaybackState::Idle | PlaybackState::Buffering
+            ) || matches!(
+                self.app.playback.state,
+                PlaybackState::Idle | PlaybackState::Buffering
+            ));
+        let needs_page_remount = (!is_in_place_watch_control || state_crossed_notice_boundary)
+            && !is_non_page_overlay_action;
 
         if clear_bangumi_secrets {
             self.bangumi_token_sig.set(String::new());
@@ -736,6 +833,7 @@ impl AninekoShell {
 
         self.drain_pending_external_urls();
         self.sync_toasts()?;
+        self.sync_smtc(false);
         self.document.context_mut().flush_reactive()?;
         Ok(())
     }
@@ -755,46 +853,452 @@ impl AninekoShell {
             if let Some(slot) = self.app.video_frame_slot() {
                 self.textures.sync_video_frame(gpu, &slot);
             }
+            self.sync_smtc(false);
         }
     }
 
-    /// Updates the mounted Watch `MediaTransportBar` (or unhovered PiP 3px edge progress fill)
-    /// in-place without unmounting `GpuTextureView`, episode lists, or chrome.
-    pub(crate) fn sync_watch_playback_in_place(&mut self) -> Result<bool, FrameworkError> {
-        let pb = &self.app.playback;
-        match self.watch_playback_handle {
-            Some(WatchPlaybackHandle::Transport(entity)) => {
-                let playing = pb.state == PlaybackState::Playing;
-                let position = pb.position_secs;
-                let duration = pb.duration_secs;
-                let volume = f64::from(pb.volume) * 100.0;
-                let muted = pb.muted;
-                self.document
-                    .context_mut()
-                    .update_component(entity, |bar, _| {
-                        bar.playing = playing;
-                        bar.position = position;
-                        bar.duration = duration;
-                        bar.volume = volume;
-                        bar.muted = muted;
-                    })?;
-                Ok(true)
-            }
-            Some(WatchPlaybackHandle::PipEdgeProgress(entity)) => {
-                let progress_pct = if pb.duration_secs > 0.0 {
-                    ((pb.position_secs / pb.duration_secs) * 100.0).clamp(0.0, 100.0) as f32
-                } else {
-                    0.0
-                };
-                self.document
-                    .context_mut()
-                    .update_component(entity, |stack, _| {
-                        stack.layout_mut().width = Some(LengthSpec::Percent(progress_pct));
-                    })?;
-                Ok(true)
-            }
-            None => Ok(false),
+    /// Computes whether the Watch stage overlay (top badge / controls) should currently be visible.
+    #[must_use]
+    pub(crate) fn watch_overlay_visible(&self) -> bool {
+        if self.app.is_special_watch_viewport() {
+            self.app.playback.state != PlaybackState::Playing
+                || self.watch_control_pointer_down
+                || self.watch_overlay_revealed
+        } else {
+            self.app.should_show_watch_overlay()
         }
+    }
+
+    fn reset_watch_overlay_interaction(&mut self) {
+        self.watch_overlay_revealed = false;
+        self.watch_overlay_hide_at = None;
+        self.watch_overlay_leave_hide_at = None;
+        self.watch_last_pointer_pos = None;
+        self.watch_control_pointer_down = false;
+        self.stage_pending_press = None;
+        self.stage_last_click = None;
+    }
+
+    fn reveal_watch_overlay(&mut self, now: Instant) {
+        if !self.app.is_special_watch_viewport() {
+            return;
+        }
+        self.watch_overlay_leave_hide_at = None;
+        self.watch_overlay_revealed = true;
+        self.app.watch_stage_hovered = true;
+        self.watch_overlay_hide_at = if self.app.playback.state == PlaybackState::Playing
+            && !self.watch_control_pointer_down
+        {
+            Some(now + WATCH_OVERLAY_IDLE_HIDE)
+        } else {
+            None
+        };
+    }
+
+    fn hide_watch_overlay_if_unlocked(&mut self) -> bool {
+        if !self.app.is_special_watch_viewport() {
+            self.watch_overlay_hide_at = None;
+            self.watch_overlay_leave_hide_at = None;
+            return false;
+        }
+        self.watch_overlay_hide_at = None;
+        self.watch_overlay_leave_hide_at = None;
+        if self.app.playback.state != PlaybackState::Playing || self.watch_control_pointer_down {
+            return false;
+        }
+        let changed = self.watch_overlay_revealed || self.app.watch_stage_hovered;
+        self.watch_overlay_revealed = false;
+        self.app.watch_stage_hovered = false;
+        if changed {
+            let _ = self.sync_watch_playback_in_place();
+            let _ = self.document.context_mut().flush_reactive();
+        }
+        changed
+    }
+
+    fn sync_smtc(&mut self, force: bool) {
+        let Some(smtc) = &self.smtc else {
+            return;
+        };
+        let now = Instant::now();
+        let next = build_smtc_snapshot(&self.app, &self.textures);
+        if force
+            || should_push_smtc_update(
+                self.last_smtc_snapshot.as_ref(),
+                &next,
+                self.last_smtc_pushed_at,
+                now,
+            )
+        {
+            smtc.update(next.clone());
+            self.last_smtc_snapshot = Some(next);
+            self.last_smtc_pushed_at = Some(now);
+        }
+    }
+
+    /// Updates the mounted Watch `MediaTransportBar`, overlay visibility signals, and PiP 3px edge
+    /// progress fill in-place without unmounting `GpuTextureView`, episode lists, or chrome.
+    pub(crate) fn sync_watch_playback_in_place(&mut self) -> Result<bool, FrameworkError> {
+        let Some(handle) = self.watch_playback_handle else {
+            return Ok(false);
+        };
+        let pb = &self.app.playback;
+        let playing = pb.state == PlaybackState::Playing;
+        let position = pb.position_secs;
+        let duration = pb.duration_secs;
+        let volume = f64::from(pb.volume) * 100.0;
+        let muted = pb.muted;
+        let overlay_vis = self.watch_overlay_visible();
+
+        self.document
+            .context_mut()
+            .update_component(handle.transport, |bar, _| {
+                bar.playing = playing;
+                bar.position = position;
+                bar.duration = duration;
+                bar.volume = volume;
+                bar.muted = muted;
+            })?;
+        handle.overlay_visible.set(overlay_vis);
+
+        if let Some(edge_vis) = handle.edge_progress_visible {
+            edge_vis.set(!overlay_vis);
+        }
+        if let Some(fill_entity) = handle.pip_edge_progress {
+            let progress_pct = if duration > 0.0 {
+                ((position / duration) * 100.0).clamp(0.0, 100.0) as f32
+            } else {
+                0.0
+            };
+            self.document
+                .context_mut()
+                .update_component(fill_entity, |stack, _| {
+                    stack.layout_mut().width = Some(LengthSpec::Percent(progress_pct));
+                })?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn tick_watch_overlay_timers(&mut self, now: Instant) -> bool {
+        let leave_due = self.watch_overlay_leave_hide_at.is_some_and(|t| now >= t);
+        let idle_due = self.watch_overlay_hide_at.is_some_and(|t| now >= t);
+        if leave_due || idle_due {
+            self.hide_watch_overlay_if_unlocked()
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn handle_routed_input(
+        &mut self,
+        id: WindowId,
+        input: RoutedInput<'_>,
+        now: Instant,
+    ) -> Result<RuntimeProgramUpdate, FrameworkError> {
+        if id != WindowId::PRIMARY {
+            return Ok(RuntimeProgramUpdate::default());
+        }
+
+        let modal_open = self.app.command_palette_open
+            || self.app.new_download_dialog_open
+            || self.app.add_library_dialog_open
+            || self.app.bangumi_dialog_open
+            || self.app.delete_confirm_target.is_some();
+
+        if matches!(self.app.route, Route::Watch(_))
+            && !modal_open
+            && let InputPayload::Pointer(ptr) = &input.event.payload
+        {
+            let stage_node = self.watch_playback_handle.map(|h| h.stage_node);
+            let hit_is_stage = stage_node.is_some()
+                && input.pointer_hit == stage_node
+                && !input.disposition.prevent_default;
+            let in_special = self.app.is_special_watch_viewport();
+            let in_pip = self.app.watch_viewport_mode == WatchViewportMode::Pip;
+
+            match ptr.phase {
+                PointerPhase::Move => {
+                    let moved = self.watch_last_pointer_pos.is_none_or(|(px, py)| {
+                        (ptr.x - px).hypot(ptr.y - py) >= POINTER_MOVE_EPSILON_PX
+                    });
+                    if moved {
+                        self.watch_last_pointer_pos = Some((ptr.x, ptr.y));
+                    }
+
+                    if let Some(press) = &mut self.stage_pending_press
+                        && press.in_pip
+                        && !press.drag_started
+                        && (ptr.x - press.down_pos.0).hypot(ptr.y - press.down_pos.1)
+                            >= PIP_DRAG_THRESHOLD_PX
+                    {
+                        press.drag_started = true;
+                        self.stage_pending_press = None;
+                        self.stage_last_click = None;
+                        return Ok(RuntimeProgramUpdate {
+                            window_commands: vec![WindowCommand::Drag(WindowId::PRIMARY)],
+                            ..Default::default()
+                        });
+                    }
+
+                    if in_special && moved {
+                        let was_visible = self.watch_overlay_visible();
+                        self.reveal_watch_overlay(now);
+                        if !was_visible {
+                            let _ = self.sync_watch_playback_in_place();
+                            let _ = self.document.context_mut().flush_reactive();
+                            return Ok(self.redraw_with_viewport_sync());
+                        }
+                    }
+                }
+                PointerPhase::Down if ptr.button == 0 => {
+                    if hit_is_stage {
+                        self.watch_control_pointer_down = false;
+                        self.stage_pending_press = Some(StagePress {
+                            down_pos: (ptr.x, ptr.y),
+                            in_pip,
+                            drag_started: false,
+                        });
+                        if in_special {
+                            let was_visible = self.watch_overlay_visible();
+                            self.reveal_watch_overlay(now);
+                            if !was_visible {
+                                let _ = self.sync_watch_playback_in_place();
+                                let _ = self.document.context_mut().flush_reactive();
+                                return Ok(self.redraw_with_viewport_sync());
+                            }
+                        }
+                    } else if in_special || input.pointer_hit.is_some() {
+                        self.watch_control_pointer_down = true;
+                        self.stage_pending_press = None;
+                        if in_special {
+                            let was_visible = self.watch_overlay_visible();
+                            self.reveal_watch_overlay(now);
+                            if !was_visible {
+                                let _ = self.sync_watch_playback_in_place();
+                                let _ = self.document.context_mut().flush_reactive();
+                                return Ok(self.redraw_with_viewport_sync());
+                            }
+                        }
+                    }
+                }
+                PointerPhase::Up if ptr.button == 0 => {
+                    let was_control_down = self.watch_control_pointer_down;
+                    self.watch_control_pointer_down = false;
+                    if in_special && was_control_down {
+                        self.reveal_watch_overlay(now);
+                    }
+
+                    if let Some(press) = self.stage_pending_press.take()
+                        && !press.drag_started
+                        && hit_is_stage
+                        && (ptr.x - press.down_pos.0).hypot(ptr.y - press.down_pos.1)
+                            < PIP_DRAG_THRESHOLD_PX
+                    {
+                        let is_double_click = self.stage_last_click.is_some_and(|last| {
+                            last.in_pip == press.in_pip
+                                && now.saturating_duration_since(last.at)
+                                    <= DOUBLE_CLICK_MAX_INTERVAL
+                                && (ptr.x - last.pos.0).hypot(ptr.y - last.pos.1)
+                                    <= DOUBLE_CLICK_MAX_DISTANCE_PX
+                        });
+
+                        if press.in_pip {
+                            if is_double_click {
+                                self.stage_last_click = None;
+                                self.apply_action(AppAction::TogglePlayback)?;
+                                self.reveal_watch_overlay(now);
+                                let _ = self.sync_watch_playback_in_place();
+                                let _ = self.document.context_mut().flush_reactive();
+                                return Ok(self.redraw_with_viewport_sync());
+                            } else {
+                                self.stage_last_click = Some(StageClick {
+                                    at: now,
+                                    pos: (ptr.x, ptr.y),
+                                    in_pip: true,
+                                    pre_click_playing: self.app.playback.state
+                                        == PlaybackState::Playing,
+                                });
+                            }
+                        } else if is_double_click {
+                            if let Some(last) = self.stage_last_click.take() {
+                                self.apply_action(AppAction::SetPlaybackPlaying(
+                                    last.pre_click_playing,
+                                ))?;
+                            }
+                            self.apply_action(AppAction::ToggleMonitorFullscreen)?;
+                            return Ok(self.redraw_with_viewport_sync());
+                        } else {
+                            let pre_click_playing =
+                                self.app.playback.state == PlaybackState::Playing;
+                            self.stage_last_click = Some(StageClick {
+                                at: now,
+                                pos: (ptr.x, ptr.y),
+                                in_pip: false,
+                                pre_click_playing,
+                            });
+                            self.apply_action(AppAction::TogglePlayback)?;
+                            if in_special {
+                                self.reveal_watch_overlay(now);
+                                let _ = self.sync_watch_playback_in_place();
+                                let _ = self.document.context_mut().flush_reactive();
+                            }
+                            return Ok(self.redraw_with_viewport_sync());
+                        }
+                    }
+                }
+                PointerPhase::Cancel => {
+                    self.stage_pending_press = None;
+                    self.watch_control_pointer_down = false;
+                }
+                _ => {}
+            }
+        }
+
+        if let InputPayload::Key(key) = &input.event.payload
+            && key.state == KeyState::Pressed
+        {
+            if key.modifiers.control && key.logical.0.eq_ignore_ascii_case("k") {
+                self.apply_action(AppAction::ToggleCommandPalette)?;
+                return Ok(self.redraw_with_viewport_sync());
+            }
+            if key.logical.0.eq_ignore_ascii_case("escape") {
+                if self.app.command_palette_open {
+                    self.apply_action(AppAction::CloseCommandPalette)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if self.app.new_download_dialog_open {
+                    self.apply_action(AppAction::CloseNewDownloadDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if self.app.add_library_dialog_open {
+                    self.apply_action(AppAction::CloseAddLibraryDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if self.app.bangumi_dialog_open {
+                    self.apply_action(AppAction::CloseBangumiAccountDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if self.app.delete_confirm_target.is_some() {
+                    self.apply_action(AppAction::CloseDeleteConfirmDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if self.app.is_special_watch_viewport() {
+                    self.apply_action(AppAction::ExitSpecialViewportMode)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+            }
+
+            // Watch page playback & viewport keyboard shortcuts (disabled while typing or inside modals).
+            let doc_id = DocumentId::new(1).expect("non-zero document id");
+            let text_focused = self.document.context().focused_text_input(doc_id).is_some();
+            let plain_key = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.meta;
+
+            if matches!(self.app.route, Route::Cache)
+                && !modal_open
+                && !text_focused
+                && plain_key
+                && key.logical.0.eq_ignore_ascii_case("delete")
+                && let Some(selected_id) = self.app.selected_download_id.clone()
+            {
+                self.apply_action(AppAction::OpenDeleteDownloadDialog(selected_id))?;
+                return Ok(self.redraw_with_viewport_sync());
+            }
+
+            if matches!(self.app.route, Route::Watch(_))
+                && !modal_open
+                && !text_focused
+                && plain_key
+            {
+                let logical: &str = &key.logical.0;
+                if logical.eq_ignore_ascii_case("f") {
+                    self.apply_action(AppAction::ToggleMonitorFullscreen)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("t") || logical.eq_ignore_ascii_case("w") {
+                    self.apply_action(AppAction::TogglePageFullscreen)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("p") {
+                    self.apply_action(AppAction::TogglePip)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("m") {
+                    self.apply_action(AppAction::ToggleMute)?;
+                    if self.app.is_special_watch_viewport() {
+                        self.reveal_watch_overlay(now);
+                        let _ = self.sync_watch_playback_in_place();
+                        let _ = self.document.context_mut().flush_reactive();
+                    }
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if !input.disposition.prevent_default {
+                    if logical == " " || logical.eq_ignore_ascii_case("space") {
+                        self.apply_action(AppAction::TogglePlayback)?;
+                        if self.app.is_special_watch_viewport() {
+                            self.reveal_watch_overlay(now);
+                            let _ = self.sync_watch_playback_in_place();
+                            let _ = self.document.context_mut().flush_reactive();
+                        }
+                        return Ok(self.redraw_with_viewport_sync());
+                    }
+                    if logical == "ArrowLeft" {
+                        self.apply_action(AppAction::SeekRelative(-5.0))?;
+                        if self.app.is_special_watch_viewport() {
+                            self.reveal_watch_overlay(now);
+                            let _ = self.sync_watch_playback_in_place();
+                            let _ = self.document.context_mut().flush_reactive();
+                        }
+                        return Ok(self.redraw_with_viewport_sync());
+                    }
+                    if logical == "ArrowRight" {
+                        self.apply_action(AppAction::SeekRelative(5.0))?;
+                        if self.app.is_special_watch_viewport() {
+                            self.reveal_watch_overlay(now);
+                            let _ = self.sync_watch_playback_in_place();
+                            let _ = self.document.context_mut().flush_reactive();
+                        }
+                        return Ok(self.redraw_with_viewport_sync());
+                    }
+                    if logical == "ArrowUp" {
+                        self.apply_action(AppAction::AdjustVolume(0.05))?;
+                        if self.app.is_special_watch_viewport() {
+                            self.reveal_watch_overlay(now);
+                            let _ = self.sync_watch_playback_in_place();
+                            let _ = self.document.context_mut().flush_reactive();
+                        }
+                        return Ok(self.redraw_with_viewport_sync());
+                    }
+                    if logical == "ArrowDown" {
+                        self.apply_action(AppAction::AdjustVolume(-0.05))?;
+                        if self.app.is_special_watch_viewport() {
+                            self.reveal_watch_overlay(now);
+                            let _ = self.sync_watch_playback_in_place();
+                            let _ = self.document.context_mut().flush_reactive();
+                        }
+                        return Ok(self.redraw_with_viewport_sync());
+                    }
+                }
+            }
+
+            // Fallback media key handling when Windows SMTC is unavailable (prevents double-toggle).
+            if self.smtc.is_none() {
+                let logical: &str = &key.logical.0;
+                let media_action = match logical {
+                    "MediaPlayPause" => Some(AppAction::TogglePlayback),
+                    "MediaPlay" => Some(AppAction::SetPlaybackPlaying(true)),
+                    "MediaPause" => Some(AppAction::SetPlaybackPlaying(false)),
+                    "MediaStop" => Some(AppAction::StopPlayback),
+                    "MediaTrackNext" => Some(AppAction::PlayNextEpisode),
+                    "MediaTrackPrevious" => Some(AppAction::PlayPreviousEpisode),
+                    _ => None,
+                };
+                if let Some(action) = media_action {
+                    self.apply_action(action)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+            }
+        }
+        Ok(RuntimeProgramUpdate::default())
     }
 
     /// Adaptive background wake cadence:
@@ -853,6 +1357,7 @@ impl AninekoShell {
     }
 
     fn remount_active_page(&mut self) -> Result<(), FrameworkError> {
+        let initial_overlay_visible = self.watch_overlay_visible();
         let cx = self.document.context_mut();
         self.watch_playback_handle = None;
         if let Some(prev) = self.active_page_view.take() {
@@ -860,7 +1365,12 @@ impl AninekoShell {
         }
         let app_ref = &self.app;
         if matches!(app_ref.route, Route::Watch(_)) {
-            let (mounted, handle) = views::watch::mount_watch(cx, self.primary_host, app_ref)?;
+            let (mounted, handle) = views::watch::mount_watch(
+                cx,
+                self.primary_host,
+                app_ref,
+                initial_overlay_visible,
+            )?;
             self.active_page_view = Some(mounted);
             self.watch_playback_handle = Some(handle);
         } else {
@@ -1014,6 +1524,19 @@ impl AninekoShell {
         }
     }
 
+    fn snapshot_pip_window_bounds(&mut self) {
+        if let Some(geom) = self.last_window_geometry
+            && let Some(pos) = geom.logical_position
+            && geom.logical_size.0 >= PIP_MIN_WINDOW_SIZE.0 as f32
+            && geom.logical_size.1 >= PIP_MIN_WINDOW_SIZE.1 as f32
+        {
+            self.saved_pip_bounds = Some(SavedPipBounds {
+                position: pos,
+                size: geom.logical_size,
+            });
+        }
+    }
+
     fn take_viewport_window_commands(&mut self) -> Vec<WindowCommand> {
         let target = if matches!(self.app.route, Route::Watch(_)) {
             self.app.watch_viewport_mode
@@ -1107,8 +1630,15 @@ impl AninekoShell {
                         maximized: false,
                     });
                 }
-                let pip_x = (base.position.0 + base.size.0 - PIP_WINDOW_SIZE.0 - 28.0).max(24.0);
-                let pip_y = (base.position.1 + base.size.1 - PIP_WINDOW_SIZE.1 - 28.0).max(24.0);
+                let (pip_pos, pip_size) = if let Some(saved) = self.saved_pip_bounds {
+                    (saved.position, saved.size)
+                } else {
+                    let pip_x =
+                        (base.position.0 + base.size.0 - PIP_WINDOW_SIZE.0 - 28.0).max(24.0);
+                    let pip_y =
+                        (base.position.1 + base.size.1 - PIP_WINDOW_SIZE.1 - 28.0).max(24.0);
+                    ((pip_x, pip_y), PIP_WINDOW_SIZE)
+                };
                 cmds.push(WindowCommand::SetSizeLimits {
                     id: WindowId::PRIMARY,
                     minimum: Some(PIP_MIN_WINDOW_SIZE),
@@ -1116,8 +1646,8 @@ impl AninekoShell {
                 });
                 cmds.push(WindowCommand::SetBounds {
                     id: WindowId::PRIMARY,
-                    position: (pip_x, pip_y),
-                    size: PIP_WINDOW_SIZE,
+                    position: pip_pos,
+                    size: pip_size,
                 });
                 cmds.push(WindowCommand::SetContentAspectRatio {
                     id: WindowId::PRIMARY,
@@ -1176,7 +1706,9 @@ impl AninekoShell {
             } => {
                 self.viewport_size = (geometry.logical_size.0, geometry.logical_size.1);
                 self.last_window_geometry = Some(geometry);
-                if matches!(
+                if self.applied_viewport_mode == WatchViewportMode::Pip {
+                    self.snapshot_pip_window_bounds();
+                } else if matches!(
                     self.applied_viewport_mode,
                     WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
                 ) {
@@ -1190,7 +1722,9 @@ impl AninekoShell {
                 geometry,
             } => {
                 self.last_window_geometry = Some(geometry);
-                if matches!(
+                if self.applied_viewport_mode == WatchViewportMode::Pip {
+                    self.snapshot_pip_window_bounds();
+                } else if matches!(
                     self.applied_viewport_mode,
                     WatchViewportMode::Normal | WatchViewportMode::PageFullscreen
                 ) {
@@ -1199,9 +1733,25 @@ impl AninekoShell {
             }
             WindowEvent::PointerPresenceChanged {
                 id: WindowId::PRIMARY,
+                inside: true,
+            } => {
+                if self.app.is_special_watch_viewport() {
+                    self.reveal_watch_overlay(Instant::now());
+                    let _ = self.sync_watch_playback_in_place();
+                    let _ = self.document.context_mut().flush_reactive();
+                    return self.redraw_with_viewport_sync();
+                }
+            }
+            WindowEvent::PointerPresenceChanged {
+                id: WindowId::PRIMARY,
                 inside: false,
             } => {
-                if self.app.watch_stage_hovered {
+                self.stage_pending_press = None;
+                self.watch_control_pointer_down = false;
+                if self.app.is_special_watch_viewport() {
+                    self.watch_overlay_leave_hide_at =
+                        Some(Instant::now() + WATCH_OVERLAY_LEAVE_DEBOUNCE);
+                } else if self.app.watch_stage_hovered {
                     if let Err(err) = self.apply_action(AppAction::SetWatchStageHovered(false)) {
                         eprintln!("Anineko pointer presence reset error: {err}");
                     }
@@ -1309,6 +1859,7 @@ impl AninekoShell {
 
             self.drain_pending_external_urls();
             let _ = self.sync_toasts();
+            self.sync_smtc(false);
             let _ = self.document.context_mut().flush_reactive();
         }
 
@@ -1338,10 +1889,23 @@ impl AninekoShell {
                 return RuntimeProgramUpdate::redraw_all();
             }
             UiMsg::Action(action) => {
-                if let AppAction::SetWatchStageHovered(hovered) = action
-                    && self.app.watch_stage_hovered == hovered
-                {
-                    return RuntimeProgramUpdate::default();
+                if let AppAction::SetWatchStageHovered(hovered) = action {
+                    let now = Instant::now();
+                    if self.app.is_special_watch_viewport() {
+                        if hovered {
+                            self.reveal_watch_overlay(now);
+                            let _ = self.sync_watch_playback_in_place();
+                            let _ = self.document.context_mut().flush_reactive();
+                            return self.redraw_with_viewport_sync();
+                        } else if !self.watch_control_pointer_down {
+                            self.watch_overlay_leave_hide_at =
+                                Some(now + WATCH_OVERLAY_LEAVE_DEBOUNCE);
+                        }
+                        return RuntimeProgramUpdate::default();
+                    }
+                    if self.app.watch_stage_hovered == hovered {
+                        return RuntimeProgramUpdate::default();
+                    }
                 }
                 if let Err(err) = self.apply_action(action) {
                     eprintln!("Anineko UI update error: {err}");
@@ -1454,7 +2018,7 @@ impl RuntimeProgram for AninekoShell {
     type Error = FrameworkError;
 
     fn initialize(
-        _context: &RuntimeProgramContext<Self::Message>,
+        context: &RuntimeProgramContext<Self::Message>,
     ) -> Result<(Self, Vec<Self::Message>), Self::Error> {
         let paths = AppPaths::resolve();
         let loaded_settings = anineko_app::load_settings(&paths).unwrap_or_default();
@@ -1477,6 +2041,11 @@ impl RuntimeProgram for AninekoShell {
         // optimistically renders the logged-in placeholder without flashing "未登录".
         app.request_bangumi_session_restore();
         let mut shell = Self::mount(app)?;
+        let ctx_dispatch = context.clone();
+        shell.smtc = SmtcController::start(Arc::new(move |action| {
+            ctx_dispatch.dispatch(UiMsg::Action(action));
+        }));
+        shell.sync_smtc(true);
         shell.enable_live_polling();
         Ok((shell, Vec::new()))
     }
@@ -1511,106 +2080,7 @@ impl RuntimeProgram for AninekoShell {
         input: RoutedInput<'_>,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> Result<RuntimeProgramUpdate, FrameworkError> {
-        if id != WindowId::PRIMARY {
-            return Ok(RuntimeProgramUpdate::default());
-        }
-
-        // Allow dragging the floating PiP mini-player by grabbing any non-interactive video/header area.
-        if matches!(self.app.route, Route::Watch(_))
-            && self.app.watch_viewport_mode == WatchViewportMode::Pip
-            && !input.disposition.prevent_default
-            && let InputPayload::Pointer(ptr) = &input.event.payload
-            && ptr.phase == PointerPhase::Down
-            && ptr.button == 0
-        {
-            return Ok(RuntimeProgramUpdate {
-                window_commands: vec![WindowCommand::Drag(WindowId::PRIMARY)],
-                ..Default::default()
-            });
-        }
-
-        if let InputPayload::Key(key) = &input.event.payload
-            && key.state == KeyState::Pressed
-        {
-            if key.modifiers.control && key.logical.0.eq_ignore_ascii_case("k") {
-                self.apply_action(AppAction::ToggleCommandPalette)?;
-                return Ok(self.redraw_with_viewport_sync());
-            }
-            if key.logical.0.eq_ignore_ascii_case("escape") {
-                if self.app.command_palette_open {
-                    self.apply_action(AppAction::CloseCommandPalette)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.new_download_dialog_open {
-                    self.apply_action(AppAction::CloseNewDownloadDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.add_library_dialog_open {
-                    self.apply_action(AppAction::CloseAddLibraryDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.bangumi_dialog_open {
-                    self.apply_action(AppAction::CloseBangumiAccountDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.delete_confirm_target.is_some() {
-                    self.apply_action(AppAction::CloseDeleteConfirmDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.is_special_watch_viewport() {
-                    self.apply_action(AppAction::ExitSpecialViewportMode)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-            }
-
-            // Watch page playback & viewport keyboard shortcuts (disabled while typing or inside modals).
-            let modal_open = self.app.command_palette_open
-                || self.app.new_download_dialog_open
-                || self.app.add_library_dialog_open
-                || self.app.bangumi_dialog_open
-                || self.app.delete_confirm_target.is_some();
-            let doc_id = DocumentId::new(1).expect("non-zero document id");
-            let text_focused = self.document.context().focused_text_input(doc_id).is_some();
-            let plain_key = !key.modifiers.control && !key.modifiers.alt && !key.modifiers.meta;
-
-            if matches!(self.app.route, Route::Cache)
-                && !modal_open
-                && !text_focused
-                && plain_key
-                && key.logical.0.eq_ignore_ascii_case("delete")
-                && let Some(selected_id) = self.app.selected_download_id.clone()
-            {
-                self.apply_action(AppAction::OpenDeleteDownloadDialog(selected_id))?;
-                return Ok(self.redraw_with_viewport_sync());
-            }
-
-            if matches!(self.app.route, Route::Watch(_))
-                && !modal_open
-                && !text_focused
-                && plain_key
-            {
-                let logical: &str = &key.logical.0;
-                if logical.eq_ignore_ascii_case("f") {
-                    self.apply_action(AppAction::ToggleMonitorFullscreen)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("t") || logical.eq_ignore_ascii_case("w") {
-                    self.apply_action(AppAction::TogglePageFullscreen)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("p") {
-                    self.apply_action(AppAction::TogglePip)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if !input.disposition.prevent_default
-                    && (logical == " " || logical.eq_ignore_ascii_case("space"))
-                {
-                    self.apply_action(AppAction::TogglePlayback)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-            }
-        }
-        Ok(RuntimeProgramUpdate::default())
+        self.handle_routed_input(id, input, Instant::now())
     }
 
     fn window_event(
@@ -1640,7 +2110,17 @@ impl RuntimeProgram for AninekoShell {
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        self.live_polling.then_some(self.next_service_tick)
+        let mut earliest = self.live_polling.then_some(self.next_service_tick);
+        for candidate in [self.watch_overlay_hide_at, self.watch_overlay_leave_hide_at]
+            .into_iter()
+            .flatten()
+        {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        }
+        earliest
     }
 
     fn wake(
@@ -1648,16 +2128,17 @@ impl RuntimeProgram for AninekoShell {
         now: Instant,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        if !self.live_polling {
-            return RuntimeProgramUpdate::default();
+        let mut needs_redraw = self.tick_watch_overlay_timers(now);
+
+        if self.live_polling {
+            let cadence = self.compute_wake_cadence();
+            self.next_service_tick = now + cadence;
+            if self.tick_background_work() {
+                needs_redraw = true;
+            }
+            // Recompute cadence in case playback/background work state transitioned on this tick.
+            self.next_service_tick = now + self.compute_wake_cadence();
         }
-        let cadence = self.compute_wake_cadence();
-        self.next_service_tick = now + cadence;
-
-        let needs_redraw = self.tick_background_work();
-
-        // Recompute cadence in case playback/background work state transitioned on this tick.
-        self.next_service_tick = now + self.compute_wake_cadence();
 
         if needs_redraw {
             RuntimeProgramUpdate::redraw_all()
@@ -2926,10 +3407,10 @@ mod tests {
             .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
             .expect("navigate to watch");
 
-        let bar_entity = match shell.watch_playback_handle {
-            Some(WatchPlaybackHandle::Transport(entity)) => entity,
-            other => panic!("expected Transport handle in Normal watch mode, got {other:?}"),
-        };
+        let bar_entity = shell
+            .watch_playback_handle
+            .expect("WatchPlaybackHandle in Normal watch mode")
+            .transport;
         let remounts_before = shell.page_remount_count;
 
         // Seeking, volume, mute, and in-place playback ticks must NOT remount the Watch page.
@@ -2992,10 +3473,12 @@ mod tests {
             .apply_action(AppAction::SetWatchStageHovered(false))
             .expect("unhover PiP");
 
-        let fill_entity = match shell.watch_playback_handle {
-            Some(WatchPlaybackHandle::PipEdgeProgress(entity)) => entity,
-            other => panic!("expected PipEdgeProgress handle in unhovered PiP, got {other:?}"),
-        };
+        let handle = shell
+            .watch_playback_handle
+            .expect("WatchPlaybackHandle in PiP watch mode");
+        let fill_entity = handle
+            .pip_edge_progress
+            .expect("pip_edge_progress handle in PiP mode");
         let remounts_before = shell.page_remount_count;
 
         shell.app.playback.duration_secs = 200.0;
@@ -3005,6 +3488,13 @@ mod tests {
                 .sync_watch_playback_in_place()
                 .expect("in-place PiP edge sync")
         );
+        // Hovering and unhovering in PiP must also update in-place without remounting!
+        shell
+            .apply_action(AppAction::SetWatchStageHovered(true))
+            .expect("hover PiP");
+        shell
+            .apply_action(AppAction::SetWatchStageHovered(false))
+            .expect("unhover PiP");
         assert_eq!(shell.page_remount_count, remounts_before);
 
         let mut width = None;
@@ -3432,5 +3922,469 @@ mod tests {
         assert!(shell.app.settings.user_library_dirs.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pip_stage_is_hittable_and_supports_drag_double_click_and_overlay_timers() {
+        use nana_ui::runtime::LayoutViewport;
+        use nana_ui_platform::{
+            CanonicalInputEvent, DeviceId, EndpointGeneration, InputDisposition, InputMetadata,
+            InputSequence, InputSourceId, InputTimestamp, PointerInput,
+        };
+
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+        shell
+            .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+            .expect("enter PiP");
+        if shell.app.playback.state != PlaybackState::Playing {
+            shell
+                .apply_action(AppAction::TogglePlayback)
+                .expect("start playing");
+        }
+
+        let handle = shell.watch_playback_handle.expect("PiP watch handle");
+        assert!(!shell.watch_overlay_visible());
+
+        // Layout + hit-test the PiP document: stage_node must be hittable even when unhovered.
+        let doc_id = shell.document.document();
+        let _ = shell
+            .document
+            .context_mut()
+            .layout_document(doc_id, LayoutViewport::new(480.0, 270.0));
+        shell.document.context_mut().rebuild_hit_test(doc_id);
+        let hit = shell.document.context().world().hit_test(doc_id, 240.0, 135.0);
+        assert_eq!(
+            hit,
+            Some(handle.stage_node),
+            "PiP stage center must hit stage_node so hover & click gestures work"
+        );
+
+        let meta = || InputMetadata {
+            source: InputSourceId(1),
+            device: DeviceId(1),
+            generation: EndpointGeneration(1),
+            sequence: InputSequence(1),
+            timestamp: InputTimestamp(0),
+        };
+        let make_ptr = |phase: PointerPhase, x: f32, y: f32| {
+            let mut ptr = PointerInput::mouse(phase, x, y);
+            if phase == PointerPhase::Move {
+                ptr.buttons = 1;
+            }
+            CanonicalInputEvent {
+                metadata: meta(),
+                payload: InputPayload::Pointer(ptr),
+            }
+        };
+        fn routed_with_hit<'a>(
+            ev: &'a CanonicalInputEvent,
+            pointer_hit: Option<StableNodeId>,
+        ) -> RoutedInput<'a> {
+            RoutedInput {
+                event: ev,
+                pointer_hit,
+                disposition: InputDisposition::default(),
+            }
+        }
+
+        let t0 = Instant::now();
+
+        // 1. Moving pointer reveals overlay and schedules 3s idle hide.
+        let mv = make_ptr(PointerPhase::Move, 200.0, 120.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&mv, Some(handle.stage_node)),
+                t0,
+            )
+            .expect("move");
+        assert!(shell.watch_overlay_visible());
+        assert!(handle.overlay_visible.get_untracked());
+
+        // 2. Single click on PiP stage does NOT pause playback or trigger Drag.
+        let down1 = make_ptr(PointerPhase::Down, 200.0, 120.0);
+        let res_down = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&down1, Some(handle.stage_node)),
+                t0 + Duration::from_millis(10),
+            )
+            .expect("down1");
+        assert!(res_down.window_commands.is_empty());
+
+        let up1 = make_ptr(PointerPhase::Up, 201.0, 120.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&up1, Some(handle.stage_node)),
+                t0 + Duration::from_millis(40),
+            )
+            .expect("up1");
+        assert_eq!(shell.app.playback.state, PlaybackState::Playing);
+
+        // 3. Second click within 400ms & 6px toggles playback (double-click pause).
+        let down2 = make_ptr(PointerPhase::Down, 201.0, 121.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&down2, Some(handle.stage_node)),
+                t0 + Duration::from_millis(120),
+            )
+            .expect("down2");
+        let up2 = make_ptr(PointerPhase::Up, 201.0, 121.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&up2, Some(handle.stage_node)),
+                t0 + Duration::from_millis(160),
+            )
+            .expect("up2");
+        assert_eq!(shell.app.playback.state, PlaybackState::Paused);
+        assert!(shell.watch_overlay_visible());
+
+        // While paused, idle timer does NOT hide the overlay.
+        assert!(!shell.tick_watch_overlay_timers(t0 + Duration::from_secs(10)));
+        assert!(shell.watch_overlay_visible());
+
+        // Resume playing, move pointer, then verify 3s idle hide works.
+        shell
+            .apply_action(AppAction::SetPlaybackPlaying(true))
+            .expect("resume playing");
+        let t_play = t0 + Duration::from_secs(11);
+        let mv2 = make_ptr(PointerPhase::Move, 220.0, 140.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&mv2, Some(handle.stage_node)),
+                t_play,
+            )
+            .expect("move while playing");
+        assert!(shell.watch_overlay_visible());
+        assert!(!shell.tick_watch_overlay_timers(t_play + Duration::from_secs(2)));
+        assert!(shell.watch_overlay_visible());
+        assert!(shell.tick_watch_overlay_timers(t_play + WATCH_OVERLAY_IDLE_HIDE));
+        assert!(!shell.watch_overlay_visible());
+        assert!(!handle.overlay_visible.get_untracked());
+
+        // 4. Holding a non-stage control locks overlay visible across the 3s idle timer until release.
+        let t_ctrl = t_play + Duration::from_secs(5);
+        let ctrl_down = make_ptr(PointerPhase::Down, 220.0, 240.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&ctrl_down, Some(handle.transport.stable_id())),
+                t_ctrl,
+            )
+            .expect("ctrl down");
+        assert!(shell.watch_overlay_visible());
+        assert!(!shell.tick_watch_overlay_timers(t_ctrl + Duration::from_secs(5)));
+        assert!(shell.watch_overlay_visible());
+        let ctrl_up = make_ptr(PointerPhase::Up, 220.0, 240.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&ctrl_up, Some(handle.transport.stable_id())),
+                t_ctrl + Duration::from_secs(6),
+            )
+            .expect("ctrl up");
+        assert!(shell.tick_watch_overlay_timers(
+            t_ctrl + Duration::from_secs(6) + WATCH_OVERLAY_IDLE_HIDE
+        ));
+        assert!(!shell.watch_overlay_visible());
+
+        // 5. Leave debounce (~120ms) hides overlay, and re-entering within 120ms cancels the hide.
+        let t_leave = t_ctrl + Duration::from_secs(10);
+        let mv3 = make_ptr(PointerPhase::Move, 230.0, 150.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&mv3, Some(handle.stage_node)),
+                t_leave,
+            )
+            .expect("re-reveal");
+        assert!(shell.watch_overlay_visible());
+        let _ = shell.handle_window_event(WindowEvent::PointerPresenceChanged {
+            id: WindowId::PRIMARY,
+            inside: false,
+        });
+        assert!(shell.watch_overlay_visible());
+        // Re-enter cancels pending leave hide.
+        let _ = shell.handle_window_event(WindowEvent::PointerPresenceChanged {
+            id: WindowId::PRIMARY,
+            inside: true,
+        });
+        assert!(!shell.tick_watch_overlay_timers(Instant::now() + WATCH_OVERLAY_LEAVE_DEBOUNCE));
+        assert!(shell.watch_overlay_visible());
+        // Leaving without re-entering hides after 120ms.
+        let _ = shell.handle_window_event(WindowEvent::PointerPresenceChanged {
+            id: WindowId::PRIMARY,
+            inside: false,
+        });
+        assert!(shell.tick_watch_overlay_timers(
+            Instant::now() + WATCH_OVERLAY_LEAVE_DEBOUNCE + Duration::from_millis(5)
+        ));
+        assert!(!shell.watch_overlay_visible());
+
+        // 6. Dragging >= 5px in PiP emits WindowCommand::Drag and does NOT toggle playback.
+        let drag_down = make_ptr(PointerPhase::Down, 100.0, 100.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&drag_down, Some(handle.stage_node)),
+                t_leave + Duration::from_secs(1),
+            )
+            .expect("drag down");
+        let drag_move = make_ptr(PointerPhase::Move, 110.0, 104.0);
+        let res_drag = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                routed_with_hit(&drag_move, Some(handle.stage_node)),
+                t_leave + Duration::from_secs(1) + Duration::from_millis(20),
+            )
+            .expect("drag move");
+        assert_eq!(
+            res_drag.window_commands,
+            vec![WindowCommand::Drag(WindowId::PRIMARY)]
+        );
+        assert_eq!(shell.app.playback.state, PlaybackState::Playing);
+    }
+
+    #[test]
+    fn normal_watch_single_click_pauses_and_double_click_toggles_fullscreen_preserving_state() {
+        use nana_ui_platform::{
+            CanonicalInputEvent, DeviceId, EndpointGeneration, InputDisposition, InputMetadata,
+            InputSequence, InputSourceId, InputTimestamp, PointerInput,
+        };
+
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+        if shell.app.playback.state != PlaybackState::Playing {
+            shell
+                .apply_action(AppAction::TogglePlayback)
+                .expect("start playing");
+        }
+        let handle = shell.watch_playback_handle.expect("Normal watch handle");
+
+        let meta = || InputMetadata {
+            source: InputSourceId(1),
+            device: DeviceId(1),
+            generation: EndpointGeneration(1),
+            sequence: InputSequence(1),
+            timestamp: InputTimestamp(0),
+        };
+        let make_ptr = |phase: PointerPhase, x: f32, y: f32| CanonicalInputEvent {
+            metadata: meta(),
+            payload: InputPayload::Pointer(PointerInput::mouse(phase, x, y)),
+        };
+        fn stage_routed<'a>(
+            ev: &'a CanonicalInputEvent,
+            stage: StableNodeId,
+        ) -> RoutedInput<'a> {
+            RoutedInput {
+                event: ev,
+                pointer_hit: Some(stage),
+                disposition: InputDisposition::default(),
+            }
+        }
+
+        let t0 = Instant::now();
+        // Single click pauses.
+        let d1 = make_ptr(PointerPhase::Down, 300.0, 200.0);
+        let u1 = make_ptr(PointerPhase::Up, 300.0, 200.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                stage_routed(&d1, handle.stage_node),
+                t0,
+            )
+            .unwrap();
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                stage_routed(&u1, handle.stage_node),
+                t0 + Duration::from_millis(30),
+            )
+            .unwrap();
+        assert_eq!(shell.app.playback.state, PlaybackState::Paused);
+
+        // Second click completes double-click: enters MonitorFullscreen AND restores Playing state.
+        let d2 = make_ptr(PointerPhase::Down, 300.0, 200.0);
+        let u2 = make_ptr(PointerPhase::Up, 300.0, 200.0);
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                stage_routed(&d2, handle.stage_node),
+                t0 + Duration::from_millis(120),
+            )
+            .unwrap();
+        let _ = shell
+            .handle_routed_input(
+                WindowId::PRIMARY,
+                stage_routed(&u2, handle.stage_node),
+                t0 + Duration::from_millis(150),
+            )
+            .unwrap();
+        assert_eq!(
+            shell.app.watch_viewport_mode,
+            WatchViewportMode::MonitorFullscreen
+        );
+        assert_eq!(shell.app.playback.state, PlaybackState::Playing);
+    }
+
+    #[test]
+    fn pip_bounds_memory_and_watch_keyboard_shortcuts_work() {
+        use nana_ui_platform::{
+            CanonicalInputEvent, DeviceId, EndpointGeneration, InputDisposition, InputMetadata,
+            InputSequence, InputSourceId, InputTimestamp, KeyInput, LogicalKey, PhysicalKey,
+        };
+
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+
+        // Enter PiP -> default bounds.
+        shell
+            .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+            .expect("enter PiP");
+        let _ = shell.take_viewport_window_commands();
+
+        // Simulate user moving & resizing the PiP window.
+        let custom_geom = WindowGeometry {
+            logical_position: Some((64.0, 96.0)),
+            logical_size: (640.0, 360.0),
+            ..WindowGeometry::default()
+        };
+        let _ = shell.handle_window_event(WindowEvent::Moved {
+            id: WindowId::PRIMARY,
+            geometry: custom_geom,
+        });
+        let _ = shell.handle_window_event(WindowEvent::Resized {
+            id: WindowId::PRIMARY,
+            geometry: custom_geom,
+        });
+        assert_eq!(
+            shell.saved_pip_bounds,
+            Some(SavedPipBounds {
+                position: (64.0, 96.0),
+                size: (640.0, 360.0),
+            })
+        );
+
+        // Exit and re-enter PiP -> restores saved bounds.
+        shell
+            .apply_action(AppAction::ExitSpecialViewportMode)
+            .expect("exit PiP");
+        let _ = shell.take_viewport_window_commands();
+        shell
+            .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+            .expect("re-enter PiP");
+        let reenter_cmds = shell.take_viewport_window_commands();
+        assert!(reenter_cmds.contains(&WindowCommand::SetBounds {
+            id: WindowId::PRIMARY,
+            position: (64.0, 96.0),
+            size: (640.0, 360.0),
+        }));
+
+        // Keyboard shortcuts in PiP: ArrowRight, ArrowLeft, ArrowUp, ArrowDown, M.
+        let make_key = |name: &'static str| CanonicalInputEvent {
+            metadata: InputMetadata {
+                source: InputSourceId(1),
+                device: DeviceId(1),
+                generation: EndpointGeneration(1),
+                sequence: InputSequence(1),
+                timestamp: InputTimestamp(0),
+            },
+            payload: InputPayload::Key(KeyInput {
+                logical: LogicalKey(name.into()),
+                physical: PhysicalKey(name.into()),
+                state: KeyState::Pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            }),
+        };
+        fn routed_key(ev: &CanonicalInputEvent) -> RoutedInput<'_> {
+            RoutedInput {
+                event: ev,
+                pointer_hit: None,
+                disposition: InputDisposition::default(),
+            }
+        }
+
+        shell
+            .apply_action(AppAction::SeekPlayback(20.0))
+            .expect("seek 20");
+        let k_right = make_key("ArrowRight");
+        let _ = shell
+            .handle_routed_input(WindowId::PRIMARY, routed_key(&k_right), Instant::now())
+            .unwrap();
+        assert!((shell.app.playback.position_secs - 25.0).abs() < 1e-6);
+
+        let k_left = make_key("ArrowLeft");
+        let _ = shell
+            .handle_routed_input(WindowId::PRIMARY, routed_key(&k_left), Instant::now())
+            .unwrap();
+        assert!((shell.app.playback.position_secs - 20.0).abs() < 1e-6);
+
+        shell
+            .apply_action(AppAction::SetVolume(0.5))
+            .expect("set volume");
+        let k_up = make_key("ArrowUp");
+        let _ = shell
+            .handle_routed_input(WindowId::PRIMARY, routed_key(&k_up), Instant::now())
+            .unwrap();
+        assert!((shell.app.playback.volume - 0.55).abs() < 1e-5);
+
+        let k_down = make_key("ArrowDown");
+        let _ = shell
+            .handle_routed_input(WindowId::PRIMARY, routed_key(&k_down), Instant::now())
+            .unwrap();
+        assert!((shell.app.playback.volume - 0.50).abs() < 1e-5);
+
+        let k_mute = make_key("m");
+        let _ = shell
+            .handle_routed_input(WindowId::PRIMARY, routed_key(&k_mute), Instant::now())
+            .unwrap();
+        assert!(shell.app.playback.muted);
+    }
+
+    #[test]
+    fn smtc_snapshot_reflects_playback_state_and_episode_navigation() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        shell.app.playback.subject_id = 0;
+        shell.app.playback.state = PlaybackState::Idle;
+        let inactive = build_smtc_snapshot(&shell.app, &shell.textures);
+        assert!(!inactive.active);
+
+        let subject_id = shell
+            .app
+            .catalog
+            .subjects
+            .iter()
+            .find(|s| s.episodes.len() >= 2)
+            .expect("subject with >=2 episodes")
+            .id;
+        let ep1 = shell.app.subject(subject_id).unwrap().episodes[0].id;
+        shell
+            .apply_action(AppAction::PlayEpisode {
+                subject_id,
+                episode_id: Some(ep1),
+                source_id: None,
+            })
+            .expect("play ep1");
+        let snap = build_smtc_snapshot(&shell.app, &shell.textures);
+        assert!(snap.active);
+        assert_eq!(snap.subject_id, subject_id);
+        assert!(!snap.can_previous);
+        assert!(snap.can_next);
+        assert_eq!(snap.status, crate::smtc::SmtcPlaybackStatus::Playing);
     }
 }

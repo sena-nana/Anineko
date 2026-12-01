@@ -25,7 +25,7 @@ use anineko_core::{
     SuperResolutionPreference,
 };
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{self, IntoView};
+use nana_ui::runtime::view::{self, IntoView, Signal, signal};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppContext, Button, ContentFit, ControlSize, Entity, FrameworkError,
     GpuTextureView, IconButton, JustifySpec, LengthSpec, MediaTransportBar, MediaTransportDensity,
@@ -52,61 +52,104 @@ use crate::textures::{PLAYER_FRAME_SLOT, poster_slot};
 use crate::theme::{paint_color, paint_rgba, palette};
 use crate::views::send_action;
 
-/// Mounted playback widget handle enabling zero-remount in-place progress/state updates
-/// without unmounting `GpuTextureView`, episode lists, or pointer hover state.
+/// Mounted playback widget handle enabling zero-remount in-place progress/state and overlay
+/// visibility updates without unmounting `GpuTextureView`, episode lists, or pointer hover state.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum WatchPlaybackHandle {
-    Transport(Entity<MediaTransportBar>),
-    PipEdgeProgress(Entity<Stack>),
+pub(crate) struct WatchPlaybackHandle {
+    pub transport: Entity<MediaTransportBar>,
+    pub pip_edge_progress: Option<Entity<Stack>>,
+    pub stage_node: StableNodeId,
+    pub overlay_visible: Signal<bool>,
+    pub edge_progress_visible: Option<Signal<bool>>,
 }
 
-/// Mounts the active Watch page and returns the mounted view together with a lightweight
-/// handle to its `MediaTransportBar` (or unhovered PiP 3px edge progress fill) for in-place
-/// playback updates.
+/// Mounts the active Watch page and returns the mounted view together with handles for in-place
+/// playback and overlay visibility updates.
 pub(crate) fn mount_watch(
     cx: &mut AppContext,
     host: StableNodeId,
     app: &AninekoApp,
+    initial_overlay_visible: bool,
 ) -> Result<(MountedView, WatchPlaybackHandle), FrameworkError> {
-    if app.watch_viewport_mode == WatchViewportMode::Pip && !app.should_show_watch_overlay() {
-        let (mounted, fill_entity) = cx.mount_view(host, || {
+    let overlay_visible = signal(initial_overlay_visible);
+
+    if app.watch_viewport_mode == WatchViewportMode::Pip {
+        let edge_progress_visible = signal(!initial_overlay_visible);
+        let (mounted, (bar_entity, fill_entity, stage_node)) = cx.mount_view(host, || {
+            let bar_ref = view::entity_ref::<MediaTransportBar>();
             let fill_ref = view::entity_ref::<Stack>();
-            let root = build_pip_mini_view(app, None, Some(fill_ref));
-            view::with_refs(root, fill_ref)
+            let stage_ref = view::node_ref();
+            let root = build_pip_mini_view(
+                app,
+                overlay_visible,
+                edge_progress_visible,
+                Some(bar_ref),
+                Some(fill_ref),
+                Some(stage_ref),
+            );
+            view::with_refs(root, (bar_ref, fill_ref, stage_ref))
         })?;
-        return Ok((mounted, WatchPlaybackHandle::PipEdgeProgress(fill_entity)));
+        return Ok((
+            mounted,
+            WatchPlaybackHandle {
+                transport: bar_entity,
+                pip_edge_progress: Some(fill_entity),
+                stage_node,
+                overlay_visible,
+                edge_progress_visible: Some(edge_progress_visible),
+            },
+        ));
     }
 
-    let (mounted, bar_entity) = cx.mount_view(host, || {
+    let (mounted, (bar_entity, stage_node)) = cx.mount_view(host, || {
         let bar_ref = view::entity_ref::<MediaTransportBar>();
+        let stage_ref = view::node_ref();
         let root = match app.watch_viewport_mode {
-            WatchViewportMode::Normal => build_normal_watch_view(app, Some(bar_ref)),
-            WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
-                build_fullscreen_cinema_view(app, Some(bar_ref))
+            WatchViewportMode::Normal => {
+                build_normal_watch_view(app, overlay_visible, Some(bar_ref), Some(stage_ref))
             }
-            WatchViewportMode::Pip => build_pip_mini_view(app, Some(bar_ref), None),
+            WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
+                build_fullscreen_cinema_view(app, overlay_visible, Some(bar_ref), Some(stage_ref))
+            }
+            WatchViewportMode::Pip => unreachable!("handled above"),
         };
-        view::with_refs(root, bar_ref)
+        view::with_refs(root, (bar_ref, stage_ref))
     })?;
-    Ok((mounted, WatchPlaybackHandle::Transport(bar_entity)))
+    Ok((
+        mounted,
+        WatchPlaybackHandle {
+            transport: bar_entity,
+            pip_edge_progress: None,
+            stage_node,
+            overlay_visible,
+            edge_progress_visible: None,
+        },
+    ))
 }
 
 #[allow(dead_code)]
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
+    let initial_visible = app.should_show_watch_overlay();
+    let overlay_visible = signal(initial_visible);
     match app.watch_viewport_mode {
-        WatchViewportMode::Normal => build_normal_watch_view(app, None),
+        WatchViewportMode::Normal => build_normal_watch_view(app, overlay_visible, None, None),
         WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
-            build_fullscreen_cinema_view(app, None)
+            build_fullscreen_cinema_view(app, overlay_visible, None, None)
         }
-        WatchViewportMode::Pip => build_pip_mini_view(app, None, None),
+        WatchViewportMode::Pip => {
+            let edge_progress_visible = signal(!initial_visible);
+            build_pip_mini_view(app, overlay_visible, edge_progress_visible, None, None, None)
+        }
     }
 }
 
 fn build_normal_watch_view(
     app: &AninekoApp,
+    overlay_visible: Signal<bool>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+    stage_ref: Option<view::NodeRef>,
 ) -> view::AnyView {
-    let left_col = build_left_column(app, bar_ref);
+    let left_col = build_left_column(app, overlay_visible, bar_ref, stage_ref);
     let right_panel = build_right_panel(app);
 
     view::widget(
@@ -130,7 +173,9 @@ fn build_normal_watch_view(
 /// Full-bleed cinema stage shared by `PageFullscreen` and `MonitorFullscreen`.
 fn build_fullscreen_cinema_view(
     app: &AninekoApp,
+    overlay_visible: Signal<bool>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+    stage_ref: Option<view::NodeRef>,
 ) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
@@ -244,21 +289,23 @@ fn build_fullscreen_cinema_view(
     let mut transport = view::widget(bar)
         .leading(source_pill)
         .trailing(trailing_controls)
+        .visible(overlay_visible)
         .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
     if let Some(r) = bar_ref {
         transport = transport.entity_ref(r);
     }
 
-    let mut stage_children = vec![view::widget(video_tex).into_any()];
-    if app.should_show_watch_overlay() {
-        stage_children.push(top_header.into_any());
-    }
-    stage_children.push(transport.into_any());
+    let stage_children = vec![
+        view::widget(video_tex).into_any(),
+        top_header.visible(overlay_visible).into_any(),
+        transport.into_any(),
+    ];
 
-    view::widget(
+    let mut stage = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .height(LengthSpec::Fill)
+            .hittable()
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
@@ -270,15 +317,21 @@ fn build_fullscreen_cinema_view(
     .on_cx::<PointerHoverChanged>(|_, ev, cx| {
         send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
     })
-    .children(stage_children)
-    .into_any()
+    .children(stage_children);
+    if let Some(r) = stage_ref {
+        stage = stage.node_ref(r);
+    }
+    stage.into_any()
 }
 
 /// Compact always-on-top Picture-in-Picture (`480×270`) mini-player view.
 fn build_pip_mini_view(
     app: &AninekoApp,
+    overlay_visible: Signal<bool>,
+    edge_progress_visible: Signal<bool>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
     fill_ref: Option<view::EntityRef<Stack>>,
+    stage_ref: Option<view::NodeRef>,
 ) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
@@ -326,11 +379,11 @@ fn build_pip_mini_view(
         view::widget(pip_title),
     ));
 
-    let restore_btn = pip_icon_button(PIP_EXIT_ICON, "还原到标准视图 (P / Esc)", |cx| {
+    let restore_btn = pip_icon_button(PIP_EXIT_ICON, "还原主窗口 (P / Esc)", |cx| {
         send_action(cx, AppAction::ExitSpecialViewportMode);
     });
-    let close_btn = pip_icon_button(CLOSE_ICON, "退出画中画", |cx| {
-        send_action(cx, AppAction::ExitSpecialViewportMode);
+    let close_btn = pip_icon_button(CLOSE_ICON, "关闭画中画并暂停", |cx| {
+        send_action(cx, AppAction::ClosePipAndPause);
     });
 
     let top_actions = view::widget(Stack::row(6.0).with_layout(|l| {
@@ -348,84 +401,74 @@ fn build_pip_mini_view(
         l.justify_content = JustifySpec::SpaceBetween;
         l.z_index = Some(25);
     }))
-    .children((drag_badge, top_actions));
+    .children((drag_badge, top_actions))
+    .visible(overlay_visible);
 
-    let show_overlay = app.should_show_watch_overlay();
+    let mut bar = MediaTransportBar::new()
+        .density(MediaTransportDensity::Stacked)
+        .placement(MediaTransportPlacement::Overlay)
+        .max_width(456.0)
+        .icons(transport_icons())
+        .show_play(true)
+        .show_fullscreen(true);
+    bar.playing = pb.state == PlaybackState::Playing;
+    bar.position = pb.position_secs;
+    bar.duration = pb.duration_secs;
+    bar.volume = f64::from(pb.volume) * 100.0;
+    bar.muted = pb.muted;
+    bar.seekable = true;
 
-    let mut pip_children = vec![view::widget(video_tex).into_any()];
-    if show_overlay {
-        let mut bar = MediaTransportBar::new()
-            .density(MediaTransportDensity::Stacked)
-            .placement(MediaTransportPlacement::Overlay)
-            .max_width(456.0)
-            .icons(transport_icons())
-            .show_play(true)
-            .show_fullscreen(true);
-        bar.playing = pb.state == PlaybackState::Playing;
-        bar.position = pb.position_secs;
-        bar.duration = pb.duration_secs;
-        bar.volume = f64::from(pb.volume) * 100.0;
-        bar.muted = pb.muted;
-        bar.seekable = true;
-
-        let pip_trailing = view::widget(Stack::row(4.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
-        .children((transport_icon_button(
-            PIP_EXIT_ICON,
-            "还原标准视图 (P)",
-            true,
-            |cx| send_action(cx, AppAction::ExitSpecialViewportMode),
-        ),));
-
-        let mut transport = view::widget(bar)
-            .trailing(pip_trailing)
-            .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
-        if let Some(r) = bar_ref {
-            transport = transport.entity_ref(r);
-        }
-
-        pip_children.push(top_strip.into_any());
-        pip_children.push(transport.into_any());
-    } else {
-        let progress_pct = if pb.duration_secs > 0.0 {
-            ((pb.position_secs / pb.duration_secs) * 100.0).clamp(0.0, 100.0) as f32
-        } else {
-            0.0
-        };
-        let mut fill = view::widget(
-            Stack::row(0.0)
-                .surface(SemanticColorRole::Accent)
-                .height(LengthSpec::Percent(100.0))
-                .with_layout(move |l| {
-                    l.width = Some(LengthSpec::Percent(progress_pct));
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.pointer_events = Some(PointerEventsSpec::None);
-                }),
-        );
-        if let Some(r) = fill_ref {
-            fill = fill.entity_ref(r);
-        }
-        let edge_progress = view::widget(Stack::row(0.0).height(LengthSpec::Px(3.0)).with_layout(
-            |l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_left = Some(LengthSpec::Px(0.0));
-                l.offset_right = Some(LengthSpec::Px(0.0));
-                l.offset_bottom = Some(LengthSpec::Px(0.0));
-                l.pointer_events = Some(PointerEventsSpec::None);
-                l.z_index = Some(20);
-                l.paint_colors.background = Some(paint_rgba([1.0, 1.0, 1.0, 0.18]));
-            },
-        ))
-        .children((fill,));
-        pip_children.push(edge_progress.into_any());
+    let mut transport = view::widget(bar)
+        .visible(overlay_visible)
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+    if let Some(r) = bar_ref {
+        transport = transport.entity_ref(r);
     }
 
-    view::widget(
+    let progress_pct = if pb.duration_secs > 0.0 {
+        ((pb.position_secs / pb.duration_secs) * 100.0).clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    };
+    let mut fill = view::widget(
+        Stack::row(0.0)
+            .surface(SemanticColorRole::Accent)
+            .height(LengthSpec::Percent(100.0))
+            .with_layout(move |l| {
+                l.width = Some(LengthSpec::Percent(progress_pct));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+            }),
+    );
+    if let Some(r) = fill_ref {
+        fill = fill.entity_ref(r);
+    }
+    let edge_progress = view::widget(Stack::row(0.0).height(LengthSpec::Px(3.0)).with_layout(
+        |l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_left = Some(LengthSpec::Px(0.0));
+            l.offset_right = Some(LengthSpec::Px(0.0));
+            l.offset_bottom = Some(LengthSpec::Px(0.0));
+            l.pointer_events = Some(PointerEventsSpec::None);
+            l.z_index = Some(20);
+            l.paint_colors.background = Some(paint_rgba([1.0, 1.0, 1.0, 0.18]));
+        },
+    ))
+    .children((fill,))
+    .visible(edge_progress_visible);
+
+    let pip_children = vec![
+        view::widget(video_tex).into_any(),
+        top_strip.into_any(),
+        transport.into_any(),
+        edge_progress.into_any(),
+    ];
+
+    let mut stage = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .height(LengthSpec::Fill)
+            .hittable()
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
@@ -437,8 +480,11 @@ fn build_pip_mini_view(
     .on_cx::<PointerHoverChanged>(|_, ev, cx| {
         send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
     })
-    .children(pip_children)
-    .into_any()
+    .children(pip_children);
+    if let Some(r) = stage_ref {
+        stage = stage.node_ref(r);
+    }
+    stage.into_any()
 }
 
 fn handle_transport_event(
@@ -668,7 +714,9 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
 
 fn build_left_column(
     app: &AninekoApp,
+    overlay_visible: Signal<bool>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+    stage_ref: Option<view::NodeRef>,
 ) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
@@ -763,16 +811,15 @@ fn build_left_column(
         };
         stage_children.push(stage_center_notice(idle_msg.to_owned()));
     }
-    if app.should_show_watch_overlay() {
-        stage_children.push(playing_overlay.into_any());
-    }
+    stage_children.push(playing_overlay.visible(overlay_visible).into_any());
 
-    let video_stage = view::widget(
+    let mut video_stage = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .height(LengthSpec::Px(452.0))
             .radius(RadiusTier::Lg)
             .elevation(ElevationRole::Surface)
+            .hittable()
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
@@ -785,6 +832,9 @@ fn build_left_column(
         send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
     })
     .children(stage_children);
+    if let Some(r) = stage_ref {
+        video_stage = video_stage.node_ref(r);
+    }
 
     // 2. Clean Single-Track Transport Bar inside Rounded Surface Dock
     let mut bar = MediaTransportBar::new()
