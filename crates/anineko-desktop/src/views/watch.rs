@@ -695,16 +695,21 @@ fn build_left_column(
             format_episode_heading(pb.episode_number, &pb.episode_title)
         )
     };
-    let status_display = if pb.state == PlaybackState::Idle {
-        "待机 · 未加载视频".to_owned()
-    } else if pb.download_id.is_none() && pb.buffer_speed_bps == 0 {
-        "本地文件 · 已就绪".to_owned()
-    } else {
-        format!(
+    let status_display = match pb.state {
+        PlaybackState::Idle => "待机 · 未加载视频".to_owned(),
+        PlaybackState::Buffering => {
+            if app.has_pending_sources_queries() {
+                "正在自动检索数据源…".to_owned()
+            } else {
+                "正在连接数据源并缓冲…".to_owned()
+            }
+        }
+        _ if pb.download_id.is_none() && pb.buffer_speed_bps == 0 => "本地文件 · 已就绪".to_owned(),
+        _ => format!(
             "缓冲 +{}s (↓ {})",
             pb.buffer_ahead_secs(),
             format_speed(pb.buffer_speed_bps)
-        )
+        ),
     };
 
     let playing_overlay =
@@ -736,16 +741,27 @@ fn build_left_column(
         ));
 
     let mut stage_children = vec![view::widget(video_tex).into_any()];
-    if let Some(reason) = &app.player_unavailable_reason
+    if let Some(_reason) = &app.player_unavailable_reason
         && pb.state != PlaybackState::Idle
     {
-        stage_children.push(stage_center_notice(format!(
-            "未检测到 libmpv 解码引擎：{reason}"
-        )));
-    } else if pb.state == PlaybackState::Idle {
         stage_children.push(stage_center_notice(
-            "请在右侧「数据源」选择播放源，或在「本地库」打开本地视频".to_owned(),
+            "未检测到 libmpv 解码引擎，请将 libmpv-2.dll 放入 %LOCALAPPDATA%\\Anineko\\runtime\\ 或设置 LIBMPV_PATH"
+                .to_owned(),
         ));
+    } else if pb.state == PlaybackState::Buffering {
+        let buffering_msg = if app.has_pending_sources_queries() {
+            "正在自动检索最佳数据源并准备播放…"
+        } else {
+            "正在连接数据源并缓冲视频，请稍候…"
+        };
+        stage_children.push(stage_center_notice(buffering_msg.to_owned()));
+    } else if pb.state == PlaybackState::Idle {
+        let idle_msg = if app.has_pending_sources_queries() {
+            "正在自动检索最佳数据源并准备播放…"
+        } else {
+            "暂未找到可用播放源，请在右侧「数据源」重试或选择，或在「本地库」打开本地视频"
+        };
+        stage_children.push(stage_center_notice(idle_msg.to_owned()));
     }
     if app.should_show_watch_overlay() {
         stage_children.push(playing_overlay.into_any());
@@ -1165,9 +1181,7 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     // Strictly mutually exclusive: NEVER show grid and list simultaneously.
     let mode_body: view::AnyView = if subject.episodes.is_empty() {
         view::widget(subtle_row(12.0, 14.0, 14.0))
-            .children((view::widget(muted_text(
-                "正在从 Bangumi 加载真实剧集列表…",
-            )),))
+            .children((view::widget(muted_text("正在从 Bangumi 加载真实剧集列表…")),))
             .into_any()
     } else {
         match app.episode_display_mode {
@@ -1697,9 +1711,10 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
             } else {
                 "暂未在 Mikan / DMHY 找到本话可用资源，可在「缓存 → 新建任务」手动添加磁力链"
             };
-            col.add(view::widget(subtle_row(12.0, 14.0, 14.0)).children((view::widget(
-                muted_text(empty_msg),
-            ),)));
+            col.add(
+                view::widget(subtle_row(12.0, 14.0, 14.0))
+                    .children((view::widget(muted_text(empty_msg)),)),
+            );
             return;
         }
         for src in sources {

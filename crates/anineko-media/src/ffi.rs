@@ -3,10 +3,11 @@
 //! Compiling and running tests never links against `libmpv` at build time.
 //! At runtime on Windows, candidate DLLs (`libmpv-2.dll` and `mpv-2.dll`) are
 //! probed in strict order:
-//! 1. `LIBMPV_PATH` environment variable (explicit override)
-//! 2. Executable directory (portable package)
-//! 3. `%LOCALAPPDATA%\Anineko\runtime\` (managed user runtime)
-//! 4. Windows `System32` (bare DLL names via `LOAD_LIBRARY_SEARCH_SYSTEM32`)
+//! 1. `LIBMPV_PATH` environment variable (explicit file path or directory override)
+//! 2. Executable directory (portable package) and `<exe_dir>\runtime`
+//! 3. `%LOCALAPPDATA%\Anineko\runtime\` / `%LOCALAPPDATA%\Anineko\Anineko\runtime\`
+//! 4. Standard Windows DLL search (`PATH`, etc.)
+//! 5. Common Windows install locations (`Scoop`, `Program Files`, `Chocolatey`, `%LOCALAPPDATA%\Programs\*`)
 
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::mem::size_of;
@@ -214,7 +215,6 @@ mod loader {
         fn GetLastError() -> u32;
     }
 
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 
     fn win32_error_brief(code: u32) -> &'static str {
@@ -246,12 +246,9 @@ mod loader {
     impl Library {
         pub(crate) fn open(path: &str) -> Result<Self, String> {
             let wide = super::to_wide(path);
-            let explicit = path.contains('\\') || path.contains('/') || path.contains(':');
             let absolute = std::path::Path::new(path).is_absolute();
             let flags = if absolute {
                 LOAD_WITH_ALTERED_SEARCH_PATH
-            } else if !explicit {
-                LOAD_LIBRARY_SEARCH_SYSTEM32
             } else {
                 0
             };
@@ -558,13 +555,139 @@ fn exe_dir() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(PathBuf::from))
 }
 
+fn looks_like_shared_library(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if cfg!(windows) {
+        lower.ends_with(".dll")
+    } else if cfg!(target_os = "macos") {
+        lower.ends_with(".dylib")
+    } else {
+        lower.ends_with(".so") || lower.contains(".so.")
+    }
+}
+
+fn push_unique_candidate(paths: &mut Vec<String>, candidate: String) {
+    let duplicate = if cfg!(windows) {
+        paths.iter().any(|p| p.eq_ignore_ascii_case(&candidate))
+    } else {
+        paths.iter().any(|p| p == &candidate)
+    };
+    if !duplicate {
+        paths.push(candidate);
+    }
+}
+
+fn push_dir_library_candidates(paths: &mut Vec<String>, dir: &std::path::Path) {
+    if cfg!(windows) {
+        push_unique_candidate(
+            paths,
+            dir.join("libmpv-2.dll").to_string_lossy().into_owned(),
+        );
+        push_unique_candidate(paths, dir.join("mpv-2.dll").to_string_lossy().into_owned());
+    } else if cfg!(target_os = "macos") {
+        push_unique_candidate(
+            paths,
+            dir.join("libmpv.2.dylib").to_string_lossy().into_owned(),
+        );
+        push_unique_candidate(
+            paths,
+            dir.join("libmpv.dylib").to_string_lossy().into_owned(),
+        );
+    } else {
+        push_unique_candidate(
+            paths,
+            dir.join("libmpv.so.2").to_string_lossy().into_owned(),
+        );
+    }
+}
+
+fn push_existing_dir_library_candidates(paths: &mut Vec<String>, dir: &std::path::Path) {
+    if cfg!(windows) {
+        for name in ["libmpv-2.dll", "mpv-2.dll"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                push_unique_candidate(paths, candidate.to_string_lossy().into_owned());
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        for name in ["libmpv.2.dylib", "libmpv.dylib"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                push_unique_candidate(paths, candidate.to_string_lossy().into_owned());
+            }
+        }
+    } else {
+        let candidate = dir.join("libmpv.so.2");
+        if candidate.is_file() {
+            push_unique_candidate(paths, candidate.to_string_lossy().into_owned());
+        }
+    }
+}
+
 /// Computes the ordered dynamic library search candidates for the current environment.
 #[must_use]
 pub fn candidate_paths() -> Vec<String> {
     let env_value = std::env::var("LIBMPV_PATH").ok();
     let exe = exe_dir();
     let runtime = managed_runtime_dir();
-    candidate_paths_with(env_value.as_deref(), exe.as_deref(), runtime.as_deref())
+    let mut paths = candidate_paths_with(env_value.as_deref(), exe.as_deref(), runtime.as_deref());
+
+    #[cfg(windows)]
+    {
+        if let Some(dir) = exe.as_deref() {
+            let exe_runtime = dir.join("runtime");
+            push_existing_dir_library_candidates(&mut paths, &exe_runtime);
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let app_paths_runtime = PathBuf::from(&local)
+                .join("Anineko")
+                .join("Anineko")
+                .join("runtime");
+            push_existing_dir_library_candidates(&mut paths, &app_paths_runtime);
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            push_existing_dir_library_candidates(&mut paths, &cwd.join("runtime"));
+        }
+
+        let mut extra_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let scoop = PathBuf::from(profile).join("scoop");
+            extra_dirs.push(scoop.join("apps").join("mpv").join("current"));
+            extra_dirs.push(scoop.join("apps").join("mpv-git").join("current"));
+            extra_dirs.push(scoop.join("apps").join("mpv.net").join("current"));
+            extra_dirs.push(scoop.join("shims"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            let pf = PathBuf::from(pf);
+            extra_dirs.push(pf.join("mpv"));
+            extra_dirs.push(pf.join("mpv.net"));
+        }
+        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)").filter(|v| !v.is_empty()) {
+            extra_dirs.push(PathBuf::from(pf86).join("mpv"));
+        }
+        if let Some(pdata) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+            let choco = PathBuf::from(pdata).join("chocolatey").join("lib");
+            extra_dirs.push(choco.join("mpv").join("tools"));
+            extra_dirs.push(choco.join("mpvio.install").join("tools"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let programs = PathBuf::from(local).join("Programs");
+            if let Ok(entries) = std::fs::read_dir(&programs) {
+                let mut subdirs: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subdirs.sort();
+                extra_dirs.extend(subdirs);
+            }
+        }
+        for dir in extra_dirs {
+            push_existing_dir_library_candidates(&mut paths, &dir);
+        }
+    }
+
+    paths
 }
 
 /// Pure candidate path builder (testable without mutating process env vars).
@@ -578,40 +701,55 @@ pub(crate) fn candidate_paths_with(
     if let Some(path) = libmpv_env {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
-            paths.push(trimmed.to_string());
+            let as_path = std::path::Path::new(trimmed);
+            if as_path.is_dir() || !looks_like_shared_library(trimmed) {
+                push_dir_library_candidates(&mut paths, as_path);
+            } else {
+                push_unique_candidate(&mut paths, trimmed.to_string());
+            }
         }
     }
 
     if cfg!(windows) {
         if let Some(dir) = exe_dir {
-            paths.push(dir.join("libmpv-2.dll").to_string_lossy().into_owned());
-            paths.push(dir.join("mpv-2.dll").to_string_lossy().into_owned());
+            push_dir_library_candidates(&mut paths, dir);
         }
         if let Some(dir) = runtime_dir {
-            paths.push(dir.join("libmpv-2.dll").to_string_lossy().into_owned());
-            paths.push(dir.join("mpv-2.dll").to_string_lossy().into_owned());
+            push_dir_library_candidates(&mut paths, dir);
         }
-        paths.push("libmpv-2.dll".to_string());
-        paths.push("mpv-2.dll".to_string());
+        push_unique_candidate(&mut paths, "libmpv-2.dll".to_string());
+        push_unique_candidate(&mut paths, "mpv-2.dll".to_string());
     } else if cfg!(target_os = "macos") {
         if let Some(dir) = exe_dir {
-            paths.push(dir.join("libmpv.2.dylib").to_string_lossy().into_owned());
+            push_unique_candidate(
+                &mut paths,
+                dir.join("libmpv.2.dylib").to_string_lossy().into_owned(),
+            );
         }
         if let Some(dir) = runtime_dir {
-            paths.push(dir.join("libmpv.2.dylib").to_string_lossy().into_owned());
+            push_unique_candidate(
+                &mut paths,
+                dir.join("libmpv.2.dylib").to_string_lossy().into_owned(),
+            );
         }
-        paths.push("/opt/homebrew/lib/libmpv.2.dylib".to_string());
-        paths.push("/usr/local/lib/libmpv.2.dylib".to_string());
-        paths.push("libmpv.2.dylib".to_string());
-        paths.push("libmpv.dylib".to_string());
+        push_unique_candidate(&mut paths, "/opt/homebrew/lib/libmpv.2.dylib".to_string());
+        push_unique_candidate(&mut paths, "/usr/local/lib/libmpv.2.dylib".to_string());
+        push_unique_candidate(&mut paths, "libmpv.2.dylib".to_string());
+        push_unique_candidate(&mut paths, "libmpv.dylib".to_string());
     } else {
         if let Some(dir) = exe_dir {
-            paths.push(dir.join("libmpv.so.2").to_string_lossy().into_owned());
+            push_unique_candidate(
+                &mut paths,
+                dir.join("libmpv.so.2").to_string_lossy().into_owned(),
+            );
         }
         if let Some(dir) = runtime_dir {
-            paths.push(dir.join("libmpv.so.2").to_string_lossy().into_owned());
+            push_unique_candidate(
+                &mut paths,
+                dir.join("libmpv.so.2").to_string_lossy().into_owned(),
+            );
         }
-        paths.push("libmpv.so.2".to_string());
+        push_unique_candidate(&mut paths, "libmpv.so.2".to_string());
     }
 
     paths
@@ -683,6 +821,18 @@ fn loaded_mpv() -> Result<&'static LoadedMpv, String> {
     let loaded = load_libmpv_from(&attempts)?;
     let _ = LIBMPV.set(loaded);
     Ok(loaded)
+}
+
+/// Returns the parent directory of the currently loaded `libmpv` dynamic library, if any.
+#[must_use]
+pub fn loaded_libmpv_dir() -> Option<PathBuf> {
+    let loaded = LIBMPV.get()?;
+    let parent = std::path::Path::new(&loaded.info.path).parent()?;
+    if parent.as_os_str().is_empty() {
+        None
+    } else {
+        Some(parent.to_path_buf())
+    }
 }
 
 /// Probes whether `libmpv` can be dynamically loaded in the current environment.
@@ -808,5 +958,56 @@ mod tests {
         assert_eq!(encoded.last(), Some(&0));
         let decoded = String::from_utf16(&encoded[..encoded.len() - 1]).expect("valid utf16");
         assert_eq!(decoded, r"C:\Anineko\libmpv-2.dll");
+    }
+
+    #[test]
+    fn directory_env_override_expands_to_platform_candidates() {
+        let paths = candidate_paths_with(Some(r"D:\custom\mpv"), None, None);
+        if cfg!(windows) {
+            assert_eq!(paths[0], r"D:\custom\mpv\libmpv-2.dll");
+            assert_eq!(paths[1], r"D:\custom\mpv\mpv-2.dll");
+        } else if cfg!(target_os = "macos") {
+            assert!(paths[0].ends_with("libmpv.2.dylib"));
+        } else {
+            assert!(paths[0].ends_with("libmpv.so.2"));
+        }
+    }
+
+    #[test]
+    fn candidate_paths_deduplicates_identical_dirs() {
+        let dir = Path::new(r"C:\Anineko\runtime");
+        let paths = candidate_paths_with(None, Some(dir), Some(dir));
+        let count = paths.iter().filter(|p| p.contains("Anineko")).count();
+        if cfg!(windows) {
+            assert_eq!(count, 2);
+        } else {
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn live_probe_and_media_player_smoke_when_installed() {
+        match probe_libmpv() {
+            LibmpvProbeStatus::Available(info) => {
+                println!(
+                    "Detected live libmpv {} at {}",
+                    info.version_string(),
+                    info.path
+                );
+                let player = crate::MediaPlayer::new(crate::MediaPlayerConfig {
+                    allow_simulated_fallback: false,
+                    audio_output: Some("null".to_string()),
+                    ..crate::MediaPlayerConfig::default()
+                });
+                assert!(
+                    !player.backend_state().is_unavailable(),
+                    "MediaPlayer must initialize cleanly when libmpv is probed: {:?}",
+                    player.backend_state()
+                );
+            }
+            LibmpvProbeStatus::Unavailable { reason, .. } => {
+                println!("Skipping live libmpv smoke test (not installed): {reason}");
+            }
+        }
     }
 }

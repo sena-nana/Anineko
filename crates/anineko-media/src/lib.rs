@@ -23,7 +23,8 @@ pub use enhancement::{
     probe_display_capabilities, probe_display_capabilities_with_surface_hdr,
 };
 pub use ffi::{
-    LibmpvProbeStatus, LoadedLibmpvInfo, candidate_paths, managed_runtime_dir, probe_libmpv,
+    LibmpvProbeStatus, LoadedLibmpvInfo, candidate_paths, loaded_libmpv_dir, managed_runtime_dir,
+    probe_libmpv,
 };
 pub use frame::{
     Dx12SharedSurface, SimulatedFrameGenerator, VideoFrame, VideoFrameData, VideoFrameSlot,

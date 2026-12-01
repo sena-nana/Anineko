@@ -505,8 +505,8 @@ pub fn scan_archived_library_entries(
                 .and_then(|m| m.created().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(modified_unix, |d| d.as_secs());
-            let is_hardlinked = intent == StorageIntent::PermanentLibrary
-                && is_ntfs_hardlinked(&file_path);
+            let is_hardlinked =
+                intent == StorageIntent::PermanentLibrary && is_ntfs_hardlinked(&file_path);
 
             entries.push(LibraryEntry {
                 id: format!("lib-disk-{:016x}", fnv1a_64(&normalize_path_key(&path_str))),

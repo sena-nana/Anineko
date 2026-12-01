@@ -1192,6 +1192,7 @@ pub struct AninekoApp {
     // Async background tracking for sources & download enqueue/stream-start
     pending_sources_queries: usize,
     pending_sources_target: Option<(SubjectId, f32)>,
+    pending_autoplay_target: Option<(SubjectId, f32)>,
     pub sources_subject_id: Option<SubjectId>,
     pub sources_episode: Option<f32>,
     pending_download_ops: usize,
@@ -1426,6 +1427,7 @@ impl AninekoApp {
             notify_local_scan_complete: false,
             pending_sources_queries: 0,
             pending_sources_target: None,
+            pending_autoplay_target: None,
             sources_subject_id: None,
             sources_episode: None,
             pending_download_ops: 0,
@@ -1455,7 +1457,12 @@ impl AninekoApp {
         if paths.settings_file().exists() {
             app.settings = load_settings(&paths)?;
             let mut migrated = false;
-            if app.settings.download.permanent_library_dir.trim().is_empty()
+            if app
+                .settings
+                .download
+                .permanent_library_dir
+                .trim()
+                .is_empty()
                 || app.settings.download.permanent_library_dir.contains('%')
             {
                 app.settings.download.permanent_library_dir = paths
@@ -1869,12 +1876,7 @@ impl AninekoApp {
                 .catalog
                 .downloads
                 .iter()
-                .filter(|t| {
-                    matches!(
-                        t.state,
-                        DownloadState::Completed | DownloadState::Seeding
-                    )
-                })
+                .filter(|t| matches!(t.state, DownloadState::Completed | DownloadState::Seeding))
                 .count();
             if self.catalog.downloads != dl_snap.tasks {
                 self.catalog.downloads = dl_snap.tasks;
@@ -1893,10 +1895,7 @@ impl AninekoApp {
                     .downloads
                     .iter()
                     .filter(|t| {
-                        matches!(
-                            t.state,
-                            DownloadState::Completed | DownloadState::Seeding
-                        )
+                        matches!(t.state, DownloadState::Completed | DownloadState::Seeding)
                     })
                     .count();
                 if now_completed_count != had_completed_count {
@@ -1951,6 +1950,7 @@ impl AninekoApp {
                     let task_id = snapshot.id.clone();
                     let task_name = snapshot.name.clone();
                     let task_subject = snapshot.subject_id;
+                    let video_file_idx = preferred_video_file_index(&snapshot.files);
                     if let Some(existing) =
                         self.catalog.downloads.iter_mut().find(|t| t.id == task_id)
                     {
@@ -1968,13 +1968,13 @@ impl AninekoApp {
                         self.playback.download_id = Some(task_id.clone());
                         if self.services.submit_start_streaming(
                             &task_id,
-                            0,
+                            video_file_idx,
                             target_sid,
                             target_ep,
                         ) {
-                            self.pending_download_ops =
-                                self.pending_download_ops.saturating_add(1);
+                            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
                         }
+                        changes.playback_structural = true;
                     } else {
                         self.push_toast(
                             "已加入纯 Rust 缓存队列",
@@ -1986,8 +1986,14 @@ impl AninekoApp {
                 }
                 DownloadAsyncEvent::EnqueueFailed(msg) => {
                     self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
-                    if self.pending_stream_target.is_some() {
-                        self.pending_stream_target = None;
+                    if let Some((target_sid, target_ep)) = self.pending_stream_target.take()
+                        && self.playback.subject_id == target_sid
+                        && self.playback.episode_id == target_ep
+                    {
+                        self.playback.state = PlaybackState::Idle;
+                        self.playback.source_label =
+                            "连接数据源失败 · 请在右侧「数据源」切换其他源".into();
+                        changes.playback_structural = true;
                     }
                     self.push_toast("加入缓存队列失败", Some(msg), ToastSeverity::Error);
                     changes.downloads_changed = true;
@@ -2000,7 +2006,8 @@ impl AninekoApp {
                 } => {
                     self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
                     if self.playback.subject_id == subject_id
-                        && self.playback.episode_id == episode_id
+                        && (self.playback.episode_id == episode_id
+                            || self.playback.download_id.as_ref() == Some(&download_id))
                         && self.playback.stream_uri != stream_uri
                     {
                         self.playback.stream_uri = stream_uri.clone();
@@ -2011,8 +2018,26 @@ impl AninekoApp {
                         changes.playback_structural = true;
                     }
                 }
-                DownloadAsyncEvent::StreamingFailed { .. } => {
+                DownloadAsyncEvent::StreamingFailed {
+                    download_id,
+                    subject_id,
+                    episode_id,
+                } => {
                     self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
+                    if self.playback.subject_id == subject_id
+                        && (self.playback.episode_id == episode_id
+                            || self.playback.download_id.as_ref() == Some(&download_id))
+                    {
+                        self.playback.state = PlaybackState::Idle;
+                        self.playback.source_label =
+                            "边下边播准备失败 · 请在右侧「数据源」切换其他源".into();
+                        changes.playback_structural = true;
+                        self.push_toast(
+                            "边下边播准备失败",
+                            Some("请尝试在右侧「数据源」切换其他播放源".into()),
+                            ToastSeverity::Error,
+                        );
+                    }
                 }
             }
         }
@@ -2089,6 +2114,20 @@ impl AninekoApp {
                     self.sources_episode = Some(resp.episode_number);
                     self.catalog.sources = resp.items;
                     changes.sources_changed = true;
+
+                    if is_live
+                        && let Some((auto_sid, auto_ep)) = self.pending_autoplay_target
+                        && auto_sid == resp.subject_id
+                        && (auto_ep - resp.episode_number).abs() < 0.05
+                        && self.playback.subject_id == resp.subject_id
+                        && (self.playback.episode_number - resp.episode_number).abs() < 0.05
+                        && matches!(self.route, Route::Watch(_))
+                    {
+                        self.pending_autoplay_target = None;
+                        let _ = self
+                            .try_autoplay_from_loaded_sources(resp.subject_id, resp.episode_number);
+                        changes.playback_structural = true;
+                    }
                 }
             }
             if self.pending_sources_queries == 0 {
@@ -2265,10 +2304,13 @@ impl AninekoApp {
     /// (falling back to synchronous [`AppServiceHooks::query_sources`] only when the active
     /// hooks do not support async source queries). Returns `true` if queued asynchronously.
     pub fn request_episode_sources(&mut self, subject_id: SubjectId, episode: Option<f32>) -> bool {
-        let Some(title) = self
-            .subject(subject_id)
-            .map(|s| s.display_title().to_owned())
-        else {
+        let Some((title, orig_name, total_episodes)) = self.subject(subject_id).map(|s| {
+            (
+                s.display_title().to_owned(),
+                s.name.clone(),
+                s.total_episodes,
+            )
+        }) else {
             return false;
         };
         let ep_num = episode.unwrap_or(self.playback.episode_number);
@@ -2282,7 +2324,12 @@ impl AninekoApp {
             self.sources_subject_id = Some(subject_id);
             self.sources_episode = Some(ep_num);
         }
-        let mut query = SourceQuery::new(&title).with_subject(subject_id);
+        let mut query = SourceQuery::new(&title)
+            .with_subject(subject_id)
+            .with_allow_unnumbered_episode(total_episodes == 1 && ep_num <= 1.0);
+        if !orig_name.trim().is_empty() && orig_name.trim() != title.trim() {
+            query = query.with_fallback_keyword(orig_name);
+        }
         if let Some(ep) = episode {
             query = query.with_episode(ep);
         }
@@ -2298,6 +2345,21 @@ impl AninekoApp {
             self.sources_subject_id = Some(subject_id);
             self.sources_episode = Some(ep_num);
             self.catalog.sources = items;
+            if self.services.is_live_runtime()
+                && let Some((auto_sid, auto_ep)) = self.pending_autoplay_target
+                && auto_sid == subject_id
+                && (auto_ep - ep_num).abs() < 0.05
+            {
+                self.pending_autoplay_target = None;
+                let _ = self.try_autoplay_from_loaded_sources(subject_id, ep_num);
+            }
+        } else if self.services.is_live_runtime()
+            && let Some((auto_sid, auto_ep)) = self.pending_autoplay_target
+            && auto_sid == subject_id
+            && (auto_ep - ep_num).abs() < 0.05
+        {
+            self.pending_autoplay_target = None;
+            let _ = self.try_autoplay_from_loaded_sources(subject_id, ep_num);
         }
         false
     }
@@ -2317,7 +2379,10 @@ impl AninekoApp {
                 }
                 self.route = route;
                 if let Route::Watch(subject_id) = route {
-                    if self.playback.subject_id != subject_id {
+                    if self.playback.subject_id != subject_id
+                        || (self.services.is_live_runtime()
+                            && self.playback.state == PlaybackState::Idle)
+                    {
                         self.activate_watch_subject(subject_id, None, None, false);
                     }
                     if self.settings.bangumi.connected || self.services.is_live_runtime() {
@@ -2561,7 +2626,9 @@ impl AninekoApp {
                 self.activate_watch_subject(subject_id, episode_id, source_id.as_deref(), true);
                 self.route = Route::Watch(subject_id);
                 if self.services.is_live_runtime() {
-                    if self.subject(subject_id).is_some_and(|s| s.episodes.is_empty())
+                    if self
+                        .subject(subject_id)
+                        .is_some_and(|s| s.episodes.is_empty())
                         || self.settings.bangumi.connected
                     {
                         let _ = self.services.request_refresh_subject_detail(subject_id);
@@ -2573,6 +2640,19 @@ impl AninekoApp {
                 }
             }
             AppAction::TogglePlayback => {
+                if self.services.is_live_runtime()
+                    && self.playback.state == PlaybackState::Idle
+                    && self.playback.stream_uri.is_empty()
+                    && let Route::Watch(subject_id) = self.route
+                    && subject_id > 0
+                {
+                    let ep = self.playback.episode_number;
+                    self.pending_autoplay_target = Some((subject_id, ep));
+                    self.playback.state = PlaybackState::Buffering;
+                    self.playback.source_label = "正在自动检索最佳数据源…".into();
+                    let _ = self.request_episode_sources(subject_id, (ep > 0.0).then_some(ep));
+                    return;
+                }
                 self.playback.state = match self.playback.state {
                     PlaybackState::Playing => PlaybackState::Paused,
                     _ => PlaybackState::Playing,
@@ -2697,8 +2777,7 @@ impl AninekoApp {
                             StorageIntent::PermanentLibrary,
                             PathBuf::from(&self.settings.download.permanent_library_dir),
                         ) {
-                            self.pending_download_ops =
-                                self.pending_download_ops.saturating_add(1);
+                            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
                             self.push_toast(
                                 format!(
                                     "正在检索《{}》第 {} 话真实资源",
@@ -4020,7 +4099,10 @@ impl AninekoApp {
                 || self.stream_cache_used_bytes > 0
                 || self.catalog.library.is_empty())
         {
-            return (self.permanent_library_used_bytes, self.stream_cache_used_bytes);
+            return (
+                self.permanent_library_used_bytes,
+                self.stream_cache_used_bytes,
+            );
         }
         self.catalog
             .library
@@ -4078,8 +4160,11 @@ impl AninekoApp {
 
     fn merge_local_library_items(&mut self, user_items: Vec<LocalMediaItem>) {
         let require_existing = self.services.is_live_runtime();
-        let mut combined =
-            library::build_cached_local_items_strict(&self.catalog, &self.settings, require_existing);
+        let mut combined = library::build_cached_local_items_strict(
+            &self.catalog,
+            &self.settings,
+            require_existing,
+        );
         let mut seen_paths: HashSet<String> = combined
             .iter()
             .map(|item| library::normalize_path_key(&item.path))
@@ -4579,10 +4664,21 @@ impl AninekoApp {
                 .find(|e| (e.number - self.playback.episode_number).abs() < 0.05)
                 .or_else(|| sub.episodes.first())
         {
+            let old_ep_id = self.playback.episode_id;
+            let old_ep_num = self.playback.episode_number;
             self.playback.episode_id = ep.id;
             self.playback.episode_number = ep.number;
             if !ep.display_title().is_empty() {
                 self.playback.episode_title = ep.display_title().to_owned();
+            }
+            if self.pending_stream_target == Some((sid, old_ep_id)) {
+                self.pending_stream_target = Some((sid, ep.id));
+            }
+            if (ep.number - old_ep_num).abs() >= 0.05
+                && self.pending_autoplay_target == Some((sid, old_ep_num))
+            {
+                self.pending_autoplay_target = Some((sid, ep.number));
+                let _ = self.request_episode_sources(sid, Some(ep.number));
             }
         }
     }
@@ -4805,7 +4901,8 @@ impl AninekoApp {
                 ep.number,
                 ep.display_title().to_owned(),
                 ep.local_path.clone(),
-                ep.resume_position_secs.unwrap_or(if is_live { 0.0 } else { 142.0 }),
+                ep.resume_position_secs
+                    .unwrap_or(if is_live { 0.0 } else { 142.0 }),
             ),
             None => (subject_id * 100 + 1, 1.0, "第 1 话".into(), None, 0.0),
         };
@@ -4895,6 +4992,9 @@ impl AninekoApp {
         }
 
         // Live production mode: resolve ONLY real sources, real local files, or active downloads.
+        self.pending_autoplay_target = None;
+        self.pending_stream_target = None;
+
         let explicit_source = source_id
             .and_then(|sid| self.catalog.sources.iter().find(|s| s.id == sid))
             .cloned();
@@ -4918,92 +5018,70 @@ impl AninekoApp {
             .iter()
             .find(|d| {
                 d.subject_id == Some(subject_id)
-                    && d.episode_number
-                        .is_none_or(|n| (n - ep_num).abs() < 0.05)
+                    && d.episode_number.is_none_or(|n| (n - ep_num).abs() < 0.05)
             })
-            .map(|d| d.id.clone());
+            .map(|d| (d.id.clone(), preferred_video_file_index(&d.files)));
 
-        let mut next_state = PlaybackState::Idle;
-        let mut source_label = "未选择播放源 · 请在右侧「数据源」选择".to_owned();
+        let cached_best_source = if explicit_source.is_none()
+            && self.sources_subject_id == Some(subject_id)
+            && self
+                .sources_episode
+                .is_some_and(|prev| (prev - ep_num).abs() < 0.05)
+        {
+            self.sources_for_episode(subject_id, Some(ep_num))
+                .first()
+                .cloned()
+                .cloned()
+        } else {
+            None
+        };
+
+        let next_state;
+        let source_label;
         let mut effective_uri = String::new();
         let mut download_id = None;
         let mut open_immediately = false;
         let mut toast_detail: Option<String> = None;
 
         if let Some(src) = explicit_source {
-            let label = format!(
-                "{} · {} {} · {}",
-                src.fansub_group.as_deref().unwrap_or(&src.provider),
-                src.resolution.as_deref().unwrap_or("1080p"),
-                src.video_codec.as_deref().unwrap_or("HEVC"),
-                src.provider
-            );
-            match src.protocol {
-                SourceProtocol::Http | SourceProtocol::Hls => {
-                    source_label = label;
-                    effective_uri = src.uri;
-                    next_state = PlaybackState::Playing;
-                    open_immediately = true;
-                    toast_detail = Some("正在缓冲在线流媒体".into());
-                }
-                SourceProtocol::BitTorrent => {
-                    source_label = label;
-                    let existing_dl = self
-                        .catalog
-                        .downloads
-                        .iter()
-                        .find(|d| {
-                            (src.info_hash.is_some() && d.info_hash == src.info_hash)
-                                || d.source_uri == src.uri
-                        })
-                        .map(|d| d.id.clone());
-                    if let Some(dl_id) = existing_dl {
-                        download_id = Some(dl_id.clone());
-                        next_state = PlaybackState::Buffering;
-                        if self
-                            .services
-                            .submit_start_streaming(&dl_id, 0, subject_id, ep_id)
-                        {
-                            self.pending_download_ops =
-                                self.pending_download_ops.saturating_add(1);
-                        }
-                        toast_detail = Some("正在启动本地 BT 边下边播".into());
-                    } else {
-                        let req = AddDownloadRequest {
-                            uri: src.uri,
-                            save_dir: PathBuf::from(&self.settings.download.stream_cache_dir),
-                            intent: StorageIntent::StreamCache,
-                            subject_id: Some(subject_id),
-                            episode_number: Some(ep_num),
-                            start_paused: false,
-                        };
-                        if self.services.submit_download_enqueue(&req) {
-                            self.pending_download_ops =
-                                self.pending_download_ops.saturating_add(1);
-                            self.pending_stream_target = Some((subject_id, ep_id));
-                            next_state = PlaybackState::Buffering;
-                            toast_detail = Some("正在连接 BT 节点准备边下边播".into());
-                        }
-                    }
-                }
-            }
+            let (label, uri, dl_id, state, open_now, detail) =
+                self.prepare_live_source_playback(subject_id, ep_id, ep_num, &src);
+            source_label = label;
+            effective_uri = uri;
+            download_id = dl_id;
+            next_state = state;
+            open_immediately = open_now;
+            toast_detail = detail;
         } else if let Some(path) = local_file {
             source_label = format!("本地文件 · {}", compact_display_path(&path, 34));
             effective_uri = path;
             next_state = PlaybackState::Playing;
             open_immediately = true;
             toast_detail = Some("本地视频已就绪".into());
-        } else if let Some(dl_id) = matching_dl {
+        } else if let Some((dl_id, file_idx)) = matching_dl {
             download_id = Some(dl_id.clone());
             source_label = "缓存任务 · 边下边播".into();
             next_state = PlaybackState::Buffering;
             if self
                 .services
-                .submit_start_streaming(&dl_id, 0, subject_id, ep_id)
+                .submit_start_streaming(&dl_id, file_idx, subject_id, ep_id)
             {
                 self.pending_download_ops = self.pending_download_ops.saturating_add(1);
             }
             toast_detail = Some("正在连接本地边下边播通道".into());
+        } else if let Some(src) = cached_best_source {
+            let (label, uri, dl_id, state, open_now, detail) =
+                self.prepare_live_source_playback(subject_id, ep_id, ep_num, &src);
+            source_label = label;
+            effective_uri = uri;
+            download_id = dl_id;
+            next_state = state;
+            open_immediately = open_now;
+            toast_detail = detail;
+        } else {
+            self.pending_autoplay_target = Some((subject_id, ep_num));
+            next_state = PlaybackState::Buffering;
+            source_label = "正在自动检索最佳数据源…".into();
         }
 
         self.playback = PlaybackSession {
@@ -5053,6 +5131,121 @@ impl AninekoApp {
                 ToastSeverity::Info,
             );
         }
+    }
+
+    fn prepare_live_source_playback(
+        &mut self,
+        subject_id: SubjectId,
+        ep_id: u64,
+        ep_num: f32,
+        src: &MediaSourceItem,
+    ) -> (
+        String,
+        String,
+        Option<DownloadId>,
+        PlaybackState,
+        bool,
+        Option<String>,
+    ) {
+        let label = format!(
+            "{} · {} {} · {}",
+            src.fansub_group.as_deref().unwrap_or(&src.provider),
+            src.resolution.as_deref().unwrap_or("1080p"),
+            src.video_codec.as_deref().unwrap_or("HEVC"),
+            src.provider
+        );
+        match src.protocol {
+            SourceProtocol::Http | SourceProtocol::Hls => (
+                label,
+                src.uri.clone(),
+                None,
+                PlaybackState::Playing,
+                true,
+                Some("正在缓冲在线流媒体".into()),
+            ),
+            SourceProtocol::BitTorrent => {
+                let existing_dl = self
+                    .catalog
+                    .downloads
+                    .iter()
+                    .find(|d| {
+                        (src.info_hash.is_some() && d.info_hash == src.info_hash)
+                            || d.source_uri == src.uri
+                    })
+                    .map(|d| (d.id.clone(), preferred_video_file_index(&d.files)));
+                if let Some((dl_id, file_idx)) = existing_dl {
+                    if self
+                        .services
+                        .submit_start_streaming(&dl_id, file_idx, subject_id, ep_id)
+                    {
+                        self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                    }
+                    (
+                        label,
+                        String::new(),
+                        Some(dl_id),
+                        PlaybackState::Buffering,
+                        false,
+                        Some("正在启动本地 BT 边下边播".into()),
+                    )
+                } else {
+                    let req = AddDownloadRequest {
+                        uri: src.uri.clone(),
+                        save_dir: PathBuf::from(&self.settings.download.stream_cache_dir),
+                        intent: StorageIntent::StreamCache,
+                        subject_id: Some(subject_id),
+                        episode_number: Some(ep_num),
+                        start_paused: false,
+                    };
+                    if self.services.submit_download_enqueue(&req) {
+                        self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                        self.pending_stream_target = Some((subject_id, ep_id));
+                        (
+                            label,
+                            String::new(),
+                            None,
+                            PlaybackState::Buffering,
+                            false,
+                            Some("正在连接 BT 节点准备边下边播".into()),
+                        )
+                    } else {
+                        (
+                            "连接数据源失败 · 请在右侧「数据源」切换其他源".into(),
+                            String::new(),
+                            None,
+                            PlaybackState::Idle,
+                            false,
+                            None,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_autoplay_from_loaded_sources(&mut self, subject_id: SubjectId, ep_num: f32) -> bool {
+        let Some(best_src) = self
+            .sources_for_episode(subject_id, Some(ep_num))
+            .first()
+            .cloned()
+            .cloned()
+        else {
+            self.playback.state = PlaybackState::Idle;
+            self.playback.source_label = "未找到可用播放源 · 请在右侧「数据源」重试".into();
+            return false;
+        };
+
+        let ep_id = self.playback.episode_id;
+        let (label, uri, dl_id, state, open_now, _) =
+            self.prepare_live_source_playback(subject_id, ep_id, ep_num, &best_src);
+        self.playback.source_label = label;
+        self.playback.stream_uri = uri.clone();
+        self.playback.download_id = dl_id;
+        self.playback.state = state;
+        if open_now && !uri.is_empty() {
+            self.services.on_playback_open(&uri, subject_id, ep_id);
+        }
+        true
     }
 
     fn enqueue_download(&mut self, draft: NewDownloadDraft) {
@@ -5221,8 +5414,7 @@ impl AninekoApp {
         }
         let count = unwatched.len();
         if self.services.is_live_runtime() {
-            let episodes: Vec<(u64, f32)> =
-                unwatched.iter().map(|e| (e.id, e.number)).collect();
+            let episodes: Vec<(u64, f32)> = unwatched.iter().map(|e| (e.id, e.number)).collect();
             if self.services.submit_cache_episodes(
                 subject.id,
                 subject.display_title().to_owned(),
@@ -5641,6 +5833,20 @@ fn is_curated_genre_tag(tag: &str) -> bool {
             | "智斗"
             | "硬核"
     )
+}
+
+fn preferred_video_file_index(files: &[DownloadFileEntry]) -> usize {
+    const VIDEO_EXTS: &[&str] = &[
+        ".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".flv",
+    ];
+    files
+        .iter()
+        .filter(|f| {
+            let lower = f.relative_path.to_ascii_lowercase();
+            f.is_video || VIDEO_EXTS.iter().any(|ext| lower.ends_with(ext))
+        })
+        .max_by_key(|f| f.size_bytes)
+        .map_or(0, |f| f.index)
 }
 
 fn is_meaningful_genre_tag(tag: &str) -> bool {
@@ -7410,30 +7616,36 @@ mod tests {
             error_message: None,
             created_at_unix: 1_800_000_000,
         };
-        stub.snapshots.lock().unwrap().push(DownloadManagerSnapshot {
-            revision: 1,
-            tasks: vec![live_task],
-            dht_nodes: 42,
-            stream_cache_used_bytes: 500_000,
-            permanent_library_used_bytes: 2_000_000,
-            free_disk_bytes: 10_737_418_240,
-            ..Default::default()
-        });
+        stub.snapshots
+            .lock()
+            .unwrap()
+            .push(DownloadManagerSnapshot {
+                revision: 1,
+                tasks: vec![live_task],
+                dht_nodes: 42,
+                stream_cache_used_bytes: 500_000,
+                permanent_library_used_bytes: 2_000_000,
+                free_disk_bytes: 10_737_418_240,
+                ..Default::default()
+            });
         assert!(app.tick_live_services());
         assert_eq!(app.catalog.downloads.len(), 1);
         assert_eq!(app.dht_nodes, 42);
         assert_eq!(app.library_storage_usage(), (2_000_000, 500_000));
 
         // Empty snapshot clears tasks & updates dht_nodes back to 0.
-        stub.snapshots.lock().unwrap().push(DownloadManagerSnapshot {
-            revision: 2,
-            tasks: Vec::new(),
-            dht_nodes: 0,
-            stream_cache_used_bytes: 0,
-            permanent_library_used_bytes: 0,
-            free_disk_bytes: 10_737_418_240,
-            ..Default::default()
-        });
+        stub.snapshots
+            .lock()
+            .unwrap()
+            .push(DownloadManagerSnapshot {
+                revision: 2,
+                tasks: Vec::new(),
+                dht_nodes: 0,
+                stream_cache_used_bytes: 0,
+                permanent_library_used_bytes: 0,
+                free_disk_bytes: 10_737_418_240,
+                ..Default::default()
+            });
         assert!(app.tick_live_services());
         assert!(app.catalog.downloads.is_empty());
         assert_eq!(app.dht_nodes, 0);
@@ -7462,6 +7674,372 @@ mod tests {
             stub.enqueued_uris.lock().unwrap().is_empty(),
             "must never fabricate fake magnet URIs when no real source exists"
         );
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn live_watch_auto_searches_and_autoplays_best_source() {
+        struct AutoPlayStub {
+            source_queries: std::sync::Mutex<Vec<(SubjectId, f32, SourceQuery)>>,
+            sources_out: std::sync::Mutex<Vec<SourcesQueryResponse>>,
+            bangumi_events: std::sync::Mutex<Vec<BangumiAsyncEvent>>,
+            enqueued: std::sync::Mutex<Vec<AddDownloadRequest>>,
+            stream_starts: std::sync::Mutex<Vec<(DownloadId, usize, SubjectId, u64)>>,
+            dl_events: std::sync::Mutex<Vec<DownloadAsyncEvent>>,
+            opened: std::sync::Mutex<Vec<(String, SubjectId, u64)>>,
+        }
+
+        impl AppServiceHooks for AutoPlayStub {
+            fn is_live_bangumi_service(&self) -> bool {
+                true
+            }
+
+            fn submit_sources_query(
+                &self,
+                subject_id: SubjectId,
+                episode_number: f32,
+                query: SourceQuery,
+            ) -> bool {
+                self.source_queries
+                    .lock()
+                    .unwrap()
+                    .push((subject_id, episode_number, query));
+                true
+            }
+
+            fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
+                std::mem::take(&mut *self.sources_out.lock().unwrap())
+            }
+
+            fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
+                std::mem::take(&mut *self.bangumi_events.lock().unwrap())
+            }
+
+            fn submit_download_enqueue(&self, request: &AddDownloadRequest) -> bool {
+                self.enqueued.lock().unwrap().push(request.clone());
+                true
+            }
+
+            fn submit_start_streaming(
+                &self,
+                id: &DownloadId,
+                file_index: usize,
+                subject_id: SubjectId,
+                episode_id: u64,
+            ) -> bool {
+                self.stream_starts.lock().unwrap().push((
+                    id.clone(),
+                    file_index,
+                    subject_id,
+                    episode_id,
+                ));
+                true
+            }
+
+            fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
+                std::mem::take(&mut *self.dl_events.lock().unwrap())
+            }
+
+            fn on_playback_open(&self, uri: &str, subject_id: SubjectId, episode_id: u64) {
+                self.opened
+                    .lock()
+                    .unwrap()
+                    .push((uri.to_owned(), subject_id, episode_id));
+            }
+        }
+
+        let paths = temp_app_paths("live-autoplay");
+        let stub = Arc::new(AutoPlayStub {
+            source_queries: std::sync::Mutex::new(Vec::new()),
+            sources_out: std::sync::Mutex::new(Vec::new()),
+            bangumi_events: std::sync::Mutex::new(Vec::new()),
+            enqueued: std::sync::Mutex::new(Vec::new()),
+            stream_starts: std::sync::Mutex::new(Vec::new()),
+            dl_events: std::sync::Mutex::new(Vec::new()),
+            opened: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut app = AninekoApp::new(paths.clone(), stub.clone());
+
+        let mut subject = test_subject(
+            910_001,
+            "自动播放测试番",
+            "2026-10-01",
+            8.7,
+            Some(12),
+            &["奇幻"],
+            None,
+        );
+        subject.name = "AutoPlay Test Anime".into();
+        app.push_subject(subject);
+
+        // 1. Navigating to Watch in live mode starts auto source search in Buffering state.
+        app.dispatch(AppAction::Navigate(Route::Watch(910_001)));
+        assert_eq!(app.playback.subject_id, 910_001);
+        assert_eq!(app.playback.state, PlaybackState::Buffering);
+        assert!(app.has_pending_sources_queries());
+        {
+            let queries = stub.source_queries.lock().unwrap();
+            assert_eq!(queries.len(), 1);
+            assert!(
+                queries[0]
+                    .2
+                    .fallback_keywords
+                    .iter()
+                    .any(|k| k == "AutoPlay Test Anime")
+            );
+        }
+
+        // 2. Bangumi detail refresh updates synthetic episode_id before sources arrive.
+        let mut refreshed = app.subject(910_001).unwrap().clone();
+        refreshed.episodes = vec![EpisodeInfo {
+            id: 7_777_001,
+            subject_id: 910_001,
+            number: 1.0,
+            sort_order: 1,
+            name: "Ep 1".into(),
+            name_cn: "第一话".into(),
+            air_date: Some("2026-10-01".into()),
+            duration_secs: Some(1440),
+            thumbnail_url: None,
+            status: EpisodeStatus::Unwatched,
+            download_progress: None,
+            local_path: None,
+            resume_position_secs: None,
+        }];
+        stub.bangumi_events
+            .lock()
+            .unwrap()
+            .push(BangumiAsyncEvent::SubjectDetailRefreshed(refreshed));
+        let _ = app.tick_live_services_detailed();
+        assert_eq!(app.playback.episode_id, 7_777_001);
+
+        // 3. Sources arrive: highest-scored BT source is auto-selected and enqueued.
+        stub.sources_out.lock().unwrap().push(SourcesQueryResponse {
+            subject_id: 910_001,
+            episode_number: 1.0,
+            items: vec![
+                MediaSourceItem {
+                    id: "low-score".into(),
+                    provider: "dmhy".into(),
+                    title: "[SubA] AutoPlay - 01 [720p].mp4".into(),
+                    protocol: SourceProtocol::BitTorrent,
+                    uri: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into(),
+                    info_hash: Some("1111111111111111111111111111111111111111".into()),
+                    fansub_group: Some("SubA".into()),
+                    episode: Some(1.0),
+                    resolution: Some("720p".into()),
+                    video_codec: Some("AVC".into()),
+                    subtitle_tags: vec![],
+                    file_size_bytes: None,
+                    seeders: Some(2),
+                    leechers: None,
+                    published_at: None,
+                    quality_score: 40,
+                    score_reasons: vec![],
+                },
+                MediaSourceItem {
+                    id: "best-bt".into(),
+                    provider: "mikan".into(),
+                    title: "[LoliHouse] AutoPlay - 01 [1080p HEVC].mkv".into(),
+                    protocol: SourceProtocol::BitTorrent,
+                    uri: "https://mikanani.me/Download/test/best.torrent".into(),
+                    info_hash: Some("2222222222222222222222222222222222222222".into()),
+                    fansub_group: Some("LoliHouse".into()),
+                    episode: Some(1.0),
+                    resolution: Some("1080p".into()),
+                    video_codec: Some("HEVC".into()),
+                    subtitle_tags: vec![],
+                    file_size_bytes: None,
+                    seeders: Some(50),
+                    leechers: None,
+                    published_at: None,
+                    quality_score: 96,
+                    score_reasons: vec![],
+                },
+            ],
+        });
+        let ch = app.tick_live_services_detailed();
+        assert!(ch.sources_changed);
+        assert!(ch.playback_structural);
+        assert_eq!(stub.enqueued.lock().unwrap().len(), 1);
+        assert_eq!(
+            stub.enqueued.lock().unwrap()[0].uri,
+            "https://mikanani.me/Download/test/best.torrent"
+        );
+        assert_eq!(app.playback.state, PlaybackState::Buffering);
+
+        // 4. Download enqueued with multi-file torrent picks largest video file & starts streaming.
+        let dl_id = DownloadId::new("bt-autoplay-1");
+        stub.dl_events
+            .lock()
+            .unwrap()
+            .push(DownloadAsyncEvent::Enqueued(Box::new(
+                DownloadTaskSnapshot {
+                    id: dl_id.clone(),
+                    name: "AutoPlay".into(),
+                    backend: DownloadBackendKind::Librqbit,
+                    intent: StorageIntent::StreamCache,
+                    state: DownloadState::Downloading,
+                    subject_id: Some(910_001),
+                    episode_number: Some(1.0),
+                    info_hash: Some("2222222222222222222222222222222222222222".into()),
+                    source_uri: "https://mikanani.me/Download/test/best.torrent".into(),
+                    save_dir: paths.stream_cache_dir().to_string_lossy().into_owned(),
+                    hardlink_target: None,
+                    total_bytes: 500_000_000,
+                    downloaded_bytes: 0,
+                    uploaded_bytes: 0,
+                    download_bps: 0,
+                    upload_bps: 0,
+                    progress: 0.0,
+                    eta_secs: None,
+                    ratio: 0.0,
+                    connected_peers: 1,
+                    connected_seeds: 1,
+                    total_pieces: 100,
+                    piece_length: 5_000_000,
+                    piece_states: vec![PieceState::Missing; 100],
+                    files: vec![
+                        DownloadFileEntry {
+                            index: 0,
+                            relative_path: "readme.txt".into(),
+                            size_bytes: 1024,
+                            downloaded_bytes: 0,
+                            priority: FilePriority::Normal,
+                            is_video: false,
+                            parsed_episode: None,
+                        },
+                        DownloadFileEntry {
+                            index: 1,
+                            relative_path: "[LoliHouse] AutoPlay - 01.mkv".into(),
+                            size_bytes: 499_998_976,
+                            downloaded_bytes: 0,
+                            priority: FilePriority::Normal,
+                            is_video: true,
+                            parsed_episode: Some(1.0),
+                        },
+                    ],
+                    trackers: vec![],
+                    peers: vec![],
+                    speed_history: vec![],
+                    stream_url: None,
+                    error_message: None,
+                    created_at_unix: 1_800_000_000,
+                },
+            )));
+        let _ = app.tick_live_services_detailed();
+        assert_eq!(
+            *stub.stream_starts.lock().unwrap(),
+            vec![(dl_id.clone(), 1, 910_001, 7_777_001)]
+        );
+
+        // 5. StreamingReady transitions to Playing and calls on_playback_open.
+        stub.dl_events
+            .lock()
+            .unwrap()
+            .push(DownloadAsyncEvent::StreamingReady {
+                download_id: dl_id,
+                subject_id: 910_001,
+                episode_id: 7_777_001,
+                stream_uri: "http://127.0.0.1:18920/stream/bt-autoplay-1/1".into(),
+            });
+        let ch_ready = app.tick_live_services_detailed();
+        assert!(ch_ready.playback_structural);
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+        assert_eq!(
+            stub.opened.lock().unwrap().as_slice(),
+            &[(
+                "http://127.0.0.1:18920/stream/bt-autoplay-1/1".to_owned(),
+                910_001,
+                7_777_001
+            )]
+        );
+
+        // 6. Manual source refresh while already Playing must not interrupt playback.
+        app.dispatch(AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+        stub.sources_out.lock().unwrap().push(SourcesQueryResponse {
+            subject_id: 910_001,
+            episode_number: 1.0,
+            items: vec![MediaSourceItem {
+                id: "http-alt".into(),
+                provider: "online".into(),
+                title: "Alt".into(),
+                protocol: SourceProtocol::Http,
+                uri: "https://example.com/alt.mp4".into(),
+                info_hash: None,
+                fansub_group: None,
+                episode: Some(1.0),
+                resolution: Some("1080p".into()),
+                video_codec: Some("AVC".into()),
+                subtitle_tags: vec![],
+                file_size_bytes: None,
+                seeders: None,
+                leechers: None,
+                published_at: None,
+                quality_score: 99,
+                score_reasons: vec![],
+            }],
+        });
+        let _ = app.tick_live_services_detailed();
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+        assert_eq!(
+            app.playback.stream_uri,
+            "http://127.0.0.1:18920/stream/bt-autoplay-1/1"
+        );
+
+        // 7. Empty sources response transitions cleanly back to Idle.
+        let mut empty_sub = test_subject(
+            910_002,
+            "无源番剧",
+            "2026-10-01",
+            7.5,
+            None,
+            &["日常"],
+            None,
+        );
+        empty_sub.episodes = synth_episodes_for_subject(&empty_sub, 1);
+        app.push_subject(empty_sub);
+        app.dispatch(AppAction::Navigate(Route::Watch(910_002)));
+        assert_eq!(app.playback.state, PlaybackState::Buffering);
+        stub.sources_out.lock().unwrap().push(SourcesQueryResponse {
+            subject_id: 910_002,
+            episode_number: 1.0,
+            items: Vec::new(),
+        });
+        let ch_empty = app.tick_live_services_detailed();
+        assert!(ch_empty.playback_structural);
+        assert_eq!(app.playback.state, PlaybackState::Idle);
+
+        // 8. Direct HTTP/HLS auto-play opens immediately when sources arrive.
+        app.dispatch(AppAction::TogglePlayback);
+        assert_eq!(app.playback.state, PlaybackState::Buffering);
+        stub.sources_out.lock().unwrap().push(SourcesQueryResponse {
+            subject_id: 910_002,
+            episode_number: 1.0,
+            items: vec![MediaSourceItem {
+                id: "hls-1".into(),
+                provider: "online".into(),
+                title: "Stream".into(),
+                protocol: SourceProtocol::Hls,
+                uri: "https://cdn.example/master.m3u8".into(),
+                info_hash: None,
+                fansub_group: Some("Online".into()),
+                episode: Some(1.0),
+                resolution: Some("1080p".into()),
+                video_codec: Some("AVC".into()),
+                subtitle_tags: vec![],
+                file_size_bytes: None,
+                seeders: None,
+                leechers: None,
+                published_at: None,
+                quality_score: 90,
+                score_reasons: vec![],
+            }],
+        });
+        let _ = app.tick_live_services_detailed();
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+        assert_eq!(app.playback.stream_uri, "https://cdn.example/master.m3u8");
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

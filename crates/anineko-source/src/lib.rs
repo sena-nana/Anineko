@@ -38,8 +38,10 @@ pub enum SourceError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceQuery {
     pub keyword: String,
+    pub fallback_keywords: Vec<String>,
     pub subject_id: Option<u64>,
     pub episode: Option<f32>,
+    pub allow_unnumbered_episode: bool,
 }
 
 impl SourceQuery {
@@ -47,9 +49,24 @@ impl SourceQuery {
     pub fn new(keyword: impl Into<String>) -> Self {
         Self {
             keyword: keyword.into(),
+            fallback_keywords: Vec::new(),
             subject_id: None,
             episode: None,
+            allow_unnumbered_episode: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_fallback_keyword(mut self, keyword: impl Into<String>) -> Self {
+        let kw = keyword.into();
+        let trimmed = kw.trim();
+        if !trimmed.is_empty()
+            && trimmed != self.keyword.trim()
+            && !self.fallback_keywords.iter().any(|k| k == trimmed)
+        {
+            self.fallback_keywords.push(trimmed.to_owned());
+        }
+        self
     }
 
     #[must_use]
@@ -61,6 +78,12 @@ impl SourceQuery {
     #[must_use]
     pub fn with_episode(mut self, episode: f32) -> Self {
         self.episode = Some(episode);
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_unnumbered_episode(mut self, allow: bool) -> Self {
+        self.allow_unnumbered_episode = allow;
         self
     }
 }

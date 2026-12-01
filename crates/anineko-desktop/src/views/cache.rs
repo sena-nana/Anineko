@@ -312,9 +312,10 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
     )
     .with(|col| {
         if app.catalog.library.is_empty() {
-            col.add(view::widget(subtle_row(14.0, 14.0, 14.0)).children((
-                view::widget(muted_text("暂无已归档或缓存的本地媒体文件")),
-            )));
+            col.add(
+                view::widget(subtle_row(14.0, 14.0, 14.0))
+                    .children((view::widget(muted_text("暂无已归档或缓存的本地媒体文件")),)),
+            );
             return;
         }
         for entry in &app.catalog.library {

@@ -2120,7 +2120,10 @@ mod tests {
         std::fs::write(&stale_cache, vec![1u8; 4096]).expect("write cache file");
         assert!(stale_cache.exists());
 
-        let report = handle.clear_stream_cache().await.expect("clear stream cache");
+        let report = handle
+            .clear_stream_cache()
+            .await
+            .expect("clear stream cache");
         assert_eq!(report.evicted_bytes, 4096);
         assert!(!stale_cache.exists());
 

@@ -518,9 +518,8 @@ pub fn is_ntfs_hardlinked(path: &Path) -> bool {
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: `file` owns an open OS file handle for the duration of the call and `info` is valid.
-        let ok = unsafe {
-            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).is_ok()
-        };
+        let ok =
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).is_ok() };
         ok && info.nNumberOfLinks > 1
     }
 

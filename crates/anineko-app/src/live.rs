@@ -818,7 +818,7 @@ impl AppServiceHooks for LiveServiceHooks {
         let handle = self.downloads.clone();
         let req = request.clone();
         let uri_lower = req.uri.trim().to_ascii_lowercase();
-        let is_torrent = uri_lower.starts_with("magnet:") || uri_lower.ends_with(".torrent");
+        let is_torrent = uri_lower.starts_with("magnet:") || uri_lower.contains(".torrent");
         let tx = self.download_events_tx.clone();
 
         self.tokio_rt.spawn(async move {
@@ -829,7 +829,7 @@ impl AppServiceHooks for LiveServiceHooks {
                     handle.add_http(req, None).await
                 }
             };
-            match tokio::time::timeout(Duration::from_secs(5), fut).await {
+            match tokio::time::timeout(Duration::from_secs(25), fut).await {
                 Ok(Ok(added_id)) => {
                     let snap = handle.latest_snapshot();
                     if let Some(task) = snap.tasks.into_iter().find(|t| t.id == added_id) {
@@ -1062,7 +1062,7 @@ impl AppServiceHooks for LiveServiceHooks {
         let tx = self.download_events_tx.clone();
         self.tokio_rt.spawn(async move {
             let result = tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 handle.start_streaming(id.clone(), file_index),
             )
             .await;

@@ -1494,11 +1494,7 @@ fn online_service_with_empty_cache_never_leaks_demo_catalog() {
         timeout: Duration::from_millis(300),
         ..BangumiClientConfig::default()
     });
-    let service = TrackerService::new(
-        client,
-        cache_path,
-        Arc::new(MemoryTokenStore::default()),
-    );
+    let service = TrackerService::new(client, cache_path, Arc::new(MemoryTokenStore::default()));
 
     assert!(service.fetch_calendar().expect("calendar").is_empty());
     assert!(service.fetch_schedule().expect("schedule").is_empty());

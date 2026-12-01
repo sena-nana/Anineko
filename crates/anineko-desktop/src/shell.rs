@@ -22,9 +22,7 @@ use anineko_app::{
     LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState, Route, ToastSeverity,
     WatchViewportMode, fetch_bangumi_hydration,
 };
-use anineko_core::{
-    AppPaths, BangumiSubject, CollectionStatus, StorageIntent, ThemePreference,
-};
+use anineko_core::{AppPaths, BangumiSubject, CollectionStatus, StorageIntent, ThemePreference};
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
@@ -2626,9 +2624,7 @@ mod tests {
         app.settings.bangumi.connected = true;
         let mut shell = AninekoShell::mount(app).expect("mount shell");
 
-        let is_button_kind = |kind: &nana_ui::runtime::NodeKind| {
-            matches!(kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "button")
-        };
+        let is_button_kind = |kind: &nana_ui::runtime::NodeKind| matches!(kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "button");
 
         // 1. Sidebar active & inactive overlay hit buttons:
         //    Active pill_row has background == Accent; its child hit_btn must NOT paint an opaque hover fill.

@@ -150,11 +150,11 @@ impl MpvSession {
 
         set_option(c"vo", c"libmpv")?;
         set_option(c"idle", c"yes")?;
-        set_option(c"audio-display", c"no")?;
-        set_option(c"osc", c"no")?;
-        set_option(c"load-scripts", c"no")?;
-        set_option(c"ytdl", c"no")?;
-        set_option(c"autoload-files", c"no")?;
+        let _ = set_option(c"audio-display", c"no");
+        let _ = set_option(c"osc", c"no");
+        let _ = set_option(c"load-scripts", c"no");
+        let _ = set_option(c"ytdl", c"no");
+        let _ = set_option(c"autoload-files", c"no");
 
         let enhancement_status = apply_plan_with_setter(&plan, is_opengl, set_option_str);
 
@@ -565,6 +565,10 @@ impl MpvSession {
     }
 
     fn frame_ready(&self, api: &ffi::MpvApi) -> bool {
+        let update_flags = unsafe { (api.render_context_update)(self.render) };
+        if update_flags & 1 != 0 {
+            return true;
+        }
         let mut info = MpvRenderFrameInfo::default();
         let code = unsafe {
             (api.render_context_get_info)(
@@ -573,7 +577,7 @@ impl MpvSession {
             )
         };
         if code < 0 {
-            return false;
+            return self.rendered_frame;
         }
         if self.rendered_frame {
             return true;

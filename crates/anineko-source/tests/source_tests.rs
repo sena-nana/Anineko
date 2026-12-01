@@ -433,3 +433,59 @@ fn default_aggregator_registers_only_real_providers_without_mock_hls() {
     assert_eq!(ids, vec!["mikan", "dmhy"]);
     assert!(!ids.contains(&"online-hls-mock"));
 }
+
+#[test]
+fn aggregator_uses_fallback_keywords_and_unnumbered_episode_flag() {
+    struct KeywordProvider;
+
+    impl MediaSourceProvider for KeywordProvider {
+        fn provider_id(&self) -> &'static str {
+            "kw-test"
+        }
+
+        fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
+            if query.keyword == "Sousou no Frieren" {
+                Ok(vec![MediaSourceItem {
+                    id: "kw-1".into(),
+                    provider: "kw-test".into(),
+                    title: "[LoliHouse] Sousou no Frieren Movie [WebRip 1080p HEVC].mkv".into(),
+                    protocol: SourceProtocol::BitTorrent,
+                    uri: "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd".into(),
+                    info_hash: Some("dddddddddddddddddddddddddddddddddddddddd".into()),
+                    fansub_group: Some("LoliHouse".into()),
+                    episode: None,
+                    resolution: Some("1080p".into()),
+                    video_codec: Some("HEVC".into()),
+                    subtitle_tags: vec![],
+                    file_size_bytes: None,
+                    seeders: Some(10),
+                    leechers: None,
+                    published_at: None,
+                    quality_score: 0,
+                    score_reasons: vec![],
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    let agg = SourceAggregator::new().with_provider(Box::new(KeywordProvider));
+    let strict_query = SourceQuery::new("葬送的芙莉莲 剧场版")
+        .with_fallback_keyword("Sousou no Frieren")
+        .with_episode(1.0);
+    let strict_items = agg
+        .search(&strict_query, &SourcePreference::default())
+        .expect("strict search");
+    assert!(
+        strict_items.is_empty(),
+        "unnumbered movie release must not match when allow_unnumbered_episode is false"
+    );
+
+    let movie_query = strict_query.with_allow_unnumbered_episode(true);
+    let movie_items = agg
+        .search(&movie_query, &SourcePreference::default())
+        .expect("fallback movie search");
+    assert_eq!(movie_items.len(), 1);
+    assert_eq!(movie_items[0].id, "kw-1");
+}

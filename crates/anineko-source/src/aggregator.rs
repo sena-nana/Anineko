@@ -112,8 +112,37 @@ impl SourceAggregator {
         query: &SourceQuery,
         pref: &SourcePreference,
     ) -> AggregatedSources {
-        let mut collected = Vec::new();
         let mut failures = Vec::new();
+        let mut filtered = self.query_and_filter(query, &mut failures);
+
+        if filtered.is_empty() {
+            for fallback in &query.fallback_keywords {
+                let mut fb_query = query.clone();
+                fb_query.keyword = fallback.clone();
+                fb_query.fallback_keywords.clear();
+                let items = self.query_and_filter(&fb_query, &mut failures);
+                if !items.is_empty() {
+                    filtered = items;
+                    break;
+                }
+            }
+        }
+
+        let deduped = deduplicate_items(filtered);
+        let ranked = rank_source_items(deduped, pref);
+
+        AggregatedSources {
+            items: ranked,
+            failures,
+        }
+    }
+
+    fn query_and_filter(
+        &self,
+        query: &SourceQuery,
+        failures: &mut Vec<ProviderFailure>,
+    ) -> Vec<MediaSourceItem> {
+        let mut collected = Vec::new();
 
         for provider in &self.providers {
             match provider.search(query) {
@@ -125,29 +154,21 @@ impl SourceAggregator {
             }
         }
 
-        let filtered: Vec<MediaSourceItem> = match query.episode {
+        match query.episode {
             Some(target_ep) => collected
                 .into_iter()
-                .filter(|item| matches_target_episode(item, target_ep))
+                .filter(|item| {
+                    matches_target_episode(item, target_ep, query.allow_unnumbered_episode)
+                })
                 .collect(),
             None => collected,
-        };
-
-        let deduped = deduplicate_items(filtered);
-        let ranked = rank_source_items(deduped, pref);
-
-        AggregatedSources {
-            items: ranked,
-            failures,
         }
     }
 }
 
-fn matches_target_episode(item: &MediaSourceItem, target: f32) -> bool {
-    if let Some(ep) = item.episode
-        && (ep - target).abs() < 0.05
-    {
-        return true;
+fn matches_target_episode(item: &MediaSourceItem, target: f32, allow_unnumbered: bool) -> bool {
+    if let Some(ep) = item.episode {
+        return (ep - target).abs() < 0.05;
     }
 
     let parsed = parse_anime_title(&item.title);
@@ -157,7 +178,7 @@ fn matches_target_episode(item: &MediaSourceItem, target: f32) -> bool {
     if let Some((start, end)) = parsed.episode_range {
         return target >= start as f32 && target <= end as f32;
     }
-    false
+    allow_unnumbered
 }
 
 fn deduplicate_items(items: Vec<MediaSourceItem>) -> Vec<MediaSourceItem> {

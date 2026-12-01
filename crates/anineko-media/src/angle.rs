@@ -75,20 +75,46 @@ struct AngleApi {
     gl_flush: GlFlush,
 }
 
+fn push_unique_angle_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    if !dirs.iter().any(|existing| {
+        existing
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dir.to_string_lossy())
+    }) {
+        dirs.push(dir);
+    }
+}
+
 fn candidate_angle_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(value) = std::env::var_os("ANGLE_LIBRARY_DIR")
         && !value.is_empty()
     {
-        dirs.push(PathBuf::from(value));
+        push_unique_angle_dir(&mut dirs, PathBuf::from(value));
+    }
+    if let Some(mpv_dir) = crate::ffi::loaded_libmpv_dir() {
+        push_unique_angle_dir(&mut dirs, mpv_dir);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        dirs.push(parent.to_path_buf());
+        push_unique_angle_dir(&mut dirs, parent.to_path_buf());
+        push_unique_angle_dir(&mut dirs, parent.join("runtime"));
     }
     if let Some(runtime) = crate::ffi::managed_runtime_dir() {
-        dirs.push(runtime);
+        push_unique_angle_dir(&mut dirs, runtime);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        push_unique_angle_dir(
+            &mut dirs,
+            PathBuf::from(local)
+                .join("Anineko")
+                .join("Anineko")
+                .join("runtime"),
+        );
     }
     dirs
 }
