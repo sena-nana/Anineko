@@ -4387,4 +4387,85 @@ mod tests {
         assert!(snap.can_next);
         assert_eq!(snap.status, crate::smtc::SmtcPlaybackStatus::Playing);
     }
+
+    #[test]
+    fn watch_normal_stage_maintains_16_by_9_aspect_ratio_across_viewports() {
+        use nana_ui::runtime::{ContentFit, LayoutViewport};
+
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+            .expect("navigate to watch");
+        assert_eq!(shell.app.watch_viewport_mode, WatchViewportMode::Normal);
+
+        let handle = shell.watch_playback_handle.expect("normal watch handle");
+        let doc_id = shell.document.document();
+
+        let video_child = shell
+            .document
+            .context()
+            .world()
+            .node(handle.stage_node)
+            .expect("stage node snapshot")
+            .children
+            .into_iter()
+            .find_map(|child_id| {
+                shell
+                    .document
+                    .context()
+                    .world()
+                    .custom_render(child_id)
+                    .map(|cr| (child_id, cr.fit))
+            })
+            .expect("stage must contain GpuTextureView child");
+        assert_eq!(
+            video_child.1,
+            ContentFit::Contain,
+            "video texture must preserve aspect ratio via ContentFit::Contain"
+        );
+
+        for (w, h) in [
+            (960.0, 640.0),
+            (1280.0, 820.0),
+            (1440.0, 900.0),
+            (1920.0, 1080.0),
+        ] {
+            let _ = shell
+                .document
+                .context_mut()
+                .layout_document(doc_id, LayoutViewport::new(w, h))
+                .expect("layout watch document");
+            shell.document.context_mut().rebuild_hit_test(doc_id);
+
+            let stage = shell
+                .document
+                .context()
+                .world()
+                .layout_box(handle.stage_node)
+                .expect("stage layout box");
+            assert!(
+                stage.width > 200.0 && stage.height > 100.0,
+                "stage bounds must be non-trivial at {w}x{h}: {stage:?}"
+            );
+            let ratio = stage.width / stage.height;
+            assert!(
+                (ratio - (16.0 / 9.0)).abs() < 0.02,
+                "normal watch stage at {w}x{h} must be 16:9, got {}x{} (ratio {ratio:.4})",
+                stage.width,
+                stage.height
+            );
+
+            let hit = shell.document.context().world().hit_test(
+                doc_id,
+                stage.x + stage.width * 0.5,
+                stage.y + stage.height * 0.5,
+            );
+            assert_eq!(
+                hit,
+                Some(handle.stage_node),
+                "stage center must hit stage_node at {w}x{h}"
+            );
+        }
+    }
 }

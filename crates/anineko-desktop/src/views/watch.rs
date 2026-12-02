@@ -182,7 +182,7 @@ fn build_fullscreen_cinema_view(
     let is_monitor_fs = app.watch_viewport_mode == WatchViewportMode::MonitorFullscreen;
     let mode_label = app.watch_viewport_mode.label_zh();
 
-    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT);
+    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
     video_tex.corner_radius = 0.0;
     {
         let l = Arc::make_mut(&mut video_tex.style.layout);
@@ -336,7 +336,7 @@ fn build_pip_mini_view(
     let pb = &app.playback;
     let subject = app.active_watch_subject();
 
-    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT);
+    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
     video_tex.corner_radius = 0.0;
     {
         let l = Arc::make_mut(&mut video_tex.style.layout);
@@ -723,7 +723,7 @@ fn build_left_column(
     let subject_id = subject.id;
 
     // 1. Rounded Lg (15px) 16:9 Cinema Video Viewport
-    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT);
+    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
     video_tex.corner_radius = 15.0;
     {
         let l = Arc::make_mut(&mut video_tex.style.layout);
@@ -816,16 +816,17 @@ fn build_left_column(
     let mut video_stage = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(452.0))
             .radius(RadiusTier::Lg)
             .elevation(ElevationRole::Surface)
             .hittable()
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
+                l.aspect_ratio = Some(16.0 / 9.0);
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
                 l.flex_shrink = Some(0.0);
                 l.pointer_events = Some(PointerEventsSpec::Auto);
+                l.paint_colors.background = Some(paint_rgba([0.025, 0.032, 0.048, 1.0]));
             }),
     )
     .on_cx::<PointerHoverChanged>(|_, ev, cx| {
