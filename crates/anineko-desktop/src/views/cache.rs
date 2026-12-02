@@ -16,8 +16,8 @@ use nana_ui::ButtonKind;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
 use nana_ui::runtime::view::{self, IntoView, progress, select, signal, switch};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView, IconButton,
-    JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec,
+    Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView,
+    IconButton, JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec,
     PropertyGrid, PropertyRow, PropertySection, RadiusTier, ScrollAxes, ScrollView, SelectChanged,
     SelectOption, SemanticColorRole, Stack, Table, TableCell, TableRow, TextChanged, TextInput,
     ToggleChanged, WhiteSpaceSpec,
@@ -174,9 +174,9 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             ),
             view::widget(ghost_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
                 .on_cx::<Activate>({
-                    let dir = app.settings.download.stream_cache_dir.clone();
-                    move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
-                }),
+                let dir = app.settings.download.stream_cache_dir.clone();
+                move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+            }),
             view::widget(ghost_button("更改目录", ControlSize::Small))
                 .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir)),
             view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))),
@@ -246,31 +246,34 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
         cache_ratio.max(0.02)
     };
 
-    let storage_card = view::widget(surface_panel(0.0).with_layout(|l| {
-        l.padding_left = Some(LengthSpec::Px(20.0));
-        l.padding_right = Some(LengthSpec::Px(20.0));
-        l.padding_top = Some(LengthSpec::Px(16.0));
-        l.padding_bottom = Some(LengthSpec::Px(16.0));
-    }))
-    .children((
-        view::widget(Stack::row(28.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.align_items = AlignSpec::End;
-            l.min_width = Some(LengthSpec::Px(0.0));
+    let storage_card =
+        view::widget(surface_panel(0.0).with_layout(|l| {
+            l.padding_left = Some(LengthSpec::Px(20.0));
+            l.padding_right = Some(LengthSpec::Px(20.0));
+            l.padding_top = Some(LengthSpec::Px(16.0));
+            l.padding_bottom = Some(LengthSpec::Px(16.0));
         }))
         .children((
-            view::widget(Stack::column(6.0).with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.flex_basis = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Stretch;
+            view::widget(Stack::row(28.0).width(LengthSpec::Fill).with_layout(|l| {
+                l.align_items = AlignSpec::End;
+                l.min_width = Some(LengthSpec::Px(0.0));
             }))
             .children((
-                view::widget(Stack::row(8.0).with_layout(|l| {
-                    l.justify_content = JustifySpec::SpaceBetween;
-                    l.align_items = AlignSpec::Center;
+                view::widget(Stack::column(6.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.flex_basis = Some(LengthSpec::Px(0.0));
+                    l.align_items = AlignSpec::Stretch;
                 }))
                 .children((
-                    view::widget(muted_text("永久媒体库 (Windows NTFS Hardlink)")),
-                    view::widget(Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                    view::widget(Stack::row(8.0).with_layout(|l| {
+                        l.justify_content = JustifySpec::SpaceBetween;
+                        l.align_items = AlignSpec::Center;
+                    }))
+                    .children((
+                        view::widget(muted_text("永久媒体库 (Windows NTFS Hardlink)")),
+                        view::widget(
+                            Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                        )
                         .children((
                             view::widget(
                                 ghost_button("打开", ControlSize::Small).icon(FOLDER_OPEN_ICON),
@@ -286,40 +289,42 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                                     cx.dispatch_program_all(UiMsg::PickPermanentLibraryDir);
                                 }),
                         )),
+                    )),
+                    view::widget(styled_text(
+                        format!("{} · 同卷零冗余保做种", format_bytes(perm_bytes)),
+                        TypeRole::Section,
+                        TextWeight::Semibold,
+                        None,
+                        Some(1),
+                    )),
+                    view::widget(muted_text(compact_display_path(
+                        &app.settings.download.permanent_library_dir,
+                        44,
+                    ))),
+                    progress(1.0)
+                        .value(perm_ratio)
+                        .thickness(5.0)
+                        .track(SemanticColorRole::Subtle)
+                        .fill(SemanticColorRole::Success),
                 )),
-                view::widget(styled_text(
-                    format!("{} · 同卷零冗余保做种", format_bytes(perm_bytes)),
-                    TypeRole::Section,
-                    TextWeight::Semibold,
-                    None,
-                    Some(1),
-                )),
-                view::widget(muted_text(compact_display_path(
-                    &app.settings.download.permanent_library_dir,
-                    44,
-                ))),
-                progress(1.0)
-                    .value(perm_ratio)
-                    .thickness(5.0)
-                    .track(SemanticColorRole::Subtle)
-                    .fill(SemanticColorRole::Success),
-            )),
-            view::widget(Stack::column(6.0).with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.flex_basis = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Stretch;
-            }))
-            .children((
-                view::widget(Stack::row(8.0).with_layout(|l| {
-                    l.justify_content = JustifySpec::SpaceBetween;
-                    l.align_items = AlignSpec::Center;
+                view::widget(Stack::column(6.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.flex_basis = Some(LengthSpec::Px(0.0));
+                    l.align_items = AlignSpec::Stretch;
                 }))
                 .children((
-                    view::widget(muted_text(format!(
-                        "边下边播临时流缓存 (LRU 配额 {} GiB)",
-                        app.settings.download.stream_cache_quota_gib
-                    ))),
-                    view::widget(Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                    view::widget(Stack::row(8.0).with_layout(|l| {
+                        l.justify_content = JustifySpec::SpaceBetween;
+                        l.align_items = AlignSpec::Center;
+                    }))
+                    .children((
+                        view::widget(muted_text(format!(
+                            "边下边播临时流缓存 (LRU 配额 {} GiB)",
+                            app.settings.download.stream_cache_quota_gib
+                        ))),
+                        view::widget(
+                            Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                        )
                         .children((
                             view::widget(
                                 ghost_button("打开", ControlSize::Small).icon(FOLDER_OPEN_ICON),
@@ -335,30 +340,30 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                                     cx.dispatch_program_all(UiMsg::PickStreamCacheDir);
                                 }),
                         )),
+                    )),
+                    view::widget(styled_text(
+                        format!(
+                            "{} / {} GiB",
+                            format_bytes(cache_bytes),
+                            app.settings.download.stream_cache_quota_gib
+                        ),
+                        TypeRole::Section,
+                        TextWeight::Semibold,
+                        None,
+                        Some(1),
+                    )),
+                    view::widget(muted_text(compact_display_path(
+                        &app.settings.download.stream_cache_dir,
+                        44,
+                    ))),
+                    progress(1.0)
+                        .value(cache_fill)
+                        .thickness(5.0)
+                        .track(SemanticColorRole::Subtle)
+                        .fill(SemanticColorRole::Warning),
                 )),
-                view::widget(styled_text(
-                    format!(
-                        "{} / {} GiB",
-                        format_bytes(cache_bytes),
-                        app.settings.download.stream_cache_quota_gib
-                    ),
-                    TypeRole::Section,
-                    TextWeight::Semibold,
-                    None,
-                    Some(1),
-                )),
-                view::widget(muted_text(compact_display_path(
-                    &app.settings.download.stream_cache_dir,
-                    44,
-                ))),
-                progress(1.0)
-                    .value(cache_fill)
-                    .thickness(5.0)
-                    .track(SemanticColorRole::Subtle)
-                    .fill(SemanticColorRole::Warning),
             )),
-        )),
-    ));
+        ));
 
     let list_header = section_header(
         "已归档媒体库与本地缓存索引",
@@ -1266,8 +1271,8 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
             )),
             view::widget(secondary_button("重试任务", ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::ResumeDownload(tid.clone()));
-                }),
+                send_action(cx, AppAction::ResumeDownload(tid.clone()));
+            }),
         ));
 
         return view::widget(

@@ -37,6 +37,9 @@ pub(crate) const PLAYER_FRAME_SLOT: &str = "player:frame";
 /// Stable texture slot name for the BitTorrent Piece Map inspector visualization.
 pub(crate) const PIECE_MAP_SLOT: &str = "piecemap:active";
 
+/// Stable texture slot name for the Anineko brand emblem shown in the title bar.
+pub(crate) const APP_BRAND_SLOT: &str = "app:brand";
+
 struct OwnedTexture {
     texture: nana_gpu::wgpu::Texture,
     host: HostTexture,
@@ -135,6 +138,7 @@ pub(crate) struct TextureStore {
     cover_lru: CoverVramLru,
     last_visible_ids: Vec<u64>,
     last_visible_sig: Option<u64>,
+    brand_icon_initialized: bool,
     player_frame_initialized: bool,
     last_piece_sig: u64,
     last_video_gen: u64,
@@ -158,6 +162,7 @@ impl TextureStore {
             cover_lru: CoverVramLru::new(MAX_RESIDENT_COVER_TEXTURES),
             last_visible_ids: Vec::new(),
             last_visible_sig: None,
+            brand_icon_initialized: false,
             player_frame_initialized: false,
             last_piece_sig: 0,
             last_video_gen: 0,
@@ -178,6 +183,7 @@ impl TextureStore {
         self.cover_lru.clear();
         self.last_visible_ids.clear();
         self.last_visible_sig = None;
+        self.brand_icon_initialized = false;
         self.player_frame_initialized = false;
         self.last_piece_sig = 0;
         self.last_video_gen = 0;
@@ -249,6 +255,28 @@ impl TextureStore {
         let refs: Vec<&BangumiSubject> = subjects.iter().collect();
         self.ensure_visible_textures(gpu, &refs);
         self.ensure_player_frame(gpu);
+    }
+
+    /// Ensures the title bar brand emblem (`APP_BRAND_SLOT`) is uploaded once with premultiplied alpha.
+    pub(crate) fn ensure_brand_icon(&mut self, gpu: &GpuContext) {
+        if self.brand_icon_initialized {
+            return;
+        }
+        if let Ok(decoded) = image::load_from_memory(crate::startup::SPLASH_LOGO_PNG) {
+            let rgba_img = decoded.to_rgba8();
+            let (width, height) = rgba_img.dimensions();
+            let mut pixels = rgba_img.into_raw();
+            premultiply_rgba_bytes(&mut pixels);
+            self.upload_rgba_with_alpha(
+                gpu,
+                APP_BRAND_SLOT,
+                width,
+                height,
+                &pixels,
+                HostTextureAlphaMode::Premultiplied,
+            );
+        }
+        self.brand_icon_initialized = true;
     }
 
     /// Ensures the Watch cinema fallback frame (`PLAYER_FRAME_SLOT`) is uploaded once.
@@ -455,6 +483,18 @@ impl TextureStore {
     }
 
     fn upload_rgba(&mut self, gpu: &GpuContext, slot: &str, width: u32, height: u32, rgba: &[u8]) {
+        self.upload_rgba_with_alpha(gpu, slot, width, height, rgba, HostTextureAlphaMode::Opaque);
+    }
+
+    fn upload_rgba_with_alpha(
+        &mut self,
+        gpu: &GpuContext,
+        slot: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        alpha_mode: HostTextureAlphaMode,
+    ) {
         let frame = self.cover_lru.current_frame();
 
         // Fast path: reuse existing wgpu::Texture in-place when dimensions match
@@ -526,13 +566,8 @@ impl TextureStore {
         );
         let wrapped = GpuTexture::from_wgpu(gpu, texture.clone());
         let host = HostTexture::new(&wrapped);
-        self.registry.register(
-            slot,
-            host.clone(),
-            width,
-            height,
-            HostTextureAlphaMode::Opaque,
-        );
+        self.registry
+            .register(slot, host.clone(), width, height, alpha_mode);
         self.owned.insert(
             slot.to_owned(),
             OwnedTexture {
@@ -647,6 +682,21 @@ fn render_piece_map(width: u32, height: u32, pieces: &[PieceState]) -> (u32, u32
     }
 
     (width, height, pixels)
+}
+
+fn premultiply_rgba_bytes(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+        }
+    }
 }
 
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -774,5 +824,23 @@ mod tests {
             "published video frame generation must be detected via lock-free atomic check"
         );
         live.shutdown();
+    }
+
+    #[test]
+    fn premultiply_rgba_bytes_handles_transparent_semi_and_opaque_pixels() {
+        let mut pixels = vec![
+            200, 100, 50, 0, // fully transparent -> RGB zeroed
+            200, 100, 50, 128, // ~50% alpha -> RGB scaled
+            200, 100, 50, 255, // fully opaque -> RGB unchanged
+        ];
+        premultiply_rgba_bytes(&mut pixels);
+        assert_eq!(
+            pixels,
+            vec![
+                0, 0, 0, 0, //
+                100, 50, 25, 128, //
+                200, 100, 50, 255, //
+            ]
+        );
     }
 }

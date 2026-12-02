@@ -138,7 +138,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         }
         WatchViewportMode::Pip => {
             let edge_progress_visible = signal(!initial_visible);
-            build_pip_mini_view(app, overlay_visible, edge_progress_visible, None, None, None)
+            build_pip_mini_view(
+                app,
+                overlay_visible,
+                edge_progress_visible,
+                None,
+                None,
+                None,
+            )
         }
     }
 }

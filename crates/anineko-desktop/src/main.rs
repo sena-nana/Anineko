@@ -5,6 +5,7 @@ mod cover_loader;
 mod design;
 mod shell;
 mod smtc;
+mod startup;
 mod textures;
 mod theme;
 mod views;
@@ -40,5 +41,7 @@ fn main() -> Result<(), nana_ui::HostedRunError> {
                 .expect("built-in application icon is a valid PNG"),
         );
 
-    nana_ui::run_runtime::<shell::AninekoShell>(window)
+    nana_ui::with_startup(startup::startup_options(), || {
+        nana_ui::run_runtime::<shell::AninekoShell>(window)
+    })
 }

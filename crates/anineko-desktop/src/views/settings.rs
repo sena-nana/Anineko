@@ -166,12 +166,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
-                let dir = perm_dir.clone();
-                move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
-            }),
-        view::widget(primary_button("更改目录", ControlSize::Small)).on_cx::<Activate>(
-            |_, _, cx| cx.dispatch_program_all(UiMsg::PickPermanentLibraryDir),
-        ),
+            let dir = perm_dir.clone();
+            move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+        }),
+        view::widget(primary_button("更改目录", ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickPermanentLibraryDir)),
     ));
 
     let cache_dir = app.settings.download.stream_cache_dir.clone();
@@ -182,12 +181,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
-                let dir = cache_dir.clone();
-                move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
-            }),
-        view::widget(primary_button("更改目录", ControlSize::Small)).on_cx::<Activate>(
-            |_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir),
-        ),
+            let dir = cache_dir.clone();
+            move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+        }),
+        view::widget(primary_button("更改目录", ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir)),
     ));
 
     let quota_gib = app.settings.download.stream_cache_quota_gib;

@@ -64,7 +64,9 @@ pub(crate) fn build_smtc_snapshot(app: &AninekoApp, textures: &TextureStore) -> 
         return SmtcSnapshot::default();
     }
 
-    let subject = app.subject(pb.subject_id).or_else(|| app.active_watch_subject_opt());
+    let subject = app
+        .subject(pb.subject_id)
+        .or_else(|| app.active_watch_subject_opt());
     let title = subject
         .map(|s| s.display_title().to_owned())
         .filter(|t| !t.trim().is_empty())
@@ -74,8 +76,7 @@ pub(crate) fn build_smtc_snapshot(app: &AninekoApp, textures: &TextureStore) -> 
     } else {
         pb.source_label.clone()
     };
-    let thumbnail_path =
-        subject.and_then(|s| textures.cached_cover_path(s.id, s.cover_url()));
+    let thumbnail_path = subject.and_then(|s| textures.cached_cover_path(s.id, s.cover_url()));
 
     let status = match pb.state {
         PlaybackState::Playing => SmtcPlaybackStatus::Playing,
@@ -185,9 +186,7 @@ mod imp {
     }
 
     impl SmtcController {
-        pub(crate) fn start(
-            dispatch_action: Arc<dyn Fn(AppAction) + Send + Sync>,
-        ) -> Option<Self> {
+        pub(crate) fn start(dispatch_action: Arc<dyn Fn(AppAction) + Send + Sync>) -> Option<Self> {
             let (tx, rx) = mpsc::channel::<SmtcCmd>();
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
             let hwnd_raw = Arc::new(AtomicIsize::new(0));
@@ -384,9 +383,11 @@ mod imp {
         hwnd: HWND,
         dispatch_action: Arc<dyn Fn(AppAction) + Send + Sync>,
     ) -> Result<SystemMediaTransportControls, String> {
-        let interop: ISystemMediaTransportControlsInterop =
-            windows::core::factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()
-                .map_err(|e| format!("SMTC interop factory failed: {e}"))?;
+        let interop: ISystemMediaTransportControlsInterop = windows::core::factory::<
+            SystemMediaTransportControls,
+            ISystemMediaTransportControlsInterop,
+        >()
+        .map_err(|e| format!("SMTC interop factory failed: {e}"))?;
         // SAFETY: `hwnd` is a live top-level window owned by the calling STA thread.
         let smtc: SystemMediaTransportControls = unsafe { interop.GetForWindow(hwnd) }
             .map_err(|e| format!("GetForWindow failed: {e}"))?;
@@ -516,9 +517,7 @@ mod imp {
         (secs.max(0.0) * 10_000_000.0).round() as i64
     }
 
-    fn load_thumbnail_reference(
-        path: Option<&PathBuf>,
-    ) -> Option<RandomAccessStreamReference> {
+    fn load_thumbnail_reference(path: Option<&PathBuf>) -> Option<RandomAccessStreamReference> {
         let bytes: Vec<u8> = path
             .and_then(|p| std::fs::read(p).ok())
             .filter(|b| !b.is_empty())

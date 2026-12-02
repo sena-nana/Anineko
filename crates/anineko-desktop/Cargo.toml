@@ -41,6 +41,9 @@ ureq.workspace = true
 [build-dependencies]
 nana-app-icon.workspace = true
 
+[dev-dependencies]
+nana-svg-raster.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Foundation",

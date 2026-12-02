@@ -27,12 +27,13 @@ anineko-danmaku = { path = "crates/anineko-danmaku" }
 anineko-media = { path = "crates/anineko-media" }
 anineko-app = { path = "crates/anineko-app" }
 
-# NanaUI — all 5 crates pinned to the exact baseline commit so Cargo.lock keeps a single wgpu copy.
+# NanaUI — all 6 crates pinned to the exact baseline commit so Cargo.lock keeps a single wgpu copy.
 nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f248af60407a2f94b451c2bb3427ccce410", default-features = false }
 nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f248af60407a2f94b451c2bb3427ccce410", default-features = false }
 nana-gpu = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f248af60407a2f94b451c2bb3427ccce410", features = ["wgpu-interop", "native-import"] }
 nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f248af60407a2f94b451c2bb3427ccce410", default-features = false, features = ["offscreen"] }
 nana-app-icon = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f248af60407a2f94b451c2bb3427ccce410", default-features = false, features = ["embed"] }
+nana-svg-raster = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f248af60407a2f94b451c2bb3427ccce410", default-features = false }
 
 # HTTP & serialization (ureq exact-pinned to align with NanaUI)
 ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }

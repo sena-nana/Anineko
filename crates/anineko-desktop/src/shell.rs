@@ -27,11 +27,11 @@ use anineko_core::{AppPaths, BangumiSubject, CollectionStatus, StorageIntent, Th
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, switch, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
-    ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton, IconGlyph,
-    JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost, PanelInsets,
-    PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
-    SemanticColorRole, StableNodeId, Stack, TextChanged, TextInput, TextSubmitted, Toast,
-    ToastDismissed, ToastStack, ToastTone, View, WhiteSpaceSpec,
+    ContentFit, ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton,
+    IconGlyph, JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost,
+    PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
+    SemanticColorRole, StableNodeId, Stack, TextChanged, TextInput, TextSubmitted, Thumbnail,
+    Toast, ToastDismissed, ToastStack, ToastTone, View, WhiteSpaceSpec,
 };
 use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{
@@ -51,11 +51,11 @@ use crate::capsule::{
 };
 use crate::design::{
     BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON, MOON_ICON, REFRESH_ICON, SEARCH_ICON,
-    SPARKLES_ICON, SUN_ICON, VIDEO_ICON, body_text, ghost_button, meta_text, muted_text,
-    overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
+    SUN_ICON, VIDEO_ICON, body_text, ghost_button, meta_text, muted_text, overlay_hit_button,
+    primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::smtc::{SmtcController, SmtcSnapshot, build_smtc_snapshot, should_push_smtc_update};
-use crate::textures::TextureStore;
+use crate::textures::{APP_BRAND_SLOT, TextureStore};
 use crate::theme::{self, compile_anineko_theme, paint_rgba};
 use crate::views::watch::WatchPlaybackHandle;
 use crate::views::{self, UiMsg, send_action};
@@ -760,8 +760,7 @@ impl AninekoShell {
         self.chrome_visible
             .set(!self.app.is_special_watch_viewport());
 
-        let state_crossed_notice_boundary = (prev_playback_state
-            != self.app.playback.state)
+        let state_crossed_notice_boundary = (prev_playback_state != self.app.playback.state)
             && (matches!(
                 prev_playback_state,
                 PlaybackState::Idle | PlaybackState::Buffering
@@ -841,6 +840,7 @@ impl AninekoShell {
     /// Uploads viewport-scoped Bangumi cover textures (shared placeholders + newly decoded real
     /// covers under VRAM LRU), active BT Piece Map on `Cache`, and live media frames on `Watch`.
     pub(crate) fn sync_textures(&mut self, gpu: &GpuContext) {
+        self.textures.ensure_brand_icon(gpu);
         let visible = collect_visible_subjects(&self.app);
         self.textures.ensure_visible_textures(gpu, &visible);
         if matches!(self.app.route, Route::Cache)
@@ -1365,12 +1365,8 @@ impl AninekoShell {
         }
         let app_ref = &self.app;
         if matches!(app_ref.route, Route::Watch(_)) {
-            let (mounted, handle) = views::watch::mount_watch(
-                cx,
-                self.primary_host,
-                app_ref,
-                initial_overlay_visible,
-            )?;
+            let (mounted, handle) =
+                views::watch::mount_watch(cx, self.primary_host, app_ref, initial_overlay_visible)?;
             self.active_page_view = Some(mounted);
             self.watch_playback_handle = Some(handle);
         } else {
@@ -1413,8 +1409,7 @@ impl AninekoShell {
         if let Some(prev) = self.mounted_delete_footer.take() {
             prev.unmount(cx)?;
         }
-        self.mounted_delete_body =
-            Some(cx.mount_view(self.delete_dialog_body_host, || body_view)?);
+        self.mounted_delete_body = Some(cx.mount_view(self.delete_dialog_body_host, || body_view)?);
         self.mounted_delete_footer =
             Some(cx.mount_view(self.delete_dialog_footer_host, || footer_view)?);
         Ok(())
@@ -1773,7 +1768,8 @@ impl AninekoShell {
                             AppAction::SetPermanentLibraryDir(path_str)
                         }
                         Some(
-                            FileDialogPurpose::LocalLibraryFolder | FileDialogPurpose::LocalLibraryFile,
+                            FileDialogPurpose::LocalLibraryFolder
+                            | FileDialogPurpose::LocalLibraryFile,
                         )
                         | None => AppAction::AddUserLibraryPath(path_str),
                     };
@@ -2020,6 +2016,9 @@ impl RuntimeProgram for AninekoShell {
     fn initialize(
         context: &RuntimeProgramContext<Self::Message>,
     ) -> Result<(Self, Vec<Self::Message>), Self::Error> {
+        if let nana_ui::SplashOutcome::Failed(err) = context.startup().status().splash {
+            eprintln!("Anineko early splash fallback: {err}");
+        }
         let paths = AppPaths::resolve();
         let loaded_settings = anineko_app::load_settings(&paths).unwrap_or_default();
         let services: Arc<dyn anineko_app::AppServiceHooks> =
@@ -2224,24 +2223,21 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
         .into_any();
     }
 
-    let emblem = view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Px(26.0))
-            .height(LengthSpec::Px(26.0))
-            .radius(RadiusTier::Full)
-            .surface(SemanticColorRole::Accent)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((view::widget(
-        IconGlyph::new(SPARKLES_ICON).size(14.0).style(NodeStyle {
-            foreground: Some(SemanticColorRole::AccentText),
-            ..NodeStyle::default()
-        }),
-    ),));
+    let mut emblem_thumb = Thumbnail::new(APP_BRAND_SLOT)
+        .fit(ContentFit::Contain)
+        .label("Anineko");
+    emblem_thumb.style.background = None;
+    emblem_thumb.style.border = None;
+    emblem_thumb.style.radius = None;
+    {
+        let l = Arc::make_mut(&mut emblem_thumb.style.layout);
+        l.width = Some(LengthSpec::Px(26.0));
+        l.height = Some(LengthSpec::Px(26.0));
+        l.min_width = Some(LengthSpec::Px(26.0));
+        l.min_height = Some(LengthSpec::Px(26.0));
+        l.flex_shrink = Some(0.0);
+    }
+    let emblem = view::widget(emblem_thumb);
 
     let mut wordmark = styled_text(
         "Anineko",
@@ -3714,6 +3710,10 @@ mod tests {
         mica_app.settings.window_material = anineko_core::WindowMaterialPreference::Mica;
         let mica_shell = AninekoShell::mount(mica_app).expect("mount shell with mica pref");
         assert_eq!(mica_shell.window_material_mode(), MaterialEffect::Solid);
+        assert_eq!(
+            mica_shell.startup_takeover(),
+            nana_ui::StartupTakeover::Immediate
+        );
         assert!(mica_shell.continuous_presentation(WindowId::PRIMARY));
         assert!(!mica_shell.continuous_presentation(WindowId(2)));
 
@@ -3780,7 +3780,9 @@ mod tests {
             "top-right pill should assume logged-in sync during startup check: {texts:?}"
         );
         assert!(
-            !texts.iter().any(|t| t == "登录 Bangumi 账号，开启真实追番同步"),
+            !texts
+                .iter()
+                .any(|t| t == "登录 Bangumi 账号，开启真实追番同步"),
             "must NOT show unauthenticated onboarding during startup check"
         );
         assert!(
@@ -3874,7 +3876,10 @@ mod tests {
         shell
             .apply_action(AppAction::OpenDeleteDownloadDialog(first_id.clone()))
             .expect("open delete dialog");
-        assert_eq!(active_overlay(&shell), Some(shell.delete_dialog.stable_id()));
+        assert_eq!(
+            active_overlay(&shell),
+            Some(shell.delete_dialog.stable_id())
+        );
         assert!(!shell.app.delete_confirm_remove_files);
 
         shell
@@ -3956,7 +3961,11 @@ mod tests {
             .context_mut()
             .layout_document(doc_id, LayoutViewport::new(480.0, 270.0));
         shell.document.context_mut().rebuild_hit_test(doc_id);
-        let hit = shell.document.context().world().hit_test(doc_id, 240.0, 135.0);
+        let hit = shell
+            .document
+            .context()
+            .world()
+            .hit_test(doc_id, 240.0, 135.0);
         assert_eq!(
             hit,
             Some(handle.stage_node),
@@ -4091,9 +4100,11 @@ mod tests {
                 t_ctrl + Duration::from_secs(6),
             )
             .expect("ctrl up");
-        assert!(shell.tick_watch_overlay_timers(
-            t_ctrl + Duration::from_secs(6) + WATCH_OVERLAY_IDLE_HIDE
-        ));
+        assert!(
+            shell.tick_watch_overlay_timers(
+                t_ctrl + Duration::from_secs(6) + WATCH_OVERLAY_IDLE_HIDE
+            )
+        );
         assert!(!shell.watch_overlay_visible());
 
         // 5. Leave debounce (~120ms) hides overlay, and re-entering within 120ms cancels the hide.
@@ -4183,10 +4194,7 @@ mod tests {
             metadata: meta(),
             payload: InputPayload::Pointer(PointerInput::mouse(phase, x, y)),
         };
-        fn stage_routed<'a>(
-            ev: &'a CanonicalInputEvent,
-            stage: StableNodeId,
-        ) -> RoutedInput<'a> {
+        fn stage_routed<'a>(ev: &'a CanonicalInputEvent, stage: StableNodeId) -> RoutedInput<'a> {
             RoutedInput {
                 event: ev,
                 pointer_hit: Some(stage),
@@ -4199,11 +4207,7 @@ mod tests {
         let d1 = make_ptr(PointerPhase::Down, 300.0, 200.0);
         let u1 = make_ptr(PointerPhase::Up, 300.0, 200.0);
         let _ = shell
-            .handle_routed_input(
-                WindowId::PRIMARY,
-                stage_routed(&d1, handle.stage_node),
-                t0,
-            )
+            .handle_routed_input(WindowId::PRIMARY, stage_routed(&d1, handle.stage_node), t0)
             .unwrap();
         let _ = shell
             .handle_routed_input(

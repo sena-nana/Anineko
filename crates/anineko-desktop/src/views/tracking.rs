@@ -120,50 +120,49 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((state_tabs, right_controls));
 
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
-    let content: view::AnyView = if app.bangumi_session_checking
-        || (app.bangumi_sync_busy && subjects.is_empty())
-    {
-        build_loading_placeholder(app.tracking_view_mode)
-    } else if subjects.is_empty() {
-        view::widget(surface_panel(12.0).with_layout(|l| {
-            l.padding_top = Some(LengthSpec::Px(56.0));
-            l.padding_bottom = Some(LengthSpec::Px(56.0));
-            l.align_items = AlignSpec::Center;
-        }))
-        .children((
-            view::widget(styled_text(
-                format!("「{}」暂无番剧", app.selected_collection_tab.label_zh()),
-                TypeRole::Section,
-                TextWeight::Medium,
-                Some(SemanticColorRole::Muted),
-                Some(1),
-            )),
-            view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small))
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::Navigate(Route::Discover))
-                }),
-        ))
-        .into_any()
-    } else {
-        match app.tracking_view_mode {
-            TrackingViewMode::PosterGrid => {
-                let tiles = subjects
-                    .iter()
-                    .map(|s| {
-                        let sub_line = if s.total_episodes > 0 {
-                            format!("看到 {}/{} 话", s.watched_episodes, s.total_episodes)
-                        } else {
-                            format!("已看 {} 话", s.watched_episodes)
-                        };
-                        poster_tile(s, Some(sub_line), true)
-                    })
-                    .collect();
-                // Airy 5-column real Bangumi 2:3 poster grid
-                poster_rows(tiles, 5, 18.0, 22.0)
+    let content: view::AnyView =
+        if app.bangumi_session_checking || (app.bangumi_sync_busy && subjects.is_empty()) {
+            build_loading_placeholder(app.tracking_view_mode)
+        } else if subjects.is_empty() {
+            view::widget(surface_panel(12.0).with_layout(|l| {
+                l.padding_top = Some(LengthSpec::Px(56.0));
+                l.padding_bottom = Some(LengthSpec::Px(56.0));
+                l.align_items = AlignSpec::Center;
+            }))
+            .children((
+                view::widget(styled_text(
+                    format!("「{}」暂无番剧", app.selected_collection_tab.label_zh()),
+                    TypeRole::Section,
+                    TextWeight::Medium,
+                    Some(SemanticColorRole::Muted),
+                    Some(1),
+                )),
+                view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::Navigate(Route::Discover))
+                    }),
+            ))
+            .into_any()
+        } else {
+            match app.tracking_view_mode {
+                TrackingViewMode::PosterGrid => {
+                    let tiles = subjects
+                        .iter()
+                        .map(|s| {
+                            let sub_line = if s.total_episodes > 0 {
+                                format!("看到 {}/{} 话", s.watched_episodes, s.total_episodes)
+                            } else {
+                                format!("已看 {} 话", s.watched_episodes)
+                            };
+                            poster_tile(s, Some(sub_line), true)
+                        })
+                        .collect();
+                    // Airy 5-column real Bangumi 2:3 poster grid
+                    poster_rows(tiles, 5, 18.0, 22.0)
+                }
+                TrackingViewMode::TrackingRows => build_tracking_rows(&subjects),
             }
-            TrackingViewMode::TrackingRows => build_tracking_rows(&subjects),
-        }
-    };
+        };
 
     let body = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
         l.align_items = AlignSpec::Stretch;
