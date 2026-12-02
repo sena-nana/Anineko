@@ -10,14 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anineko_core::{
-    BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId, DownloadTaskSnapshot,
-    EpisodeStatus, FilePriority, LibraryEntry, LocalMediaItem, MediaSourceItem, PlayerSettings,
-    ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
+    AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
+    DownloadTaskSnapshot, EpisodeStatus, FilePriority, LibraryEntry, LocalMediaItem,
+    MediaSourceItem, NetworkProxySettings, PlayerSettings, RssSeenEpisodeRecord,
+    RssSubscriptionRule, ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{MediaPlaybackHeaders, PlaybackSnapshot, VideoFrameSlot};
-use anineko_source::SourceQuery;
-use anineko_tracker::{BangumiSort, SearchSort, SearchSubjectsRequest};
+use anineko_source::{RssMatchedCandidate, SourceQuery};
+use anineko_tracker::{BangumiSort, SearchSort, SearchSubjectsRequest, SkipSegment};
 
 use crate::SubjectId;
 
@@ -132,6 +133,38 @@ pub enum DownloadAsyncEvent {
         subject_id: SubjectId,
         episode_id: u64,
     },
+}
+
+/// Result of an asynchronous proxy connectivity probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyTestResult {
+    pub success: bool,
+    pub latency_ms: Option<u64>,
+    pub message: String,
+}
+
+/// Result of polling a single RSS auto-follow subscription rule off the UI thread.
+#[derive(Debug, Clone)]
+pub struct RssPollResult {
+    pub rule_id: String,
+    pub checked_at_unix: u64,
+    pub matched: Vec<RssMatchedCandidate>,
+    pub error: Option<String>,
+}
+
+/// System-level native notification queued for the desktop shell (e.g. Windows Toast).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSystemNotification {
+    pub title: String,
+    pub body: String,
+}
+
+/// Asynchronous OP/ED skip segment query result returned off the UI thread.
+#[derive(Debug, Clone)]
+pub struct SkipSegmentsResponse {
+    pub subject_id: SubjectId,
+    pub episode_number: f32,
+    pub segments: Vec<SkipSegment>,
 }
 
 /// Cached Bangumi account, subject catalog, and airing schedule loaded from disk at startup.
@@ -473,6 +506,18 @@ pub trait AppServiceHooks: Send + Sync {
         self.on_playback_open(uri, subject_id, episode_id);
     }
 
+    /// Starts or switches media playback at an optional starting timestamp (`start_position_secs`).
+    fn on_playback_open_at(
+        &self,
+        uri: &str,
+        headers: &MediaPlaybackHeaders,
+        subject_id: u64,
+        episode_id: u64,
+        _start_position_secs: Option<f64>,
+    ) {
+        self.on_playback_open_with_headers(uri, headers, subject_id, episode_id);
+    }
+
     /// Sends play/pause toggle to the media player.
     fn on_playback_set_playing(&self, _playing: bool) {}
 
@@ -481,6 +526,59 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Sets playback volume (`0.0..=1.0`).
     fn on_playback_volume(&self, _volume: f32) {}
+
+    /// Sets playback speed multiplier (`0.25..=4.0`).
+    fn on_playback_set_speed(&self, _speed: f64) {}
+
+    /// Selects an audio track ID or disables audio (`None`).
+    fn on_playback_set_audio_track(&self, _track_id: Option<i64>) {}
+
+    /// Selects a subtitle track ID or disables subtitles (`None`).
+    fn on_playback_set_subtitle_track(&self, _track_id: Option<i64>) {}
+
+    /// Loads and selects an external subtitle file path (`.ass`, `.srt`, `.vtt`).
+    fn on_playback_add_external_subtitle(&self, _path_or_url: &str) {}
+
+    /// Applies updated network proxy settings across Bangumi, media sources, and cover loader.
+    fn on_proxy_changed(&self, _proxy: &NetworkProxySettings) {}
+
+    /// Submits a non-blocking proxy connectivity probe. Returns `true` if queued asynchronously.
+    fn submit_proxy_test(&self, _proxy: NetworkProxySettings) -> bool {
+        false
+    }
+
+    /// Polls a completed proxy connectivity probe result.
+    fn poll_proxy_test_result(&self) -> Option<ProxyTestResult> {
+        None
+    }
+
+    /// Updates runtime source ranking preferences (preferred fansub groups / subtitle languages).
+    fn on_source_preferences_changed(&self, _settings: &anineko_core::AppSettings) {}
+
+    /// Submits a non-blocking RSS subscription poll across enabled rules. Returns `true` if queued.
+    fn submit_rss_poll(
+        &self,
+        _rules: Vec<RssSubscriptionRule>,
+        _seen: Vec<RssSeenEpisodeRecord>,
+        _settings: AppSettings,
+    ) -> bool {
+        false
+    }
+
+    /// Polls completed asynchronous RSS subscription poll batches.
+    fn poll_rss_results(&self) -> Vec<RssPollResult> {
+        Vec::new()
+    }
+
+    /// Queries AniSkip (via ARM `bangumi->mal` mapping) for `(subject_id, episode_number)`.
+    fn submit_aniskip_query(&self, _subject_id: SubjectId, _episode_number: f32) -> bool {
+        false
+    }
+
+    /// Polls completed asynchronous AniSkip OP/ED responses.
+    fn poll_aniskip_responses(&self) -> Vec<SkipSegmentsResponse> {
+        Vec::new()
+    }
 
     /// Applies updated VSR / HDR video enhancement preferences to the live media player.
     fn on_video_enhancement_changed(&self, _settings: &PlayerSettings) {}

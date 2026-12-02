@@ -43,14 +43,63 @@ impl Resolver for Ipv4PreferredResolver {
     }
 }
 
-/// Builds a shared `ureq::Agent` configured with IPv4-preferred DNS, connection pooling,
-/// and bounded connect/global timeouts.
+/// Parses a proxy URL (`http://...`, `https://...`, `socks5://...`, etc.) into a `ureq::Proxy`
+/// that automatically bypasses `localhost`, `127.0.0.1`, and `::1`.
 #[must_use]
-pub fn build_source_agent(connect_timeout: Duration, global_timeout: Duration) -> ureq::Agent {
+pub fn build_ureq_proxy(proxy_url: &str) -> Option<ureq::Proxy> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&normalized).ok()?;
+    let proto = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" => ureq::ProxyProtocol::Http,
+        "https" => ureq::ProxyProtocol::Https,
+        "socks4" => ureq::ProxyProtocol::Socks4,
+        "socks4a" => ureq::ProxyProtocol::Socks4A,
+        "socks5" | "socks" => ureq::ProxyProtocol::Socks5,
+        "socks5h" => ureq::ProxyProtocol::Socks5h,
+        _ => return None,
+    };
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default().unwrap_or(match proto {
+        ureq::ProxyProtocol::Http => 80,
+        ureq::ProxyProtocol::Https => 443,
+        _ => 1080,
+    });
+    let mut builder = ureq::Proxy::builder(proto)
+        .host(host)
+        .port(port)
+        .no_proxy("localhost")
+        .no_proxy("127.0.0.1")
+        .no_proxy("::1");
+    if !parsed.username().is_empty() {
+        builder = builder.username(parsed.username());
+    }
+    if let Some(pass) = parsed.password() {
+        builder = builder.password(pass);
+    }
+    builder.build().ok()
+}
+
+/// Builds a shared `ureq::Agent` configured with IPv4-preferred DNS, connection pooling,
+/// optional HTTP/SOCKS5 proxy (bypassing loopback), and bounded connect/global timeouts.
+#[must_use]
+pub fn build_source_agent_with_proxy(
+    connect_timeout: Duration,
+    global_timeout: Duration,
+    proxy_url: Option<&str>,
+) -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(connect_timeout))
         .timeout_global(Some(global_timeout))
         .max_idle_connections_per_host(6)
+        .proxy(proxy_url.and_then(build_ureq_proxy))
         .build();
     ureq::Agent::with_parts(
         cfg,
@@ -59,10 +108,23 @@ pub fn build_source_agent(connect_timeout: Duration, global_timeout: Duration) -
     )
 }
 
+/// Builds a shared `ureq::Agent` configured with IPv4-preferred DNS, connection pooling,
+/// and bounded connect/global timeouts.
+#[must_use]
+pub fn build_source_agent(connect_timeout: Duration, global_timeout: Duration) -> ureq::Agent {
+    build_source_agent_with_proxy(connect_timeout, global_timeout, None)
+}
+
 /// Default source agent (6s connect, 12s global timeout).
 #[must_use]
 pub fn default_source_agent() -> ureq::Agent {
     build_source_agent(Duration::from_secs(6), Duration::from_secs(12))
+}
+
+/// Default source agent with optional proxy URL (6s connect, 12s global timeout).
+#[must_use]
+pub fn default_source_agent_with_proxy(proxy_url: Option<&str>) -> ureq::Agent {
+    build_source_agent_with_proxy(Duration::from_secs(6), Duration::from_secs(12), proxy_url)
 }
 
 /// Percent-encodes a query parameter value for URL template substitution.
@@ -210,7 +272,30 @@ pub fn title_loosely_matches(haystack: &str, keyword: &str) -> bool {
 pub fn normalize_search_text(input: &str) -> String {
     input
         .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '：' | ':' | '!' | '！' | '?' | '？' | '·' | '・' | '-' | '_' | '/' | '「' | '」' | '『' | '』' | '[' | ']' | '(' | ')'))
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '：' | ':'
+                        | '!'
+                        | '！'
+                        | '?'
+                        | '？'
+                        | '·'
+                        | '・'
+                        | '-'
+                        | '_'
+                        | '/'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                )
+        })
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -229,7 +314,13 @@ pub fn clean_search_keyword(keyword: &str, remove_special: bool, only_first_word
     working
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || !c.is_ascii_punctuation() && !matches!(c, '：' | '！' | '？' | '·' | '・' | '「' | '」' | '『' | '』' | '（' | '）') {
+            if c.is_alphanumeric()
+                || !c.is_ascii_punctuation()
+                    && !matches!(
+                        c,
+                        '：' | '！' | '？' | '·' | '・' | '「' | '」' | '『' | '』' | '（' | '）'
+                    )
+            {
                 c
             } else {
                 ' '

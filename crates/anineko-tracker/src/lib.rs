@@ -1,6 +1,7 @@
 //! Bangumi OAuth2, seasonal recommendations, airing schedule, subject metadata,
 //! and 5-state collection / episode check-in synchronization.
 
+pub mod aniskip;
 pub mod bangumi;
 pub mod oauth;
 pub mod service;
@@ -14,6 +15,11 @@ use thiserror::Error;
 /// Alias for [`BangumiSubject`] matching Bangumi anime tracking terminology.
 pub type AnimeSubject = BangumiSubject;
 
+pub use aniskip::{
+    AniSkipCacheStore, SkipSegment, SkipSegmentKind, SkipSegmentSource,
+    extract_skip_segments_from_chapters, fetch_aniskip_segments, parse_aniskip_response,
+    parse_arm_mal_id,
+};
 pub use bangumi::{
     BANGUMI_SUBJECT_TYPE_ANIME, BangumiClient, BangumiClientConfig, BangumiSort,
     BangumiUserProfile, CollectionUpdateRequest, DEFAULT_API_BASE, DEFAULT_OAUTH_BASE,

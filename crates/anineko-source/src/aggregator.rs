@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use anineko_core::{MediaSourceItem, StreamingSourceConfig, StreamingSourceKind, parse_anime_title};
+use anineko_core::{
+    MediaSourceItem, StreamingSourceConfig, StreamingSourceKind, parse_anime_title,
+};
 
 use crate::animeko::{AnimekoJsonApiProvider, AnimekoWebSelectorProvider};
 use crate::bt_sites::{
@@ -71,158 +73,188 @@ impl SourceAggregator {
     /// registering every enabled source in configuration order.
     #[must_use]
     pub fn from_configs(configs: &[StreamingSourceConfig]) -> Self {
+        Self::from_configs_with_proxy(configs, None)
+    }
+
+    /// Instantiates a [`SourceAggregator`] from persisted [`StreamingSourceConfig`] entries,
+    /// configuring outbound HTTP requests with an optional HTTP/SOCKS5 proxy URL.
+    #[must_use]
+    pub fn from_configs_with_proxy(
+        configs: &[StreamingSourceConfig],
+        proxy_url: Option<&str>,
+    ) -> Self {
+        let shared_agent = crate::http::default_source_agent_with_proxy(proxy_url);
         let mut agg = Self::new();
         for cfg in configs {
             if !cfg.enabled {
                 continue;
             }
             let provider: Box<dyn MediaSourceProvider> = match &cfg.kind {
-                StreamingSourceKind::Mikan { base_url } => Box::new(MikanProvider::with_meta(
-                    &cfg.id,
-                    &cfg.name,
-                    base_url,
-                    cfg.tier,
-                    cfg.tags.clone(),
-                )),
-                StreamingSourceKind::Dmhy { base_url } => Box::new(DmhyProvider::with_meta(
-                    &cfg.id,
-                    &cfg.name,
-                    base_url,
-                    cfg.tier,
-                    cfg.tags.clone(),
-                )),
-                StreamingSourceKind::AcgRip { base_url } => Box::new(AcgRipProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    base_url,
-                    cfg.tier,
-                    cfg.tags.clone(),
-                )),
-                StreamingSourceKind::Nyaa { base_url } => Box::new(NyaaProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    base_url,
-                    cfg.tier,
-                    cfg.tags.clone(),
-                )),
-                StreamingSourceKind::BangumiMoe { base_url } => Box::new(BangumiMoeProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    base_url,
-                    cfg.tier,
-                    cfg.tags.clone(),
-                )),
-                StreamingSourceKind::AnimesGarden { base_url } => {
-                    Box::new(AnimesGardenProvider::new(
+                StreamingSourceKind::Mikan { base_url } => Box::new(
+                    MikanProvider::with_meta(
                         &cfg.id,
                         &cfg.name,
                         base_url,
                         cfg.tier,
                         cfg.tags.clone(),
-                    ))
-                }
-                StreamingSourceKind::Kisssub { base_url } => Box::new(KisssubProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    base_url,
-                    cfg.tier,
-                    cfg.tags.clone(),
-                )),
-                StreamingSourceKind::GenericRss { feed_url } => Box::new(GenericRssProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    feed_url,
-                    cfg.tier,
-                    cfg.tags.clone(),
-                )),
-                StreamingSourceKind::AnimekoWebSelector { arguments } => {
-                    Box::new(AnimekoWebSelectorProvider::new(
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::Dmhy { base_url } => Box::new(
+                    DmhyProvider::with_meta(
+                        &cfg.id,
+                        &cfg.name,
+                        base_url,
+                        cfg.tier,
+                        cfg.tags.clone(),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::AcgRip { base_url } => Box::new(
+                    AcgRipProvider::new(&cfg.id, &cfg.name, base_url, cfg.tier, cfg.tags.clone())
+                        .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::Nyaa { base_url } => Box::new(
+                    NyaaProvider::new(&cfg.id, &cfg.name, base_url, cfg.tier, cfg.tags.clone())
+                        .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::BangumiMoe { base_url } => Box::new(
+                    BangumiMoeProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        base_url,
+                        cfg.tier,
+                        cfg.tags.clone(),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::AnimesGarden { base_url } => Box::new(
+                    AnimesGardenProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        base_url,
+                        cfg.tier,
+                        cfg.tags.clone(),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::Kisssub { base_url } => Box::new(
+                    KisssubProvider::new(&cfg.id, &cfg.name, base_url, cfg.tier, cfg.tags.clone())
+                        .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::GenericRss { feed_url } => Box::new(
+                    GenericRssProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        feed_url,
+                        cfg.tier,
+                        cfg.tags.clone(),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::AnimekoWebSelector { arguments } => Box::new(
+                    AnimekoWebSelectorProvider::new(
                         &cfg.id,
                         &cfg.name,
                         cfg.tier,
                         cfg.tags.clone(),
                         arguments.clone(),
-                    ))
-                }
-                StreamingSourceKind::AnimekoJsonApi { arguments } => {
-                    Box::new(AnimekoJsonApiProvider::new(
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::AnimekoJsonApi { arguments } => Box::new(
+                    AnimekoJsonApiProvider::new(
                         &cfg.id,
                         &cfg.name,
                         cfg.tier,
                         cfg.tags.clone(),
                         arguments.clone(),
-                    ))
-                }
-                StreamingSourceKind::KazumiRule { rule } => Box::new(KazumiRuleProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    cfg.tier,
-                    rule.clone(),
-                )),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
+                StreamingSourceKind::KazumiRule { rule } => Box::new(
+                    KazumiRuleProvider::new(&cfg.id, &cfg.name, cfg.tier, rule.clone())
+                        .with_agent(shared_agent.clone()),
+                ),
                 StreamingSourceKind::CustomHttpApi {
                     endpoint_url,
                     api_key,
                     headers,
-                } => Box::new(CustomHttpApiProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    cfg.tier,
-                    endpoint_url,
-                    api_key.clone(),
-                    headers.clone(),
-                )),
+                } => Box::new(
+                    CustomHttpApiProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        cfg.tier,
+                        endpoint_url,
+                        api_key.clone(),
+                        headers.clone(),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
                 StreamingSourceKind::Jellyfin {
                     server_url,
                     api_key,
                     user_id,
-                } => Box::new(JellyfinEmbyProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    cfg.tier,
-                    false,
-                    server_url,
-                    api_key,
-                    user_id.clone(),
-                )),
+                } => Box::new(
+                    JellyfinEmbyProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        cfg.tier,
+                        false,
+                        server_url,
+                        api_key,
+                        user_id.clone(),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
                 StreamingSourceKind::Emby {
                     server_url,
                     api_key,
                     user_id,
-                } => Box::new(JellyfinEmbyProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    cfg.tier,
-                    true,
-                    server_url,
-                    api_key,
-                    user_id.clone(),
-                )),
+                } => Box::new(
+                    JellyfinEmbyProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        cfg.tier,
+                        true,
+                        server_url,
+                        api_key,
+                        user_id.clone(),
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
                 StreamingSourceKind::WebDav {
                     base_url,
                     username,
                     password,
                     root_path,
-                } => Box::new(WebDavProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    cfg.tier,
-                    base_url,
-                    username.clone(),
-                    password.clone(),
-                    root_path,
-                )),
+                } => Box::new(
+                    WebDavProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        cfg.tier,
+                        base_url,
+                        username.clone(),
+                        password.clone(),
+                        root_path,
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
                 StreamingSourceKind::Alist {
                     server_url,
                     token,
                     root_path,
-                } => Box::new(AlistProvider::new(
-                    &cfg.id,
-                    &cfg.name,
-                    cfg.tier,
-                    server_url,
-                    token.clone(),
-                    root_path,
-                )),
+                } => Box::new(
+                    AlistProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        cfg.tier,
+                        server_url,
+                        token.clone(),
+                        root_path,
+                    )
+                    .with_agent(shared_agent.clone()),
+                ),
             };
             agg.register(provider);
         }

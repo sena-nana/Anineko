@@ -3,6 +3,7 @@
 mod capsule;
 mod cover_loader;
 mod design;
+mod notify;
 mod shell;
 mod smtc;
 mod startup;

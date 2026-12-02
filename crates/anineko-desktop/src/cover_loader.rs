@@ -74,12 +74,31 @@ struct SharedQueue {
 pub(crate) struct CoverImageLoader {
     cache_dir: PathBuf,
     queue: Arc<SharedQueue>,
+    agent: Arc<RwLock<ureq::Agent>>,
     rx: mpsc::Receiver<DecodedCover>,
     failed_rx: mpsc::Receiver<(u64, String)>,
     ready_count: Arc<AtomicUsize>,
     requested: HashSet<(u64, String)>,
     loaded_subjects: HashSet<u64>,
     failed_attempts: HashMap<(u64, String), (u8, Instant)>,
+}
+
+fn build_cover_agent(proxy_url: Option<&str>) -> ureq::Agent {
+    let proxy = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| ureq::Proxy::new(raw).ok());
+    let agent_cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(15)))
+        .max_idle_connections_per_host(8)
+        .proxy(proxy)
+        .build();
+    ureq::Agent::with_parts(
+        agent_cfg,
+        DefaultConnector::default(),
+        Ipv4PreferredResolver::default(),
+    )
 }
 
 impl CoverImageLoader {
@@ -106,16 +125,7 @@ impl CoverImageLoader {
             wake_ui: RwLock::new(None),
         });
 
-        let agent_cfg = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(15)))
-            .max_idle_connections_per_host(8)
-            .build();
-        let shared_agent = ureq::Agent::with_parts(
-            agent_cfg,
-            DefaultConnector::default(),
-            Ipv4PreferredResolver::default(),
-        );
+        let shared_agent = Arc::new(RwLock::new(build_cover_agent(None)));
 
         // Prune oversized disk cache asynchronously so UI startup is never blocked.
         let prune_dir = cache_dir.clone();
@@ -131,7 +141,7 @@ impl CoverImageLoader {
             let failed_clone = failed_tx.clone();
             let ready_clone = Arc::clone(&ready_count);
             let dir = cache_dir.clone();
-            let agent = shared_agent.clone();
+            let agent = Arc::clone(&shared_agent);
             let _ = std::thread::Builder::new()
                 .name(format!("anineko-cover-disk-{worker_idx}"))
                 .spawn(move || {
@@ -153,7 +163,7 @@ impl CoverImageLoader {
             let failed_clone = failed_tx.clone();
             let ready_clone = Arc::clone(&ready_count);
             let dir = cache_dir.clone();
-            let agent = shared_agent.clone();
+            let agent = Arc::clone(&shared_agent);
             let _ = std::thread::Builder::new()
                 .name(format!("anineko-cover-net-{worker_idx}"))
                 .spawn(move || {
@@ -172,12 +182,20 @@ impl CoverImageLoader {
         Self {
             cache_dir,
             queue,
+            agent: shared_agent,
             rx,
             failed_rx,
             ready_count,
             requested: HashSet::new(),
             loaded_subjects: HashSet::new(),
             failed_attempts: HashMap::new(),
+        }
+    }
+
+    /// Updates the outbound HTTP/SOCKS5 proxy URL used by cover download workers.
+    pub(crate) fn set_proxy(&mut self, proxy_url: Option<&str>) {
+        if let Ok(mut guard) = self.agent.write() {
+            *guard = build_cover_agent(proxy_url);
         }
     }
 
@@ -378,7 +396,7 @@ impl Drop for CoverImageLoader {
 
 fn disk_worker_loop(
     queue: Arc<SharedQueue>,
-    agent: ureq::Agent,
+    agent: Arc<RwLock<ureq::Agent>>,
     tx: mpsc::Sender<DecodedCover>,
     failed_tx: mpsc::Sender<(u64, String)>,
     ready_count: Arc<AtomicUsize>,
@@ -400,7 +418,7 @@ fn disk_worker_loop(
 
 fn net_worker_loop(
     queue: Arc<SharedQueue>,
-    agent: ureq::Agent,
+    agent: Arc<RwLock<ureq::Agent>>,
     tx: mpsc::Sender<DecodedCover>,
     failed_tx: mpsc::Sender<(u64, String)>,
     ready_count: Arc<AtomicUsize>,
@@ -425,7 +443,7 @@ fn worker_loop_impl(
     queue: &SharedQueue,
     jobs: &Mutex<VecDeque<(u64, String)>>,
     cv: &Condvar,
-    agent: &ureq::Agent,
+    agent_lock: &RwLock<ureq::Agent>,
     tx: &mpsc::Sender<DecodedCover>,
     failed_tx: &mpsc::Sender<(u64, String)>,
     ready_count: &AtomicUsize,
@@ -453,7 +471,12 @@ fn worker_loop_impl(
             continue;
         };
 
-        if let Some(decoded) = fetch_or_load_cover(agent, cache_dir, worker_idx, subject_id, &url)
+        let agent = match agent_lock.read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return,
+        };
+
+        if let Some(decoded) = fetch_or_load_cover(&agent, cache_dir, worker_idx, subject_id, &url)
         {
             let prev_ready = ready_count.fetch_add(1, Ordering::AcqRel);
             if tx.send(decoded).is_err() {

@@ -763,12 +763,18 @@ pub enum SuperResolutionPreference {
     Off,
     NvidiaVsr,
     QualityScaler,
+    Anime4k,
 }
 
 impl SuperResolutionPreference {
     #[must_use]
-    pub const fn all() -> [Self; 3] {
-        [Self::Off, Self::NvidiaVsr, Self::QualityScaler]
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::Off,
+            Self::NvidiaVsr,
+            Self::QualityScaler,
+            Self::Anime4k,
+        ]
     }
 
     #[must_use]
@@ -777,6 +783,7 @@ impl SuperResolutionPreference {
             Self::Off => "关闭",
             Self::NvidiaVsr => "NVIDIA RTX VSR",
             Self::QualityScaler => "高质量缩放",
+            Self::Anime4k => "Anime4K GLSL",
         }
     }
 
@@ -786,6 +793,7 @@ impl SuperResolutionPreference {
             Self::Off => "VSR 关",
             Self::NvidiaVsr => "RTX VSR",
             Self::QualityScaler => "高质量缩放",
+            Self::Anime4k => "Anime4K",
         }
     }
 
@@ -794,7 +802,8 @@ impl SuperResolutionPreference {
         match self {
             Self::Off => Self::NvidiaVsr,
             Self::NvidiaVsr => Self::QualityScaler,
-            Self::QualityScaler => Self::Off,
+            Self::QualityScaler => Self::Anime4k,
+            Self::Anime4k => Self::Off,
         }
     }
 }
@@ -851,6 +860,64 @@ fn default_vsr_quality() -> u8 {
     2
 }
 
+fn default_speed() -> f64 {
+    1.0
+}
+
+fn default_auto_next_countdown() -> u8 {
+    5
+}
+
+fn default_fixed_skip_secs() -> u32 {
+    85
+}
+
+fn default_auto_mark_threshold() -> f32 {
+    0.85
+}
+
+fn default_volume() -> f32 {
+    0.8
+}
+
+/// Built-in Anime4K GLSL shader preset mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Anime4kPreset {
+    ModeA,
+    #[default]
+    ModeB,
+    ModeC,
+    ModeAA,
+}
+
+impl Anime4kPreset {
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [Self::ModeA, Self::ModeB, Self::ModeC, Self::ModeAA]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::ModeA => "Mode A (修复)",
+            Self::ModeB => "Mode B (均衡)",
+            Self::ModeC => "Mode C (去噪)",
+            Self::ModeAA => "Mode A+A (极致)",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label_zh(self) -> &'static str {
+        match self {
+            Self::ModeA => "A4K-A",
+            Self::ModeB => "A4K-B",
+            Self::ModeC => "A4K-C",
+            Self::ModeAA => "A4K-A+A",
+        }
+    }
+}
+
 /// Media playback preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -858,7 +925,9 @@ pub struct PlayerSettings {
     pub prefer_dx12_zero_copy: bool,
     pub enable_anime4k_wgsl: bool,
     /// Playback fraction (`0.0..=1.0`) at which Anineko offers/performs Bangumi episode check-in.
+    #[serde(default = "default_auto_mark_threshold")]
     pub auto_mark_watched_threshold: f32,
+    #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]
     pub super_resolution: SuperResolutionPreference,
@@ -866,6 +935,20 @@ pub struct PlayerSettings {
     pub vsr_quality: u8,
     #[serde(default)]
     pub hdr_mode: HdrPreference,
+    #[serde(default = "default_speed")]
+    pub default_speed: f64,
+    #[serde(default = "default_true")]
+    pub auto_play_next: bool,
+    #[serde(default = "default_auto_next_countdown")]
+    pub auto_next_countdown_secs: u8,
+    #[serde(default = "default_true")]
+    pub auto_mark_watched: bool,
+    #[serde(default)]
+    pub auto_skip_op_ed: bool,
+    #[serde(default = "default_fixed_skip_secs")]
+    pub fixed_skip_secs: u32,
+    #[serde(default)]
+    pub anime4k_preset: Anime4kPreset,
 }
 
 impl Default for PlayerSettings {
@@ -873,13 +956,521 @@ impl Default for PlayerSettings {
         Self {
             prefer_dx12_zero_copy: true,
             enable_anime4k_wgsl: false,
-            auto_mark_watched_threshold: 0.85,
-            volume: 0.8,
+            auto_mark_watched_threshold: default_auto_mark_threshold(),
+            volume: default_volume(),
             super_resolution: SuperResolutionPreference::Off,
             vsr_quality: default_vsr_quality(),
             hdr_mode: HdrPreference::Auto,
+            default_speed: default_speed(),
+            auto_play_next: true,
+            auto_next_countdown_secs: default_auto_next_countdown(),
+            auto_mark_watched: true,
+            auto_skip_op_ed: false,
+            fixed_skip_secs: default_fixed_skip_secs(),
+            anime4k_preset: Anime4kPreset::ModeB,
         }
     }
+}
+
+/// Network proxy operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    #[default]
+    Direct,
+    System,
+    Custom,
+}
+
+impl ProxyMode {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Direct, Self::System, Self::Custom]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Direct => "直连",
+            Self::System => "跟随系统",
+            Self::Custom => "自定义",
+        }
+    }
+}
+
+/// Proxy protocol for custom proxy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocol {
+    #[default]
+    Http,
+    Socks5,
+}
+
+impl ProxyProtocol {
+    #[must_use]
+    pub const fn all() -> [Self; 2] {
+        [Self::Http, Self::Socks5]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP",
+            Self::Socks5 => "SOCKS5",
+        }
+    }
+
+    #[must_use]
+    pub const fn scheme(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Socks5 => "socks5",
+        }
+    }
+}
+
+fn default_proxy_host() -> String {
+    "127.0.0.1".to_owned()
+}
+
+fn default_proxy_port() -> u16 {
+    7890
+}
+
+/// Unified network proxy settings applied across Bangumi, media sources, covers, and optional BT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkProxySettings {
+    pub mode: ProxyMode,
+    pub protocol: ProxyProtocol,
+    #[serde(default = "default_proxy_host")]
+    pub host: String,
+    #[serde(default = "default_proxy_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub apply_to_bt_socks5: bool,
+}
+
+impl Default for NetworkProxySettings {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::Direct,
+            protocol: ProxyProtocol::Http,
+            host: default_proxy_host(),
+            port: default_proxy_port(),
+            username: String::new(),
+            password: String::new(),
+            apply_to_bt_socks5: false,
+        }
+    }
+}
+
+impl NetworkProxySettings {
+    /// Builds the custom proxy URL (`http://...` or `socks5://...`) if host/port are valid.
+    #[must_use]
+    pub fn custom_proxy_url(&self) -> Option<String> {
+        let host = self.host.trim();
+        if host.is_empty() || self.port == 0 {
+            return None;
+        }
+        let host = host
+            .strip_prefix("http://")
+            .or_else(|| host.strip_prefix("https://"))
+            .or_else(|| host.strip_prefix("socks5://"))
+            .or_else(|| host.strip_prefix("socks5h://"))
+            .unwrap_or(host)
+            .trim_end_matches('/');
+        if host.is_empty() {
+            return None;
+        }
+        let scheme = self.protocol.scheme();
+        let user = percent_encode_userinfo(self.username.trim());
+        let pass = percent_encode_userinfo(self.password.trim());
+        if !user.is_empty() {
+            if !pass.is_empty() {
+                Some(format!("{scheme}://{user}:{pass}@{host}:{}", self.port))
+            } else {
+                Some(format!("{scheme}://{user}@{host}:{}", self.port))
+            }
+        } else {
+            Some(format!("{scheme}://{host}:{}", self.port))
+        }
+    }
+
+    /// Resolves the effective HTTP/HTTPS/SOCKS proxy URL for outbound HTTP requests and `libmpv`.
+    #[must_use]
+    pub fn effective_http_proxy_url(&self) -> Option<String> {
+        match self.mode {
+            ProxyMode::Direct => None,
+            ProxyMode::Custom => self.custom_proxy_url(),
+            ProxyMode::System => resolve_system_proxy_url(),
+        }
+    }
+
+    /// Resolves the effective SOCKS5 proxy URL for `librqbit` when `apply_to_bt_socks5` is enabled.
+    #[must_use]
+    pub fn effective_bt_socks5_url(&self) -> Option<String> {
+        if !self.apply_to_bt_socks5 {
+            return None;
+        }
+        let url = self.effective_http_proxy_url()?;
+        if url.starts_with("socks5://") || url.starts_with("socks5h://") {
+            Some(url)
+        } else if self.mode == ProxyMode::Custom && self.protocol == ProxyProtocol::Socks5 {
+            self.custom_proxy_url()
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `true` when `uri` targets a local file or loopback address (`127.0.0.1` / `localhost` / `[::1]`)
+/// that must bypass any configured proxy.
+#[must_use]
+pub fn is_loopback_or_local_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return true;
+    }
+    let after_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1") || host.starts_with("127.")
+}
+
+/// Resolves the OS/environment proxy URL (`ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` or Windows Internet Settings).
+#[must_use]
+pub fn resolve_system_proxy_url() -> Option<String> {
+    for key in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(normalize_proxy_url(trimmed));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok(settings) = hkcu.open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            KEY_READ,
+        ) else {
+            return None;
+        };
+        let enabled = settings
+            .get_value::<u32, _>("ProxyEnable")
+            .is_ok_and(|v| v == 1);
+        if !enabled {
+            return None;
+        }
+        let Ok(raw_server) = settings.get_value::<String, _>("ProxyServer") else {
+            return None;
+        };
+        let raw = raw_server.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // Windows ProxyServer may be "127.0.0.1:7890" or "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"
+        if !raw.contains('=') {
+            return Some(normalize_proxy_url(raw));
+        }
+        let mut http_val: Option<String> = None;
+        let mut https_val: Option<String> = None;
+        let mut socks_val: Option<String> = None;
+        for part in raw.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k.trim().to_ascii_lowercase().as_str() {
+                "https" => https_val = Some(normalize_proxy_url(v)),
+                "http" => http_val = Some(normalize_proxy_url(v)),
+                "socks" | "socks5" => {
+                    socks_val = Some(format!(
+                        "socks5://{}",
+                        v.trim_start_matches("socks5://")
+                            .trim_start_matches("socks://")
+                    ))
+                }
+                _ => {}
+            }
+        }
+        https_val.or(http_val).or(socks_val)
+    }
+
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn percent_encode_userinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn normalize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Single persisted playback history record for `观看历史` and `继续观看`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchHistoryEntry {
+    pub id: String,
+    pub subject_id: Option<u64>,
+    pub title: String,
+    #[serde(default)]
+    pub poster_url: String,
+    pub episode_id: Option<u64>,
+    pub episode_number: f32,
+    #[serde(default)]
+    pub episode_title: String,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub local_path: Option<String>,
+    pub last_watched_unix: u64,
+}
+
+impl WatchHistoryEntry {
+    #[must_use]
+    pub fn progress_ratio(&self) -> f64 {
+        if self.duration_secs <= 0.0 {
+            return 0.0;
+        }
+        (self.position_secs / self.duration_secs).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.duration_secs > 0.0 && self.progress_ratio() >= 0.95
+    }
+}
+
+/// Local-only anime tracking state persisted in `local_tracking.json` for unauthenticated mode
+/// and offline episode resume positions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalTrackingState {
+    pub collections: std::collections::BTreeMap<u64, CollectionStatus>,
+    pub watched_episodes: std::collections::BTreeMap<u64, Vec<u64>>,
+    /// Keyed by `"{subject_id}:{episode_id}"`.
+    pub resume_positions: std::collections::BTreeMap<String, f64>,
+    pub cached_subjects: std::collections::BTreeMap<u64, BangumiSubject>,
+}
+
+impl LocalTrackingState {
+    #[must_use]
+    pub fn resume_key(subject_id: u64, episode_id: u64) -> String {
+        format!("{subject_id}:{episode_id}")
+    }
+
+    #[must_use]
+    pub fn get_resume(&self, subject_id: u64, episode_id: u64) -> Option<f64> {
+        self.resume_positions
+            .get(&Self::resume_key(subject_id, episode_id))
+            .copied()
+    }
+
+    pub fn set_resume(&mut self, subject_id: u64, episode_id: u64, secs: f64) {
+        if secs.is_finite() && secs >= 0.0 {
+            self.resume_positions
+                .insert(Self::resume_key(subject_id, episode_id), secs);
+        }
+    }
+
+    pub fn set_episode_watched(&mut self, subject_id: u64, episode_id: u64, watched: bool) {
+        let list = self.watched_episodes.entry(subject_id).or_default();
+        if watched {
+            if !list.contains(&episode_id) {
+                list.push(episode_id);
+            }
+        } else {
+            list.retain(|&id| id != episode_id);
+        }
+    }
+}
+
+/// Kind of RSS subscription rule: either tracking a single anime or a global RSS feed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RssRuleKind {
+    SingleAnime {
+        subject_id: u64,
+        title: String,
+        #[serde(default)]
+        min_episode: f32,
+    },
+    #[default]
+    GlobalFeed,
+}
+
+/// Action taken when an RSS rule matches a new or upgraded release.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RssRuleAction {
+    NotifyOnly,
+    #[default]
+    AutoDownload,
+}
+
+impl RssRuleAction {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::NotifyOnly => "仅提醒",
+            Self::AutoDownload => "自动下载入库",
+        }
+    }
+}
+
+/// Persistent RSS auto-follow subscription rule (`rss_subscriptions.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RssSubscriptionRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub kind: RssRuleKind,
+    /// Custom RSS/Atom URL; when `None`, queries enabled BT aggregator sources (for `SingleAnime`).
+    pub rss_url: Option<String>,
+    pub include_regex: String,
+    pub exclude_regex: String,
+    pub preferred_fansub: Option<String>,
+    pub preferred_resolution: Option<String>,
+    pub action: RssRuleAction,
+    pub created_at_unix: u64,
+    pub last_checked_unix: Option<u64>,
+}
+
+impl Default for RssSubscriptionRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            kind: RssRuleKind::GlobalFeed,
+            rss_url: None,
+            include_regex: String::new(),
+            exclude_regex: String::new(),
+            preferred_fansub: None,
+            preferred_resolution: None,
+            action: RssRuleAction::AutoDownload,
+            created_at_unix: 0,
+            last_checked_unix: None,
+        }
+    }
+}
+
+/// Recorded RSS match used for deduplication and v2/higher-score washout upgrades.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RssSeenEpisodeRecord {
+    pub rule_id: String,
+    pub subject_id: Option<u64>,
+    pub episode_key: String,
+    pub title: String,
+    pub magnet_or_url: String,
+    pub revision: u8,
+    pub score: i32,
+    pub matched_at_unix: u64,
+    pub download_id: Option<String>,
+}
+
+fn default_rss_poll_mins() -> u32 {
+    15
+}
+
+/// Root persisted store for RSS auto-follow rules and seen episode history (`rss_subscriptions.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RssSubscriptionStore {
+    #[serde(default = "default_rss_poll_mins")]
+    pub poll_interval_mins: u32,
+    #[serde(default = "default_true")]
+    pub windows_notifications_enabled: bool,
+    pub rules: Vec<RssSubscriptionRule>,
+    pub seen_episodes: Vec<RssSeenEpisodeRecord>,
+}
+
+impl Default for RssSubscriptionStore {
+    fn default() -> Self {
+        Self {
+            poll_interval_mins: default_rss_poll_mins(),
+            windows_notifications_enabled: true,
+            rules: Vec::new(),
+            seen_episodes: Vec::new(),
+        }
+    }
+}
+
+/// Per-subject remembered source preferences & custom search aliases (`source_memory.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubjectSourceMemory {
+    pub subject_id: u64,
+    pub preferred_provider_id: Option<String>,
+    pub preferred_fansub: Option<String>,
+    pub preferred_resolution: Option<String>,
+    pub preferred_subtitle_tag: Option<String>,
+    pub custom_search_aliases: Vec<String>,
+}
+
+/// Persisted map of per-subject remembered source preferences and search aliases (`source_memory.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceMemoryStore {
+    pub subjects: std::collections::BTreeMap<u64, SubjectSourceMemory>,
 }
 
 /// Non-secret Bangumi account profile cached in settings (tokens live in OS keyring).
@@ -1181,6 +1772,9 @@ pub struct AppSettings {
     /// Subscribed remote Animeko source list URLs.
     #[serde(default)]
     pub source_subscriptions: Vec<SourceSubscriptionConfig>,
+    /// Unified network proxy settings (Direct / System / Custom HTTP or SOCKS5).
+    #[serde(default)]
+    pub proxy: NetworkProxySettings,
 }
 
 impl Default for AppSettings {
@@ -1206,6 +1800,7 @@ impl Default for AppSettings {
             user_library_dirs: Vec::new(),
             streaming_sources: default_streaming_sources(),
             source_subscriptions: Vec::new(),
+            proxy: NetworkProxySettings::default(),
         }
     }
 }
@@ -1834,5 +2429,52 @@ mod tests {
         );
         assert_eq!(decoded_legacy.player.vsr_quality, 2);
         assert_eq!(decoded_legacy.player.hdr_mode, HdrPreference::Auto);
+        assert!((decoded_legacy.player.default_speed - 1.0).abs() < 1e-6);
+        assert!(decoded_legacy.player.auto_play_next);
+        assert_eq!(decoded_legacy.player.auto_next_countdown_secs, 5);
+        assert!(decoded_legacy.player.auto_mark_watched);
+        assert!((decoded_legacy.player.auto_mark_watched_threshold - 0.85).abs() < 1e-6);
+        assert_eq!(decoded_legacy.proxy.mode, ProxyMode::Direct);
+    }
+
+    #[test]
+    fn proxy_settings_url_and_loopback_bypass_work() {
+        let mut proxy = NetworkProxySettings {
+            mode: ProxyMode::Custom,
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: "user".into(),
+            password: "p@ss:word".into(),
+            apply_to_bt_socks5: true,
+        };
+        assert_eq!(
+            proxy.effective_http_proxy_url().as_deref(),
+            Some("http://user:p%40ss%3Aword@127.0.0.1:7890")
+        );
+        assert_eq!(proxy.effective_bt_socks5_url(), None);
+
+        proxy.protocol = ProxyProtocol::Socks5;
+        proxy.username.clear();
+        proxy.password.clear();
+        assert_eq!(
+            proxy.effective_http_proxy_url().as_deref(),
+            Some("socks5://127.0.0.1:7890")
+        );
+        assert_eq!(
+            proxy.effective_bt_socks5_url().as_deref(),
+            Some("socks5://127.0.0.1:7890")
+        );
+
+        proxy.mode = ProxyMode::Direct;
+        assert_eq!(proxy.effective_http_proxy_url(), None);
+        assert_eq!(proxy.effective_bt_socks5_url(), None);
+
+        assert!(is_loopback_or_local_uri(
+            "http://127.0.0.1:18920/stream/dl/0"
+        ));
+        assert!(is_loopback_or_local_uri("http://localhost:8096/Items"));
+        assert!(is_loopback_or_local_uri("C:\\Anime\\ep01.mkv"));
+        assert!(!is_loopback_or_local_uri("https://api.bgm.tv/v0/me"));
     }
 }

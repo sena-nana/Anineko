@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use crate::html_dom::{HtmlDoc, extract_playable_urls_from_html};
 use crate::http::{
-    clean_search_keyword, default_source_agent, expand_url_template, http_get_text, http_post_text,
-    resolve_relative_url, title_loosely_matches,
+    clean_search_keyword, default_source_agent, default_source_agent_with_proxy,
+    expand_url_template, http_get_text, http_post_text, resolve_relative_url,
+    title_loosely_matches,
 };
 use crate::{DEFAULT_SOURCE_USER_AGENT, MediaSourceProvider, SourceError, SourceQuery};
 
@@ -21,11 +22,19 @@ const MAX_EPISODE_PLAY_FETCHES: usize = 4;
 /// Fetches and parses an Animeko subscription URL (`schemaVersion: 2`, `mediaSources: [...]`)
 /// or Kazumi rule JSON into [`StreamingSourceConfig`] items.
 pub fn fetch_animeko_subscription(url: &str) -> Result<Vec<StreamingSourceConfig>, SourceError> {
+    fetch_animeko_subscription_with_proxy(url, None)
+}
+
+/// Fetches and parses an Animeko subscription URL using an optional HTTP/SOCKS5 proxy.
+pub fn fetch_animeko_subscription_with_proxy(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<Vec<StreamingSourceConfig>, SourceError> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(SourceError::Parse("订阅地址不能为空".into()));
     }
-    let agent = default_source_agent();
+    let agent = default_source_agent_with_proxy(proxy_url);
     let body = http_get_text(&agent, trimmed, DEFAULT_SOURCE_USER_AGENT, None, &[])?;
     parse_animeko_sources_json(&body, Some(trimmed))
 }
@@ -151,12 +160,15 @@ fn parse_single_entry(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("animeko-{}-{}", slugify_id(factory_id, idx), slugify_id(&name, idx)));
+        .unwrap_or_else(|| {
+            format!(
+                "animeko-{}-{}",
+                slugify_id(factory_id, idx),
+                slugify_id(&name, idx)
+            )
+        });
 
-    let enabled = obj
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
 
     let tier = args_obj
         .and_then(|a| a.get("tier"))
@@ -442,6 +454,12 @@ impl AnimekoWebSelectorProvider {
             agent: default_source_agent(),
         }
     }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
 }
 
 impl MediaSourceProvider for AnimekoWebSelectorProvider {
@@ -450,7 +468,11 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
     }
 
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
-        let Some(search_cfg) = self.arguments.get("searchConfig").and_then(Value::as_object) else {
+        let Some(search_cfg) = self
+            .arguments
+            .get("searchConfig")
+            .and_then(Value::as_object)
+        else {
             return Err(SourceError::Parse(format!(
                 "{}: missing searchConfig",
                 self.name
@@ -495,7 +517,12 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
             return Ok(Vec::new());
         }
 
-        let search_url = expand_url_template(search_url_tmpl, &cleaned_kw, query.episode, query.subject_id);
+        let search_url = expand_url_template(
+            search_url_tmpl,
+            &cleaned_kw,
+            query.episode,
+            query.subject_id,
+        );
         let base_override = search_cfg
             .get("rawBaseUrl")
             .and_then(Value::as_str)
@@ -509,7 +536,8 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
             .unwrap_or(DEFAULT_SOURCE_USER_AGENT);
 
         let search_body = http_get_text(&self.agent, &search_url, ua, None, &[])?;
-        let mut subject_links = extract_web_selector_subjects(search_cfg, auto_match, &search_body, base_for_resolve);
+        let mut subject_links =
+            extract_web_selector_subjects(search_cfg, auto_match, &search_body, base_for_resolve);
 
         if subject_links.is_empty() {
             return Ok(Vec::new());
@@ -561,19 +589,20 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let candidates = extract_web_selector_episodes(
-            search_cfg,
-            &detail_doc,
-            &subject_url,
-            query.episode,
-        );
+        let candidates =
+            extract_web_selector_episodes(search_cfg, &detail_doc, &subject_url, query.episode);
 
         let mut items = Vec::new();
-        for (idx, ep_cand) in candidates.into_iter().take(MAX_EPISODE_PLAY_FETCHES).enumerate() {
-            let ep_html = match http_get_text(&self.agent, &ep_cand.url, ua, Some(&subject_url), &[]) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
+        for (idx, ep_cand) in candidates
+            .into_iter()
+            .take(MAX_EPISODE_PLAY_FETCHES)
+            .enumerate()
+        {
+            let ep_html =
+                match http_get_text(&self.agent, &ep_cand.url, ua, Some(&subject_url), &[]) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
             let stream_urls = extract_playable_urls_from_html(&ep_html, &ep_cand.url);
             let Some(stream_url) = stream_urls.into_iter().next() else {
                 continue;
@@ -591,7 +620,10 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
                 SourceProtocol::Http
             };
             let title = if let Some(ch) = &ep_cand.channel {
-                format!("[{}] {} - {} [{}]", self.name, subject_title, ep_cand.ep_label, ch)
+                format!(
+                    "[{}] {} - {} [{}]",
+                    self.name, subject_title, ep_cand.ep_label, ch
+                )
             } else {
                 format!("[{}] {} - {}", self.name, subject_title, ep_cand.ep_label)
             };
@@ -662,8 +694,14 @@ fn extract_web_selector_subjects(
             .and_then(Value::as_object)
         && let Ok(json_val) = serde_json::from_str::<Value>(body)
     {
-        let names = eval_simple_json_path(&json_val, jp.get("selectNames").and_then(Value::as_str).unwrap_or(""));
-        let links = eval_simple_json_path(&json_val, jp.get("selectLinks").and_then(Value::as_str).unwrap_or(""));
+        let names = eval_simple_json_path(
+            &json_val,
+            jp.get("selectNames").and_then(Value::as_str).unwrap_or(""),
+        );
+        let links = eval_simple_json_path(
+            &json_val,
+            jp.get("selectLinks").and_then(Value::as_str).unwrap_or(""),
+        );
         return names
             .into_iter()
             .zip(links)
@@ -681,8 +719,14 @@ fn extract_web_selector_subjects(
             .get("selectorSubjectFormatIndexed")
             .and_then(Value::as_object)
     {
-        let sel_names = idx_cfg.get("selectNames").and_then(Value::as_str).unwrap_or("");
-        let sel_links = idx_cfg.get("selectLinks").and_then(Value::as_str).unwrap_or("");
+        let sel_names = idx_cfg
+            .get("selectNames")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sel_links = idx_cfg
+            .get("selectLinks")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let names = doc.select(sel_names);
         let links = doc.select(sel_links);
         return names
@@ -745,11 +789,16 @@ fn extract_web_selector_episodes(
             .get("selectorChannelFormatNoChannel")
             .and_then(Value::as_object)
     {
-        let sel_eps = nc.get("selectEpisodes").and_then(Value::as_str).unwrap_or("a");
-        let sel_links = nc.get("selectEpisodeLinks").and_then(Value::as_str).unwrap_or("");
-        let ep_regex = compile_episode_sort_regex(
-            nc.get("matchEpisodeSortFromName").and_then(Value::as_str),
-        );
+        let sel_eps = nc
+            .get("selectEpisodes")
+            .and_then(Value::as_str)
+            .unwrap_or("a");
+        let sel_links = nc
+            .get("selectEpisodeLinks")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ep_regex =
+            compile_episode_sort_regex(nc.get("matchEpisodeSortFromName").and_then(Value::as_str));
         let ep_els = doc.select(sel_eps);
         let link_els = if sel_links.trim().is_empty() {
             Vec::new()
@@ -835,10 +884,7 @@ fn extract_web_selector_episodes(
         };
 
         for (ch_idx, list_el) in lists.into_iter().enumerate() {
-            let channel = channel_names
-                .get(ch_idx)
-                .cloned()
-                .filter(|s| !s.is_empty());
+            let channel = channel_names.get(ch_idx).cloned().filter(|s| !s.is_empty());
             let ep_els = list_el.select(sel_eps_in_list);
             let link_els = if sel_links_in_list.trim().is_empty() {
                 Vec::new()
@@ -951,6 +997,12 @@ impl AnimekoJsonApiProvider {
             agent: default_source_agent(),
         }
     }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
 }
 
 impl MediaSourceProvider for AnimekoJsonApiProvider {
@@ -994,7 +1046,12 @@ impl MediaSourceProvider for AnimekoJsonApiProvider {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let search_url = expand_url_template(search_url_tmpl, &query.keyword, query.episode, query.subject_id);
+        let search_url = expand_url_template(
+            search_url_tmpl,
+            &query.keyword,
+            query.episode,
+            query.subject_id,
+        );
         let method = cfg
             .get("searchMethod")
             .and_then(Value::as_str)
@@ -1006,8 +1063,16 @@ impl MediaSourceProvider for AnimekoJsonApiProvider {
                 .get("searchBody")
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
-            let body = expand_url_template(body_tmpl, &query.keyword, query.episode, query.subject_id);
-            http_post_text(&self.agent, &search_url, ua, "application/json", &body, &api_headers)?
+            let body =
+                expand_url_template(body_tmpl, &query.keyword, query.episode, query.subject_id);
+            http_post_text(
+                &self.agent,
+                &search_url,
+                ua,
+                "application/json",
+                &body,
+                &api_headers,
+            )?
         } else {
             http_get_text(&self.agent, &search_url, ua, None, &api_headers)?
         };
@@ -1086,12 +1151,15 @@ impl MediaSourceProvider for AnimekoJsonApiProvider {
             .replace("{id}", &subj_id)
             .replace("{subjectId}", &subj_id);
         let ep_body = http_get_text(&self.agent, &ep_url, ua, None, &api_headers)?;
-        let ep_json: Value = serde_json::from_str(&ep_body)
-            .map_err(|err| SourceError::Parse(format!("{}: 剧集 JSON 解析失败: {err}", self.name)))?;
+        let ep_json: Value = serde_json::from_str(&ep_body).map_err(|err| {
+            SourceError::Parse(format!("{}: 剧集 JSON 解析失败: {err}", self.name))
+        })?;
 
         let ep_names = eval_simple_json_path(
             &ep_json,
-            cfg.get("selectEpisodeNames").and_then(Value::as_str).unwrap_or("$[*].name"),
+            cfg.get("selectEpisodeNames")
+                .and_then(Value::as_str)
+                .unwrap_or("$[*].name"),
         );
         let ep_urls = eval_simple_json_path(
             &ep_json,
@@ -1168,10 +1236,7 @@ pub(crate) fn eval_simple_json_path(root: &Value, path: &str) -> Vec<String> {
         .or_else(|| trimmed.strip_prefix('$'))
         .unwrap_or(trimmed);
 
-    let segments: Vec<&str> = stripped
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = stripped.split('.').filter(|s| !s.is_empty()).collect();
     let mut current: Vec<&Value> = vec![root];
 
     for seg in segments {

@@ -38,6 +38,7 @@ pub(crate) enum UiMsg {
     PickStreamCacheDir,
     PickPermanentLibraryDir,
     PickSourceJsonFile,
+    PickExternalSubtitle,
     OpenLocalPath(String),
     OpenExternalUrl(String),
     RemoveToast { id: u64, entity: Entity<Toast> },

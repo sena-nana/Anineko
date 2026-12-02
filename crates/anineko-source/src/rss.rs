@@ -8,8 +8,8 @@ use crate::http::{
     title_loosely_matches,
 };
 use crate::xml::{
-    extract_info_hash_from_magnet, extract_info_hash_from_url, extract_rss_items, parse_xml,
-    parse_human_size_bytes,
+    extract_info_hash_from_magnet, extract_info_hash_from_url, extract_rss_items,
+    parse_human_size_bytes, parse_xml,
 };
 use crate::{DEFAULT_SOURCE_USER_AGENT, MediaSourceProvider, SourceError, SourceQuery};
 
@@ -54,6 +54,12 @@ impl GenericRssProvider {
         }
     }
 
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
+
     fn is_templated(&self) -> bool {
         self.feed_url.contains("{keyword}")
             || self.feed_url.contains("@keyword")
@@ -69,7 +75,12 @@ impl MediaSourceProvider for GenericRssProvider {
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
         let templated = self.is_templated();
         let target_url = if templated {
-            expand_url_template(&self.feed_url, &query.keyword, query.episode, query.subject_id)
+            expand_url_template(
+                &self.feed_url,
+                &query.keyword,
+                query.episode,
+                query.subject_id,
+            )
         } else {
             self.feed_url.clone()
         };
@@ -82,12 +93,24 @@ impl MediaSourceProvider for GenericRssProvider {
             &[],
         )?;
 
-        let mut items = parse_generic_rss_or_atom(&xml, &self.id, &self.name, self.tier, &self.tags)?;
+        let mut items =
+            parse_generic_rss_or_atom(&xml, &self.id, &self.name, self.tier, &self.tags)?;
         if !templated && !query.keyword.trim().is_empty() {
             items.retain(|item| title_loosely_matches(&item.title, &query.keyword));
         }
         Ok(items)
     }
+}
+
+/// Fetches and parses an RSS/Atom feed directly without keyword filtering (used by auto-follow rules).
+pub fn fetch_rss_feed_with_agent(
+    feed_url: &str,
+    provider_id: &str,
+    provider_name: &str,
+    agent: &ureq::Agent,
+) -> Result<Vec<MediaSourceItem>, SourceError> {
+    let xml = http_get_text(agent, feed_url, DEFAULT_SOURCE_USER_AGENT, None, &[])?;
+    parse_generic_rss_or_atom(&xml, provider_id, provider_name, 2, &[])
 }
 
 /// Parses either RSS 2.0 (`<channel><item>`) or Atom (`<feed><entry>`) into [`MediaSourceItem`]s.
@@ -174,9 +197,10 @@ pub fn parse_generic_rss_or_atom(
                 let Some(title) = entry.child_text("title") else {
                     continue;
                 };
-                let link_el = entry
-                    .children_named("link")
-                    .find(|l| l.attr("rel").is_none_or(|r| r == "enclosure" || r == "alternate"));
+                let link_el = entry.children_named("link").find(|l| {
+                    l.attr("rel")
+                        .is_none_or(|r| r == "enclosure" || r == "alternate")
+                });
                 let uri = link_el
                     .and_then(|l| l.attr("href"))
                     .map(str::trim)

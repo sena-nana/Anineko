@@ -154,6 +154,8 @@ pub struct MediaPlayer {
     force_render_next: bool,
     /// Last rendered `(position_secs, width, height)` used to skip redundant paused renders.
     last_rendered_frame: Option<(f64, u32, u32)>,
+    /// Deferred seek applied once `FileLoaded` confirms the stream is ready.
+    pending_initial_seek: Option<f64>,
 }
 
 impl MediaPlayer {
@@ -271,6 +273,7 @@ impl MediaPlayer {
                             next_external_sub_id: 100,
                             force_render_next: true,
                             last_rendered_frame: None,
+                            pending_initial_seek: None,
                         }
                     }
                     Err(err) => {
@@ -327,6 +330,7 @@ impl MediaPlayer {
             next_external_sub_id: 100,
             force_render_next: true,
             last_rendered_frame: None,
+            pending_initial_seek: None,
         }
     }
 
@@ -367,6 +371,7 @@ impl MediaPlayer {
             next_external_sub_id: 100,
             force_render_next: true,
             last_rendered_frame: None,
+            pending_initial_seek: None,
         }
     }
 
@@ -454,7 +459,11 @@ impl MediaPlayer {
 
     /// Opens a local file path or streaming URL (including local HTTP Range bridge URLs).
     pub fn open(&mut self, source_url_or_path: &str) -> Result<(), MediaError> {
-        self.open_with_headers(source_url_or_path, &crate::MediaPlaybackHeaders::default())
+        self.open_at(
+            source_url_or_path,
+            &crate::MediaPlaybackHeaders::default(),
+            None,
+        )
     }
 
     /// Opens a local file path or streaming URL with explicit HTTP `Referer`, `User-Agent`,
@@ -464,6 +473,16 @@ impl MediaPlayer {
         source_url_or_path: &str,
         headers: &crate::MediaPlaybackHeaders,
     ) -> Result<(), MediaError> {
+        self.open_at(source_url_or_path, headers, None)
+    }
+
+    /// Opens a media source and seeks to `start_position_secs` once `FileLoaded` completes.
+    pub fn open_at(
+        &mut self,
+        source_url_or_path: &str,
+        headers: &crate::MediaPlaybackHeaders,
+        start_position_secs: Option<f64>,
+    ) -> Result<(), MediaError> {
         let trimmed = source_url_or_path.trim();
         if trimmed.is_empty() {
             return Err(MediaError::OpenFailed {
@@ -471,6 +490,7 @@ impl MediaPlayer {
                 reason: "source URL or path must not be empty".into(),
             });
         }
+        let initial_seek = start_position_secs.filter(|pos| pos.is_finite() && *pos > 0.5);
 
         match &mut self.backend {
             BackendImpl::Unavailable(reason) => {
@@ -485,26 +505,29 @@ impl MediaPlayer {
                 self.snapshot.source = Some(trimmed.to_string());
                 self.snapshot.state = PlaybackState::Buffering;
                 self.snapshot.playing = true;
-                self.snapshot.position_secs = 0.0;
+                self.snapshot.position_secs = initial_seek.unwrap_or(0.0);
                 self.snapshot.buffered_until_secs = 0.0;
                 self.snapshot.buffered_secs = 0.0;
+                self.snapshot.chapters.clear();
                 self.snapshot.error = None;
                 self.force_render_next = true;
                 self.last_rendered_frame = None;
+                self.pending_initial_seek = initial_seek;
                 Ok(())
             }
             BackendImpl::Simulated { generator } => {
                 let (w, h) = self.config.simulated_resolution;
                 let duration = self.config.simulated_duration_secs.max(1.0);
+                let pos = initial_seek.unwrap_or(0.0).clamp(0.0, duration);
                 let frame_gen = SimulatedFrameGenerator::from_source(trimmed);
                 let needed = (w.max(1) as usize) * (h.max(1) as usize) * 4;
                 let mut pixels = self.frame_slot.take_reusable_buffer(needed);
-                frame_gen.generate_rgba_into(w, h, 0.0, &mut pixels);
+                frame_gen.generate_rgba_into(w, h, pos, &mut pixels);
                 self.frame_slot.publish_rgba(
                     w,
                     h,
                     w as usize * 4,
-                    0.0,
+                    pos,
                     pixels,
                     RenderPipelineMode::SimulatedPreview,
                 );
@@ -513,18 +536,21 @@ impl MediaPlayer {
                 self.snapshot.source = Some(trimmed.to_string());
                 self.snapshot.state = PlaybackState::Playing;
                 self.snapshot.playing = true;
-                self.snapshot.position_secs = 0.0;
+                self.snapshot.position_secs = pos;
                 self.snapshot.duration_secs = duration;
-                self.snapshot.buffered_until_secs = (duration * 0.25).min(duration);
-                self.snapshot.buffered_secs = self.snapshot.buffered_until_secs;
+                self.snapshot.buffered_until_secs = (pos + 180.0).min(duration);
+                self.snapshot.buffered_secs = (self.snapshot.buffered_until_secs - pos).max(0.0);
                 self.snapshot.video_width = w;
                 self.snapshot.video_height = h;
                 self.snapshot.hwdec_name = Some("simulated".to_string());
                 self.snapshot.tracks = default_simulated_tracks();
+                self.snapshot.active_audio_track = Some(1);
                 self.snapshot.active_subtitle_track = Some(1);
+                self.snapshot.chapters = default_simulated_chapters(duration);
                 self.snapshot.error = None;
-                self.last_rendered_frame = Some((0.0, w, h));
+                self.last_rendered_frame = Some((pos, w, h));
                 self.force_render_next = false;
+                self.pending_initial_seek = None;
                 Ok(())
             }
         }
@@ -598,8 +624,10 @@ impl MediaPlayer {
                 self.snapshot.playing = false;
                 self.snapshot.position_secs = 0.0;
                 self.snapshot.source = None;
+                self.snapshot.chapters.clear();
                 self.force_render_next = false;
                 self.last_rendered_frame = None;
+                self.pending_initial_seek = None;
                 Ok(())
             }
             BackendImpl::Simulated { generator } => {
@@ -611,8 +639,10 @@ impl MediaPlayer {
                 self.snapshot.buffered_until_secs = 0.0;
                 self.snapshot.buffered_secs = 0.0;
                 self.snapshot.source = None;
+                self.snapshot.chapters.clear();
                 self.force_render_next = false;
                 self.last_rendered_frame = None;
+                self.pending_initial_seek = None;
                 Ok(())
             }
         }
@@ -703,6 +733,35 @@ impl MediaPlayer {
         }
         self.snapshot.speed = clamped;
         Ok(())
+    }
+
+    /// Selects an audio track by ID, or disables audio with `None`.
+    pub fn set_audio_track(&mut self, track_id: Option<i64>) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.set_audio_track(track_id)?;
+                self.snapshot.active_audio_track = track_id;
+                update_selected_track(&mut self.snapshot.tracks, TrackKind::Audio, track_id);
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => {
+                if let Some(id) = track_id
+                    && !self
+                        .snapshot
+                        .tracks
+                        .iter()
+                        .any(|t| t.kind == TrackKind::Audio && t.id == id)
+                {
+                    return Err(MediaError::CommandFailed(format!(
+                        "audio track {id} does not exist"
+                    )));
+                }
+                self.snapshot.active_audio_track = track_id;
+                update_selected_track(&mut self.snapshot.tracks, TrackKind::Audio, track_id);
+                Ok(())
+            }
+        }
     }
 
     /// Selects a subtitle track by ID, or disables subtitles with `None`.
@@ -937,6 +996,10 @@ impl MediaPlayer {
             while let Some(ev) = session.poll_event() {
                 match ev {
                     MpvSessionEvent::FileLoaded | MpvSessionEvent::PlaybackRestart => {
+                        if let Some(seek_pos) = self.pending_initial_seek.take() {
+                            let _ = session.seek(seek_pos);
+                            self.snapshot.position_secs = seek_pos;
+                        }
                         self.snapshot.state = if session.paused() {
                             PlaybackState::Paused
                         } else {
@@ -944,6 +1007,7 @@ impl MediaPlayer {
                         };
                         self.snapshot.playing = !session.paused();
                         self.snapshot.error = None;
+                        self.snapshot.chapters = session.chapters();
                         self.force_render_next = true;
                     }
                     MpvSessionEvent::Ended => {
@@ -989,12 +1053,21 @@ impl MediaPlayer {
             }
             self.snapshot.hwdec_name = session.hwdec_current();
             self.snapshot.tracks = session.tracks();
+            self.snapshot.active_audio_track = self
+                .snapshot
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Audio && t.selected)
+                .map(|t| t.id);
             self.snapshot.active_subtitle_track = self
                 .snapshot
                 .tracks
                 .iter()
                 .find(|t| t.kind == TrackKind::Subtitle && t.selected)
                 .map(|t| t.id);
+            if self.snapshot.chapters.is_empty() && self.snapshot.duration_secs > 0.0 {
+                self.snapshot.chapters = session.chapters();
+            }
             self.snapshot.display_capabilities = session.display_capabilities().clone();
             self.snapshot.enhancement_status = session.enhancement_status().clone();
         }
@@ -1068,11 +1141,43 @@ fn probe_angle_available() -> bool {
 }
 
 fn update_selected_subtitle(tracks: &mut [MediaTrack], active: Option<i64>) {
+    update_selected_track(tracks, TrackKind::Subtitle, active);
+}
+
+fn update_selected_track(tracks: &mut [MediaTrack], kind: TrackKind, active: Option<i64>) {
     for track in tracks.iter_mut() {
-        if track.kind == TrackKind::Subtitle {
+        if track.kind == kind {
             track.selected = active == Some(track.id);
         }
     }
+}
+
+fn default_simulated_chapters(duration_secs: f64) -> Vec<crate::MediaChapter> {
+    if duration_secs < 240.0 {
+        return Vec::new();
+    }
+    vec![
+        crate::MediaChapter {
+            title: "Prologue".into(),
+            start_secs: 0.0,
+            end_secs: Some(30.0),
+        },
+        crate::MediaChapter {
+            title: "Opening".into(),
+            start_secs: 30.0,
+            end_secs: Some(120.0),
+        },
+        crate::MediaChapter {
+            title: "Part A".into(),
+            start_secs: 120.0,
+            end_secs: Some((duration_secs - 110.0).max(120.0)),
+        },
+        crate::MediaChapter {
+            title: "Ending".into(),
+            start_secs: (duration_secs - 110.0).max(120.0),
+            end_secs: Some((duration_secs - 20.0).max(120.0)),
+        },
+    ]
 }
 
 fn default_simulated_tracks() -> Vec<MediaTrack> {

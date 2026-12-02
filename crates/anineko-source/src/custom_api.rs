@@ -49,6 +49,12 @@ impl CustomHttpApiProvider {
             agent: default_source_agent(),
         }
     }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
 }
 
 impl MediaSourceProvider for CustomHttpApiProvider {
@@ -64,7 +70,11 @@ impl MediaSourceProvider for CustomHttpApiProvider {
             query.subject_id,
         );
         let mut req_headers = self.headers.clone();
-        if let Some(key) = self.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+        if let Some(key) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
             && !req_headers
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))

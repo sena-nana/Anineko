@@ -191,6 +191,10 @@ impl TextureStore {
         self.covers.set_wake_callback(wake);
     }
 
+    pub(crate) fn set_cover_proxy(&mut self, proxy_url: Option<&str>) {
+        self.covers.set_proxy(proxy_url);
+    }
+
     /// Ensures the active viewport's visible subjects have shared placeholder handles registered
     /// immediately, enqueues real Bangumi HTTP cover fetches only for visible subjects, uploads
     /// newly decoded covers, and enforces the VRAM LRU cap (`MAX_RESIDENT_COVER_TEXTURES`).

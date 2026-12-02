@@ -65,6 +65,12 @@ impl DmhyProvider {
         }
     }
 
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
+
     /// Builds the DMHY RSS search URL for `keyword`.
     pub fn build_search_url(&self, keyword: &str) -> Result<String, SourceError> {
         let mut url = Url::parse(&format!("{}/topics/rss/rss.xml", self.base_url))

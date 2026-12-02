@@ -38,6 +38,7 @@ pub struct BangumiClientConfig {
     pub user_agent: String,
     pub access_token: Option<String>,
     pub timeout: Duration,
+    pub proxy_url: Option<String>,
 }
 
 impl Default for BangumiClientConfig {
@@ -47,6 +48,7 @@ impl Default for BangumiClientConfig {
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             access_token: None,
             timeout: Duration::from_secs(15),
+            proxy_url: None,
         }
     }
 }
@@ -480,9 +482,12 @@ impl From<&BangumiUserProfile> for BangumiAccountConfig {
 /// Resolver that orders IPv4 addresses ahead of IPv6 while retaining IPv6 fallback.
 /// This avoids slow or stalled TLS handshakes on dual-stack / fake-IPv6 setups.
 #[derive(Debug, Default)]
-struct Ipv4PreferredResolver(DefaultResolver);
+pub(crate) struct Ipv4PreferredResolver(DefaultResolver);
 
-fn prioritize_ipv4_addrs(addrs: &ResolvedSocketAddrs, mut out: ResolvedSocketAddrs) -> ResolvedSocketAddrs {
+fn prioritize_ipv4_addrs(
+    addrs: &ResolvedSocketAddrs,
+    mut out: ResolvedSocketAddrs,
+) -> ResolvedSocketAddrs {
     for &addr in addrs.iter() {
         if addr.is_ipv4() {
             out.push(addr);
@@ -508,6 +513,63 @@ impl Resolver for Ipv4PreferredResolver {
     }
 }
 
+/// Builds a `ureq::Proxy` bypassing loopback addresses (`localhost`, `127.0.0.1`, `::1`).
+#[must_use]
+pub fn build_ureq_proxy(proxy_url: &str) -> Option<ureq::Proxy> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&normalized).ok()?;
+    let proto = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" => ureq::ProxyProtocol::Http,
+        "https" => ureq::ProxyProtocol::Https,
+        "socks4" => ureq::ProxyProtocol::Socks4,
+        "socks4a" => ureq::ProxyProtocol::Socks4A,
+        "socks5" | "socks" => ureq::ProxyProtocol::Socks5,
+        "socks5h" => ureq::ProxyProtocol::Socks5h,
+        _ => return None,
+    };
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default().unwrap_or(match proto {
+        ureq::ProxyProtocol::Http => 80,
+        ureq::ProxyProtocol::Https => 443,
+        _ => 1080,
+    });
+    let mut builder = ureq::Proxy::builder(proto)
+        .host(host)
+        .port(port)
+        .no_proxy("localhost")
+        .no_proxy("127.0.0.1")
+        .no_proxy("::1");
+    if !parsed.username().is_empty() {
+        builder = builder.username(parsed.username());
+    }
+    if let Some(pass) = parsed.password() {
+        builder = builder.password(pass);
+    }
+    builder.build().ok()
+}
+
+fn build_bangumi_agent(timeout: Duration, proxy_url: Option<&str>) -> ureq::Agent {
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .timeout_global(Some(timeout))
+        .max_idle_connections_per_host(8)
+        .proxy(proxy_url.and_then(build_ureq_proxy))
+        .build();
+    ureq::Agent::with_parts(
+        agent_config,
+        DefaultConnector::default(),
+        Ipv4PreferredResolver::default(),
+    )
+}
+
 /// Blocking HTTP client for Bangumi REST API (`api.bgm.tv`).
 #[derive(Clone)]
 pub struct BangumiClient {
@@ -515,6 +577,8 @@ pub struct BangumiClient {
     api_base: String,
     user_agent: String,
     access_token: Option<String>,
+    timeout: Duration,
+    proxy_url: Option<String>,
 }
 
 impl std::fmt::Debug for BangumiClient {
@@ -523,6 +587,7 @@ impl std::fmt::Debug for BangumiClient {
             .field("api_base", &self.api_base)
             .field("user_agent", &self.user_agent)
             .field("has_token", &self.access_token.is_some())
+            .field("has_proxy", &self.proxy_url.is_some())
             .finish()
     }
 }
@@ -537,22 +602,36 @@ impl BangumiClient {
     /// Constructs a new [`BangumiClient`] from explicit configuration.
     #[must_use]
     pub fn new(config: BangumiClientConfig) -> Self {
-        let agent_config = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(6)))
-            .timeout_global(Some(config.timeout))
-            .max_idle_connections_per_host(8)
-            .build();
-        let agent = ureq::Agent::with_parts(
-            agent_config,
-            DefaultConnector::default(),
-            Ipv4PreferredResolver::default(),
-        );
+        let agent = build_bangumi_agent(config.timeout, config.proxy_url.as_deref());
         Self {
             agent,
             api_base: config.api_base.trim_end_matches('/').to_owned(),
             user_agent: config.user_agent,
             access_token: config.access_token,
+            timeout: config.timeout,
+            proxy_url: config.proxy_url,
         }
+    }
+
+    /// Updates the outbound HTTP/SOCKS5 proxy URL and rebuilds the underlying HTTP agent.
+    pub fn set_proxy(&mut self, proxy_url: Option<String>) {
+        if self.proxy_url == proxy_url {
+            return;
+        }
+        self.proxy_url = proxy_url;
+        self.agent = build_bangumi_agent(self.timeout, self.proxy_url.as_deref());
+    }
+
+    /// Returns the currently configured proxy URL, if any.
+    #[must_use]
+    pub fn proxy_url(&self) -> Option<&str> {
+        self.proxy_url.as_deref()
+    }
+
+    /// Returns a cloned reference to the underlying `ureq::Agent` (for auxiliary endpoints such as AniSkip/ARM).
+    #[must_use]
+    pub fn http_agent(&self) -> &ureq::Agent {
+        &self.agent
     }
 
     /// Creates a client with default settings and an optional Bearer token.
@@ -745,8 +824,7 @@ impl BangumiClient {
         const CONCURRENT_PAGE_WORKERS: usize = 4;
 
         let first_limit = max_items.min(PAGE_SIZE);
-        let first_page =
-            self.fetch_user_collections_page(username, status, first_limit, 0)?;
+        let first_page = self.fetch_user_collections_page(username, status, first_limit, 0)?;
         let first_count = first_page.items.len();
 
         let mut all = Vec::new();
@@ -773,8 +851,7 @@ impl BangumiClient {
             while all.len() < max_items {
                 let remaining = max_items.saturating_sub(all.len());
                 let req_limit = remaining.min(PAGE_SIZE);
-                let page =
-                    self.fetch_user_collections_page(username, status, req_limit, offset)?;
+                let page = self.fetch_user_collections_page(username, status, req_limit, offset)?;
                 let page_count = page.items.len();
                 if page_count == 0 {
                     break;
@@ -817,19 +894,21 @@ impl BangumiClient {
 
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
-                scope.spawn(|| loop {
-                    let next = jobs.lock().ok().and_then(|mut q| q.pop_front());
-                    let Some((slot, page_offset, page_limit)) = next else {
-                        break;
-                    };
-                    let res = self.fetch_user_collections_page(
-                        username,
-                        status,
-                        page_limit,
-                        page_offset,
-                    );
-                    if let Ok(mut guard) = results[slot].lock() {
-                        *guard = Some(res);
+                scope.spawn(|| {
+                    loop {
+                        let next = jobs.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some((slot, page_offset, page_limit)) = next else {
+                            break;
+                        };
+                        let res = self.fetch_user_collections_page(
+                            username,
+                            status,
+                            page_limit,
+                            page_offset,
+                        );
+                        if let Ok(mut guard) = results[slot].lock() {
+                            *guard = Some(res);
+                        }
                     }
                 });
             }
@@ -1798,7 +1877,8 @@ mod tests {
 
     #[test]
     fn ipv4_preferred_resolver_orders_ipv4_before_ipv6_preserving_fallback() {
-        let mut input = ResolvedSocketAddrs::from_fn(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let mut input =
+            ResolvedSocketAddrs::from_fn(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
         let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(28, 0, 3, 217)), 443);
         let v6_b = SocketAddr::new(IpAddr::V6("fc00::3bf".parse().unwrap()), 443);

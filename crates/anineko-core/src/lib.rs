@@ -7,15 +7,18 @@ pub mod parser;
 pub mod storage;
 
 pub use model::{
-    AirDay, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DemoCatalog,
-    DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadSettings, DownloadState,
-    DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference, LibraryEntry,
-    LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
-    LocalLibraryViewMode, LocalMediaItem, MediaSourceItem, PeerInfo, PieceState, PlayerSettings,
-    ScheduleDay, ScheduleEntry, SourceProtocol, SourceSubscriptionConfig, SpeedLimitMode,
-    SpeedLimitSchedule, SpeedSample, StorageIntent, StreamingSourceConfig, StreamingSourceKind,
-    SubjectImages, SuperResolutionPreference, ThemePreference, TrackerInfo,
-    WindowMaterialPreference, default_streaming_sources, demo_catalog,
+    AirDay, Anime4kPreset, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus,
+    DemoCatalog, DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadSettings,
+    DownloadState, DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference,
+    LibraryEntry, LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
+    LocalLibraryViewMode, LocalMediaItem, LocalTrackingState, MediaSourceItem,
+    NetworkProxySettings, PeerInfo, PieceState, PlayerSettings, ProxyMode, ProxyProtocol,
+    RssRuleAction, RssRuleKind, RssSeenEpisodeRecord, RssSubscriptionRule, RssSubscriptionStore,
+    ScheduleDay, ScheduleEntry, SourceMemoryStore, SourceProtocol, SourceSubscriptionConfig,
+    SpeedLimitMode, SpeedLimitSchedule, SpeedSample, StorageIntent, StreamingSourceConfig,
+    StreamingSourceKind, SubjectImages, SubjectSourceMemory, SuperResolutionPreference,
+    ThemePreference, TrackerInfo, WatchHistoryEntry, WindowMaterialPreference,
+    default_streaming_sources, demo_catalog, is_loopback_or_local_uri, resolve_system_proxy_url,
 };
 pub use naming::{
     format_jellyfin_episode_path, format_jellyfin_relative_path, sanitize_windows_filename,

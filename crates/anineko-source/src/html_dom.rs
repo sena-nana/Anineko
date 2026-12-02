@@ -110,8 +110,8 @@ impl<'a> ElementRef<'a> {
 }
 
 const VOID_TAGS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-    "source", "track", "wbr",
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
 ];
 
 impl HtmlDoc {
@@ -301,7 +301,12 @@ impl HtmlDoc {
         }
     }
 
-    fn matches_chain(&self, node_id: usize, scope_id: usize, chain: &[(Combinator, CompoundSel)]) -> bool {
+    fn matches_chain(
+        &self,
+        node_id: usize,
+        scope_id: usize,
+        chain: &[(Combinator, CompoundSel)],
+    ) -> bool {
         let Some((_, last_sel)) = chain.last() else {
             return false;
         };
@@ -311,7 +316,12 @@ impl HtmlDoc {
         if chain.len() == 1 {
             return true;
         }
-        self.matches_chain_prefix(node_id, scope_id, &chain[..chain.len() - 1], chain[chain.len() - 1].0)
+        self.matches_chain_prefix(
+            node_id,
+            scope_id,
+            &chain[..chain.len() - 1],
+            chain[chain.len() - 1].0,
+        )
     }
 
     fn matches_chain_prefix(
@@ -339,7 +349,12 @@ impl HtmlDoc {
                 if rest_prefix.is_empty() {
                     true
                 } else {
-                    self.matches_chain_prefix(pid, scope_id, rest_prefix, prefix[prefix.len() - 1].0)
+                    self.matches_chain_prefix(
+                        pid,
+                        scope_id,
+                        rest_prefix,
+                        prefix[prefix.len() - 1].0,
+                    )
                 }
             }
             Combinator::Descendant => {
@@ -642,7 +657,10 @@ fn parse_compound_selector(chunk: &str) -> Option<CompoundSel> {
     // Optional leading tag name or `*`
     let tag_start = i;
     while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_' || bytes[i] == b'*')
+        && (bytes[i].is_ascii_alphanumeric()
+            || bytes[i] == b'-'
+            || bytes[i] == b'_'
+            || bytes[i] == b'*')
     {
         i += 1;
     }
@@ -797,7 +815,8 @@ pub fn extract_playable_urls_from_html(html: &str, page_url: &str) -> Vec<String
         }
     }
 
-    if let Ok(re_media) = Regex::new(r#"(?i)https?:\\?/\\?/[^\s"'<>\\]+?\.(?:m3u8|mp4|flv|mkv)(?:\?[^\s"'<>\\]*)?"#)
+    if let Ok(re_media) =
+        Regex::new(r#"(?i)https?:\\?/\\?/[^\s"'<>\\]+?\.(?:m3u8|mp4|flv|mkv)(?:\?[^\s"'<>\\]*)?"#)
     {
         for m in re_media.find_iter(html) {
             push_candidate(m.as_str());

@@ -12,8 +12,9 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::Id20;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, ListenerOptions,
-    Magnet, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions, DhtSessionConfig,
+    ListenerOptions, Magnet, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ pub struct LibrqbitEngineConfig {
     pub persistence_dir: Option<PathBuf>,
     pub enable_listener: bool,
     pub initial_limits: EffectiveRateLimit,
+    pub socks5_proxy_url: Option<String>,
 }
 
 impl Default for LibrqbitEngineConfig {
@@ -49,6 +51,7 @@ impl Default for LibrqbitEngineConfig {
             persistence_dir: None,
             enable_listener: true,
             initial_limits: EffectiveRateLimit::unlimited(),
+            socks5_proxy_url: None,
         }
     }
 }
@@ -119,12 +122,21 @@ impl LibrqbitEngine {
                 folder: Some(folder),
             });
 
+        let connect = config
+            .socks5_proxy_url
+            .filter(|s| !s.trim().is_empty())
+            .map(|proxy_url| ConnectionOptions {
+                proxy_url: Some(proxy_url),
+                ..Default::default()
+            });
+
         let session_opts = SessionOptions {
             dht,
             disable_trackers: config.disable_trackers,
             fastresume: config.fastresume,
             persistence,
             listen,
+            connect,
             disable_local_service_discovery: config.disable_local_service_discovery,
             ratelimits: LimitsConfig {
                 download_bps: config.initial_limits.librqbit_download_bps(),
@@ -249,13 +261,7 @@ impl LibrqbitEngine {
         };
 
         Ok(self
-            .register_managed_torrent(
-                librqbit_id,
-                handle,
-                request,
-                only_files,
-                preferred_task_id,
-            )
+            .register_managed_torrent(librqbit_id, handle, request, only_files, preferred_task_id)
             .await)
     }
 

@@ -144,6 +144,12 @@ impl AcgRipProvider {
         }
     }
 
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
+
     pub fn build_search_url(&self, keyword: &str) -> Result<String, SourceError> {
         let mut url = Url::parse(&format!("{}/.xml", self.base_url))
             .map_err(|err| SourceError::Network(err.to_string()))?;
@@ -223,6 +229,12 @@ impl NyaaProvider {
             tags,
             agent: default_source_agent(),
         }
+    }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
     }
 
     pub fn build_search_url(&self, keyword: &str) -> Result<String, SourceError> {
@@ -307,6 +319,14 @@ impl BangumiMoeProvider {
             tags,
             agent: default_source_agent(),
         }
+    }
+}
+
+impl BangumiMoeProvider {
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
     }
 }
 
@@ -397,7 +417,8 @@ pub fn parse_bangumi_moe_json(
                     .and_then(extract_info_hash_from_magnet)
             });
 
-        let Some(uri) = magnet_raw.or_else(|| info_hash.as_deref().map(|h| magnet_from_hash(h, &title)))
+        let Some(uri) =
+            magnet_raw.or_else(|| info_hash.as_deref().map(|h| magnet_from_hash(h, &title)))
         else {
             continue;
         };
@@ -485,6 +506,12 @@ impl AnimesGardenProvider {
         }
     }
 
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
+
     pub fn build_search_url(&self, keyword: &str) -> Result<String, SourceError> {
         let mut url = Url::parse(&format!("{}/resources", self.base_url))
             .map_err(|err| SourceError::Network(err.to_string()))?;
@@ -523,7 +550,9 @@ pub fn parse_animes_garden_json(
         .get("resources")
         .and_then(Value::as_array)
         .or_else(|| val.as_array())
-        .ok_or_else(|| SourceError::Parse("Animes.Garden response missing resources array".into()))?;
+        .ok_or_else(|| {
+            SourceError::Parse("Animes.Garden response missing resources array".into())
+        })?;
 
     let mut out = Vec::with_capacity(list.len());
     for (idx, item) in list.iter().enumerate() {
@@ -549,12 +578,11 @@ pub fn parse_animes_garden_json(
             continue;
         };
 
-        let info_hash = extract_info_hash_from_magnet(&magnet)
-            .or_else(|| {
-                obj.get("href")
-                    .and_then(Value::as_str)
-                    .and_then(extract_info_hash_from_url)
-            });
+        let info_hash = extract_info_hash_from_magnet(&magnet).or_else(|| {
+            obj.get("href")
+                .and_then(Value::as_str)
+                .and_then(extract_info_hash_from_url)
+        });
         let file_size_bytes = obj.get("size").and_then(parse_size_value);
         let published_at = obj
             .get("pubDate")
@@ -641,6 +669,12 @@ impl KisssubProvider {
             tags,
             agent: default_source_agent(),
         }
+    }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
     }
 
     pub fn build_search_url(&self, keyword: &str) -> Result<String, SourceError> {

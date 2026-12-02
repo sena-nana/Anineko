@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
-use anineko_app::{AninekoApp, AppAction, Route, TrackingViewMode, format_ep};
-use anineko_core::{BangumiSubject, CollectionStatus, EpisodeStatus};
+use anineko_app::{AninekoApp, AppAction, Route, TrackingViewMode, format_ep, format_mm_ss};
+use anineko_core::{BangumiSubject, CollectionStatus, EpisodeStatus, WatchHistoryEntry};
 use nana_ui::runtime::view::{self, IntoView, progress};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ContentFit, ControlSize, IconGlyph, JustifySpec, LengthSpec, NodeStyle,
+    Activate, AlignSpec, ContentFit, ControlSize, JustifySpec, LengthSpec, OverflowSpec,
     RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{TextWeight, TypeRole};
@@ -19,39 +19,46 @@ use crate::capsule::{
     CAPSULE_HEIGHT, CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_panel,
 };
 use crate::design::{
-    DISCOVER_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, SPARKLES_ICON, meta_text,
-    muted_text, primary_button, secondary_button, styled_text,
+    CLOCK_ICON, CLOSE_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, TRASH_ICON,
+    meta_text, muted_text, primary_button, secondary_button, styled_text,
 };
 use crate::textures::poster_slot;
 use crate::views::{poster_rows, poster_tile, send_action};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    if !app.is_bangumi_assumed_logged_in() {
-        return build_unauthenticated_onboarding(app);
-    }
-
-    // Left full-pill collection tabs: 5 Bangumi states
-    let state_tabs = capsule_tab_bar(
-        CollectionStatus::all()
-            .into_iter()
-            .map(|st| {
-                let label = if app.bangumi_session_checking {
-                    st.label_zh().to_owned()
-                } else {
-                    let count = app.subjects_in_collection(st).len();
-                    format!("{} ({count})", st.label_zh())
-                };
-                CapsuleTabItem {
-                    label,
-                    icon: None,
-                    active: app.selected_collection_tab == st,
-                    on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetCollectionTab(st));
-                    }),
-                }
-            })
-            .collect(),
-    );
+    // Left full-pill collection tabs: 5 Bangumi states + 观看历史
+    let mut tabs: Vec<CapsuleTabItem> = CollectionStatus::all()
+        .into_iter()
+        .map(|st| {
+            let label = if app.bangumi_session_checking {
+                st.label_zh().to_owned()
+            } else {
+                let count = app.subjects_in_collection(st).len();
+                format!("{} ({count})", st.label_zh())
+            };
+            CapsuleTabItem {
+                label,
+                icon: None,
+                active: !app.tracking_show_history && app.selected_collection_tab == st,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetCollectionTab(st));
+                }),
+            }
+        })
+        .collect();
+    tabs.push(CapsuleTabItem {
+        label: if app.watch_history.is_empty() {
+            "观看历史".into()
+        } else {
+            format!("观看历史 ({})", app.watch_history.len())
+        },
+        icon: Some(CLOCK_ICON),
+        active: app.tracking_show_history,
+        on_select: Box::new(|cx| {
+            send_action(cx, AppAction::OpenTrackingHistoryTab);
+        }),
+    });
+    let state_tabs = capsule_tab_bar(tabs);
 
     // Compact manual sync button next to 海报网格 | 追番条
     let sync_label = if app.bangumi_sync_busy {
@@ -97,16 +104,35 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         },
     ]);
 
+    let mut right_items = Vec::new();
+    if app.tracking_show_history {
+        if !app.watch_history.is_empty() {
+            right_items.push(
+                view::widget(secondary_button("清空历史", ControlSize::Small).icon(TRASH_ICON))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::ClearWatchHistory);
+                    })
+                    .into_any(),
+            );
+        }
+    } else {
+        if app.settings.bangumi.connected {
+            right_items.push(
+                view::widget(sync_btn)
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::SyncBangumiCollections);
+                    })
+                    .into_any(),
+            );
+        }
+        right_items.push(mode_capsule);
+    }
+
     let right_controls = view::widget(Stack::row(10.0).with_layout(|l| {
         l.align_items = AlignSpec::Center;
         l.flex_shrink = Some(0.0);
     }))
-    .children((
-        view::widget(sync_btn).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::SyncBangumiCollections);
-        }),
-        mode_capsule,
-    ));
+    .children(right_items);
 
     let top_bar = view::widget(Stack::row(16.0).width(LengthSpec::Fill).with_layout(|l| {
         l.justify_content = JustifySpec::SpaceBetween;
@@ -120,7 +146,98 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((state_tabs, right_controls));
 
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
-    let content: view::AnyView =
+    let mut body_sections: Vec<view::AnyView> = Vec::new();
+
+    if !app.is_bangumi_assumed_logged_in() {
+        let auth_text = view::widget(Stack::column(3.0).with_layout(|l| {
+            l.flex_grow = Some(1.0);
+            l.min_width = Some(LengthSpec::Px(0.0));
+        }))
+        .children((
+            view::widget(styled_text(
+                "登录 Bangumi 账号，开启真实追番同步",
+                TypeRole::CardTitle,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            view::widget(muted_text(
+                "当前已启用本地追番模式，离线收藏与播放进度自动保存在本机；登录 Bangumi 后可跨设备云同步。",
+            )),
+        ));
+        let login_btn = view::widget(primary_button("立即登录 Bangumi", ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::OpenBangumiAccountDialog);
+        });
+        let auth_banner = view::widget(surface_panel(0.0).with_layout(|l| {
+            l.padding_left = Some(LengthSpec::Px(18.0));
+            l.padding_right = Some(LengthSpec::Px(18.0));
+            l.padding_top = Some(LengthSpec::Px(14.0));
+            l.padding_bottom = Some(LengthSpec::Px(14.0));
+        }))
+        .children((view::widget(Stack::row(14.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.justify_content = JustifySpec::SpaceBetween;
+        }))
+        .children((auth_text, login_btn)),));
+        body_sections.push(auth_banner.into_any());
+    }
+
+    if let Some(summary) = &app.pending_local_bangumi_merge {
+        let merge_text = view::widget(Stack::column(3.0).with_layout(|l| {
+            l.flex_grow = Some(1.0);
+            l.min_width = Some(LengthSpec::Px(0.0));
+        }))
+        .children((
+            view::widget(styled_text(
+                "检测到未同步的本地追番记录",
+                TypeRole::CardTitle,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            view::widget(muted_text(format!(
+                "共有 {} 部本地收藏与 {} 话已看进度尚未覆盖到云端，是否补充合并至 Bangumi？",
+                summary.collection_count, summary.watched_episode_count
+            ))),
+        ));
+        let merge_actions = view::widget(Stack::row(8.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        }))
+        .children((
+            view::widget(primary_button("立即合并", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| {
+                    send_action(cx, AppAction::ConfirmMergeLocalToBangumi);
+                },
+            ),
+            view::widget(secondary_button("暂不", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| {
+                    send_action(cx, AppAction::DismissLocalBangumiMerge);
+                },
+            ),
+        ));
+        let merge_banner = view::widget(surface_panel(0.0).with_layout(|l| {
+            l.padding_left = Some(LengthSpec::Px(18.0));
+            l.padding_right = Some(LengthSpec::Px(18.0));
+            l.padding_top = Some(LengthSpec::Px(14.0));
+            l.padding_bottom = Some(LengthSpec::Px(14.0));
+        }))
+        .children((view::widget(Stack::row(14.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.justify_content = JustifySpec::SpaceBetween;
+        }))
+        .children((merge_text, merge_actions)),));
+        body_sections.push(merge_banner.into_any());
+    }
+
+    let content: view::AnyView = if app.tracking_show_history {
+        build_watch_history_view(&app.watch_history)
+    } else {
+        let continue_entries = app.continue_watching_entries(5);
+        if !continue_entries.is_empty() && !app.bangumi_session_checking {
+            body_sections.push(build_continue_watching_shelf(&continue_entries));
+        }
         if app.bangumi_session_checking || (app.bangumi_sync_busy && subjects.is_empty()) {
             build_loading_placeholder(app.tracking_view_mode)
         } else if subjects.is_empty() {
@@ -162,17 +279,23 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }
                 TrackingViewMode::TrackingRows => build_tracking_rows(&subjects),
             }
-        };
+        }
+    };
+    body_sections.push(content);
 
-    let body = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Stretch;
-        l.padding_left = Some(LengthSpec::Px(24.0));
-        l.padding_right = Some(LengthSpec::Px(24.0));
-        l.padding_top = Some(LengthSpec::Px(4.0));
-        l.padding_bottom = Some(LengthSpec::Px(28.0));
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
-    .children((content,));
+    let body = view::widget(
+        Stack::column(14.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.padding_left = Some(LengthSpec::Px(24.0));
+                l.padding_right = Some(LengthSpec::Px(24.0));
+                l.padding_top = Some(LengthSpec::Px(4.0));
+                l.padding_bottom = Some(LengthSpec::Px(28.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children(body_sections);
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("我的追番列表");
     {
@@ -198,104 +321,207 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
-fn build_unauthenticated_onboarding(app: &AninekoApp) -> view::AnyView {
-    let badge_emblem = view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Px(54.0))
-            .height(LengthSpec::Px(54.0))
-            .radius(RadiusTier::Full)
-            .surface(SemanticColorRole::Selected)
-            .with_layout(|l| {
+fn build_continue_watching_shelf(entries: &[&WatchHistoryEntry]) -> view::AnyView {
+    let cards: Vec<view::AnyView> = entries
+        .iter()
+        .map(|entry| {
+            let entry_id = entry.id.clone();
+            let ratio = entry.progress_ratio();
+            let ep_label = if entry.episode_number > 0.0 {
+                format!(
+                    "第 {} 话 · {} / {}",
+                    format_ep(entry.episode_number),
+                    format_mm_ss(entry.position_secs),
+                    format_mm_ss(entry.duration_secs.max(entry.position_secs))
+                )
+            } else {
+                format!("已播放 {}", format_mm_ss(entry.position_secs))
+            };
+            let title = view::widget(styled_text(
+                entry.title.clone(),
+                TypeRole::CardTitle,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            ));
+            let sub = view::widget(meta_text(ep_label, SemanticColorRole::AccentOnSoft));
+            let bar = progress(1.0)
+                .value(ratio)
+                .thickness(4.0)
+                .track(SemanticColorRole::Hover)
+                .fill(SemanticColorRole::Accent);
+            let play_btn = view::widget(primary_button("继续", ControlSize::Small).icon(PLAY_ICON))
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(cx, AppAction::ResumeWatchHistory(entry_id.clone()));
+                });
+            let top_row = view::widget(Stack::row(8.0).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((view::widget(
-        IconGlyph::new(SPARKLES_ICON).size(26.0).style(NodeStyle {
-            foreground: Some(SemanticColorRole::Accent),
-            ..NodeStyle::default()
-        }),
-    ),));
+                l.justify_content = JustifySpec::SpaceBetween;
+            }))
+            .children((
+                view::widget(Stack::column(3.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }))
+                .children((title, sub)),
+                play_btn,
+            ));
+            view::widget(
+                Stack::column(8.0)
+                    .width(LengthSpec::Px(240.0))
+                    .surface(SemanticColorRole::Subtle)
+                    .radius(RadiusTier::Md)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Stretch;
+                        l.padding_left = Some(LengthSpec::Px(14.0));
+                        l.padding_right = Some(LengthSpec::Px(14.0));
+                        l.padding_top = Some(LengthSpec::Px(10.0));
+                        l.padding_bottom = Some(LengthSpec::Px(10.0));
+                        l.overflow_x = OverflowSpec::Hidden;
+                    }),
+            )
+            .children((top_row, bar))
+            .into_any()
+        })
+        .collect();
 
-    let heading = view::widget(styled_text(
-        "登录 Bangumi 账号，开启真实追番同步",
-        TypeRole::Title,
-        TextWeight::Bold,
-        None,
-        Some(2),
-    ));
-
-    let mut desc = styled_text(
-        "登录你的 Bangumi 账号以同步真实追番进度、收藏状态与单集点格子。支持 Personal Access Token 与 OAuth2 授权，凭据仅加密保存于 Windows 凭据管理器。",
-        TypeRole::Body,
-        TextWeight::Regular,
-        Some(SemanticColorRole::Muted),
-        None,
-    );
-    {
-        let l = Arc::make_mut(&mut desc.style.layout);
-        l.max_width = Some(LengthSpec::Px(520.0));
-    }
-
-    let status_hint = if app.bangumi_auth_busy || app.bangumi_oauth_waiting {
-        Some(view::widget(meta_text(
-            "正在登录 Bangumi…",
-            SemanticColorRole::AccentOnSoft,
-        )))
-    } else {
-        None
-    };
-
-    let actions = view::widget(Stack::row(12.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.justify_content = JustifySpec::Center;
-        l.padding_top = Some(LengthSpec::Px(8.0));
+    view::widget(surface_panel(10.0).with_layout(|l| {
+        l.padding_left = Some(LengthSpec::Px(18.0));
+        l.padding_right = Some(LengthSpec::Px(18.0));
+        l.padding_top = Some(LengthSpec::Px(14.0));
+        l.padding_bottom = Some(LengthSpec::Px(14.0));
     }))
     .children((
-        view::widget(primary_button("立即登录 Bangumi", ControlSize::Medium)).on_cx::<Activate>(
-            |_, _, cx| {
-                send_action(cx, AppAction::OpenBangumiAccountDialog);
-            },
-        ),
-        view::widget(secondary_button("先去「找番」探索", ControlSize::Medium).icon(DISCOVER_ICON))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::Navigate(Route::Discover));
-            }),
-    ));
+        view::widget(styled_text(
+            "继续观看",
+            TypeRole::Section,
+            TextWeight::Semibold,
+            None,
+            Some(1),
+        )),
+        view::widget(Stack::row(10.0).with_layout(|l| {
+            l.align_items = AlignSpec::Stretch;
+            l.overflow_x = OverflowSpec::Hidden;
+        }))
+        .children(cards),
+    ))
+    .into_any()
+}
 
-    let card = view::widget(surface_panel(14.0).with_layout(|l| {
-        l.max_width = Some(LengthSpec::Px(640.0));
-        l.padding_left = Some(LengthSpec::Px(40.0));
-        l.padding_right = Some(LengthSpec::Px(40.0));
-        l.padding_top = Some(LengthSpec::Px(44.0));
-        l.padding_bottom = Some(LengthSpec::Px(44.0));
-        l.align_items = AlignSpec::Center;
-    }))
-    .with(|col| {
-        col.add(badge_emblem);
-        col.add(heading);
-        col.add(view::widget(desc));
-        if let Some(hint) = status_hint {
-            col.add(hint);
-        }
-        col.add(actions);
-    });
+fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
+    if history.is_empty() {
+        return view::widget(surface_panel(12.0).with_layout(|l| {
+            l.padding_top = Some(LengthSpec::Px(56.0));
+            l.padding_bottom = Some(LengthSpec::Px(56.0));
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(styled_text(
+                "暂无观看历史记录",
+                TypeRole::Section,
+                TextWeight::Medium,
+                Some(SemanticColorRole::Muted),
+                Some(1),
+            )),
+            view::widget(muted_text(
+                "开始播放任意番剧或本地视频后将自动记录播放进度与断点。",
+            )),
+        ))
+        .into_any();
+    }
 
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Fill)
-            .with_layout(|l| {
+    let rows: Vec<view::AnyView> = history
+        .iter()
+        .map(|entry| {
+            let resume_id = entry.id.clone();
+            let remove_id = entry.id.clone();
+            let ratio = entry.progress_ratio();
+            let ep_meta = if entry.episode_number > 0.0 {
+                format!(
+                    "第 {} 话 {} · {} / {} · {}",
+                    format_ep(entry.episode_number),
+                    entry.episode_title,
+                    format_mm_ss(entry.position_secs),
+                    format_mm_ss(entry.duration_secs.max(entry.position_secs)),
+                    entry.source_label
+                )
+            } else {
+                format!(
+                    "{} · {} / {}",
+                    entry.source_label,
+                    format_mm_ss(entry.position_secs),
+                    format_mm_ss(entry.duration_secs.max(entry.position_secs))
+                )
+            };
+
+            let thumb = if let Some(sid) = entry.subject_id {
+                let mut t = Thumbnail::new(poster_slot(sid))
+                    .fit(ContentFit::Cover)
+                    .label(entry.title.clone());
+                t.style.radius = Some(RadiusTier::Md);
+                {
+                    let l = Arc::make_mut(&mut t.style.layout);
+                    l.width = Some(LengthSpec::Px(48.0));
+                    l.height = Some(LengthSpec::Px(66.0));
+                    l.flex_shrink = Some(0.0);
+                }
+                Some(view::widget(t).into_any())
+            } else {
+                None
+            };
+
+            let bar = progress(1.0)
+                .value(ratio)
+                .thickness(4.0)
+                .track(SemanticColorRole::Hover)
+                .fill(SemanticColorRole::Accent);
+
+            let info_col = view::widget(Stack::column(5.0).with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }))
+            .children((
+                view::widget(styled_text(
+                    entry.title.clone(),
+                    TypeRole::CardTitle,
+                    TextWeight::Semibold,
+                    None,
+                    Some(1),
+                )),
+                view::widget(muted_text(ep_meta)),
+                bar,
+            ));
+
+            let actions = view::widget(Stack::row(8.0).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::Center;
-                l.padding_left = Some(LengthSpec::Px(24.0));
-                l.padding_right = Some(LengthSpec::Px(24.0));
-                l.padding_top = Some(LengthSpec::Px(24.0));
-                l.padding_bottom = Some(LengthSpec::Px(48.0));
-            }),
-    )
-    .children((card,))
+                l.flex_shrink = Some(0.0);
+            }))
+            .children((
+                view::widget(primary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(cx, AppAction::ResumeWatchHistory(resume_id.clone()));
+                }),
+                view::widget(secondary_button("移除", ControlSize::Small).icon(CLOSE_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        send_action(cx, AppAction::RemoveWatchHistoryEntry(remove_id.clone()));
+                    }),
+            ));
+
+            let row = view::widget(subtle_row(14.0, 14.0, 12.0));
+            match thumb {
+                Some(t) => row.children((t, info_col, actions)).into_any(),
+                None => row.children((info_col, actions)).into_any(),
+            }
+        })
+        .collect();
+
+    view::widget(surface_panel(10.0).with_layout(|l| {
+        l.padding_left = Some(LengthSpec::Px(16.0));
+        l.padding_right = Some(LengthSpec::Px(16.0));
+        l.padding_top = Some(LengthSpec::Px(16.0));
+        l.padding_bottom = Some(LengthSpec::Px(16.0));
+    }))
+    .children(rows)
     .into_any()
 }
 

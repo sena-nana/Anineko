@@ -45,6 +45,12 @@ impl KazumiRuleProvider {
             agent: default_source_agent(),
         }
     }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
 }
 
 impl MediaSourceProvider for KazumiRuleProvider {
@@ -53,10 +59,9 @@ impl MediaSourceProvider for KazumiRuleProvider {
     }
 
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
-        let obj = self
-            .rule
-            .as_object()
-            .ok_or_else(|| SourceError::Parse(format!("{}: Kazumi 规则必须是 JSON 对象", self.name)))?;
+        let obj = self.rule.as_object().ok_or_else(|| {
+            SourceError::Parse(format!("{}: Kazumi 规则必须是 JSON 对象", self.name))
+        })?;
 
         let search_url_tmpl = obj
             .get("searchURL")
@@ -87,13 +92,22 @@ impl MediaSourceProvider for KazumiRuleProvider {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let search_url = expand_url_template(search_url_tmpl, &query.keyword, query.episode, query.subject_id);
-        let search_html = http_get_text(&self.agent, &search_url, ua, custom_referer.as_deref(), &[])?;
+        let search_url = expand_url_template(
+            search_url_tmpl,
+            &query.keyword,
+            query.episode,
+            query.subject_id,
+        );
+        let search_html =
+            http_get_text(&self.agent, &search_url, ua, custom_referer.as_deref(), &[])?;
         let search_doc = HtmlDoc::parse(&search_html);
 
         let search_list_xp = obj.get("searchList").and_then(Value::as_str).unwrap_or("");
         let search_name_xp = obj.get("searchName").and_then(Value::as_str).unwrap_or("");
-        let search_res_xp = obj.get("searchResult").and_then(Value::as_str).unwrap_or("");
+        let search_res_xp = obj
+            .get("searchResult")
+            .and_then(Value::as_str)
+            .unwrap_or("");
 
         let list_css = xpath_to_css(search_list_xp);
         let list_els = if list_css.is_empty() {
@@ -109,7 +123,11 @@ impl MediaSourceProvider for KazumiRuleProvider {
             let Some(url) = href.and_then(|h| resolve_relative_url(base_url, &h)) else {
                 continue;
             };
-            let title = if name.is_empty() { item_el.text() } else { name };
+            let title = if name.is_empty() {
+                item_el.text()
+            } else {
+                name
+            };
             if !title.is_empty() {
                 matched_subjects.push((title, url));
             }
@@ -140,7 +158,11 @@ impl MediaSourceProvider for KazumiRuleProvider {
         )?;
         let detail_doc = HtmlDoc::parse(&detail_html);
 
-        let roads_css = xpath_to_css(obj.get("chapterRoads").and_then(Value::as_str).unwrap_or(""));
+        let roads_css = xpath_to_css(
+            obj.get("chapterRoads")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
         let ch_res_css = xpath_to_css(
             obj.get("chapterResult")
                 .and_then(Value::as_str)
@@ -184,8 +206,10 @@ impl MediaSourceProvider for KazumiRuleProvider {
         }
 
         let mut items = Vec::new();
-        for (idx, (road_label, ep_label, ep_num, play_url)) in
-            episode_links.into_iter().take(MAX_KAZUMI_PLAY_FETCHES).enumerate()
+        for (idx, (road_label, ep_label, ep_num, play_url)) in episode_links
+            .into_iter()
+            .take(MAX_KAZUMI_PLAY_FETCHES)
+            .enumerate()
         {
             let Ok(play_html) = http_get_text(
                 &self.agent,
@@ -206,7 +230,10 @@ impl MediaSourceProvider for KazumiRuleProvider {
             } else {
                 SourceProtocol::Http
             };
-            let title = format!("[{}] {} - {} [{}]", self.name, subject_title, ep_label, road_label);
+            let title = format!(
+                "[{}] {} - {} [{}]",
+                self.name, subject_title, ep_label, road_label
+            );
             let parsed = parse_anime_title(&title);
 
             items.push(MediaSourceItem {
@@ -284,9 +311,7 @@ pub fn xpath_to_css(raw_xpath: &str) -> String {
     if xp.is_empty() || xp == "." || xp == "./" {
         return String::new();
     }
-    xp = xp
-        .trim_end_matches("/text()")
-        .trim_end_matches("text()");
+    xp = xp.trim_end_matches("/text()").trim_end_matches("text()");
     if let Some((left, _)) = xp.rsplit_once("/@") {
         xp = left;
     }
@@ -368,7 +393,8 @@ fn translate_xpath_step(step: &str) -> String {
     if s.is_empty() || s == "." || s == "text()" {
         return String::new();
     }
-    let re_contains = Regex::new(r#"\[contains\(@([a-zA-Z0-9_-]+)\s*,\s*['"]([^'"]+)['"]\)\]"#).ok();
+    let re_contains =
+        Regex::new(r#"\[contains\(@([a-zA-Z0-9_-]+)\s*,\s*['"]([^'"]+)['"]\)\]"#).ok();
     let re_attr_eq = Regex::new(r#"\[@([a-zA-Z0-9_-]+)\s*=\s*['"]([^'"]+)['"]\]"#).ok();
     let re_index = Regex::new(r#"\[(\d+)\]$"#).ok();
 

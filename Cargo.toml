@@ -34,7 +34,7 @@ nana-app-icon = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f
 nana-svg-raster = { git = "https://github.com/sena-nana/NanaUI.git", rev = "a8513f248af60407a2f94b451c2bb3427ccce410", default-features = false }
 
 # HTTP & serialization (ureq exact-pinned to align with NanaUI)
-ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "gzip", "socks-proxy", "win-system-proxy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 url = "2.5"

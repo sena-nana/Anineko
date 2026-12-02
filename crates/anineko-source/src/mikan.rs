@@ -62,6 +62,12 @@ impl MikanProvider {
         }
     }
 
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
+
     /// Builds the Mikan RSS search URL for `keyword`.
     pub fn build_search_url(&self, keyword: &str) -> Result<String, SourceError> {
         let mut url = Url::parse(&format!("{}/RSS/Search", self.base_url))

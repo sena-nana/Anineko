@@ -137,16 +137,20 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "anineko_plc_test_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("anineko_plc_test_{}_{nanos}", std::process::id()));
         let store = DiskPipelineCacheStore::new(dir.clone());
         assert!(store.load_stem("dx12").is_none());
         store.save_stem("dx12", b"shader-cache-v1");
-        assert_eq!(store.load_stem("dx12").as_deref(), Some(b"shader-cache-v1".as_slice()));
+        assert_eq!(
+            store.load_stem("dx12").as_deref(),
+            Some(b"shader-cache-v1".as_slice())
+        );
         store.save_stem("dx12", b"shader-cache-v2");
-        assert_eq!(store.load_stem("dx12").as_deref(), Some(b"shader-cache-v2".as_slice()));
+        assert_eq!(
+            store.load_stem("dx12").as_deref(),
+            Some(b"shader-cache-v2".as_slice())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

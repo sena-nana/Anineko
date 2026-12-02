@@ -2,6 +2,10 @@
 //! high-quality mpv scaling, Windows DXGI hardware/HDR display probing, and
 //! Auto HDR / HDR Passthrough / SDR Tone-Mapping orchestration.
 
+use anineko_core::{Anime4kPreset, AppPaths};
+
+use crate::anime4k::{format_mpv_glsl_shaders_list, materialize_anime4k_shaders};
+
 /// PCI vendor ID for NVIDIA GPUs (`0x10DE`).
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
@@ -24,6 +28,8 @@ pub enum SuperResolutionMode {
     /// Cross-GPU high-quality mpv shader scaling (`ewa_lanczossharp`, `ewa_lanczossoft`,
     /// `mitchell`, `sigmoid-upscaling=yes`).
     QualityScaler,
+    /// Anime4K GLSL shaders (`glsl-shaders`) applied on GPU-backed `libmpv`.
+    Anime4k(Anime4kPreset),
 }
 
 impl SuperResolutionMode {
@@ -33,6 +39,7 @@ impl SuperResolutionMode {
             Self::Off => "Off",
             Self::NvidiaVsr => "NVIDIA RTX VSR",
             Self::QualityScaler => "Quality Scaler",
+            Self::Anime4k(_) => "Anime4K GLSL",
         }
     }
 
@@ -42,6 +49,7 @@ impl SuperResolutionMode {
             Self::Off => "SR Off",
             Self::NvidiaVsr => "RTX VSR",
             Self::QualityScaler => "HQ Scale",
+            Self::Anime4k(_) => "Anime4K",
         }
     }
 }
@@ -248,6 +256,7 @@ pub fn build_enhancement_plan(
             options.push(("cscale", "bilinear".to_string()));
             options.push(("dscale", "mitchell".to_string()));
             options.push(("sigmoid-upscaling", "no".to_string()));
+            options.push(("glsl-shaders", String::new()));
             (
                 SuperResolutionMode::Off,
                 if opengl { "auto" } else { "auto-copy" },
@@ -257,6 +266,7 @@ pub fn build_enhancement_plan(
         }
         SuperResolutionMode::QualityScaler => {
             push_quality_scaler_options(&mut options);
+            options.push(("glsl-shaders", String::new()));
             (
                 SuperResolutionMode::QualityScaler,
                 if opengl { "auto" } else { "auto-copy" },
@@ -265,6 +275,7 @@ pub fn build_enhancement_plan(
             )
         }
         SuperResolutionMode::NvidiaVsr => {
+            options.push(("glsl-shaders", String::new()));
             if caps.is_nvidia_gpu {
                 let vf_str = nvidia_vsr_vf_string(vsr_quality);
                 // Keep high-quality residual viewport scaling alongside d3d11vpp.
@@ -288,6 +299,48 @@ pub fn build_enhancement_plan(
                     String::new(),
                     "QualityScaler (ewa_lanczossharp, VSR fallback)".to_string(),
                 )
+            }
+        }
+        SuperResolutionMode::Anime4k(preset) => {
+            push_quality_scaler_options(&mut options);
+            if !opengl {
+                options.push(("glsl-shaders", String::new()));
+                fallbacks.push(
+                    "Anime4K GLSL shaders require GPU/OpenGL rendering; falling back to QualityScaler"
+                        .to_string(),
+                );
+                (
+                    SuperResolutionMode::QualityScaler,
+                    "auto-copy",
+                    String::new(),
+                    "QualityScaler (CPU render Anime4K fallback)".to_string(),
+                )
+            } else {
+                let shaders_dir = AppPaths::resolve().shaders_dir();
+                match materialize_anime4k_shaders(&shaders_dir, preset) {
+                    Ok(paths) => {
+                        let joined = format_mpv_glsl_shaders_list(&paths);
+                        options.push(("glsl-shaders", joined));
+                        (
+                            SuperResolutionMode::Anime4k(preset),
+                            "auto",
+                            String::new(),
+                            format!("Anime4K {}", preset.label_zh()),
+                        )
+                    }
+                    Err(err) => {
+                        options.push(("glsl-shaders", String::new()));
+                        fallbacks.push(format!(
+                            "Failed to materialize Anime4K shaders ({err}); using QualityScaler"
+                        ));
+                        (
+                            SuperResolutionMode::QualityScaler,
+                            "auto",
+                            String::new(),
+                            "QualityScaler (Anime4K shader IO fallback)".to_string(),
+                        )
+                    }
+                }
             }
         }
     };

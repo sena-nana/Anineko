@@ -12,7 +12,9 @@ use crate::http::{
 use crate::xml::parse_xml;
 use crate::{DEFAULT_SOURCE_USER_AGENT, MediaSourceProvider, SourceError, SourceQuery};
 
-const VIDEO_EXTS: &[&str] = &[".mkv", ".mp4", ".avi", ".webm", ".ts", ".m2ts", ".mov", ".flv"];
+const VIDEO_EXTS: &[&str] = &[
+    ".mkv", ".mp4", ".avi", ".webm", ".ts", ".m2ts", ".mov", ".flv",
+];
 
 /// Jellyfin / Emby self-hosted media server provider.
 #[derive(Clone)]
@@ -59,6 +61,12 @@ impl JellyfinEmbyProvider {
             user_id,
             agent: default_source_agent(),
         }
+    }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
     }
 }
 
@@ -118,7 +126,12 @@ impl MediaSourceProvider for JellyfinEmbyProvider {
             "{base}/Shows/{}/Episodes?Fields=MediaSources,Path",
             encode_url_component(series_id)
         );
-        if let Some(uid) = self.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(uid) = self
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             eps_url.push_str(&format!("&UserId={}", encode_url_component(uid)));
         }
 
@@ -153,10 +166,7 @@ impl MediaSourceProvider for JellyfinEmbyProvider {
             {
                 continue;
             }
-            let ep_name = ep
-                .get("Name")
-                .and_then(Value::as_str)
-                .unwrap_or("Episode");
+            let ep_name = ep.get("Name").and_then(Value::as_str).unwrap_or("Episode");
             let ep_label = ep_num.map_or_else(
                 || ep_name.to_owned(),
                 |n| format!("{:02} - {ep_name}", n.round() as u32),
@@ -280,6 +290,12 @@ impl WebDavProvider {
             root_path: root_path.into(),
             agent: default_source_agent(),
         }
+    }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
     }
 
     fn auth_header(&self) -> Option<(String, String)> {
@@ -412,8 +428,7 @@ type WebDavEntry = (String, String, bool, Option<u64>);
 
 fn parse_webdav_propfind(xml: &str, base_url: &str) -> Result<Vec<WebDavEntry>, SourceError> {
     let roots = parse_xml(xml)?;
-    let parsed_base =
-        Url::parse(base_url).map_err(|err| SourceError::Parse(err.to_string()))?;
+    let parsed_base = Url::parse(base_url).map_err(|err| SourceError::Parse(err.to_string()))?;
     let mut out = Vec::new();
 
     for root in &roots {
@@ -422,11 +437,7 @@ fn parse_webdav_propfind(xml: &str, base_url: &str) -> Result<Vec<WebDavEntry>, 
     Ok(out)
 }
 
-fn collect_dav_responses(
-    node: &crate::xml::XmlNode,
-    base: &Url,
-    out: &mut Vec<WebDavEntry>,
-) {
+fn collect_dav_responses(node: &crate::xml::XmlNode, base: &Url, out: &mut Vec<WebDavEntry>) {
     if node.local_name().eq_ignore_ascii_case("response") {
         if let Some(href) = node.child_text("href")
             && let Ok(abs) = base.join(href.trim())
@@ -441,7 +452,13 @@ fn collect_dav_responses(
                         .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
                         .map(|s| {
                             url::form_urlencoded::parse(s.as_bytes())
-                                .map(|(k, v)| if v.is_empty() { k.into_owned() } else { format!("{k}={v}") })
+                                .map(|(k, v)| {
+                                    if v.is_empty() {
+                                        k.into_owned()
+                                    } else {
+                                        format!("{k}={v}")
+                                    }
+                                })
                                 .collect::<String>()
                         })
                         .unwrap_or_else(|| href.clone())
@@ -508,6 +525,12 @@ impl AlistProvider {
             agent: default_source_agent(),
         }
     }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
+        self.agent = agent;
+        self
+    }
 }
 
 impl MediaSourceProvider for AlistProvider {
@@ -517,7 +540,12 @@ impl MediaSourceProvider for AlistProvider {
 
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
         let mut headers = Vec::new();
-        if let Some(tok) = self.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(tok) = self
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             headers.push(("Authorization".into(), tok.to_owned()));
         }
 
@@ -540,8 +568,9 @@ impl MediaSourceProvider for AlistProvider {
             &req_body,
             &headers,
         )?;
-        let search_json: Value = serde_json::from_str(&search_resp)
-            .map_err(|err| SourceError::Parse(format!("{}: Alist 搜索 JSON 无效: {err}", self.name)))?;
+        let search_json: Value = serde_json::from_str(&search_resp).map_err(|err| {
+            SourceError::Parse(format!("{}: Alist 搜索 JSON 无效: {err}", self.name))
+        })?;
 
         let content = search_json
             .get("data")

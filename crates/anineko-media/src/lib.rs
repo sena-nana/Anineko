@@ -8,6 +8,7 @@
 
 #[cfg(windows)]
 pub mod angle;
+pub mod anime4k;
 pub mod enhancement;
 pub mod ffi;
 pub mod frame;
@@ -16,6 +17,7 @@ pub mod session;
 
 use thiserror::Error;
 
+pub use anime4k::{format_mpv_glsl_shaders_list, materialize_anime4k_shaders};
 pub use enhancement::{
     DisplayCapabilities, EnhancementStatus, HdrMode, MpvEnhancementPlan, NVIDIA_VENDOR_ID,
     SuperResolutionMode, VSR_QUALITY_DEFAULT, VSR_QUALITY_MAX, VSR_QUALITY_MIN,
@@ -63,6 +65,14 @@ pub enum PlaybackState {
     Ended,
 }
 
+/// Single media chapter parsed from `libmpv` `chapter-list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaChapter {
+    pub title: String,
+    pub start_secs: f64,
+    pub end_secs: Option<f64>,
+}
+
 /// UI-facing playback telemetry snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackSnapshot {
@@ -83,7 +93,9 @@ pub struct PlaybackSnapshot {
     pub render_mode: RenderPipelineMode,
     pub backend_state: PlayerBackendState,
     pub tracks: Vec<MediaTrack>,
+    pub active_audio_track: Option<i64>,
     pub active_subtitle_track: Option<i64>,
+    pub chapters: Vec<MediaChapter>,
     pub display_capabilities: DisplayCapabilities,
     pub enhancement_status: EnhancementStatus,
     pub error: Option<String>,
@@ -109,7 +121,9 @@ impl Default for PlaybackSnapshot {
             render_mode: RenderPipelineMode::SimulatedPreview,
             backend_state: PlayerBackendState::default(),
             tracks: Vec::new(),
+            active_audio_track: None,
             active_subtitle_track: None,
+            chapters: Vec::new(),
             display_capabilities: DisplayCapabilities::default(),
             enhancement_status: EnhancementStatus::default(),
             error: None,
@@ -400,6 +414,7 @@ mod tests {
             SuperResolutionMode::Off,
             SuperResolutionMode::NvidiaVsr,
             SuperResolutionMode::QualityScaler,
+            SuperResolutionMode::Anime4k(anineko_core::Anime4kPreset::ModeA),
         ];
         let hdr_modes = [
             HdrMode::Auto,
@@ -478,6 +493,22 @@ mod tests {
                                     "non-NVIDIA VSR must record fallback reason for {label}"
                                 );
                             }
+                        }
+                        SuperResolutionMode::Anime4k(preset) => {
+                            assert_eq!(
+                                plan.status.active_super_resolution,
+                                SuperResolutionMode::Anime4k(preset)
+                            );
+                            assert_eq!(plan.hwdec, "auto");
+                            assert!(plan.vf.is_empty());
+                            assert!(plan.option("glsl-shaders").is_some_and(|v| !v.is_empty()));
+                            // Software render (opengl = false) must degrade gracefully without panicking.
+                            let sw_plan = build_enhancement_plan(cfg, caps, false);
+                            assert_eq!(
+                                sw_plan.status.active_super_resolution,
+                                SuperResolutionMode::QualityScaler
+                            );
+                            assert!(sw_plan.status.fallback_reason.is_some());
                         }
                     }
 

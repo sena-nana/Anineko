@@ -516,6 +516,7 @@ fn bangumi_client_sends_user_agent_bearer_and_handles_endpoints_over_loopback() 
         user_agent: DEFAULT_USER_AGENT.to_owned(),
         access_token: Some("test-pat-token".to_owned()),
         timeout: Duration::from_secs(5),
+        proxy_url: None,
     });
 
     let cal = client.fetch_calendar().expect("calendar");

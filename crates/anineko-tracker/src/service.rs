@@ -155,6 +155,19 @@ impl TrackerService {
         }
     }
 
+    /// Updates the outbound HTTP/SOCKS5 proxy URL for live Bangumi requests.
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.client.set_proxy(proxy_url);
+        }
+    }
+
+    /// Returns a cloned [`BangumiClient`] reflecting the current token and proxy settings.
+    #[must_use]
+    pub fn client_snapshot(&self) -> Option<BangumiClient> {
+        self.state.read().ok().map(|g| g.client.clone())
+    }
+
     /// Returns whether the service is currently configured in explicit offline mode.
     #[must_use]
     pub fn is_offline_mode(&self) -> bool {

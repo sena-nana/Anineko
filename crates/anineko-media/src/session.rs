@@ -13,17 +13,18 @@ use crate::ffi::{
     self, MpvEventEndFile, MpvNode, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderFrameInfo,
     MpvRenderParam, end_file_reason, event_id, format, render_param,
 };
-use crate::{MediaError, MediaTrack, TrackKind};
+use crate::{MediaChapter, MediaError, MediaTrack, TrackKind};
 
 const BUFFER_ALIGN: usize = 64;
 
-/// Optional HTTP headers (`Referer`, `User-Agent`, custom headers) passed to `libmpv`
+/// Optional HTTP headers (`Referer`, `User-Agent`, custom headers, proxy) passed to `libmpv`
 /// when opening remote HTTP/HLS streaming URLs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaPlaybackHeaders {
     pub referer: Option<String>,
     pub user_agent: Option<String>,
     pub http_headers: Vec<(String, String)>,
+    pub http_proxy: Option<String>,
 }
 
 /// Low-level lifecycle events drained from `libmpv`.
@@ -298,14 +299,9 @@ impl MpvSession {
         if let Some(api) = self.api()
             && !self.dead
         {
-            let sanitize = |s: &str| -> String {
-                s.replace(['\r', '\n', '\0'], " ").trim().to_owned()
-            };
-            let referer = headers
-                .referer
-                .as_deref()
-                .map(sanitize)
-                .unwrap_or_default();
+            let sanitize =
+                |s: &str| -> String { s.replace(['\r', '\n', '\0'], " ").trim().to_owned() };
+            let referer = headers.referer.as_deref().map(sanitize).unwrap_or_default();
             let user_agent = headers
                 .user_agent
                 .as_deref()
@@ -329,6 +325,16 @@ impl MpvSession {
             let _ = set_mpv_property_string(api, self.mpv, "referrer", &referer);
             let _ = set_mpv_property_string(api, self.mpv, "user-agent", &user_agent);
             let _ = set_mpv_property_string(api, self.mpv, "http-header-fields", &header_fields);
+            let effective_proxy = if anineko_core::is_loopback_or_local_uri(uri) {
+                String::new()
+            } else {
+                headers
+                    .http_proxy
+                    .as_deref()
+                    .map(sanitize)
+                    .unwrap_or_default()
+            };
+            let _ = set_mpv_property_string(api, self.mpv, "http-proxy", &effective_proxy);
         }
         self.rendered_frame = false;
         self.command(&["loadfile", uri, "replace"])
@@ -389,6 +395,30 @@ impl MpvSession {
             }
             _ => self.command(&["set", "sid", "no"]),
         }
+    }
+
+    pub fn set_audio_track(&mut self, track_id: Option<i64>) -> Result<(), MediaError> {
+        match track_id {
+            Some(id) if id > 0 => {
+                let id_str = id.to_string();
+                self.command(&["set", "aid", &id_str])
+            }
+            _ => self.command(&["set", "aid", "no"]),
+        }
+    }
+
+    pub fn set_http_proxy(&mut self, proxy_url: Option<&str>) -> Result<(), MediaError> {
+        if self.dead {
+            return Ok(());
+        }
+        let Some(api) = self.api() else {
+            return Ok(());
+        };
+        let sanitized = proxy_url
+            .map(|s| s.replace(['\r', '\n', '\0'], " ").trim().to_owned())
+            .unwrap_or_default();
+        set_mpv_property_string(api, self.mpv, "http-proxy", &sanitized)
+            .map_err(MediaError::CommandFailed)
     }
 
     pub fn add_external_subtitle(&mut self, path_or_url: &str) -> Result<i64, MediaError> {
@@ -474,6 +504,30 @@ impl MpvSession {
             return Vec::new();
         }
         parse_track_list_node(&owned.node)
+    }
+
+    /// Queries `chapter-list` from `libmpv` and decodes chapters with inferred end timestamps.
+    #[must_use]
+    pub fn chapters(&self) -> Vec<MediaChapter> {
+        if self.dead {
+            return Vec::new();
+        }
+        let Some(api) = self.api() else {
+            return Vec::new();
+        };
+        let mut owned = OwnedMpvNode::new(api);
+        let code = unsafe {
+            (api.get_property)(
+                self.mpv,
+                c"chapter-list".as_ptr(),
+                format::NODE,
+                (&mut owned.node as *mut MpvNode).cast::<c_void>(),
+            )
+        };
+        if code != 0 || owned.node.format != format::NODE_ARRAY {
+            return Vec::new();
+        }
+        parse_chapter_list_node(&owned.node, self.duration())
     }
 
     pub fn poll_event(&mut self) -> Option<MpvSessionEvent> {
@@ -969,6 +1023,46 @@ fn parse_track_list_node(node: &MpvNode) -> Vec<MediaTrack> {
     tracks
 }
 
+fn parse_chapter_list_node(node: &MpvNode, total_duration: Option<f64>) -> Vec<MediaChapter> {
+    if node.format != format::NODE_ARRAY {
+        return Vec::new();
+    }
+    let Some(list) = (unsafe { node.u.list.as_ref() }) else {
+        return Vec::new();
+    };
+    if list.values.is_null() || list.num <= 0 {
+        return Vec::new();
+    }
+    let mut chapters = Vec::with_capacity(list.num as usize);
+    for idx in 0..list.num as usize {
+        let item = unsafe { &*list.values.add(idx) };
+        if item.format != format::NODE_MAP {
+            continue;
+        }
+        let Some(start) = node_map_double(item, "time") else {
+            continue;
+        };
+        if !start.is_finite() || start < 0.0 {
+            continue;
+        }
+        let title = node_map_string(item, "title").unwrap_or_default();
+        chapters.push(MediaChapter {
+            title,
+            start_secs: start,
+            end_secs: None,
+        });
+    }
+    for i in 0..chapters.len() {
+        let end = if i + 1 < chapters.len() {
+            Some(chapters[i + 1].start_secs)
+        } else {
+            total_duration.filter(|d| d.is_finite() && *d > chapters[i].start_secs)
+        };
+        chapters[i].end_secs = end;
+    }
+    chapters
+}
+
 fn node_map_field<'a>(node: &'a MpvNode, key: &str) -> Option<&'a MpvNode> {
     if node.format != format::NODE_MAP {
         return None;
@@ -1010,6 +1104,15 @@ fn node_map_int(node: &MpvNode, key: &str) -> Option<i64> {
     match field.format {
         format::INT64 => Some(unsafe { field.u.int64 }),
         format::DOUBLE => Some(unsafe { field.u.double } as i64),
+        _ => None,
+    }
+}
+
+fn node_map_double(node: &MpvNode, key: &str) -> Option<f64> {
+    let field = node_map_field(node, key)?;
+    match field.format {
+        format::DOUBLE => Some(unsafe { field.u.double }),
+        format::INT64 => Some(unsafe { field.u.int64 } as f64),
         _ => None,
     }
 }
@@ -1137,6 +1240,16 @@ where
                         && hdr_passthrough_failed.is_none() =>
                 {
                     hdr_passthrough_failed = Some(format!("{name}={value}: {err}"));
+                }
+                ("glsl-shaders", val) if !val.is_empty() => {
+                    let _ = setter("glsl-shaders", "");
+                    status.active_super_resolution = SuperResolutionMode::QualityScaler;
+                    status.active_filter_summary =
+                        "QualityScaler (Anime4K GLSL runtime fallback)".to_string();
+                    append_fallback(
+                        &mut status.fallback_reason,
+                        format!("libmpv rejected glsl-shaders ({err}); using QualityScaler"),
+                    );
                 }
                 _ => {
                     // Non-fatal optional scaler/color hint rejected by this libmpv build.

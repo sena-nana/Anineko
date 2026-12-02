@@ -11,7 +11,9 @@ use anineko_app::{
     compact_display_path, file_priority_label, format_bytes, format_ep, format_eta, format_speed,
     resolve_task_local_video_path,
 };
-use anineko_core::{DownloadState, DownloadTaskSnapshot, SpeedLimitMode, StorageIntent};
+use anineko_core::{
+    DownloadState, DownloadTaskSnapshot, RssRuleKind, SpeedLimitMode, StorageIntent,
+};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
 use nana_ui::runtime::view::{self, IntoView, progress, select, signal, switch};
@@ -49,6 +51,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 
     let main_area: view::AnyView = if app.download_filter == DownloadFilter::ArchivedLibrary {
         build_archived_library_body(app)
+    } else if app.download_filter == DownloadFilter::RssSubscriptions {
+        build_rss_subscriptions_body(app)
     } else if app.cache_inspector_open {
         let table_pane = build_task_table(app);
         let inspector_pane = build_inspector(app);
@@ -553,6 +557,292 @@ fn table_row_style(is_header: bool) -> NodeStyle {
     l.border_sides.right_width = Some(0.0);
     l.theme.border_bottom_width = Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
     style
+}
+
+fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
+    let poll_pills = capsule_tab_bar(
+        [15_u32, 30, 60]
+            .into_iter()
+            .map(|mins| CapsuleTabItem {
+                label: format!("{mins} 分钟"),
+                icon: None,
+                active: app.rss_store.poll_interval_mins == mins,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetRssPollIntervalMins(mins));
+                }),
+            })
+            .collect(),
+    );
+    let win_toast_sig = signal(app.rss_store.windows_notifications_enabled);
+
+    let header_bar = view::widget(surface_panel(10.0).with_layout(|l| {
+        l.padding_left = Some(LengthSpec::Px(16.0));
+        l.padding_right = Some(LengthSpec::Px(16.0));
+        l.padding_top = Some(LengthSpec::Px(12.0));
+        l.padding_bottom = Some(LengthSpec::Px(12.0));
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((view::widget(Stack::row(12.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::SpaceBetween;
+    }))
+    .children((
+        view::widget(Stack::row(12.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(styled_text(
+                "定时轮询间隔",
+                TypeRole::Meta,
+                TextWeight::Semibold,
+                None,
+                None,
+            )),
+            poll_pills,
+            view::widget(muted_text("Windows 原生通知")),
+            switch("")
+                .model(win_toast_sig)
+                .on_cx::<ToggleChanged>(|_, ev, cx| {
+                    send_action(cx, AppAction::SetRssWindowsNotifications(ev.checked))
+                }),
+        )),
+        view::widget(Stack::row(8.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        }))
+        .children((
+            view::widget(
+                secondary_button(
+                    if app.rss_poll_busy {
+                        "正在检查…"
+                    } else {
+                        "立即检查更新"
+                    },
+                    ControlSize::Small,
+                )
+                .icon(REFRESH_ICON),
+            )
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::TriggerRssCheckNow)),
+            view::widget(primary_button("新建 RSS 规则", ControlSize::Small).icon(PLUS_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::OpenRssRuleDialog(None));
+            }),
+        )),
+    )),));
+
+    let rules_panel = if app.rss_store.rules.is_empty() {
+        view::widget(surface_panel(10.0).with_layout(|l| {
+            l.padding_top = Some(LengthSpec::Px(32.0));
+            l.padding_bottom = Some(LengthSpec::Px(32.0));
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            view::widget(styled_text(
+                "暂无 RSS 自动追新规则",
+                TypeRole::Section,
+                TextWeight::Medium,
+                Some(SemanticColorRole::Muted),
+                Some(1),
+            )),
+            view::widget(muted_text(
+                "可在番剧观看页点击「自动追新」一键订阅，或点击右上角「新建 RSS 规则」添加全局或单番订阅。",
+            )),
+        ))
+        .into_any()
+    } else {
+        let rows: Vec<view::AnyView> = app
+            .rss_store
+            .rules
+            .iter()
+            .map(|rule| {
+                let id_toggle = rule.id.clone();
+                let id_edit = rule.id.clone();
+                let id_delete = rule.id.clone();
+                let en_sig = signal(rule.enabled);
+                let kind_badge = match &rule.kind {
+                    RssRuleKind::SingleAnime { min_episode, .. } => accent_pill_badge(
+                        format!("追新 ≥ 第 {} 话", format_ep(*min_episode)),
+                        false,
+                    ),
+                    RssRuleKind::GlobalFeed => quiet_badge(
+                        "全局 RSS",
+                        SemanticColorRole::Subtle,
+                        SemanticColorRole::Muted,
+                    ),
+                };
+                let action_badge = quiet_badge(
+                    rule.action.label_zh(),
+                    SemanticColorRole::Subtle,
+                    SemanticColorRole::Muted,
+                );
+                let mut detail_parts = Vec::new();
+                match &rule.rss_url {
+                    Some(u) if !u.trim().is_empty() => {
+                        detail_parts.push(compact_display_path(u, 48))
+                    }
+                    _ => detail_parts.push("复用已启用 BT 聚合源".to_owned()),
+                }
+                if let Some(f) = &rule.preferred_fansub
+                    && !f.trim().is_empty()
+                {
+                    detail_parts.push(format!("字幕组: {f}"));
+                }
+                if let Some(r) = &rule.preferred_resolution
+                    && !r.trim().is_empty()
+                {
+                    detail_parts.push(r.clone());
+                }
+                if !rule.include_regex.trim().is_empty() {
+                    detail_parts.push(format!("包含 /{}/", rule.include_regex.trim()));
+                }
+                if !rule.exclude_regex.trim().is_empty() {
+                    detail_parts.push(format!("排除 /{}/", rule.exclude_regex.trim()));
+                }
+
+                let info_col = view::widget(Stack::column(4.0).with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }))
+                .children((
+                    view::widget(Stack::row(8.0).with_layout(|l| {
+                        l.align_items = AlignSpec::Center;
+                    }))
+                    .children((
+                        view::widget(styled_text(
+                            rule.name.clone(),
+                            TypeRole::CardTitle,
+                            TextWeight::Semibold,
+                            None,
+                            Some(1),
+                        )),
+                        kind_badge,
+                        action_badge,
+                    )),
+                    view::widget(muted_text(detail_parts.join(" · "))),
+                ));
+
+                let controls = view::widget(Stack::row(8.0).with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }))
+                .children((
+                    view::widget(secondary_button("编辑", ControlSize::Small)).on_cx::<Activate>(
+                        move |_, _, cx| {
+                            send_action(cx, AppAction::OpenRssRuleDialog(Some(id_edit.clone())));
+                        },
+                    ),
+                    view::widget(ghost_button("删除", ControlSize::Small).icon(TRASH_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::DeleteRssRule(id_delete.clone()));
+                        }),
+                    switch("")
+                        .model(en_sig)
+                        .on_cx::<ToggleChanged>(move |_, _, cx| {
+                            send_action(cx, AppAction::ToggleRssRuleEnabled(id_toggle.clone()));
+                        }),
+                ));
+
+                view::widget(subtle_row(12.0, 14.0, 10.0))
+                    .children((info_col, controls))
+                    .into_any()
+            })
+            .collect();
+
+        view::widget(surface_panel(8.0).with_layout(|l| {
+            l.padding_left = Some(LengthSpec::Px(14.0));
+            l.padding_right = Some(LengthSpec::Px(14.0));
+            l.padding_top = Some(LengthSpec::Px(14.0));
+            l.padding_bottom = Some(LengthSpec::Px(14.0));
+        }))
+        .children(rows)
+        .into_any()
+    };
+
+    let hits_panel = if app.rss_store.seen_episodes.is_empty() {
+        None
+    } else {
+        let hit_rows: Vec<view::AnyView> = app
+            .rss_store
+            .seen_episodes
+            .iter()
+            .take(20)
+            .map(|seen| {
+                let meta = format!(
+                    "v{} · 评分 {} · {}",
+                    seen.revision,
+                    seen.score,
+                    if seen.download_id.is_some() {
+                        "已入库下载"
+                    } else {
+                        "已记录命中"
+                    }
+                );
+                view::widget(subtle_row(10.0, 12.0, 8.0))
+                    .children((
+                        view::widget(Stack::column(2.0).with_layout(|l| {
+                            l.flex_grow = Some(1.0);
+                            l.min_width = Some(LengthSpec::Px(0.0));
+                        }))
+                        .children((
+                            view::widget(styled_text(
+                                seen.title.clone(),
+                                TypeRole::Body,
+                                TextWeight::Medium,
+                                None,
+                                Some(1),
+                            )),
+                            view::widget(muted_text(meta)),
+                        )),
+                        accent_pill_badge(seen.episode_key.clone(), false),
+                    ))
+                    .into_any()
+            })
+            .collect();
+
+        Some(
+            view::widget(surface_panel(8.0).with_layout(|l| {
+                l.padding_left = Some(LengthSpec::Px(14.0));
+                l.padding_right = Some(LengthSpec::Px(14.0));
+                l.padding_top = Some(LengthSpec::Px(14.0));
+                l.padding_bottom = Some(LengthSpec::Px(14.0));
+            }))
+            .with(|col| {
+                col.add(view::widget(styled_text(
+                    format!(
+                        "最近命中与洗版记录（共 {} 条）",
+                        app.rss_store.seen_episodes.len()
+                    ),
+                    TypeRole::CardTitle,
+                    TextWeight::Semibold,
+                    None,
+                    Some(1),
+                )));
+                for row in hit_rows {
+                    col.add(row);
+                }
+            })
+            .into_any(),
+        )
+    };
+
+    let mut content_col = vec![header_bar.into_any(), rules_panel];
+    if let Some(hp) = hits_panel {
+        content_col.push(hp);
+    }
+
+    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("RSS 追新规则");
+    {
+        let l = Arc::make_mut(&mut scroll.style.layout);
+        l.width = Some(LengthSpec::Fill);
+        l.flex_grow = Some(1.0);
+        l.flex_shrink = Some(1.0);
+        l.min_height = Some(LengthSpec::Px(0.0));
+    }
+    view::widget(scroll)
+        .children(
+            (view::widget(Stack::column(12.0).width(LengthSpec::Fill)).children(content_col),),
+        )
+        .into_any()
 }
 
 fn build_task_table(app: &AninekoApp) -> view::AnyView {

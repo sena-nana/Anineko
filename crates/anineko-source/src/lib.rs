@@ -13,6 +13,7 @@ pub mod media_server;
 pub mod mikan;
 pub mod online;
 pub mod rss;
+pub mod rss_engine;
 pub mod scorer;
 pub mod xml;
 
@@ -22,26 +23,30 @@ use thiserror::Error;
 pub use aggregator::{AggregatedSources, ProviderFailure, SourceAggregator};
 pub use animeko::{
     AnimekoJsonApiProvider, AnimekoWebSelectorProvider, fetch_animeko_subscription,
-    parse_animeko_sources_json,
+    fetch_animeko_subscription_with_proxy, parse_animeko_sources_json,
 };
 pub use bt_sites::{
     AcgRipProvider, AnimesGardenProvider, BangumiMoeProvider, DEFAULT_ACGRIP_BASE,
     DEFAULT_ANIMES_GARDEN_BASE, DEFAULT_BANGUMI_MOE_BASE, DEFAULT_COMICAT_BASE,
-    DEFAULT_KISSSUB_BASE, DEFAULT_NYAA_BASE, KisssubProvider, NyaaProvider,
-    parse_acgrip_rss, parse_animes_garden_json, parse_bangumi_moe_json, parse_kisssub_rss,
-    parse_nyaa_rss,
+    DEFAULT_KISSSUB_BASE, DEFAULT_NYAA_BASE, KisssubProvider, NyaaProvider, parse_acgrip_rss,
+    parse_animes_garden_json, parse_bangumi_moe_json, parse_kisssub_rss, parse_nyaa_rss,
 };
 pub use custom_api::{CustomHttpApiProvider, parse_custom_api_json};
 pub use dmhy::{DEFAULT_DMHY_BASE, DmhyProvider, parse_dmhy_rss};
+pub use http::default_source_agent_with_proxy;
 pub use kazumi::{KazumiRuleProvider, xpath_to_css};
 pub use media_server::{AlistProvider, JellyfinEmbyProvider, WebDavProvider};
 pub use mikan::{DEFAULT_MIKAN_BASE, MikanProvider, parse_mikan_rss};
 pub use online::{
     MockHlsAdapter, OnlineSourceAdapter, OnlineSourceProvider, OnlineStreamCandidate,
 };
-pub use rss::{GenericRssProvider, parse_generic_rss_or_atom};
+pub use rss::{GenericRssProvider, fetch_rss_feed_with_agent, parse_generic_rss_or_atom};
+pub use rss_engine::{
+    RssMatchDecision, RssMatchedCandidate, evaluate_rss_candidates, normalize_rss_episode_key,
+};
 pub use scorer::{
     ScoreBreakdown, SourcePreference, apply_score, rank_source_items, score_source_item,
+    score_source_item_with_memory,
 };
 
 /// Default User-Agent used for external RSS/feed HTTP requests.

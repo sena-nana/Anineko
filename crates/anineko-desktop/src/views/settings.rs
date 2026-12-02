@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use anineko_app::{AninekoApp, AppAction, SourceDialogTab};
 use anineko_core::{
-    HdrPreference, SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
+    Anime4kPreset, HdrPreference, ProxyMode, ProxyProtocol, SuperResolutionPreference,
+    ThemePreference, WindowMaterialPreference, resolve_system_proxy_url,
 };
 use nana_ui::runtime::view::{
     self, IntoView, group_row, select, settings_group, settings_row, signal, switch,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, LengthSpec, ScrollAxes, ScrollView, SelectChanged,
-    SelectOption, SemanticColorRole, Stack, ToggleChanged,
+    SelectOption, SemanticColorRole, Stack, TextChanged, TextInput, ToggleChanged,
 };
 use nana_ui::theme::{TextWeight, TypeRole};
 
@@ -359,7 +360,49 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 );
             }),
         },
+        CapsuleTabItem {
+            label: "Anime4K GLSL".into(),
+            icon: Some(GPU_ICON),
+            active: current_vsr == SuperResolutionPreference::Anime4k,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetSuperResolution(SuperResolutionPreference::Anime4k),
+                );
+            }),
+        },
     ]);
+
+    let current_a4k_preset = app.settings.player.anime4k_preset;
+    let anime4k_preset_pills = capsule_tab_bar(
+        Anime4kPreset::all()
+            .into_iter()
+            .map(|preset| CapsuleTabItem {
+                label: preset.short_label_zh().into(),
+                icon: None,
+                active: current_a4k_preset == preset,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetAnime4kPreset(preset));
+                }),
+            })
+            .collect(),
+    );
+
+    let auto_skip_sig = signal(app.settings.player.auto_skip_op_ed);
+    let current_fixed_skip = app.settings.player.fixed_skip_secs;
+    let fixed_skip_pills = capsule_tab_bar(
+        [60u32, 85, 90]
+            .into_iter()
+            .map(|secs| CapsuleTabItem {
+                label: format!("{secs}s"),
+                icon: None,
+                active: current_fixed_skip == secs,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetFixedSkipSecs(secs));
+                }),
+            })
+            .collect(),
+    );
 
     let current_vsr_level = app.settings.player.vsr_quality.clamp(1, 4);
     let vsr_level_pills = capsule_tab_bar(
@@ -411,6 +454,44 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         },
     ]);
 
+    let default_speed = app.settings.player.default_speed;
+    let speed_pills = capsule_tab_bar(
+        [0.75_f64, 1.0, 1.25, 1.5, 2.0]
+            .into_iter()
+            .map(|spd| CapsuleTabItem {
+                label: if (spd - 1.0).abs() < 0.01 {
+                    "1.0x".into()
+                } else if (spd * 10.0).fract().abs() < 0.05 {
+                    format!("{spd:.1}x")
+                } else {
+                    format!("{spd:.2}x")
+                },
+                icon: None,
+                active: (default_speed - spd).abs() < 0.02,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetDefaultPlaybackSpeed(spd));
+                }),
+            })
+            .collect(),
+    );
+
+    let auto_next_sig = signal(app.settings.player.auto_play_next);
+    let auto_mark_sig = signal(app.settings.player.auto_mark_watched);
+    let current_threshold = app.settings.player.auto_mark_watched_threshold;
+    let threshold_pills = capsule_tab_bar(
+        [0.75_f32, 0.85, 0.90, 0.95]
+            .into_iter()
+            .map(|th| CapsuleTabItem {
+                label: format!("{}%", (th * 100.0).round() as u32),
+                icon: None,
+                active: (current_threshold - th).abs() < 0.02,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetAutoMarkThreshold(th));
+                }),
+            })
+            .collect(),
+    );
+
     let player_group = settings_group(
         Some("Windows DX12 播放器管线 (libmpv · RTX VSR · Auto HDR)".into()),
         vec![
@@ -428,16 +509,69 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     ),
             ),
             group_row(
+                settings_row("默认播放倍速")
+                    .hint(Some(Arc::from(
+                        "新开剧集时自动应用默认倍速（播放页支持 0.5x–2.0x 与快捷键即时切换）",
+                    )))
+                    .control(speed_pills),
+            ),
+            group_row(
+                settings_row("播完自动连播下一话")
+                    .hint(Some(Arc::from(
+                        "单集结束时弹出 5 秒倒计时悬浮条，支持取消或立即播放下一话",
+                    )))
+                    .control(switch("").model(auto_next_sig).on_cx::<ToggleChanged>(
+                        |_, ev, cx| send_action(cx, AppAction::SetAutoPlayNext(ev.checked)),
+                    )),
+            ),
+            group_row(
+                settings_row("达到阈值自动点格子（标为已看）")
+                    .hint(Some(Arc::from(
+                        "播放进度达到设定百分比时自动标记本话为已看（同步云端或本地进度）",
+                    )))
+                    .control(switch("").model(auto_mark_sig).on_cx::<ToggleChanged>(
+                        |_, ev, cx| send_action(cx, AppAction::SetAutoMarkWatched(ev.checked)),
+                    )),
+            ),
+            group_row(
+                settings_row("自动点格子进度阈值")
+                    .hint(Some(Arc::from("推荐 85%：避开片尾曲与下集预告干扰")))
+                    .control(threshold_pills),
+            ),
+            group_row(
                 settings_row("硬件与显示器能力检测")
                     .hint(Some(Arc::from(capability_hint)))
                     .control(capability_badges),
             ),
             group_row(
-                settings_row("超分辨率（NVIDIA RTX VSR / 高质量缩放）")
+                settings_row("超分辨率（NVIDIA RTX VSR / Anime4K / 高质量缩放）")
                     .hint(Some(Arc::from(
-                        "NVIDIA RTX 显卡启用 D3D11 VSR 硬件超分，非 RTX 环境自动安全回退高质量缩放",
+                        "支持 NVIDIA RTX D3D11 VSR、Anime4K GLSL 着色器与高质量缩放，不兼容时自动安全回退",
                     )))
                     .control(vsr_pills),
+            ),
+            group_row(
+                settings_row("Anime4K 着色器预设")
+                    .hint(Some(Arc::from(
+                        "仅在超分辨率选择「Anime4K GLSL」时注入 libmpv GLSL 着色器管线",
+                    )))
+                    .control(anime4k_preset_pills),
+            ),
+            group_row(
+                settings_row("自动跳过 OP / ED")
+                    .hint(Some(Arc::from(
+                        "优先使用 MKV 章节与 AniSkip 社区时间轴，检测到 OP/ED 区间后自动跳转（快捷键 K 手动跳过）",
+                    )))
+                    .control(switch("").model(auto_skip_sig).on_cx::<ToggleChanged>(
+                        |_, ev, cx| send_action(cx, AppAction::SetAutoSkipOpEd(ev.checked)),
+                    )),
+            ),
+            group_row(
+                settings_row("无章节/数据时固定跳过时长")
+                    .hint(Some(Arc::from(
+                        "当剧集缺少章节与 AniSkip 数据时按固定秒数提供「跳过片头」能力",
+                    )))
+                    .control(fixed_skip_pills),
             ),
             group_row(
                 settings_row("VSR 锐化等级 (1–4)")
@@ -457,6 +591,207 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     )
     .inset();
 
+    // Network Proxy Settings Group
+    let proxy = &app.settings.proxy;
+    let proxy_mode_pills = capsule_tab_bar(vec![
+        CapsuleTabItem {
+            label: "直连".into(),
+            icon: None,
+            active: proxy.mode == ProxyMode::Direct,
+            on_select: Box::new(|cx| send_action(cx, AppAction::SetProxyMode(ProxyMode::Direct))),
+        },
+        CapsuleTabItem {
+            label: "系统代理".into(),
+            icon: None,
+            active: proxy.mode == ProxyMode::System,
+            on_select: Box::new(|cx| send_action(cx, AppAction::SetProxyMode(ProxyMode::System))),
+        },
+        CapsuleTabItem {
+            label: "自定义代理".into(),
+            icon: None,
+            active: proxy.mode == ProxyMode::Custom,
+            on_select: Box::new(|cx| send_action(cx, AppAction::SetProxyMode(ProxyMode::Custom))),
+        },
+    ]);
+
+    let bt_socks_sig = signal(proxy.apply_to_bt_socks5);
+    let test_btn = view::widget(
+        secondary_button(
+            if app.proxy_test_busy {
+                "测试中…"
+            } else {
+                "测试连通性"
+            },
+            ControlSize::Small,
+        )
+        .icon(REFRESH_ICON),
+    )
+    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::TestProxyConnectivity));
+
+    let test_status = if app.proxy_test_busy {
+        accent_pill_badge("正在探测 Bangumi / AniSkip / RSS 连通性…", false)
+    } else if let Some(res) = &app.proxy_test_result {
+        if res.success {
+            let label = match res.latency_ms {
+                Some(ms) => format!("可用 · {ms} ms"),
+                None => "可用".to_owned(),
+            };
+            emerald_pill_badge(label)
+        } else {
+            warning_pill_badge(res.message.clone())
+        }
+    } else {
+        quiet_badge(
+            "未测试",
+            SemanticColorRole::Subtle,
+            SemanticColorRole::Muted,
+        )
+    };
+
+    let mut proxy_rows = vec![group_row(
+        settings_row("全局网络代理模式")
+            .hint(Some(Arc::from(match proxy.mode {
+                ProxyMode::Direct => {
+                    "所有 HTTP 请求、封面加载与远程播放直连网络；本地回环流始终直连"
+                }
+                ProxyMode::System => {
+                    "自动读取 Windows 系统代理配置（IE/WinHTTP），本地回环流自动绕过"
+                }
+                ProxyMode::Custom => "使用下方自定义 HTTP / SOCKS5 代理，本地回环流始终绕过",
+            })))
+            .control(proxy_mode_pills),
+    )];
+
+    if proxy.mode == ProxyMode::System {
+        let sys_label =
+            resolve_system_proxy_url().unwrap_or_else(|| "当前系统未启用 HTTP 代理".into());
+        proxy_rows.push(group_row(
+            settings_row("检测到的 Windows 系统代理")
+                .hint(Some(Arc::from("修改系统设置后可重新点击「系统代理」刷新")))
+                .control(quiet_badge(
+                    sys_label,
+                    SemanticColorRole::Subtle,
+                    SemanticColorRole::Muted,
+                )),
+        ));
+    }
+
+    if proxy.mode == ProxyMode::Custom {
+        let proto_pills = capsule_tab_bar(vec![
+            CapsuleTabItem {
+                label: "HTTP".into(),
+                icon: None,
+                active: proxy.protocol == ProxyProtocol::Http,
+                on_select: Box::new(|cx| {
+                    send_action(cx, AppAction::SetProxyProtocol(ProxyProtocol::Http))
+                }),
+            },
+            CapsuleTabItem {
+                label: "SOCKS5".into(),
+                icon: None,
+                active: proxy.protocol == ProxyProtocol::Socks5,
+                on_select: Box::new(|cx| {
+                    send_action(cx, AppAction::SetProxyProtocol(ProxyProtocol::Socks5))
+                }),
+            },
+        ]);
+        proxy_rows.push(group_row(settings_row("代理协议").control(proto_pills)));
+
+        let host_sig = signal(proxy.host.clone());
+        let port_sig = signal(proxy.port.to_string());
+        let host_input = view::widget(
+            TextInput::new("")
+                .placeholder("127.0.0.1")
+                .size(ControlSize::Small),
+        )
+        .model(host_sig)
+        .on_cx::<TextChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetProxyHost(ev.value.as_str().to_owned()));
+        });
+        let port_input = view::widget(
+            TextInput::new("")
+                .placeholder("7890")
+                .size(ControlSize::Small),
+        )
+        .model(port_sig)
+        .on_cx::<TextChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetProxyPort(ev.value.as_str().to_owned()));
+        });
+        let host_port_controls = view::widget(Stack::row(8.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.width = Some(LengthSpec::Px(260.0));
+        }))
+        .children((host_input, port_input));
+        proxy_rows.push(group_row(
+            settings_row("代理服务器地址与端口")
+                .hint(Some(Arc::from("例如 127.0.0.1 与 7890")))
+                .control(host_port_controls),
+        ));
+
+        let user_sig = signal(proxy.username.clone());
+        let pass_sig = signal(proxy.password.clone());
+        let user_input = view::widget(
+            TextInput::new("")
+                .placeholder("用户名（可选）")
+                .size(ControlSize::Small),
+        )
+        .model(user_sig)
+        .on_cx::<TextChanged>(|_, ev, cx| {
+            send_action(
+                cx,
+                AppAction::SetProxyUsername(ev.value.as_str().to_owned()),
+            );
+        });
+        let pass_input = view::widget(
+            TextInput::new("")
+                .placeholder("密码（可选）")
+                .size(ControlSize::Small),
+        )
+        .model(pass_sig)
+        .on_cx::<TextChanged>(|_, ev, cx| {
+            send_action(
+                cx,
+                AppAction::SetProxyPassword(ev.value.as_str().to_owned()),
+            );
+        });
+        let auth_controls = view::widget(Stack::row(8.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.width = Some(LengthSpec::Px(260.0));
+        }))
+        .children((user_input, pass_input));
+        proxy_rows.push(group_row(
+            settings_row("代理认证（可选）").control(auth_controls),
+        ));
+    }
+
+    proxy_rows.push(group_row(
+        settings_row("BT 下载引擎走 SOCKS5 代理")
+            .hint(Some(Arc::from(
+                "仅当配置为 SOCKS5 代理时向 librqbit 传递出站代理（本地流网关始终直连）",
+            )))
+            .control(
+                switch("")
+                    .model(bt_socks_sig)
+                    .on_cx::<ToggleChanged>(|_, ev, cx| {
+                        send_action(cx, AppAction::SetProxyBtSocks5(ev.checked))
+                    }),
+            ),
+    ));
+    proxy_rows.push(group_row(
+        settings_row("代理连通性探测")
+            .hint(Some(Arc::from(
+                "向 Bangumi API 发起轻量探测以验证当前代理设置是否畅通",
+            )))
+            .control(
+                view::widget(Stack::row(8.0).with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((test_status, test_btn)),
+            ),
+    ));
+
+    let proxy_group = settings_group(Some("网络代理与连接探测".into()), proxy_rows).inset();
+
     // 4. Streaming & Animeko-Compatible Data Sources Group
     let source_toolbar = view::widget(Stack::row(6.0).with_layout(|l| {
         l.align_items = AlignSpec::Center;
@@ -465,11 +800,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((
         view::widget(primary_button("导入 Animeko 订阅", ControlSize::Small).icon(LINK_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
-                );
-            }),
+            send_action(
+                cx,
+                AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+            );
+        }),
         view::widget(secondary_button("导入规则 JSON", ControlSize::Small)).on_cx::<Activate>(
             |_, _, cx| {
                 send_action(cx, AppAction::OpenSourceDialog(SourceDialogTab::RuleJson));
@@ -477,12 +812,15 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ),
         view::widget(secondary_button("本地 .json", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-                cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
-            }),
+            cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
+        }),
         view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenSourceDialog(SourceDialogTab::CustomServer));
-            }),
+            send_action(
+                cx,
+                AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+            );
+        }),
         view::widget(secondary_button("刷新订阅", ControlSize::Small).icon(REFRESH_ICON))
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AppAction::RefreshAllSourceSubscriptions);
@@ -494,13 +832,62 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ),
     ));
 
-    let mut source_rows = vec![group_row(
-        settings_row("导入与添加数据源")
-            .hint(Some(Arc::from(
-                "兼容 Animeko 订阅（web-selector / json-api / rss）、Kazumi 规则、Jellyfin/Emby/WebDAV/Alist、HTTP API 与 Mikan/DMHY",
-            )))
-            .control(source_toolbar),
-    )];
+    let pref_fansub_sig = signal(app.settings.preferred_fansub_groups.join(", "));
+    let pref_sub_sig = signal(app.settings.preferred_subtitle_langs.join(", "));
+    let pref_fansub_input = view::widget(Stack::row(0.0).with_layout(|l| {
+        l.width = Some(LengthSpec::Px(240.0));
+    }))
+    .children((view::widget(
+        TextInput::new("")
+            .placeholder("例如 LoliHouse, ANi, 桜都")
+            .size(ControlSize::Small),
+    )
+    .model(pref_fansub_sig)
+    .on_cx::<TextChanged>(|_, ev, cx| {
+        send_action(
+            cx,
+            AppAction::SetPreferredFansubGroups(ev.value.as_str().to_owned()),
+        );
+    }),));
+    let pref_sub_input = view::widget(Stack::row(0.0).with_layout(|l| {
+        l.width = Some(LengthSpec::Px(240.0));
+    }))
+    .children((view::widget(
+        TextInput::new("")
+            .placeholder("例如 CHS, CHT, 简繁内嵌")
+            .size(ControlSize::Small),
+    )
+    .model(pref_sub_sig)
+    .on_cx::<TextChanged>(|_, ev, cx| {
+        send_action(
+            cx,
+            AppAction::SetPreferredSubtitleLangs(ev.value.as_str().to_owned()),
+        );
+    }),));
+
+    let mut source_rows = vec![
+        group_row(
+            settings_row("导入与添加数据源")
+                .hint(Some(Arc::from(
+                    "兼容 Animeko 订阅（web-selector / json-api / rss）、Kazumi 规则、Jellyfin/Emby/WebDAV/Alist、HTTP API 与 Mikan/DMHY",
+                )))
+                .control(source_toolbar),
+        ),
+        group_row(
+            settings_row("首选字幕组（逗号分隔）")
+                .hint(Some(Arc::from(
+                    "命中首选字幕组的数据源会在选集评分排序时获得优先加分",
+                )))
+                .control(pref_fansub_input),
+        ),
+        group_row(
+            settings_row("首选字幕语言（逗号分隔）")
+                .hint(Some(Arc::from(
+                    "例如 CHS / CHT / JP，影响默认自动选源与排名权重",
+                )))
+                .control(pref_sub_input),
+        ),
+    ];
 
     for sub in &app.settings.source_subscriptions {
         let sub_id_toggle = sub.id.clone();
@@ -509,7 +896,10 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         let sub_sig = signal(sub.enabled);
 
         let status_badge = if let Some(err) = &sub.last_error {
-            warning_pill_badge(format!("异常: {}", err.chars().take(18).collect::<String>()))
+            warning_pill_badge(format!(
+                "异常: {}",
+                err.chars().take(18).collect::<String>()
+            ))
         } else if sub.last_updated_unix.is_some() {
             emerald_pill_badge(format!("已同步 · {} 源", sub.source_count))
         } else {
@@ -538,15 +928,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     );
                 },
             ),
-            switch("").model(sub_sig).on_cx::<ToggleChanged>(move |_, ev, cx| {
-                send_action(
-                    cx,
-                    AppAction::ToggleSourceSubscription {
-                        id: sub_id_toggle.clone(),
-                        enabled: ev.checked,
-                    },
-                );
-            }),
+            switch("")
+                .model(sub_sig)
+                .on_cx::<ToggleChanged>(move |_, ev, cx| {
+                    send_action(
+                        cx,
+                        AppAction::ToggleSourceSubscription {
+                            id: sub_id_toggle.clone(),
+                            enabled: ev.checked,
+                        },
+                    );
+                }),
         ));
 
         source_rows.push(group_row(
@@ -584,15 +976,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     send_action(cx, AppAction::RemoveStreamingSource(src_id_remove.clone()));
                 },
             ),
-            switch("").model(src_sig).on_cx::<ToggleChanged>(move |_, ev, cx| {
-                send_action(
-                    cx,
-                    AppAction::ToggleStreamingSource {
-                        id: src_id_toggle.clone(),
-                        enabled: ev.checked,
-                    },
-                );
-            }),
+            switch("")
+                .model(src_sig)
+                .on_cx::<ToggleChanged>(move |_, ev, cx| {
+                    send_action(
+                        cx,
+                        AppAction::ToggleStreamingSource {
+                            id: src_id_toggle.clone(),
+                            enabled: ev.checked,
+                        },
+                    );
+                }),
         ));
 
         source_rows.push(group_row(
@@ -650,6 +1044,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((
         header,
         appearance_group,
+        proxy_group,
         sources_group,
         download_group,
         player_group,

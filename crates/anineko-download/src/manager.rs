@@ -69,6 +69,8 @@ pub struct DownloadManagerConfig {
     pub enable_stream_bridge: bool,
     /// Optional explicit override for `LibrqbitEngineConfig`.
     pub torrent_engine_config: Option<LibrqbitEngineConfig>,
+    /// Optional SOCKS5 proxy URL (`socks5://...`) passed to `librqbit` when enabled.
+    pub socks5_proxy_url: Option<String>,
 }
 
 impl DownloadManagerConfig {
@@ -82,6 +84,7 @@ impl DownloadManagerConfig {
             enable_torrent_engine: true,
             enable_stream_bridge: true,
             torrent_engine_config: None,
+            socks5_proxy_url: None,
         }
     }
 
@@ -596,6 +599,7 @@ impl DownloadManager {
                     enable_upnp: config.settings.enable_upnp,
                     persistence_dir: Some(config.paths.data_dir.join("rqbit_session")),
                     initial_limits,
+                    socks5_proxy_url: config.socks5_proxy_url.clone(),
                     ..LibrqbitEngineConfig::default()
                 });
             bt_cfg.initial_limits = initial_limits;
@@ -1400,9 +1404,9 @@ impl ManagerActor {
 
         if delete_files
             && let Some(save_dir) = record_save_dir
-            && save_dir
-                .parent()
-                .is_some_and(|p| p == self.domains.stream_cache_dir || p == self.domains.permanent_library_dir)
+            && save_dir.parent().is_some_and(|p| {
+                p == self.domains.stream_cache_dir || p == self.domains.permanent_library_dir
+            })
         {
             // Only remove if now empty so unrelated files are never deleted.
             let _ = std::fs::remove_dir(&save_dir);
@@ -1832,6 +1836,7 @@ mod tests {
             persistence_dir: None,
             enable_listener: false,
             initial_limits: EffectiveRateLimit::unlimited(),
+            socks5_proxy_url: None,
         })
         .await
         .expect("start librqbit engine");
@@ -2093,6 +2098,7 @@ mod tests {
             persistence_dir: None,
             enable_listener: false,
             initial_limits: EffectiveRateLimit::unlimited(),
+            socks5_proxy_url: None,
         });
 
         let handle = DownloadManager::start(cfg).await.expect("start manager");

@@ -11,22 +11,30 @@ pub mod services;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use anineko_core::storage::{load_json_versioned, save_json_atomic};
 use anineko_core::{
-    AirDay, AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus,
-    DemoCatalog, DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState,
-    DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference, MediaSourceItem,
-    PieceState, PlayerSettings, ScheduleDay, ScheduleEntry, SourceProtocol,
-    SourceSubscriptionConfig, SpeedLimitMode, StorageError, StorageIntent, StreamingSourceConfig,
-    SubjectImages, SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
-    default_streaming_sources, format_jellyfin_episode_path, parse_anime_title,
+    AirDay, Anime4kPreset, AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject,
+    CollectionStatus, DemoCatalog, DownloadBackendKind, DownloadFileEntry, DownloadId,
+    DownloadState, DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference,
+    LocalTrackingState, MediaSourceItem, PieceState, PlayerSettings, ProxyMode, ProxyProtocol,
+    RssRuleAction, RssRuleKind, RssSeenEpisodeRecord, RssSubscriptionRule, RssSubscriptionStore,
+    ScheduleDay, ScheduleEntry, SourceMemoryStore, SourceProtocol, SourceSubscriptionConfig,
+    SpeedLimitMode, StorageError, StorageIntent, StreamingSourceConfig, SubjectImages,
+    SubjectSourceMemory, SuperResolutionPreference, ThemePreference, WatchHistoryEntry,
+    WindowMaterialPreference, default_streaming_sources, format_jellyfin_episode_path,
+    parse_anime_title,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot, available_disk_space_bytes};
-use anineko_media::MediaPlaybackHeaders;
-use anineko_source::{SourceQuery, parse_animeko_sources_json};
+use anineko_media::{MediaChapter, MediaPlaybackHeaders, MediaTrack};
+use anineko_source::{
+    RssMatchDecision, SourcePreference, SourceQuery, parse_animeko_sources_json,
+    score_source_item_with_memory,
+};
 use anineko_tracker::{
-    SearchSort, SearchSubjectsRequest, season_air_date_bounds, year_air_date_bounds,
+    SearchSort, SearchSubjectsRequest, extract_skip_segments_from_chapters, season_air_date_bounds,
+    year_air_date_bounds,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,16 +43,26 @@ pub use anineko_core::{
     LocalLibraryOrigin, LocalLibraryViewMode, LocalMediaItem,
     SuperResolutionPreference as CoreSuperResolutionPreference,
 };
-pub use anineko_media::{PlaybackState, VideoBackendKind, VideoFrameSlot};
-pub use anineko_tracker::{AnimeSubject, BangumiSort};
+pub use anineko_media::{PlaybackState, TrackKind, VideoBackendKind, VideoFrameSlot};
+pub use anineko_tracker::{
+    AnimeSubject, BangumiSort, SkipSegment, SkipSegmentKind, SkipSegmentSource,
+};
 pub use live::{LiveRuntimeConfig, LiveServiceHooks};
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
 pub use services::{
     AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DiscoverQueryRequest,
     DiscoverQueryResponse, DiscoverQueryTarget, DownloadAsyncEvent, LocalLibraryScanResult,
-    NoopServiceHooks, SourcesQueryResponse, SubscriptionAsyncEvent,
+    NoopServiceHooks, PendingSystemNotification, ProxyTestResult, RssPollResult,
+    SkipSegmentsResponse, SourcesQueryResponse, SubscriptionAsyncEvent,
 };
+
+const LOCAL_TRACKING_SCHEMA_VERSION: u32 = 1;
+const WATCH_HISTORY_SCHEMA_VERSION: u32 = 1;
+const RSS_STORE_SCHEMA_VERSION: u32 = 1;
+const MAX_WATCH_HISTORY_ITEMS: usize = 200;
+const MAX_RSS_SEEN_ITEMS: usize = 500;
+pub const PLAYBACK_SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 /// Strongly-typed Bangumi subject identifier.
 pub type SubjectId = u64;
@@ -504,6 +522,10 @@ impl EnhancementTelemetry {
             SuperResolutionPreference::Off => (false, "VSR 关".to_owned()),
             SuperResolutionPreference::NvidiaVsr => (true, format!("RTX VSR L{quality}")),
             SuperResolutionPreference::QualityScaler => (true, "高质量缩放".to_owned()),
+            SuperResolutionPreference::Anime4k => (
+                true,
+                format!("Anime4K {}", settings.anime4k_preset.label_zh()),
+            ),
         };
         let (hdr_active, hdr_effective_label) = match settings.hdr_mode {
             HdrPreference::Auto => (true, "Auto HDR".to_owned()),
@@ -555,6 +577,12 @@ impl EnhancementTelemetry {
                 self.vsr_effective_label = "高质量缩放".to_owned();
                 self.fallback_reason = None;
             }
+            SuperResolutionPreference::Anime4k => {
+                self.vsr_active = true;
+                self.vsr_effective_label =
+                    format!("Anime4K {}", settings.anime4k_preset.label_zh());
+                self.fallback_reason = None;
+            }
         }
         match settings.hdr_mode {
             HdrPreference::Auto => {
@@ -597,11 +625,12 @@ pub enum DownloadFilter {
     Completed,
     Paused,
     ArchivedLibrary,
+    RssSubscriptions,
 }
 
 impl DownloadFilter {
     #[must_use]
-    pub const fn all() -> [Self; 7] {
+    pub const fn all() -> [Self; 8] {
         [
             Self::All,
             Self::Downloading,
@@ -610,6 +639,7 @@ impl DownloadFilter {
             Self::Completed,
             Self::Paused,
             Self::ArchivedLibrary,
+            Self::RssSubscriptions,
         ]
     }
 
@@ -623,6 +653,7 @@ impl DownloadFilter {
             Self::Completed => "已完成",
             Self::Paused => "已暂停",
             Self::ArchivedLibrary => "已归档媒体库",
+            Self::RssSubscriptions => "RSS 追新",
         }
     }
 
@@ -642,6 +673,7 @@ impl DownloadFilter {
             Self::Completed => task.state == DownloadState::Completed,
             Self::Paused => task.state == DownloadState::Paused,
             Self::ArchivedLibrary => task.hardlink_target.is_some(),
+            Self::RssSubscriptions => false,
         }
     }
 }
@@ -741,57 +773,59 @@ pub fn fetch_bangumi_hydration(
 
     std::thread::scope(|s| {
         for _ in 0..HYDRATION_WORKERS {
-            s.spawn(|| loop {
-                let next = jobs.lock().ok().and_then(|mut q| q.pop_front());
-                let Some(task) = next else {
-                    break;
-                };
-                match task {
-                    HydrationTask::Calendar => {
-                        if let Some(cal) = services.fetch_live_calendar()
-                            && let Ok(mut guard) = calendar_res.lock()
-                        {
-                            *guard = Some(cal);
+            s.spawn(|| {
+                loop {
+                    let next = jobs.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(task) = next else {
+                        break;
+                    };
+                    match task {
+                        HydrationTask::Calendar => {
+                            if let Some(cal) = services.fetch_live_calendar()
+                                && let Ok(mut guard) = calendar_res.lock()
+                            {
+                                *guard = Some(cal);
+                            }
                         }
-                    }
-                    HydrationTask::Trending => {
-                        if let Some(items) = services.fetch_live_trending(25)
-                            && let Ok(mut guard) = trending_res.lock()
-                        {
-                            *guard = items;
+                        HydrationTask::Trending => {
+                            if let Some(items) = services.fetch_live_trending(25)
+                                && let Ok(mut guard) = trending_res.lock()
+                            {
+                                *guard = items;
+                            }
                         }
-                    }
-                    HydrationTask::Season(slot, year, quarter, limit) => {
-                        if let Some(items) =
-                            services.fetch_live_season(year, quarter, BangumiSort::Heat, limit)
-                            && let Ok(mut guard) = seasonal_res[slot].lock()
-                        {
-                            *guard = items;
+                        HydrationTask::Season(slot, year, quarter, limit) => {
+                            if let Some(items) =
+                                services.fetch_live_season(year, quarter, BangumiSort::Heat, limit)
+                                && let Ok(mut guard) = seasonal_res[slot].lock()
+                            {
+                                *guard = items;
+                            }
                         }
-                    }
-                    HydrationTask::TopRanked => {
-                        let req = SearchSubjectsRequest::anime("").with_sort(BangumiSort::Rank);
-                        if let Some(items) = services.search_bangumi_request(&req, 20)
-                            && let Ok(mut guard) = rank_res.lock()
-                        {
-                            *guard = items;
+                        HydrationTask::TopRanked => {
+                            let req = SearchSubjectsRequest::anime("").with_sort(BangumiSort::Rank);
+                            if let Some(items) = services.search_bangumi_request(&req, 20)
+                                && let Ok(mut guard) = rank_res.lock()
+                            {
+                                *guard = items;
+                            }
                         }
-                    }
-                    HydrationTask::Genre => {
-                        let req = SearchSubjectsRequest::anime("")
-                            .with_sort(BangumiSort::Heat)
-                            .with_tag("奇幻");
-                        if let Some(items) = services.search_bangumi_request(&req, 15)
-                            && let Ok(mut guard) = genre_res.lock()
-                        {
-                            *guard = items;
+                        HydrationTask::Genre => {
+                            let req = SearchSubjectsRequest::anime("")
+                                .with_sort(BangumiSort::Heat)
+                                .with_tag("奇幻");
+                            if let Some(items) = services.search_bangumi_request(&req, 15)
+                                && let Ok(mut guard) = genre_res.lock()
+                            {
+                                *guard = items;
+                            }
                         }
-                    }
-                    HydrationTask::Detail(id) => {
-                        if let Some(sub) = services.fetch_subject_detail(id)
-                            && let Ok(mut guard) = details_res.lock()
-                        {
-                            guard.push(sub);
+                        HydrationTask::Detail(id) => {
+                            if let Some(sub) = services.fetch_subject_detail(id)
+                                && let Ok(mut guard) = details_res.lock()
+                            {
+                                guard.push(sub);
+                            }
                         }
                     }
                 }
@@ -903,8 +937,37 @@ pub struct PlaybackSession {
     pub buffer_speed_bps: u64,
     pub volume: f32,
     pub muted: bool,
+    pub speed: f64,
+    pub tracks: Vec<MediaTrack>,
+    pub active_audio_track: Option<i64>,
+    pub active_subtitle_track: Option<i64>,
+    pub chapters: Vec<MediaChapter>,
+    pub aniskip_segments: Vec<SkipSegment>,
+    pub skip_segments: Vec<SkipSegment>,
+    pub active_skip_segment: Option<SkipSegment>,
+    pub auto_skipped_keys: HashSet<String>,
+    pub auto_marked_current_ep: bool,
+    pub auto_next_countdown_secs: Option<f32>,
+    pub last_resume_saved_at_secs: f64,
     pub backend: VideoBackendKind,
     pub enhancement: EnhancementTelemetry,
+}
+
+/// Active compact overlay popover opened from the Watch transport bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WatchOverlayPanel {
+    #[default]
+    None,
+    Speed,
+    Tracks,
+    Enhancement,
+}
+
+/// Summary of unauthenticated local tracking progress available to merge after Bangumi login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBangumiMergeSummary {
+    pub collection_count: usize,
+    pub watched_episode_count: usize,
 }
 
 /// Alias matching UI view-model terminology for active playback + enhancement telemetry.
@@ -1015,6 +1078,7 @@ pub enum AppAction {
 
     // 我的追番 (Tracking)
     SetCollectionTab(CollectionStatus),
+    OpenTrackingHistoryTab,
     SetTrackingViewMode(TrackingViewMode),
     SetSubjectCollection {
         subject_id: SubjectId,
@@ -1026,6 +1090,11 @@ pub enum AppAction {
         status: EpisodeStatus,
     },
     QuickCheckInNext(SubjectId),
+    ResumeWatchHistory(String),
+    RemoveWatchHistoryEntry(String),
+    ClearWatchHistory,
+    ConfirmMergeLocalToBangumi,
+    DismissLocalBangumiMerge,
 
     // Unified Watch Page
     PlayEpisode {
@@ -1041,6 +1110,17 @@ pub enum AppAction {
     SetVolume(f32),
     AdjustVolume(f32),
     ToggleMute,
+    SetPlaybackSpeed(f64),
+    CyclePlaybackSpeed(isize),
+    SelectAudioTrack(Option<i64>),
+    SelectSubtitleTrack(Option<i64>),
+    CycleAudioTrack,
+    CycleSubtitleTrack,
+    AddExternalSubtitle(String),
+    ToggleWatchOverlayPanel(WatchOverlayPanel),
+    CloseWatchOverlayPanel,
+    CancelAutoNext,
+    TriggerAutoNextNow,
     PlayNextEpisode,
     PlayPreviousEpisode,
     SelectWatchSideTab(WatchSideTab),
@@ -1169,9 +1249,22 @@ pub enum AppAction {
     SetDx12ZeroCopy(bool),
     SetSuperResolution(SuperResolutionPreference),
     SetVsrQuality(u8),
+    SetAnime4kPreset(Anime4kPreset),
     SetHdrMode(HdrPreference),
     CycleSuperResolution,
     CycleHdrMode,
+    SetDefaultPlaybackSpeed(f64),
+    SetAutoPlayNext(bool),
+    SetAutoMarkWatched(bool),
+    SetAutoMarkThreshold(f32),
+    SetProxyMode(ProxyMode),
+    SetProxyProtocol(ProxyProtocol),
+    SetProxyHost(String),
+    SetProxyPort(String),
+    SetProxyUsername(String),
+    SetProxyPassword(String),
+    SetProxyBtSocks5(bool),
+    TestProxyConnectivity,
     SetDhtEnabled(bool),
     SetStreamCacheQuota(u32),
     SetStreamCacheDir(String),
@@ -1179,6 +1272,34 @@ pub enum AppAction {
     ResetDownloadDirsToDefault,
     SaveSettings,
     ReloadSettings,
+
+    // RSS Auto-Follow Subscriptions
+    QuickFollowCurrentAnimeRss,
+    OpenRssRuleDialog(Option<String>),
+    CloseRssRuleDialog,
+    SaveRssRule(Box<RssSubscriptionRule>),
+    DeleteRssRule(String),
+    ToggleRssRuleEnabled(String),
+    TriggerRssCheckNow,
+    SetRssPollIntervalMins(u32),
+    SetRssWindowsNotifications(bool),
+
+    // Source Memory, Filters & Preferences
+    SetWatchSourceSearchQuery(String),
+    TriggerWatchSourceCustomSearch,
+    SaveWatchSourceAlias,
+    SetWatchSourceProtocolFilter(Option<SourceProtocol>),
+    SetWatchSourceResolutionFilter(Option<String>),
+    SetWatchSourceSubtitleFilter(Option<String>),
+    SetWatchSourceFansubFilter(Option<String>),
+    ClearWatchSourceFilters,
+    SetPreferredFansubGroups(String),
+    SetPreferredSubtitleLangs(String),
+
+    // 3-Tier Skip OP/ED
+    SkipOpEd,
+    SetAutoSkipOpEd(bool),
+    SetFixedSkipSecs(u32),
 }
 
 /// Granular change flags returned by [`AninekoApp::tick_live_services_detailed`].
@@ -1317,7 +1438,11 @@ pub struct AninekoApp {
 
     // 我的追番 (Tracking) state
     pub selected_collection_tab: CollectionStatus,
+    pub tracking_show_history: bool,
     pub tracking_view_mode: TrackingViewMode,
+    pub local_tracking: LocalTrackingState,
+    pub watch_history: Vec<WatchHistoryEntry>,
+    pub pending_local_bangumi_merge: Option<LocalBangumiMergeSummary>,
 
     // Unified Watch page state
     pub playback: PlaybackSession,
@@ -1326,6 +1451,13 @@ pub struct AninekoApp {
     pub episode_display_mode: EpisodeDisplayMode,
     pub watch_viewport_mode: WatchViewportMode,
     pub watch_stage_hovered: bool,
+    pub watch_overlay_panel: WatchOverlayPanel,
+    pub source_memory: SourceMemoryStore,
+    pub watch_source_search_query: String,
+    pub watch_source_protocol_filter: Option<SourceProtocol>,
+    pub watch_source_resolution_filter: Option<String>,
+    pub watch_source_subtitle_filter: Option<String>,
+    pub watch_source_fansub_filter: Option<String>,
 
     // 缓存 (Downloads & Local Library) state
     pub selected_download_id: Option<DownloadId>,
@@ -1368,9 +1500,19 @@ pub struct AninekoApp {
     pub command_query: String,
     pub new_download_dialog_open: bool,
     pub new_download_draft: NewDownloadDraft,
+    pub rss_store: RssSubscriptionStore,
+    pub rss_rule_dialog_open: bool,
+    pub rss_editing_rule: Option<RssSubscriptionRule>,
+    pub rss_poll_busy: bool,
+    last_rss_poll_at: Option<Instant>,
+    notified_rss_complete_uris: HashSet<String>,
+    pending_system_notifications: Vec<PendingSystemNotification>,
+    pub proxy_test_busy: bool,
+    pub proxy_test_result: Option<ProxyTestResult>,
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
     next_task_seq: u64,
+    last_live_tick_at: Option<Instant>,
 
     // Pluggable live service integration hooks
     services: Arc<dyn AppServiceHooks>,
@@ -1477,6 +1619,18 @@ impl AninekoApp {
                 buffer_speed_bps: 0,
                 volume: settings.player.volume,
                 muted: false,
+                speed: settings.player.default_speed.clamp(0.25, 4.0),
+                tracks: Vec::new(),
+                active_audio_track: None,
+                active_subtitle_track: None,
+                chapters: Vec::new(),
+                aniskip_segments: Vec::new(),
+                skip_segments: Vec::new(),
+                active_skip_segment: None,
+                auto_skipped_keys: HashSet::new(),
+                auto_marked_current_ep: false,
+                auto_next_countdown_secs: None,
+                last_resume_saved_at_secs: 0.0,
                 backend: if settings.player.prefer_dx12_zero_copy {
                     VideoBackendKind::Dx12ZeroCopy
                 } else {
@@ -1510,6 +1664,37 @@ impl AninekoApp {
                 buffer_speed_bps: 8_420_000,
                 volume: settings.player.volume,
                 muted: false,
+                speed: settings.player.default_speed.clamp(0.25, 4.0),
+                tracks: vec![
+                    MediaTrack {
+                        id: 1,
+                        kind: TrackKind::Audio,
+                        title: Some("日语原声 (AAC 2.0)".into()),
+                        lang: Some("jpn".into()),
+                        codec: Some("aac".into()),
+                        selected: true,
+                        external: false,
+                    },
+                    MediaTrack {
+                        id: 1,
+                        kind: TrackKind::Subtitle,
+                        title: Some("简日双语 (ASS)".into()),
+                        lang: Some("chs".into()),
+                        codec: Some("ass".into()),
+                        selected: true,
+                        external: false,
+                    },
+                ],
+                active_audio_track: Some(1),
+                active_subtitle_track: Some(1),
+                chapters: Vec::new(),
+                aniskip_segments: Vec::new(),
+                skip_segments: Vec::new(),
+                active_skip_segment: None,
+                auto_skipped_keys: HashSet::new(),
+                auto_marked_current_ep: false,
+                auto_next_countdown_secs: None,
+                last_resume_saved_at_secs: 412.5,
                 backend: VideoBackendKind::Dx12ZeroCopy,
                 enhancement,
             }
@@ -1576,13 +1761,24 @@ impl AninekoApp {
             pending_index_query_id: None,
             pending_genre_query_id: None,
             selected_collection_tab: CollectionStatus::Watching,
+            tracking_show_history: false,
             tracking_view_mode: TrackingViewMode::PosterGrid,
+            local_tracking: LocalTrackingState::default(),
+            watch_history: Vec::new(),
+            pending_local_bangumi_merge: None,
             playback,
             player_unavailable_reason,
             watch_side_tab: WatchSideTab::Episodes,
             episode_display_mode: EpisodeDisplayMode::List,
             watch_viewport_mode: WatchViewportMode::Normal,
             watch_stage_hovered: false,
+            watch_overlay_panel: WatchOverlayPanel::None,
+            source_memory: SourceMemoryStore::default(),
+            watch_source_search_query: String::new(),
+            watch_source_protocol_filter: None,
+            watch_source_resolution_filter: None,
+            watch_source_subtitle_filter: None,
+            watch_source_fansub_filter: None,
             selected_download_id,
             download_filter: DownloadFilter::All,
             download_search: String::new(),
@@ -1617,9 +1813,19 @@ impl AninekoApp {
             command_query: String::new(),
             new_download_dialog_open: false,
             new_download_draft: NewDownloadDraft::default(),
+            rss_store: RssSubscriptionStore::default(),
+            rss_rule_dialog_open: false,
+            rss_editing_rule: None,
+            rss_poll_busy: false,
+            last_rss_poll_at: None,
+            notified_rss_complete_uris: HashSet::new(),
+            pending_system_notifications: Vec::new(),
+            proxy_test_busy: false,
+            proxy_test_result: None,
             toasts: Vec::new(),
             next_toast_id: 1,
             next_task_seq: 100,
+            last_live_tick_at: None,
             services,
         };
         if is_live && let Some(dl_snap) = app.services.poll_download_manager_snapshot() {
@@ -1675,6 +1881,7 @@ impl AninekoApp {
                 app.bangumi_oauth_client_id = client_id;
             }
             app.playback.volume = app.settings.player.volume;
+            app.playback.speed = app.settings.player.default_speed.clamp(0.25, 4.0);
             app.playback
                 .enhancement
                 .sync_from_settings(&app.settings.player);
@@ -1682,6 +1889,8 @@ impl AninekoApp {
                 .on_video_enhancement_changed(&app.settings.player);
             app.services
                 .on_streaming_sources_changed(&app.settings.streaming_sources);
+            app.services.on_proxy_changed(&app.settings.proxy);
+            app.services.on_source_preferences_changed(&app.settings);
             if let Some(telemetry) = app.services.query_enhancement_telemetry() {
                 app.playback.enhancement = telemetry;
             }
@@ -1703,6 +1912,9 @@ impl AninekoApp {
         if app.services.is_live_bangumi_service() {
             app.hydrate_from_cached_bangumi_state();
         }
+        app.load_local_tracking_and_history();
+        app.load_rss_store();
+        app.load_source_memory();
         app.request_local_library_rescan(false);
         Ok(app)
     }
@@ -1731,7 +1943,8 @@ impl AninekoApp {
             .filter(|s| s.images.poster_url.starts_with("http"))
             .collect();
         trending_pool.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let trending_ids: Vec<SubjectId> = trending_pool.into_iter().take(25).map(|s| s.id).collect();
+        let trending_ids: Vec<SubjectId> =
+            trending_pool.into_iter().take(25).map(|s| s.id).collect();
 
         let mut ranked: Vec<&BangumiSubject> = subjects.iter().collect();
         ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
@@ -2178,6 +2391,10 @@ impl AninekoApp {
             }
         }
 
+        if changes.downloads_changed {
+            self.notify_completed_rss_downloads();
+        }
+
         changes
     }
 
@@ -2270,8 +2487,17 @@ impl AninekoApp {
                         self.playback.stream_uri = stream_uri.clone();
                         self.playback.download_id = Some(download_id);
                         self.playback.state = PlaybackState::Playing;
-                        self.services
-                            .on_playback_open(&stream_uri, subject_id, episode_id);
+                        let resume_at = (self.playback.position_secs > 5.0)
+                            .then_some(self.playback.position_secs);
+                        self.services.on_playback_open_at(
+                            &stream_uri,
+                            &MediaPlaybackHeaders::default(),
+                            subject_id,
+                            episode_id,
+                            resume_at,
+                        );
+                        self.services.on_playback_set_speed(self.playback.speed);
+                        self.record_watch_history_entry();
                         changes.playback_structural = true;
                     }
                 }
@@ -2299,8 +2525,16 @@ impl AninekoApp {
             }
         }
 
-        if self.playback.state == PlaybackState::Playing
-            && let Some(pb_snap) = self.services.poll_playback_snapshot()
+        let now = Instant::now();
+        let tick_dt_secs = self.last_live_tick_at.map_or(0.033, |prev| {
+            now.duration_since(prev).as_secs_f64().clamp(0.0, 1.0)
+        });
+        self.last_live_tick_at = Some(now);
+
+        if matches!(
+            self.playback.state,
+            PlaybackState::Playing | PlaybackState::Buffering
+        ) && let Some(pb_snap) = self.services.poll_playback_snapshot()
             && pb_snap.source.is_some()
         {
             let mut time_changed = false;
@@ -2326,8 +2560,130 @@ impl AninekoApp {
                 self.playback.backend = backend;
                 changes.playback_structural = true;
             }
+            if !pb_snap.tracks.is_empty() {
+                if self.playback.tracks != pb_snap.tracks {
+                    self.playback.tracks = pb_snap.tracks.clone();
+                    changes.playback_structural = true;
+                }
+                if self.playback.active_audio_track != pb_snap.active_audio_track {
+                    self.playback.active_audio_track = pb_snap.active_audio_track;
+                    changes.playback_structural = true;
+                }
+                if self.playback.active_subtitle_track != pb_snap.active_subtitle_track {
+                    self.playback.active_subtitle_track = pb_snap.active_subtitle_track;
+                    changes.playback_structural = true;
+                }
+            }
+            if !pb_snap.chapters.is_empty() && self.playback.chapters != pb_snap.chapters {
+                self.playback.chapters = pb_snap.chapters.clone();
+                self.recompute_skip_segments();
+                changes.playback_structural = true;
+            }
+            if self.playback.state == PlaybackState::Buffering
+                && pb_snap.state == PlaybackState::Playing
+            {
+                self.playback.state = PlaybackState::Playing;
+                self.recompute_skip_segments();
+                changes.playback_structural = true;
+            }
+            if pb_snap.state == PlaybackState::Ended && self.playback.state != PlaybackState::Ended
+            {
+                self.playback.state = PlaybackState::Ended;
+                self.save_current_playback_resume(true);
+                if self.settings.player.auto_play_next && self.can_step_episode(1) {
+                    self.playback.auto_next_countdown_secs = Some(f32::from(
+                        self.settings.player.auto_next_countdown_secs.max(1),
+                    ));
+                }
+                changes.playback_structural = true;
+            }
+
+            if self.playback.state == PlaybackState::Playing {
+                if (self.playback.position_secs - self.playback.last_resume_saved_at_secs).abs()
+                    >= 5.0
+                {
+                    self.save_current_playback_resume(true);
+                }
+                self.maybe_auto_mark_current_episode_watched();
+                if self.update_active_skip_segment() {
+                    changes.playback_structural = true;
+                }
+            }
+
             if time_changed && !changes.playback_structural {
                 changes.playback_time_only = true;
+            }
+        }
+
+        let aniskip_responses = self.services.poll_aniskip_responses();
+        if !aniskip_responses.is_empty() {
+            for resp in aniskip_responses {
+                if resp.subject_id == self.playback.subject_id
+                    && (resp.episode_number - self.playback.episode_number).abs() < 0.05
+                {
+                    self.playback.aniskip_segments = resp.segments;
+                    self.recompute_skip_segments();
+                    if self.update_active_skip_segment() {
+                        changes.playback_structural = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(remaining) = self.playback.auto_next_countdown_secs {
+            let prev_ceil = remaining.ceil() as i32;
+            let next = remaining - tick_dt_secs as f32;
+            if next <= 0.0 {
+                self.playback.auto_next_countdown_secs = None;
+                self.dispatch(AppAction::PlayNextEpisode);
+                changes.playback_structural = true;
+            } else {
+                self.playback.auto_next_countdown_secs = Some(next);
+                if (next.ceil() as i32) != prev_ceil {
+                    changes.playback_structural = true;
+                }
+            }
+        }
+
+        if let Some(proxy_res) = self.services.poll_proxy_test_result() {
+            self.proxy_test_busy = false;
+            let severity = if proxy_res.success {
+                ToastSeverity::Success
+            } else {
+                ToastSeverity::Error
+            };
+            self.push_toast(
+                if proxy_res.success {
+                    "网络代理连通性测试通过"
+                } else {
+                    "网络代理连通性测试失败"
+                },
+                Some(proxy_res.message.clone()),
+                severity,
+            );
+            self.proxy_test_result = Some(proxy_res);
+            changes.bangumi_changed = true;
+        }
+
+        let rss_results = self.services.poll_rss_results();
+        if !rss_results.is_empty() {
+            self.rss_poll_busy = false;
+            if self.apply_rss_poll_results(rss_results) {
+                changes.downloads_changed = true;
+            }
+        }
+        if self.services.is_live_runtime()
+            && !self.rss_poll_busy
+            && self.rss_store.rules.iter().any(|r| r.enabled)
+        {
+            let interval = std::time::Duration::from_secs(
+                u64::from(self.rss_store.poll_interval_mins.max(1)) * 60,
+            );
+            if self
+                .last_rss_poll_at
+                .is_none_or(|last| last.elapsed() >= interval)
+            {
+                self.trigger_rss_poll_now(false);
             }
         }
 
@@ -2367,10 +2723,12 @@ impl AninekoApp {
                     sid == resp.subject_id && (ep - resp.episode_number).abs() < 0.05
                 });
                 if matches_target && (is_live || !resp.items.is_empty()) {
+                    let mut items = resp.items;
+                    self.apply_source_memory_bonus(resp.subject_id, &mut items);
                     self.sources_subject_id = Some(resp.subject_id);
                     self.sources_episode = Some(resp.episode_number);
                     self.last_source_failures = resp.failures;
-                    self.catalog.sources = resp.items;
+                    self.catalog.sources = items;
                     changes.sources_changed = true;
 
                     if is_live
@@ -2628,6 +2986,14 @@ impl AninekoApp {
         if !orig_name.trim().is_empty() && orig_name.trim() != title.trim() {
             query = query.with_fallback_keyword(orig_name);
         }
+        if let Some(mem) = self.source_memory.subjects.get(&subject_id) {
+            for alias in &mem.custom_search_aliases {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty() {
+                    query = query.with_fallback_keyword(trimmed.to_owned());
+                }
+            }
+        }
         if let Some(ep) = episode {
             query = query.with_episode(ep);
         }
@@ -2639,7 +3005,8 @@ impl AninekoApp {
             self.pending_sources_target = Some((subject_id, ep_num));
             return true;
         }
-        if let Some(items) = self.services.query_sources(&query) {
+        if let Some(mut items) = self.services.query_sources(&query) {
+            self.apply_source_memory_bonus(subject_id, &mut items);
             self.sources_subject_id = Some(subject_id);
             self.sources_episode = Some(ep_num);
             self.catalog.sources = items;
@@ -2826,30 +3193,39 @@ impl AninekoApp {
             }
             AppAction::SetCollectionTab(status) => {
                 self.selected_collection_tab = status;
+                self.tracking_show_history = false;
+            }
+            AppAction::OpenTrackingHistoryTab => {
+                self.tracking_show_history = true;
             }
             AppAction::SetTrackingViewMode(mode) => {
                 self.tracking_view_mode = mode;
             }
             AppAction::SetSubjectCollection { subject_id, status } => {
-                if self.services.is_live_bangumi_service() && !self.settings.bangumi.connected {
-                    self.push_toast(
-                        "请先登录 Bangumi 账号",
-                        Some("登录后即可同步真实追番收藏与进度".into()),
-                        ToastSeverity::Warning,
-                    );
-                    return;
-                }
-                let title = if let Some(subject) = self.subject_mut(subject_id) {
+                let is_cloud = self.settings.bangumi.connected;
+                let subject_clone = if let Some(subject) = self.subject_mut(subject_id) {
                     subject.collection = Some(status);
-                    Some(subject.display_title().to_owned())
+                    Some(subject.clone())
                 } else {
                     None
                 };
-                if let Some(title) = title {
+                if let Some(subject) = subject_clone {
+                    let title = subject.display_title().to_owned();
                     self.bump_catalog_revision();
-                    self.services.on_collection_updated(subject_id, status);
-                    let detail = if self.settings.bangumi.connected {
+                    if is_cloud || !self.services.is_live_bangumi_service() {
+                        self.services.on_collection_updated(subject_id, status);
+                    }
+                    if !is_cloud {
+                        self.local_tracking.collections.insert(subject_id, status);
+                        self.local_tracking
+                            .cached_subjects
+                            .insert(subject_id, subject);
+                        self.save_local_tracking();
+                    }
+                    let detail = if is_cloud {
                         Some("正在同步至 Bangumi 收藏".into())
+                    } else if self.services.is_live_bangumi_service() {
+                        Some("已保存至本地追番（登录 Bangumi 后可云同步）".into())
                     } else {
                         Some("离线预览模式：仅更新本地状态".into())
                     };
@@ -2865,20 +3241,31 @@ impl AninekoApp {
                 episode_id,
                 status,
             } => {
-                if self.services.is_live_bangumi_service() && !self.settings.bangumi.connected {
-                    self.push_toast(
-                        "请先登录 Bangumi 账号",
-                        Some("登录后即可将单集点格子同步至 Bangumi".into()),
-                        ToastSeverity::Warning,
-                    );
-                    return;
-                }
+                let is_cloud = self.settings.bangumi.connected;
                 let updated = self.mutate_episode_status(subject_id, episode_id, status);
                 if let Some((title, ep_num)) = updated {
-                    self.services
-                        .on_episode_status_updated(subject_id, episode_id, status);
-                    let detail = if self.settings.bangumi.connected {
+                    if is_cloud || !self.services.is_live_bangumi_service() {
+                        self.services
+                            .on_episode_status_updated(subject_id, episode_id, status);
+                    }
+                    if !is_cloud {
+                        self.local_tracking.set_episode_watched(
+                            subject_id,
+                            episode_id,
+                            status == EpisodeStatus::Watched,
+                        );
+                        if let Some(sub) = self.subject(subject_id).cloned() {
+                            if let Some(col) = sub.collection {
+                                self.local_tracking.collections.insert(subject_id, col);
+                            }
+                            self.local_tracking.cached_subjects.insert(subject_id, sub);
+                        }
+                        self.save_local_tracking();
+                    }
+                    let detail = if is_cloud {
                         Some("正在同步至 Bangumi 点格子".into())
+                    } else if self.services.is_live_bangumi_service() {
+                        Some("已保存至本地追番进度".into())
                     } else {
                         Some("离线预览模式：仅更新本地进度".into())
                     };
@@ -2913,6 +3300,60 @@ impl AninekoApp {
                     self.push_toast("已放送集数全部看过", None, ToastSeverity::Info);
                 }
             }
+            AppAction::ResumeWatchHistory(entry_id) => {
+                if let Some(entry) = self
+                    .watch_history
+                    .iter()
+                    .find(|e| e.id == entry_id)
+                    .cloned()
+                {
+                    if let Some(sid) = entry.subject_id {
+                        if let Some(ep_id) = entry.episode_id {
+                            self.local_tracking
+                                .set_resume(sid, ep_id, entry.position_secs);
+                        }
+                        if self.subject(sid).is_some() {
+                            self.dispatch(AppAction::PlayEpisode {
+                                subject_id: sid,
+                                episode_id: entry.episode_id,
+                                source_id: None,
+                            });
+                            return;
+                        }
+                    }
+                    if let Some(path) = entry.local_path.as_deref()
+                        && Path::new(path).is_file()
+                    {
+                        self.play_local_file(
+                            entry.subject_id,
+                            &entry.title,
+                            entry.episode_number,
+                            path,
+                        );
+                    } else {
+                        self.push_toast(
+                            "无法恢复观看",
+                            Some("本地文件不存在或条目未加载".into()),
+                            ToastSeverity::Warning,
+                        );
+                    }
+                }
+            }
+            AppAction::RemoveWatchHistoryEntry(entry_id) => {
+                self.watch_history.retain(|e| e.id != entry_id);
+                self.save_watch_history();
+            }
+            AppAction::ClearWatchHistory => {
+                self.watch_history.clear();
+                self.save_watch_history();
+                self.push_toast("已清空观看历史记录", None, ToastSeverity::Info);
+            }
+            AppAction::ConfirmMergeLocalToBangumi => {
+                self.confirm_merge_local_to_bangumi();
+            }
+            AppAction::DismissLocalBangumiMerge => {
+                self.pending_local_bangumi_merge = None;
+            }
             AppAction::PlayEpisode {
                 subject_id,
                 episode_id,
@@ -2945,6 +3386,8 @@ impl AninekoApp {
                 self.set_playback_playing(playing);
             }
             AppAction::StopPlayback => {
+                self.save_current_playback_resume(true);
+                self.playback.auto_next_countdown_secs = None;
                 self.playback.state = PlaybackState::Paused;
                 self.services.on_playback_set_playing(false);
                 self.seek_playback_to(0.0);
@@ -2976,7 +3419,125 @@ impl AninekoApp {
                 };
                 self.services.on_playback_volume(effective);
             }
+            AppAction::SetPlaybackSpeed(speed) => {
+                self.apply_playback_speed(speed);
+            }
+            AppAction::CyclePlaybackSpeed(delta) => {
+                let cur = self.playback.speed;
+                let idx = PLAYBACK_SPEED_PRESETS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| ((*a - cur).abs()).total_cmp(&((*b - cur).abs())))
+                    .map_or(2, |(i, _)| i);
+                let next_idx = idx
+                    .saturating_add_signed(delta)
+                    .min(PLAYBACK_SPEED_PRESETS.len() - 1);
+                let next_speed = PLAYBACK_SPEED_PRESETS[next_idx];
+                self.apply_playback_speed(next_speed);
+                self.push_toast(
+                    format!("播放倍速：{next_speed:.2}x"),
+                    None,
+                    ToastSeverity::Info,
+                );
+            }
+            AppAction::SelectAudioTrack(track_id) => {
+                self.select_audio_track(track_id);
+            }
+            AppAction::SelectSubtitleTrack(track_id) => {
+                self.select_subtitle_track(track_id);
+            }
+            AppAction::CycleAudioTrack => {
+                let audio_ids: Vec<i64> = self
+                    .playback
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Audio)
+                    .map(|t| t.id)
+                    .collect();
+                if !audio_ids.is_empty() {
+                    let next_id = match self.playback.active_audio_track {
+                        Some(cur) => {
+                            let pos = audio_ids.iter().position(|&id| id == cur).unwrap_or(0);
+                            audio_ids[(pos + 1) % audio_ids.len()]
+                        }
+                        None => audio_ids[0],
+                    };
+                    self.select_audio_track(Some(next_id));
+                }
+            }
+            AppAction::CycleSubtitleTrack => {
+                let sub_ids: Vec<i64> = self
+                    .playback
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Subtitle)
+                    .map(|t| t.id)
+                    .collect();
+                if !sub_ids.is_empty() {
+                    let next_opt = match self.playback.active_subtitle_track {
+                        Some(cur) => {
+                            let pos = sub_ids.iter().position(|&id| id == cur).unwrap_or(0);
+                            if pos + 1 < sub_ids.len() {
+                                Some(sub_ids[pos + 1])
+                            } else {
+                                None
+                            }
+                        }
+                        None => Some(sub_ids[0]),
+                    };
+                    self.select_subtitle_track(next_opt);
+                }
+            }
+            AppAction::AddExternalSubtitle(path) => {
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    self.services.on_playback_add_external_subtitle(trimmed);
+                    let name = Path::new(trimmed)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(trimmed)
+                        .to_owned();
+                    if !self.services.is_live_runtime() {
+                        let next_id =
+                            self.playback.tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                        self.playback.tracks.push(MediaTrack {
+                            id: next_id,
+                            kind: TrackKind::Subtitle,
+                            title: Some(name.clone()),
+                            lang: Some("ext".into()),
+                            codec: None,
+                            selected: true,
+                            external: true,
+                        });
+                        self.select_subtitle_track(Some(next_id));
+                    }
+                    self.watch_overlay_panel = WatchOverlayPanel::None;
+                    self.push_toast(
+                        format!("已加载外挂字幕：{name}"),
+                        None,
+                        ToastSeverity::Success,
+                    );
+                }
+            }
+            AppAction::ToggleWatchOverlayPanel(panel) => {
+                self.watch_overlay_panel = if self.watch_overlay_panel == panel {
+                    WatchOverlayPanel::None
+                } else {
+                    panel
+                };
+            }
+            AppAction::CloseWatchOverlayPanel => {
+                self.watch_overlay_panel = WatchOverlayPanel::None;
+            }
+            AppAction::CancelAutoNext => {
+                self.playback.auto_next_countdown_secs = None;
+            }
+            AppAction::TriggerAutoNextNow => {
+                self.playback.auto_next_countdown_secs = None;
+                self.dispatch(AppAction::PlayNextEpisode);
+            }
             AppAction::PlayNextEpisode => {
+                self.playback.auto_next_countdown_secs = None;
                 if let Some((subject_id, episode_id)) = self.adjacent_episode_target(1) {
                     self.dispatch(AppAction::PlayEpisode {
                         subject_id,
@@ -3754,6 +4315,10 @@ impl AninekoApp {
                 self.settings.player.vsr_quality = level.clamp(1, 4);
                 self.apply_video_enhancement_settings();
             }
+            AppAction::SetAnime4kPreset(preset) => {
+                self.settings.player.anime4k_preset = preset;
+                self.apply_video_enhancement_settings();
+            }
             AppAction::SetHdrMode(mode) => {
                 self.settings.player.hdr_mode = mode;
                 self.apply_video_enhancement_settings();
@@ -3778,6 +4343,82 @@ impl AninekoApp {
                     ToastSeverity::Info,
                 );
             }
+            AppAction::SetDefaultPlaybackSpeed(speed) => {
+                let clamped = speed.clamp(0.25, 4.0);
+                self.settings.player.default_speed = clamped;
+                self.apply_playback_speed(clamped);
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SetAutoPlayNext(enabled) => {
+                self.settings.player.auto_play_next = enabled;
+                if !enabled {
+                    self.playback.auto_next_countdown_secs = None;
+                }
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SetAutoMarkWatched(enabled) => {
+                self.settings.player.auto_mark_watched = enabled;
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SetAutoMarkThreshold(threshold) => {
+                self.settings.player.auto_mark_watched_threshold = threshold.clamp(0.5, 0.99);
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SetProxyMode(mode) => {
+                self.settings.proxy.mode = mode;
+                self.apply_proxy_change();
+            }
+            AppAction::SetProxyProtocol(protocol) => {
+                self.settings.proxy.protocol = protocol;
+                self.apply_proxy_change();
+            }
+            AppAction::SetProxyHost(host) => {
+                self.settings.proxy.host = host.trim().to_owned();
+                self.apply_proxy_change();
+            }
+            AppAction::SetProxyPort(port_str) => {
+                if let Ok(port) = port_str.trim().parse::<u16>()
+                    && port > 0
+                {
+                    self.settings.proxy.port = port;
+                    self.apply_proxy_change();
+                }
+            }
+            AppAction::SetProxyUsername(username) => {
+                self.settings.proxy.username = username.trim().to_owned();
+                self.apply_proxy_change();
+            }
+            AppAction::SetProxyPassword(password) => {
+                self.settings.proxy.password = password;
+                self.apply_proxy_change();
+            }
+            AppAction::SetProxyBtSocks5(enabled) => {
+                self.settings.proxy.apply_to_bt_socks5 = enabled;
+                self.apply_proxy_change();
+                self.push_toast(
+                    if enabled {
+                        "已开启 BT 下载 SOCKS5 代理"
+                    } else {
+                        "已关闭 BT 下载代理"
+                    },
+                    Some("BT 会话代理设置将在下次重启下载引擎后完全生效".into()),
+                    ToastSeverity::Info,
+                );
+            }
+            AppAction::TestProxyConnectivity => {
+                if !self.proxy_test_busy {
+                    if self.services.submit_proxy_test(self.settings.proxy.clone()) {
+                        self.proxy_test_busy = true;
+                        self.proxy_test_result = None;
+                    } else {
+                        self.proxy_test_result = Some(ProxyTestResult {
+                            success: false,
+                            latency_ms: None,
+                            message: "离线模式无法探测网络代理".into(),
+                        });
+                    }
+                }
+            }
             AppAction::SetDhtEnabled(enabled) => {
                 self.settings.download.enable_dht = enabled;
             }
@@ -3796,11 +4437,7 @@ impl AninekoApp {
                 self.update_download_dir(false, &raw_path);
             }
             AppAction::ResetDownloadDirsToDefault => {
-                let default_cache = self
-                    .paths
-                    .stream_cache_dir()
-                    .to_string_lossy()
-                    .into_owned();
+                let default_cache = self.paths.stream_cache_dir().to_string_lossy().into_owned();
                 let default_perm = self
                     .paths
                     .default_permanent_library_dir()
@@ -3844,7 +4481,15 @@ impl AninekoApp {
                     let name = src.name.clone();
                     self.apply_streaming_sources_update();
                     self.push_toast(
-                        format!("{}：{}", if enabled { "已启用源" } else { "已停用源" }, name),
+                        format!(
+                            "{}：{}",
+                            if enabled {
+                                "已启用源"
+                            } else {
+                                "已停用源"
+                            },
+                            name
+                        ),
                         None,
                         ToastSeverity::Info,
                     );
@@ -3920,7 +4565,11 @@ impl AninekoApp {
                     );
                 }
                 Err(err) => {
-                    self.push_toast("导入规则 JSON 失败", Some(err.to_string()), ToastSeverity::Error);
+                    self.push_toast(
+                        "导入规则 JSON 失败",
+                        Some(err.to_string()),
+                        ToastSeverity::Error,
+                    );
                 }
             },
             AppAction::AddSourceSubscription { name, url } => {
@@ -3950,17 +4599,20 @@ impl AninekoApp {
                 } else {
                     let id = format!(
                         "sub-{:x}",
-                        now_unix_secs().wrapping_add(self.settings.source_subscriptions.len() as u64)
+                        now_unix_secs()
+                            .wrapping_add(self.settings.source_subscriptions.len() as u64)
                     );
-                    self.settings.source_subscriptions.push(SourceSubscriptionConfig {
-                        id: id.clone(),
-                        name: sub_name,
-                        url: trimmed_url,
-                        enabled: true,
-                        last_updated_unix: None,
-                        source_count: 0,
-                        last_error: None,
-                    });
+                    self.settings
+                        .source_subscriptions
+                        .push(SourceSubscriptionConfig {
+                            id: id.clone(),
+                            name: sub_name,
+                            url: trimmed_url,
+                            enabled: true,
+                            last_updated_unix: None,
+                            source_count: 0,
+                            last_error: None,
+                        });
                     id
                 };
                 self.source_dialog_open = false;
@@ -4090,9 +4742,12 @@ impl AninekoApp {
                 Ok(loaded) => {
                     self.settings = loaded;
                     self.playback.volume = self.settings.player.volume;
+                    self.playback.speed = self.settings.player.default_speed.clamp(0.25, 4.0);
                     self.apply_video_enhancement_settings();
                     self.services
                         .on_streaming_sources_changed(&self.settings.streaming_sources);
+                    self.services.on_proxy_changed(&self.settings.proxy);
+                    self.services.on_source_preferences_changed(&self.settings);
                     self.request_local_library_rescan(false);
                     self.push_toast("已重新载入本地设置", None, ToastSeverity::Info);
                 }
@@ -4102,11 +4757,229 @@ impl AninekoApp {
                     ToastSeverity::Error,
                 ),
             },
+            AppAction::QuickFollowCurrentAnimeRss => {
+                let subject = self.active_watch_subject().clone();
+                let subject_id = subject.id;
+                let title = subject.display_title().trim().to_owned();
+                if subject_id > 0 && !title.is_empty() {
+                    if let Some(existing) = self.rss_store.rules.iter().find(|r| {
+                        matches!(r.kind, RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id)
+                    }) {
+                        let name = existing.name.clone();
+                        self.download_filter = DownloadFilter::RssSubscriptions;
+                        self.push_toast(
+                            format!("已开启「{name}」RSS 自动追新"),
+                            Some("可在「缓存 → RSS 追新」查看或编辑规则".into()),
+                            ToastSeverity::Info,
+                        );
+                    } else {
+                        let current_src = self
+                            .sources_for_episode(subject_id, Some(self.playback.episode_number))
+                            .into_iter()
+                            .next()
+                            .cloned();
+                        let fansub = current_src
+                            .as_ref()
+                            .and_then(|s| s.fansub_group.clone());
+                        let resolution = current_src
+                            .as_ref()
+                            .and_then(|s| s.resolution.clone())
+                            .or_else(|| Some("1080p".into()));
+                        let min_ep = self.playback.episode_number.max(1.0);
+                        let rule_id = format!("rss-bg-{subject_id}-{}", now_unix_secs());
+                        let rule = RssSubscriptionRule {
+                            id: rule_id,
+                            name: title.clone(),
+                            enabled: true,
+                            kind: RssRuleKind::SingleAnime {
+                                subject_id,
+                                title: title.clone(),
+                                min_episode: min_ep,
+                            },
+                            rss_url: None,
+                            include_regex: String::new(),
+                            exclude_regex: String::new(),
+                            preferred_fansub: fansub,
+                            preferred_resolution: resolution,
+                            action: RssRuleAction::AutoDownload,
+                            created_at_unix: now_unix_secs(),
+                            last_checked_unix: None,
+                        };
+                        self.rss_store.rules.insert(0, rule);
+                        self.save_rss_store();
+                        self.trigger_rss_poll_now(false);
+                        self.push_toast(
+                            format!("已开启《{title}》RSS 自动追新"),
+                            Some(format!("将从第 {} 话起自动检测并下载入库", format_ep(min_ep))),
+                            ToastSeverity::Success,
+                        );
+                    }
+                }
+            }
+            AppAction::OpenRssRuleDialog(rule_id) => {
+                self.rss_editing_rule = rule_id
+                    .as_deref()
+                    .and_then(|id| self.rss_store.rules.iter().find(|r| r.id == id).cloned());
+                self.rss_rule_dialog_open = true;
+            }
+            AppAction::CloseRssRuleDialog => {
+                self.rss_rule_dialog_open = false;
+                self.rss_editing_rule = None;
+            }
+            AppAction::SaveRssRule(boxed_rule) => {
+                let mut rule = *boxed_rule;
+                if rule.id.trim().is_empty() {
+                    rule.id = format!("rss-rule-{}", now_unix_secs());
+                }
+                if rule.created_at_unix == 0 {
+                    rule.created_at_unix = now_unix_secs();
+                }
+                if let Some(existing) = self.rss_store.rules.iter_mut().find(|r| r.id == rule.id) {
+                    *existing = rule.clone();
+                } else {
+                    self.rss_store.rules.insert(0, rule.clone());
+                }
+                self.save_rss_store();
+                self.rss_rule_dialog_open = false;
+                self.rss_editing_rule = None;
+                self.push_toast(
+                    format!("已保存 RSS 追新规则「{}」", rule.name),
+                    None,
+                    ToastSeverity::Success,
+                );
+            }
+            AppAction::DeleteRssRule(rule_id) => {
+                let prev = self.rss_store.rules.len();
+                self.rss_store.rules.retain(|r| r.id != rule_id);
+                if self.rss_store.rules.len() != prev {
+                    self.save_rss_store();
+                    self.push_toast("已删除 RSS 追新规则", None, ToastSeverity::Info);
+                }
+            }
+            AppAction::ToggleRssRuleEnabled(rule_id) => {
+                if let Some(rule) = self.rss_store.rules.iter_mut().find(|r| r.id == rule_id) {
+                    rule.enabled = !rule.enabled;
+                    self.save_rss_store();
+                }
+            }
+            AppAction::TriggerRssCheckNow => {
+                self.trigger_rss_poll_now(true);
+            }
+            AppAction::SetRssPollIntervalMins(mins) => {
+                self.rss_store.poll_interval_mins = mins.clamp(5, 360);
+                self.save_rss_store();
+            }
+            AppAction::SetRssWindowsNotifications(enabled) => {
+                self.rss_store.windows_notifications_enabled = enabled;
+                self.save_rss_store();
+            }
+            AppAction::SetWatchSourceSearchQuery(query) => {
+                self.watch_source_search_query = query;
+            }
+            AppAction::TriggerWatchSourceCustomSearch => {
+                let keyword = self.watch_source_search_query.trim().to_owned();
+                if keyword.is_empty() {
+                    if self.playback.subject_id > 0 {
+                        let _ = self.request_episode_sources(
+                            self.playback.subject_id,
+                            (self.playback.episode_number > 0.0)
+                                .then_some(self.playback.episode_number),
+                        );
+                    }
+                } else {
+                    let sid = self.playback.subject_id;
+                    let ep = (self.playback.episode_number > 0.0)
+                        .then_some(self.playback.episode_number);
+                    let ep_num = ep.unwrap_or(self.playback.episode_number);
+                    let mut query = SourceQuery::new(&keyword).with_subject(sid);
+                    if let Some(sub) = self.subject(sid) {
+                        query = query.with_fallback_keyword(sub.display_title().to_owned());
+                    }
+                    if let Some(e) = ep {
+                        query = query.with_episode(e);
+                    }
+                    if self
+                        .services
+                        .submit_sources_query(sid, ep_num, query.clone())
+                    {
+                        self.pending_sources_queries =
+                            self.pending_sources_queries.saturating_add(1);
+                        self.pending_sources_target = Some((sid, ep_num));
+                    } else if let Some(mut items) = self.services.query_sources(&query) {
+                        self.apply_source_memory_bonus(sid, &mut items);
+                        self.sources_subject_id = Some(sid);
+                        self.sources_episode = Some(ep_num);
+                        self.catalog.sources = items;
+                    }
+                }
+            }
+            AppAction::SaveWatchSourceAlias => {
+                let sid = self.playback.subject_id;
+                let alias = self.watch_source_search_query.trim().to_owned();
+                if sid > 0 && !alias.is_empty() {
+                    let entry = self.source_memory.subjects.entry(sid).or_insert_with(|| {
+                        SubjectSourceMemory {
+                            subject_id: sid,
+                            ..Default::default()
+                        }
+                    });
+                    if !entry.custom_search_aliases.iter().any(|a| a == &alias) {
+                        entry.custom_search_aliases.push(alias.clone());
+                        self.save_source_memory();
+                    }
+                    self.push_toast("已保存番剧搜索别名", Some(alias), ToastSeverity::Success);
+                }
+            }
+            AppAction::SetWatchSourceProtocolFilter(proto) => {
+                self.watch_source_protocol_filter = proto;
+            }
+            AppAction::SetWatchSourceResolutionFilter(res) => {
+                self.watch_source_resolution_filter = res;
+            }
+            AppAction::SetWatchSourceSubtitleFilter(sub) => {
+                self.watch_source_subtitle_filter = sub;
+            }
+            AppAction::SetWatchSourceFansubFilter(fansub) => {
+                self.watch_source_fansub_filter = fansub;
+            }
+            AppAction::ClearWatchSourceFilters => {
+                self.watch_source_protocol_filter = None;
+                self.watch_source_resolution_filter = None;
+                self.watch_source_subtitle_filter = None;
+                self.watch_source_fansub_filter = None;
+            }
+            AppAction::SetPreferredFansubGroups(raw) => {
+                self.settings.preferred_fansub_groups = parse_comma_list(&raw);
+                self.services.on_source_preferences_changed(&self.settings);
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SetPreferredSubtitleLangs(raw) => {
+                self.settings.preferred_subtitle_langs = parse_comma_list(&raw);
+                self.services.on_source_preferences_changed(&self.settings);
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SkipOpEd => {
+                self.trigger_skip_op_ed();
+            }
+            AppAction::SetAutoSkipOpEd(enabled) => {
+                self.settings.player.auto_skip_op_ed = enabled;
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SetFixedSkipSecs(secs) => {
+                self.settings.player.fixed_skip_secs = secs.clamp(15, 180);
+                self.recompute_skip_segments();
+                let _ = save_settings(&self.paths, &self.settings);
+            }
         }
 
         // Navigating away from Route::Watch(_) always restores Normal viewport mode cleanly,
-        // and updates the background player pump's watch-surface active flag.
+        // saves resume progress, and updates the background player pump's watch-surface active flag.
         let now_on_watch = matches!(self.route, Route::Watch(_));
+        if was_on_watch && !now_on_watch {
+            self.save_current_playback_resume(true);
+            self.playback.auto_next_countdown_secs = None;
+            self.watch_overlay_panel = WatchOverlayPanel::None;
+        }
         if !now_on_watch {
             self.watch_viewport_mode = WatchViewportMode::Normal;
             self.watch_stage_hovered = false;
@@ -4135,6 +5008,7 @@ impl AninekoApp {
         if let Some(telemetry) = self.services.query_enhancement_telemetry() {
             self.playback.enhancement = telemetry;
         }
+        let _ = save_settings(&self.paths, &self.settings);
     }
 
     /// Returns `true` when Watch is active in Page Fullscreen, Monitor Fullscreen, or PiP mode.
@@ -4169,6 +5043,11 @@ impl AninekoApp {
         } else {
             PlaybackState::Paused
         };
+        if !playing {
+            self.save_current_playback_resume(true);
+        } else {
+            self.playback.auto_next_countdown_secs = None;
+        }
         self.services.on_playback_set_playing(playing);
     }
 
@@ -4180,10 +5059,11 @@ impl AninekoApp {
         };
         self.playback.position_secs = clamped;
         if self.playback.buffered_until_secs < clamped + 60.0 {
-            self.playback.buffered_until_secs =
-                (clamped + 180.0).min(self.playback.duration_secs);
+            self.playback.buffered_until_secs = (clamped + 180.0).min(self.playback.duration_secs);
         }
         self.services.on_playback_seek(clamped);
+        self.save_current_playback_resume(true);
+        self.maybe_auto_mark_current_episode_watched();
     }
 
     fn set_playback_volume(&mut self, vol: f32) {
@@ -4837,6 +5717,58 @@ impl AninekoApp {
         items
     }
 
+    /// Ranked media sources filtered by the active Watch source filter controls.
+    #[must_use]
+    pub fn filtered_sources_for_episode(
+        &self,
+        subject_id: SubjectId,
+        episode_number: Option<f32>,
+    ) -> Vec<&MediaSourceItem> {
+        let mut items = self.sources_for_episode(subject_id, episode_number);
+        if let Some(proto) = self.watch_source_protocol_filter {
+            items.retain(|s| s.protocol == proto);
+        }
+        if let Some(res_filter) = self
+            .watch_source_resolution_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            items.retain(|s| {
+                s.resolution
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(res_filter))
+            });
+        }
+        if let Some(sub_filter) = self
+            .watch_source_subtitle_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            items.retain(|s| {
+                s.subtitle_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(sub_filter))
+            });
+        }
+        if let Some(fansub_filter) = self
+            .watch_source_fansub_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = fansub_filter.to_ascii_lowercase();
+            items.retain(|s| {
+                s.fansub_group
+                    .as_deref()
+                    .is_some_and(|g| g.to_ascii_lowercase().contains(&needle))
+                    || s.provider.to_ascii_lowercase().contains(&needle)
+            });
+        }
+        items
+    }
+
     /// Selected download task snapshot for the 4-tab Inspector in `缓存`.
     #[must_use]
     pub fn selected_download(&self) -> Option<&DownloadTaskSnapshot> {
@@ -4865,6 +5797,9 @@ impl AninekoApp {
     pub fn download_count(&self, filter: DownloadFilter) -> usize {
         if filter == DownloadFilter::ArchivedLibrary {
             return self.catalog.library.len();
+        }
+        if filter == DownloadFilter::RssSubscriptions {
+            return self.rss_store.rules.len();
         }
         self.catalog
             .downloads
@@ -5312,6 +6247,19 @@ impl AninekoApp {
                 self.bangumi_token_input.clear();
                 self.bangumi_oauth_client_secret.clear();
                 self.apply_bangumi_collections(collections, synced_at_unix);
+                let local_col_count = self.local_tracking.collections.len();
+                let local_ep_count: usize = self
+                    .local_tracking
+                    .watched_episodes
+                    .values()
+                    .map(Vec::len)
+                    .sum();
+                if (local_col_count > 0 || local_ep_count > 0) && !silent {
+                    self.pending_local_bangumi_merge = Some(LocalBangumiMergeSummary {
+                        collection_count: local_col_count,
+                        watched_episode_count: local_ep_count,
+                    });
+                }
                 if !silent {
                     self.bangumi_dialog_open = false;
                     self.push_toast(
@@ -5710,6 +6658,15 @@ impl AninekoApp {
         source_id: Option<&str>,
         emit_toast: bool,
     ) {
+        // Capture current playback progress before switching to a different episode/source.
+        let prev_subject_id = self.playback.subject_id;
+        let prev_episode_id = self.playback.episode_id;
+        let prev_pos = self.playback.position_secs;
+        let prev_dur = self.playback.duration_secs;
+        if prev_subject_id > 0 && prev_pos > 1.0 {
+            self.save_current_playback_resume(true);
+        }
+
         let Some(subject) = self.subject(subject_id).cloned() else {
             return;
         };
@@ -5732,17 +6689,45 @@ impl AninekoApp {
             })
             .or_else(|| subject.episodes.first().cloned());
 
-        let (ep_id, ep_num, ep_title, ep_local_path, resume_pos) = match target_ep {
-            Some(ep) => (
+        let (ep_id, ep_num, ep_title, ep_local_path, mut resume_pos) = match target_ep {
+            Some(ref ep) => (
                 ep.id,
                 ep.number,
                 ep.display_title().to_owned(),
                 ep.local_path.clone(),
                 ep.resume_position_secs
+                    .or_else(|| self.local_tracking.get_resume(subject_id, ep.id))
                     .unwrap_or(if is_live { 0.0 } else { 142.0 }),
             ),
-            None => (subject_id * 100 + 1, 1.0, "第 1 话".into(), None, 0.0),
+            None => {
+                let fallback_ep_id = subject_id * 100 + 1;
+                let fallback_resume = self
+                    .local_tracking
+                    .get_resume(subject_id, fallback_ep_id)
+                    .unwrap_or(0.0);
+                (fallback_ep_id, 1.0, "第 1 话".into(), None, fallback_resume)
+            }
         };
+
+        // Switching sources on the exact same episode preserves live position seamlessly.
+        let is_source_switch_same_ep = source_id.is_some()
+            && prev_subject_id == subject_id
+            && prev_episode_id == ep_id
+            && prev_pos > 2.0
+            && (prev_dur <= 0.0 || prev_pos < prev_dur * 0.98);
+        if is_source_switch_same_ep {
+            resume_pos = prev_pos;
+        }
+        if !is_source_switch_same_ep
+            && let Some(ep_dur) = target_ep
+                .as_ref()
+                .and_then(|e| e.duration_secs)
+                .map(f64::from)
+            && ep_dur > 60.0
+            && resume_pos >= ep_dur * 0.95
+        {
+            resume_pos = 0.0;
+        }
 
         if !is_live {
             let source = source_id
@@ -5790,6 +6775,12 @@ impl AninekoApp {
                 stream_uri
             };
 
+            let preserve_speed =
+                if self.playback.subject_id == subject_id && self.playback.episode_id == ep_id {
+                    self.playback.speed
+                } else {
+                    self.settings.player.default_speed.clamp(0.25, 4.0)
+                };
             self.playback = PlaybackSession {
                 subject_id,
                 episode_id: ep_id,
@@ -5805,6 +6796,18 @@ impl AninekoApp {
                 buffer_speed_bps: 8_420_000,
                 volume: self.settings.player.volume,
                 muted: false,
+                speed: preserve_speed,
+                tracks: default_demo_tracks(),
+                active_audio_track: Some(1),
+                active_subtitle_track: Some(1),
+                chapters: Vec::new(),
+                aniskip_segments: Vec::new(),
+                skip_segments: Vec::new(),
+                active_skip_segment: None,
+                auto_skipped_keys: HashSet::new(),
+                auto_marked_current_ep: false,
+                auto_next_countdown_secs: None,
+                last_resume_saved_at_secs: resume_pos,
                 backend: if self.settings.player.prefer_dx12_zero_copy {
                     VideoBackendKind::Dx12ZeroCopy
                 } else {
@@ -5812,8 +6815,17 @@ impl AninekoApp {
                 },
                 enhancement: self.playback.enhancement.clone(),
             };
-            self.services
-                .on_playback_open(&effective_uri, subject_id, ep_id);
+            self.watch_overlay_panel = WatchOverlayPanel::None;
+            self.services.on_playback_open_at(
+                &effective_uri,
+                &MediaPlaybackHeaders::default(),
+                subject_id,
+                ep_id,
+                (resume_pos > 5.0).then_some(resume_pos),
+            );
+            self.services.on_playback_set_speed(preserve_speed);
+            self.recompute_skip_segments();
+            self.record_watch_history_entry();
             if emit_toast {
                 self.push_toast(
                     format!(
@@ -5882,6 +6894,9 @@ impl AninekoApp {
         let mut toast_detail: Option<String> = None;
 
         if let Some(src) = explicit_source {
+            if source_id.is_some() {
+                self.record_subject_source_memory(subject_id, &src);
+            }
             let (label, uri, dl_id, state, open_now, detail) =
                 self.prepare_live_source_playback(subject_id, ep_id, ep_num, &src);
             source_label = label;
@@ -5924,6 +6939,12 @@ impl AninekoApp {
             source_label = "正在自动检索最佳数据源…".into();
         }
 
+        let preserve_speed =
+            if self.playback.subject_id == subject_id && self.playback.episode_id == ep_id {
+                self.playback.speed
+            } else {
+                self.settings.player.default_speed.clamp(0.25, 4.0)
+            };
         self.playback = PlaybackSession {
             subject_id,
             episode_id: ep_id,
@@ -5939,6 +6960,18 @@ impl AninekoApp {
             buffer_speed_bps: 0,
             volume: self.settings.player.volume,
             muted: false,
+            speed: preserve_speed,
+            tracks: Vec::new(),
+            active_audio_track: None,
+            active_subtitle_track: None,
+            chapters: Vec::new(),
+            aniskip_segments: Vec::new(),
+            skip_segments: Vec::new(),
+            active_skip_segment: None,
+            auto_skipped_keys: HashSet::new(),
+            auto_marked_current_ep: false,
+            auto_next_countdown_secs: None,
+            last_resume_saved_at_secs: resume_pos,
             backend: if self.settings.player.prefer_dx12_zero_copy {
                 VideoBackendKind::Dx12ZeroCopy
             } else {
@@ -5946,13 +6979,19 @@ impl AninekoApp {
             },
             enhancement: self.playback.enhancement.clone(),
         };
+        self.watch_overlay_panel = WatchOverlayPanel::None;
+        let _ = self.services.submit_aniskip_query(subject_id, ep_num);
+        self.recompute_skip_segments();
         if open_immediately && !effective_uri.is_empty() {
-            self.services.on_playback_open_with_headers(
+            self.services.on_playback_open_at(
                 &effective_uri,
                 &open_headers,
                 subject_id,
                 ep_id,
+                (resume_pos > 5.0).then_some(resume_pos),
             );
+            self.services.on_playback_set_speed(preserve_speed);
+            self.record_watch_history_entry();
         }
         if emit_toast && open_immediately {
             self.push_toast(
@@ -6088,8 +7127,19 @@ impl AninekoApp {
         self.playback.download_id = dl_id;
         self.playback.state = state;
         if open_now && !uri.is_empty() {
+            let resume_at =
+                (self.playback.position_secs > 5.0).then_some(self.playback.position_secs);
             self.services
-                .on_playback_open_with_headers(&uri, &open_headers, subject_id, ep_id);
+                .on_playback_open_at(&uri, &open_headers, subject_id, ep_id, resume_at);
+            self.services.on_playback_set_speed(self.playback.speed);
+            self.record_watch_history_entry();
+            if let Some(pos) = resume_at {
+                self.push_toast(
+                    format!("已从 {} 续播", format_mm_ss(pos)),
+                    None,
+                    ToastSeverity::Info,
+                );
+            }
         }
         true
     }
@@ -6574,6 +7624,15 @@ impl AninekoApp {
                 )
             });
 
+        self.save_current_playback_resume(true);
+        let resume_pos = if resume_pos > 0.0 {
+            resume_pos
+        } else {
+            self.local_tracking
+                .get_resume(resolved_sid, ep_id)
+                .unwrap_or(0.0)
+        };
+        let speed = self.settings.player.default_speed.clamp(0.25, 4.0);
         self.playback = PlaybackSession {
             subject_id: resolved_sid,
             episode_id: ep_id,
@@ -6589,6 +7648,18 @@ impl AninekoApp {
             buffer_speed_bps: 0,
             volume: self.settings.player.volume,
             muted: false,
+            speed,
+            tracks: Vec::new(),
+            active_audio_track: None,
+            active_subtitle_track: None,
+            chapters: Vec::new(),
+            aniskip_segments: Vec::new(),
+            skip_segments: Vec::new(),
+            active_skip_segment: None,
+            auto_skipped_keys: HashSet::new(),
+            auto_marked_current_ep: false,
+            auto_next_countdown_secs: None,
+            last_resume_saved_at_secs: resume_pos,
             backend: if self.settings.player.prefer_dx12_zero_copy {
                 VideoBackendKind::Dx12ZeroCopy
             } else {
@@ -6596,12 +7667,33 @@ impl AninekoApp {
             },
             enhancement: self.playback.enhancement.clone(),
         };
-
-        self.services.on_playback_open(path, resolved_sid, ep_id);
+        self.watch_overlay_panel = WatchOverlayPanel::None;
+        let _ = self
+            .services
+            .submit_aniskip_query(resolved_sid, episode_number);
+        self.recompute_skip_segments();
+        self.services.on_playback_open_at(
+            path,
+            &MediaPlaybackHeaders::default(),
+            resolved_sid,
+            ep_id,
+            (resume_pos > 5.0).then_some(resume_pos),
+        );
+        self.services.on_playback_set_speed(speed);
+        self.record_watch_history_entry();
         self.route = Route::Watch(resolved_sid);
+        let resume_note = if resume_pos > 5.0 {
+            format!(
+                "已从 {} 续播 · {}",
+                format_mm_ss(resume_pos),
+                compact_display_path(path, 36)
+            )
+        } else {
+            compact_display_path(path, 48)
+        };
         self.push_toast(
             format!("正在本地播放《{title}》第 {} 话", format_ep(episode_number)),
-            Some(compact_display_path(path, 48)),
+            Some(resume_note),
             ToastSeverity::Info,
         );
     }
@@ -6627,9 +7719,10 @@ impl AninekoApp {
                 }
             });
 
-        let is_complete =
-            matches!(task.state, DownloadState::Completed | DownloadState::Seeding)
-                || task.progress >= 0.999;
+        let is_complete = matches!(
+            task.state,
+            DownloadState::Completed | DownloadState::Seeding
+        ) || task.progress >= 0.999;
 
         if is_complete && let Some(path) = local_file.as_deref() {
             self.play_local_file(task.subject_id, &display_title, ep_num, path);
@@ -6673,21 +7766,39 @@ impl AninekoApp {
                             .map(|ep| ep.display_title().to_owned())
                     })
                     .unwrap_or_else(|| format!("第 {} 话", format_ep(ep_num)));
+                self.save_current_playback_resume(true);
+                let resume_pos = self.local_tracking.get_resume(sid, ep_id).unwrap_or(0.0);
+                let speed = self.settings.player.default_speed.clamp(0.25, 4.0);
                 self.playback = PlaybackSession {
                     subject_id: sid,
                     episode_id: ep_id,
                     episode_number: ep_num,
                     episode_title: ep_title,
-                    source_label: format!("本地边下边播 · {}", compact_display_path(&task.name, 28)),
+                    source_label: format!(
+                        "本地边下边播 · {}",
+                        compact_display_path(&task.name, 28)
+                    ),
                     stream_uri: String::new(),
                     download_id: Some(task.id.clone()),
                     state: PlaybackState::Buffering,
-                    position_secs: 0.0,
+                    position_secs: resume_pos,
                     duration_secs: 1440.0,
                     buffered_until_secs: 0.0,
                     buffer_speed_bps: task.download_bps,
                     volume: self.settings.player.volume,
                     muted: false,
+                    speed,
+                    tracks: Vec::new(),
+                    active_audio_track: None,
+                    active_subtitle_track: None,
+                    chapters: Vec::new(),
+                    aniskip_segments: Vec::new(),
+                    skip_segments: Vec::new(),
+                    active_skip_segment: None,
+                    auto_skipped_keys: HashSet::new(),
+                    auto_marked_current_ep: false,
+                    auto_next_countdown_secs: None,
+                    last_resume_saved_at_secs: resume_pos,
                     backend: if self.settings.player.prefer_dx12_zero_copy {
                         VideoBackendKind::Dx12ZeroCopy
                     } else {
@@ -6695,6 +7806,9 @@ impl AninekoApp {
                     },
                     enhancement: self.playback.enhancement.clone(),
                 };
+                self.watch_overlay_panel = WatchOverlayPanel::None;
+                let _ = self.services.submit_aniskip_query(sid, ep_num);
+                self.recompute_skip_segments();
                 self.route = Route::Watch(sid);
                 self.push_toast(
                     "正在启动本地边下边播",
@@ -6718,8 +7832,7 @@ impl AninekoApp {
             return;
         }
 
-        let synthetic_sid =
-            self.ensure_local_watch_subject(&display_title, ep_num, &task.save_dir);
+        let synthetic_sid = self.ensure_local_watch_subject(&display_title, ep_num, &task.save_dir);
         let ep_id = self
             .subject(synthetic_sid)
             .and_then(|sub| sub.episodes.first().map(|ep| ep.id))
@@ -6742,6 +7855,12 @@ impl AninekoApp {
             if !matches!(self.route, Route::Watch(_)) {
                 self.previous_route = self.route;
             }
+            self.save_current_playback_resume(true);
+            let resume_pos = self
+                .local_tracking
+                .get_resume(synthetic_sid, ep_id)
+                .unwrap_or(0.0);
+            let speed = self.settings.player.default_speed.clamp(0.25, 4.0);
             self.playback = PlaybackSession {
                 subject_id: synthetic_sid,
                 episode_id: ep_id,
@@ -6751,12 +7870,24 @@ impl AninekoApp {
                 stream_uri: String::new(),
                 download_id: Some(task.id.clone()),
                 state: PlaybackState::Buffering,
-                position_secs: 0.0,
+                position_secs: resume_pos,
                 duration_secs: 1440.0,
                 buffered_until_secs: 0.0,
                 buffer_speed_bps: task.download_bps,
                 volume: self.settings.player.volume,
                 muted: false,
+                speed,
+                tracks: Vec::new(),
+                active_audio_track: None,
+                active_subtitle_track: None,
+                chapters: Vec::new(),
+                aniskip_segments: Vec::new(),
+                skip_segments: Vec::new(),
+                active_skip_segment: None,
+                auto_skipped_keys: HashSet::new(),
+                auto_marked_current_ep: false,
+                auto_next_countdown_secs: None,
+                last_resume_saved_at_secs: resume_pos,
                 backend: if self.settings.player.prefer_dx12_zero_copy {
                     VideoBackendKind::Dx12ZeroCopy
                 } else {
@@ -6764,6 +7895,8 @@ impl AninekoApp {
                 },
                 enhancement: self.playback.enhancement.clone(),
             };
+            self.watch_overlay_panel = WatchOverlayPanel::None;
+            self.recompute_skip_segments();
             self.route = Route::Watch(synthetic_sid);
             self.push_toast(
                 "正在启动本地边下边播",
@@ -6811,14 +7944,13 @@ impl AninekoApp {
             self.settings.download.stream_cache_quota_gib,
         );
         if self.services.is_live_runtime() {
-            self.free_disk_bytes =
-                available_disk_space_bytes(Path::new(&self.settings.download.permanent_library_dir))
-                    .or_else(|| {
-                        available_disk_space_bytes(Path::new(
-                            &self.settings.download.stream_cache_dir,
-                        ))
-                    })
-                    .unwrap_or(0);
+            self.free_disk_bytes = available_disk_space_bytes(Path::new(
+                &self.settings.download.permanent_library_dir,
+            ))
+            .or_else(|| {
+                available_disk_space_bytes(Path::new(&self.settings.download.stream_cache_dir))
+            })
+            .unwrap_or(0);
             self.free_disk_gib = self.free_disk_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
         }
         match save_settings(&self.paths, &self.settings) {
@@ -6920,6 +8052,731 @@ impl AninekoApp {
         });
         synthetic_id
     }
+
+    /// Returns up to `limit` most recent incomplete watch history entries for the `继续观看` shelf.
+    #[must_use]
+    pub fn continue_watching_entries(&self, limit: usize) -> Vec<&WatchHistoryEntry> {
+        self.watch_history
+            .iter()
+            .filter(|entry| !entry.is_completed() && entry.position_secs >= 10.0)
+            .take(limit)
+            .collect()
+    }
+
+    fn load_local_tracking_and_history(&mut self) {
+        if let Ok(Some(env)) = load_json_versioned::<LocalTrackingState>(
+            &self.paths.local_tracking_file(),
+            LOCAL_TRACKING_SCHEMA_VERSION,
+        ) {
+            self.local_tracking = env.payload;
+        }
+        if let Ok(Some(env)) = load_json_versioned::<Vec<WatchHistoryEntry>>(
+            &self.paths.watch_history_file(),
+            WATCH_HISTORY_SCHEMA_VERSION,
+        ) {
+            self.watch_history = env.payload;
+            self.watch_history
+                .sort_by_key(|a| std::cmp::Reverse(a.last_watched_unix));
+        }
+        self.apply_local_tracking_to_catalog();
+    }
+
+    fn apply_local_tracking_to_catalog(&mut self) {
+        let cached: Vec<BangumiSubject> = self
+            .local_tracking
+            .cached_subjects
+            .values()
+            .cloned()
+            .collect();
+        for sub in cached {
+            if self.subject(sub.id).is_none() {
+                self.push_subject(sub);
+            }
+        }
+
+        let is_cloud = self.settings.bangumi.connected;
+        if !is_cloud {
+            let collections: Vec<(SubjectId, CollectionStatus)> = self
+                .local_tracking
+                .collections
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            for (sid, status) in collections {
+                if let Some(sub) = self.subject_mut(sid) {
+                    sub.collection = Some(status);
+                }
+            }
+            let watched_map: Vec<(SubjectId, Vec<u64>)> = self
+                .local_tracking
+                .watched_episodes
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect();
+            for (sid, watched_ids) in watched_map {
+                if let Some(sub) = self.subject_mut(sid) {
+                    for ep in &mut sub.episodes {
+                        if watched_ids.contains(&ep.id) {
+                            ep.status = EpisodeStatus::Watched;
+                        }
+                    }
+                    sub.watched_episodes = sub
+                        .episodes
+                        .iter()
+                        .filter(|ep| ep.status == EpisodeStatus::Watched)
+                        .count() as u32;
+                }
+            }
+        }
+
+        let resume_entries: Vec<(String, f64)> = self
+            .local_tracking
+            .resume_positions
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        for (key, secs) in resume_entries {
+            if let Some((sid_str, ep_str)) = key.split_once(':')
+                && let (Ok(sid), Ok(ep_id)) = (sid_str.parse::<u64>(), ep_str.parse::<u64>())
+                && let Some(sub) = self.subject_mut(sid)
+                && let Some(ep) = sub.episodes.iter_mut().find(|e| e.id == ep_id)
+            {
+                ep.resume_position_secs = Some(secs);
+            }
+        }
+        self.bump_catalog_revision();
+    }
+
+    fn save_local_tracking(&self) {
+        if self.paths.ensure_dirs().is_ok() {
+            let _ = save_json_atomic(
+                &self.paths.local_tracking_file(),
+                LOCAL_TRACKING_SCHEMA_VERSION,
+                &self.local_tracking,
+            );
+        }
+    }
+
+    fn save_watch_history(&self) {
+        if self.paths.ensure_dirs().is_ok() {
+            let _ = save_json_atomic(
+                &self.paths.watch_history_file(),
+                WATCH_HISTORY_SCHEMA_VERSION,
+                &self.watch_history,
+            );
+        }
+    }
+
+    fn upsert_watch_history_from_playback(&mut self) {
+        if self.playback.stream_uri.is_empty() && self.playback.subject_id == 0 {
+            return;
+        }
+        let sid = (self.playback.subject_id > 0).then_some(self.playback.subject_id);
+        let ep_id = (self.playback.episode_id > 0).then_some(self.playback.episode_id);
+        let local_path = if Path::new(&self.playback.stream_uri).is_file() {
+            Some(self.playback.stream_uri.clone())
+        } else {
+            None
+        };
+        let (title, poster_url) = if let Some(subject) = sid.and_then(|id| self.subject(id)) {
+            (
+                subject.display_title().to_owned(),
+                subject.images.poster_url.clone(),
+            )
+        } else if !self.playback.episode_title.is_empty() {
+            (self.playback.episode_title.clone(), String::new())
+        } else {
+            ("本地视频".to_owned(), String::new())
+        };
+        let key = if let (Some(s), Some(e)) = (sid, ep_id) {
+            format!("bg:{s}:{e}")
+        } else if let Some(lp) = &local_path {
+            format!("file:{lp}")
+        } else {
+            format!("uri:{}", self.playback.stream_uri)
+        };
+        self.watch_history.retain(|entry| {
+            if entry.id == key {
+                return false;
+            }
+            if let (Some(s), Some(e)) = (sid, ep_id)
+                && entry.subject_id == Some(s)
+                && entry.episode_id == Some(e)
+            {
+                return false;
+            }
+            if let (Some(lp), Some(existing_lp)) = (&local_path, &entry.local_path)
+                && lp == existing_lp
+            {
+                return false;
+            }
+            true
+        });
+        self.watch_history.insert(
+            0,
+            WatchHistoryEntry {
+                id: key,
+                subject_id: sid,
+                title,
+                poster_url,
+                episode_id: ep_id,
+                episode_number: self.playback.episode_number,
+                episode_title: self.playback.episode_title.clone(),
+                position_secs: self.playback.position_secs.max(0.0),
+                duration_secs: self.playback.duration_secs.max(0.0),
+                source_label: self.playback.source_label.clone(),
+                local_path,
+                last_watched_unix: now_unix_secs(),
+            },
+        );
+        self.watch_history.truncate(MAX_WATCH_HISTORY_ITEMS);
+    }
+
+    fn record_watch_history_entry(&mut self) {
+        self.upsert_watch_history_from_playback();
+        self.save_watch_history();
+    }
+
+    fn save_current_playback_resume(&mut self, force_disk: bool) {
+        let pos = self.playback.position_secs;
+        if !pos.is_finite() || pos < 1.0 {
+            return;
+        }
+        let sid = self.playback.subject_id;
+        let ep_id = self.playback.episode_id;
+        if sid > 0 && ep_id > 0 {
+            self.local_tracking.set_resume(sid, ep_id, pos);
+            if let Some(sub) = self.subject_mut(sid)
+                && let Some(ep) = sub.episodes.iter_mut().find(|e| e.id == ep_id)
+            {
+                ep.resume_position_secs = Some(pos);
+            }
+        }
+        self.upsert_watch_history_from_playback();
+        self.playback.last_resume_saved_at_secs = pos;
+        if force_disk {
+            self.save_local_tracking();
+            self.save_watch_history();
+        }
+    }
+
+    fn maybe_auto_mark_current_episode_watched(&mut self) {
+        if !self.settings.player.auto_mark_watched
+            || self.playback.auto_marked_current_ep
+            || self.playback.duration_secs <= 30.0
+        {
+            return;
+        }
+        let sid = self.playback.subject_id;
+        let ep_id = self.playback.episode_id;
+        if sid == 0 || ep_id == 0 {
+            return;
+        }
+        let ratio = (self.playback.position_secs / self.playback.duration_secs).clamp(0.0, 1.0);
+        if ratio < f64::from(self.settings.player.auto_mark_watched_threshold) {
+            return;
+        }
+        self.playback.auto_marked_current_ep = true;
+        let already_watched = self
+            .subject(sid)
+            .and_then(|s| s.episodes.iter().find(|e| e.id == ep_id))
+            .is_some_and(|e| e.status == EpisodeStatus::Watched);
+        if !already_watched {
+            self.dispatch(AppAction::SetEpisodeStatus {
+                subject_id: sid,
+                episode_id: ep_id,
+                status: EpisodeStatus::Watched,
+            });
+        }
+    }
+
+    fn apply_playback_speed(&mut self, speed: f64) {
+        let clamped = speed.clamp(0.25, 4.0);
+        self.playback.speed = clamped;
+        self.services.on_playback_set_speed(clamped);
+    }
+
+    fn select_audio_track(&mut self, track_id: Option<i64>) {
+        self.playback.active_audio_track = track_id;
+        for track in &mut self.playback.tracks {
+            if track.kind == TrackKind::Audio {
+                track.selected = track_id == Some(track.id);
+            }
+        }
+        self.services.on_playback_set_audio_track(track_id);
+    }
+
+    fn select_subtitle_track(&mut self, track_id: Option<i64>) {
+        self.playback.active_subtitle_track = track_id;
+        for track in &mut self.playback.tracks {
+            if track.kind == TrackKind::Subtitle {
+                track.selected = track_id == Some(track.id);
+            }
+        }
+        self.services.on_playback_set_subtitle_track(track_id);
+    }
+
+    fn apply_proxy_change(&mut self) {
+        let _ = save_settings(&self.paths, &self.settings);
+        self.services.on_proxy_changed(&self.settings.proxy);
+    }
+
+    fn confirm_merge_local_to_bangumi(&mut self) {
+        let collections: Vec<(SubjectId, CollectionStatus)> = self
+            .local_tracking
+            .collections
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        let watched_map: Vec<(SubjectId, Vec<u64>)> = self
+            .local_tracking
+            .watched_episodes
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+
+        let mut merged_collections = 0usize;
+        let mut merged_episodes = 0usize;
+
+        for (sid, local_status) in collections {
+            let needs_update = self.subject(sid).is_none_or(|sub| sub.collection.is_none());
+            if needs_update {
+                if let Some(sub) = self.subject_mut(sid) {
+                    sub.collection = Some(local_status);
+                }
+                self.services.on_collection_updated(sid, local_status);
+                merged_collections += 1;
+            }
+        }
+
+        for (sid, ep_ids) in watched_map {
+            for ep_id in ep_ids {
+                let needs_update = self
+                    .subject(sid)
+                    .and_then(|sub| sub.episodes.iter().find(|e| e.id == ep_id))
+                    .is_none_or(|ep| ep.status != EpisodeStatus::Watched);
+                if needs_update {
+                    let _ = self.mutate_episode_status(sid, ep_id, EpisodeStatus::Watched);
+                    self.services
+                        .on_episode_status_updated(sid, ep_id, EpisodeStatus::Watched);
+                    merged_episodes += 1;
+                }
+            }
+        }
+
+        self.pending_local_bangumi_merge = None;
+        self.bump_catalog_revision();
+        self.push_toast(
+            "已将本地追番进度合并至 Bangumi",
+            Some(format!(
+                "同步 {merged_collections} 部收藏、{merged_episodes} 话已看记录"
+            )),
+            ToastSeverity::Success,
+        );
+    }
+
+    /// Drains queued OS native Toast notifications for the desktop shell.
+    pub fn take_pending_system_notifications(&mut self) -> Vec<PendingSystemNotification> {
+        std::mem::take(&mut self.pending_system_notifications)
+    }
+
+    /// Returns `true` when an RSS auto-follow rule exists for `subject_id`.
+    #[must_use]
+    pub fn has_rss_rule_for_subject(&self, subject_id: SubjectId) -> bool {
+        self.rss_store.rules.iter().any(|r| {
+            matches!(
+                r.kind,
+                RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id
+            )
+        })
+    }
+
+    fn load_rss_store(&mut self) {
+        if let Ok(Some(env)) = load_json_versioned::<RssSubscriptionStore>(
+            &self.paths.rss_state_file(),
+            RSS_STORE_SCHEMA_VERSION,
+        ) {
+            self.rss_store = env.payload;
+        }
+    }
+
+    fn save_rss_store(&self) {
+        if self.paths.ensure_dirs().is_ok() {
+            let _ = save_json_atomic(
+                &self.paths.rss_state_file(),
+                RSS_STORE_SCHEMA_VERSION,
+                &self.rss_store,
+            );
+        }
+    }
+
+    fn push_system_notification(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        if self.rss_store.windows_notifications_enabled {
+            self.pending_system_notifications
+                .push(PendingSystemNotification {
+                    title: title.into(),
+                    body: body.into(),
+                });
+        }
+    }
+
+    fn notify_completed_rss_downloads(&mut self) {
+        let mut newly_completed: Vec<(String, String, bool)> = Vec::new();
+        for task in &self.catalog.downloads {
+            if !matches!(
+                task.state,
+                DownloadState::Completed | DownloadState::Seeding
+            ) {
+                continue;
+            }
+            if task.source_uri.is_empty()
+                || self.notified_rss_complete_uris.contains(&task.source_uri)
+            {
+                continue;
+            }
+            if self
+                .rss_store
+                .seen_episodes
+                .iter()
+                .any(|s| s.magnet_or_url == task.source_uri)
+            {
+                newly_completed.push((
+                    task.source_uri.clone(),
+                    task.name.clone(),
+                    task.hardlink_target.is_some(),
+                ));
+            }
+        }
+        for (uri, name, hardlinked) in newly_completed {
+            self.notified_rss_complete_uris.insert(uri);
+            let detail = if hardlinked {
+                format!("{name} 已完成下载并硬链接入永久媒体库")
+            } else {
+                format!("{name} 已完成下载")
+            };
+            self.push_toast(
+                "RSS 新番下载完成",
+                Some(detail.clone()),
+                ToastSeverity::Success,
+            );
+            self.push_system_notification("Anineko · 新番下载完成", detail);
+        }
+    }
+
+    fn trigger_rss_poll_now(&mut self, notify_if_unavailable: bool) {
+        let enabled_rules: Vec<RssSubscriptionRule> = self
+            .rss_store
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .cloned()
+            .collect();
+        if enabled_rules.is_empty() {
+            if notify_if_unavailable {
+                self.push_toast("暂无启用的 RSS 追新规则", None, ToastSeverity::Info);
+            }
+            return;
+        }
+        self.last_rss_poll_at = Some(Instant::now());
+        if self.services.submit_rss_poll(
+            enabled_rules,
+            self.rss_store.seen_episodes.clone(),
+            self.settings.clone(),
+        ) {
+            self.rss_poll_busy = true;
+            if notify_if_unavailable {
+                self.push_toast("正在后台检查 RSS 更新…", None, ToastSeverity::Info);
+            }
+        } else if notify_if_unavailable {
+            self.push_toast(
+                "当前运行于离线预览模式",
+                Some("后台 RSS 轮询仅在在线模式发起网络请求".into()),
+                ToastSeverity::Info,
+            );
+        }
+    }
+
+    fn apply_rss_poll_results(&mut self, results: Vec<RssPollResult>) -> bool {
+        let mut any_changed = false;
+        let mut total_hits = 0usize;
+
+        for res in results {
+            let Some(rule) = self
+                .rss_store
+                .rules
+                .iter_mut()
+                .find(|r| r.id == res.rule_id)
+            else {
+                continue;
+            };
+            rule.last_checked_unix = Some(res.checked_at_unix);
+            let rule_name = rule.name.clone();
+            let rule_action = rule.action;
+            any_changed = true;
+
+            if let Some(err) = res.error
+                && res.matched.is_empty()
+            {
+                self.push_toast(
+                    format!("RSS 检查失败：{rule_name}"),
+                    Some(err),
+                    ToastSeverity::Warning,
+                );
+                continue;
+            }
+
+            for hit in res.matched {
+                total_hits += 1;
+                let washout = matches!(hit.decision, RssMatchDecision::UpgradeWashout { .. });
+                let ep_text = hit
+                    .episode_number
+                    .map(|e| format!("第 {} 话", format_ep(e)))
+                    .unwrap_or_else(|| hit.item.title.clone());
+                let action_suffix = match (rule_action, washout) {
+                    (RssRuleAction::AutoDownload, true) => "（发现洗版升级，已自动入库下载）",
+                    (RssRuleAction::AutoDownload, false) => "（已自动加入下载队列）",
+                    (RssRuleAction::NotifyOnly, true) => "（发现更佳洗版资源）",
+                    (RssRuleAction::NotifyOnly, false) => "（新番更新提醒）",
+                };
+                let toast_title = format!("RSS 追新 · {rule_name}");
+                let toast_body = format!("{ep_text} · {}{action_suffix}", hit.item.title);
+                self.push_toast(
+                    toast_title.clone(),
+                    Some(toast_body.clone()),
+                    ToastSeverity::Success,
+                );
+                self.push_system_notification(toast_title, toast_body);
+
+                let mut dl_id_str = None;
+                if rule_action == RssRuleAction::AutoDownload
+                    && !self
+                        .catalog
+                        .downloads
+                        .iter()
+                        .any(|t| t.source_uri == hit.item.uri)
+                {
+                    let draft = NewDownloadDraft {
+                        uri: hit.item.uri.clone(),
+                        title_hint: hit.item.title.clone(),
+                        subject_id: hit.subject_id,
+                        episode_number: hit.episode_number.map(|e| e.max(0.0).round() as u32),
+                        intent: StorageIntent::PermanentLibrary,
+                        start_paused: false,
+                    };
+                    self.enqueue_download(draft);
+                    dl_id_str = self
+                        .catalog
+                        .downloads
+                        .iter()
+                        .find(|t| t.source_uri == hit.item.uri)
+                        .map(|t| t.id.as_str().to_owned());
+                }
+
+                self.rss_store.seen_episodes.insert(
+                    0,
+                    RssSeenEpisodeRecord {
+                        rule_id: hit.rule_id,
+                        subject_id: hit.subject_id,
+                        episode_key: hit.episode_key,
+                        title: hit.item.title,
+                        magnet_or_url: hit.item.uri,
+                        revision: hit.revision,
+                        score: hit.score,
+                        matched_at_unix: res.checked_at_unix,
+                        download_id: dl_id_str,
+                    },
+                );
+            }
+        }
+
+        if any_changed {
+            self.rss_store.seen_episodes.truncate(MAX_RSS_SEEN_ITEMS);
+            self.save_rss_store();
+        }
+        total_hits > 0 || any_changed
+    }
+
+    fn load_source_memory(&mut self) {
+        let path = self.paths.source_memory_file();
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<SourceMemoryStore>(&raw)
+        {
+            self.source_memory = parsed;
+        }
+    }
+
+    fn save_source_memory(&self) {
+        let path = self.paths.source_memory_file();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.source_memory) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    fn record_subject_source_memory(&mut self, subject_id: SubjectId, src: &MediaSourceItem) {
+        if subject_id == 0 {
+            return;
+        }
+        let entry = self
+            .source_memory
+            .subjects
+            .entry(subject_id)
+            .or_insert_with(|| SubjectSourceMemory {
+                subject_id,
+                ..Default::default()
+            });
+        entry.subject_id = subject_id;
+        if !src.provider.trim().is_empty() {
+            entry.preferred_provider_id = Some(src.provider.trim().to_owned());
+        }
+        if let Some(fansub) = src
+            .fansub_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.preferred_fansub = Some(fansub.to_owned());
+        }
+        if let Some(res) = src
+            .resolution
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.preferred_resolution = Some(res.to_owned());
+        }
+        if let Some(sub) = src
+            .subtitle_tags
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+        {
+            entry.preferred_subtitle_tag = Some(sub.to_owned());
+        }
+        self.save_source_memory();
+    }
+
+    fn apply_source_memory_bonus(&self, subject_id: SubjectId, items: &mut [MediaSourceItem]) {
+        let pref = SourcePreference {
+            preferred_groups: self.settings.preferred_fansub_groups.clone(),
+            preferred_subtitles: self.settings.preferred_subtitle_langs.clone(),
+            ..SourcePreference::default()
+        };
+        let memory = self.source_memory.subjects.get(&subject_id);
+        for item in items.iter_mut() {
+            let breakdown = score_source_item_with_memory(item, &pref, memory);
+            item.quality_score = breakdown.score;
+            item.score_reasons = breakdown.reasons;
+        }
+        items.sort_by(|a, b| {
+            b.quality_score
+                .cmp(&a.quality_score)
+                .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+    }
+
+    fn recompute_skip_segments(&mut self) {
+        let chapters: Vec<(f64, String)> = self
+            .playback
+            .chapters
+            .iter()
+            .map(|c| (c.start_secs, c.title.clone()))
+            .collect();
+        let l1 = extract_skip_segments_from_chapters(&chapters, self.playback.duration_secs);
+        let mut merged = l1.clone();
+
+        for seg in &self.playback.aniskip_segments {
+            let covered_by_l1 = l1.iter().any(|c| c.kind == seg.kind);
+            if !covered_by_l1 {
+                merged.push(seg.clone());
+            }
+        }
+
+        let has_op = merged.iter().any(|s| s.kind == SkipSegmentKind::Op);
+        if !has_op && self.playback.duration_secs >= 180.0 {
+            let fixed = f64::from(self.settings.player.fixed_skip_secs.clamp(15, 180));
+            merged.push(SkipSegment {
+                kind: SkipSegmentKind::Op,
+                start_secs: 0.0,
+                end_secs: fixed.min((self.playback.duration_secs - 10.0).max(0.0)),
+                source: SkipSegmentSource::FixedFallback,
+            });
+        }
+
+        merged.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        self.playback.skip_segments = merged;
+        let _ = self.update_active_skip_segment();
+    }
+
+    fn update_active_skip_segment(&mut self) -> bool {
+        let prev = self.playback.active_skip_segment.clone();
+        let pos = self.playback.position_secs;
+        let mut next = self
+            .playback
+            .skip_segments
+            .iter()
+            .find(|seg| pos >= seg.start_secs && pos < (seg.end_secs - 1.5).max(seg.start_secs))
+            .cloned();
+
+        if self.settings.player.auto_skip_op_ed
+            && self.playback.state == PlaybackState::Playing
+            && let Some(seg) = next.clone()
+        {
+            let key = format!(
+                "{}:{}:{:?}:{:.0}",
+                self.playback.subject_id, self.playback.episode_id, seg.kind, seg.start_secs
+            );
+            if self.playback.auto_skipped_keys.insert(key) {
+                self.seek_playback_to(seg.end_secs);
+                next = None;
+            }
+        }
+
+        self.playback.active_skip_segment = next;
+        prev != self.playback.active_skip_segment
+    }
+
+    fn trigger_skip_op_ed(&mut self) {
+        if let Some(seg) = self.playback.active_skip_segment.clone() {
+            self.seek_playback_to(seg.end_secs);
+            let msg = match seg.kind {
+                SkipSegmentKind::Op => "已跳过片头",
+                SkipSegmentKind::Ed => "已跳过片尾",
+            };
+            self.push_toast(msg, None, ToastSeverity::Info);
+        } else if self.playback.duration_secs > 0.0 {
+            let fixed = f64::from(self.settings.player.fixed_skip_secs.clamp(15, 180));
+            let target = (self.playback.position_secs + fixed)
+                .min((self.playback.duration_secs - 1.0).max(0.0));
+            self.seek_playback_to(target);
+            self.push_toast(
+                "已快进跳过片头",
+                Some(format!("+{fixed:.0}s")),
+                ToastSeverity::Info,
+            );
+        }
+        let _ = self.update_active_skip_segment();
+    }
+}
+
+fn parse_comma_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', '，']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 fn build_subject_index(subjects: &[BangumiSubject]) -> HashMap<SubjectId, usize> {
@@ -6935,7 +8792,49 @@ fn headers_from_source(src: &MediaSourceItem) -> MediaPlaybackHeaders {
         referer: src.referer.clone(),
         user_agent: src.user_agent.clone(),
         http_headers: src.http_headers.clone(),
+        http_proxy: None,
     }
+}
+
+fn default_demo_tracks() -> Vec<MediaTrack> {
+    vec![
+        MediaTrack {
+            id: 1,
+            kind: TrackKind::Audio,
+            title: Some("日语原声 (AAC 2.0)".into()),
+            lang: Some("jpn".into()),
+            codec: Some("aac".into()),
+            selected: true,
+            external: false,
+        },
+        MediaTrack {
+            id: 1,
+            kind: TrackKind::Subtitle,
+            title: Some("简日双语 (ASS)".into()),
+            lang: Some("chs".into()),
+            codec: Some("ass".into()),
+            selected: true,
+            external: false,
+        },
+        MediaTrack {
+            id: 2,
+            kind: TrackKind::Subtitle,
+            title: Some("繁日雙語 (ASS)".into()),
+            lang: Some("cht".into()),
+            codec: Some("ass".into()),
+            selected: false,
+            external: false,
+        },
+    ]
+}
+
+/// Formats seconds as `MM:SS` for resume playback toasts and history rows.
+#[must_use]
+pub fn format_mm_ss(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins:02}:{rem:02}")
 }
 
 fn now_unix_secs() -> u64 {
@@ -9493,7 +11392,10 @@ mod tests {
 
         // Cached account, watching list, and schedule are immediately available before network sync.
         assert!(app.settings.bangumi.connected);
-        assert_eq!(app.subjects_in_collection(CollectionStatus::Watching).len(), 1);
+        assert_eq!(
+            app.subjects_in_collection(CollectionStatus::Watching).len(),
+            1
+        );
         assert!(app.bangumi_hydrated);
         assert!(!app.bangumi_session_checking);
 
@@ -9555,7 +11457,10 @@ mod tests {
         app.dispatch(AppAction::SetDeleteConfirmRemoveFiles(true));
         app.dispatch(AppAction::ConfirmDeleteDialog);
         assert!(!app.catalog.downloads.iter().any(|t| t.id == second_id));
-        assert_eq!(hook.removed.lock().unwrap().last(), Some(&(second_id, true)));
+        assert_eq!(
+            hook.removed.lock().unwrap().last(),
+            Some(&(second_id, true))
+        );
 
         // Archived library entry deletion: keep file vs delete real file on disk.
         let kept_file = root.join("kept.mkv");
@@ -9606,7 +11511,10 @@ mod tests {
         ));
         app.dispatch(AppAction::SetDeleteConfirmRemoveFiles(true));
         app.dispatch(AppAction::ConfirmDeleteDialog);
-        assert!(!deleted_file.exists(), "deleted file must be removed from disk");
+        assert!(
+            !deleted_file.exists(),
+            "deleted file must be removed from disk"
+        );
         assert!(!app.catalog.library.iter().any(|e| e.id == "lib-del"));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -9690,7 +11598,10 @@ mod tests {
         );
         assert_eq!(
             app.settings.download.permanent_library_dir,
-            paths.default_permanent_library_dir().to_string_lossy().as_ref()
+            paths
+                .default_permanent_library_dir()
+                .to_string_lossy()
+                .as_ref()
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -9756,7 +11667,12 @@ mod tests {
         });
 
         app.dispatch(AppAction::ResumeDownload(task_id.clone()));
-        let resumed = app.catalog.downloads.iter().find(|t| t.id == task_id).unwrap();
+        let resumed = app
+            .catalog
+            .downloads
+            .iter()
+            .find(|t| t.id == task_id)
+            .unwrap();
         assert!(resumed.error_message.is_none());
         assert_ne!(resumed.state, DownloadState::Error);
 
@@ -9788,7 +11704,11 @@ mod tests {
                     .unwrap()
                     .push(configs.iter().filter(|c| c.enabled).count());
             }
-            fn submit_fetch_source_subscription(&self, subscription_id: String, url: String) -> bool {
+            fn submit_fetch_source_subscription(
+                &self,
+                subscription_id: String,
+                url: String,
+            ) -> bool {
                 self.sub_requests
                     .lock()
                     .unwrap()
@@ -9864,8 +11784,8 @@ mod tests {
             },
             "bangumi": { "user_id": null, "username": null, "nickname": null, "avatar_url": null, "connected": false }
         }"#;
-        let legacy_parsed: AppSettings =
-            serde_json::from_str(legacy_json).expect("deserialize legacy settings without streaming_sources");
+        let legacy_parsed: AppSettings = serde_json::from_str(legacy_json)
+            .expect("deserialize legacy settings without streaming_sources");
         assert_eq!(
             legacy_parsed.streaming_sources.len(),
             anineko_core::default_streaming_sources().len()
@@ -9886,11 +11806,12 @@ mod tests {
             }]
         }"#;
         app.dispatch(AppAction::ImportSourcesFromJson(import_json.into()));
-        assert!(app
-            .settings
-            .streaming_sources
-            .iter()
-            .any(|s| s.id == "anm-test" && s.tier == 0));
+        assert!(
+            app.settings
+                .streaming_sources
+                .iter()
+                .any(|s| s.id == "anm-test" && s.tier == 0)
+        );
         assert!(!stub.reloaded_counts.lock().unwrap().is_empty());
 
         // 3. Add subscription -> queues fetch; Synced event replaces subscription sources and Toggle disables batch.
@@ -9921,23 +11842,25 @@ mod tests {
             });
         let ch_sub = app.tick_live_services_detailed();
         assert!(ch_sub.sources_changed);
-        assert!(app
-            .settings
-            .streaming_sources
-            .iter()
-            .any(|s| s.id == "sub-src-1" && s.enabled));
+        assert!(
+            app.settings
+                .streaming_sources
+                .iter()
+                .any(|s| s.id == "sub-src-1" && s.enabled)
+        );
 
         app.dispatch(AppAction::ToggleSourceSubscription {
             id: sub_id.clone(),
             enabled: false,
         });
-        assert!(!app
-            .settings
-            .streaming_sources
-            .iter()
-            .find(|s| s.id == "sub-src-1")
-            .unwrap()
-            .enabled);
+        assert!(
+            !app.settings
+                .streaming_sources
+                .iter()
+                .find(|s| s.id == "sub-src-1")
+                .unwrap()
+                .enabled
+        );
 
         // 4. Playback header passthrough + source failure propagation on Watch.
         let mut sub = test_subject(999_001, "测试番", "2026-10-01", 8.0, None, &["奇幻"], None);
@@ -9980,7 +11903,10 @@ mod tests {
             source_id: None,
         });
         let _ = app.tick_live_services_detailed();
-        assert_eq!(app.last_source_failures, vec![("dmhy".into(), "timeout".into())]);
+        assert_eq!(
+            app.last_source_failures,
+            vec![("dmhy".into(), "timeout".into())]
+        );
         let opened = stub.opened_headers.lock().unwrap();
         assert_eq!(opened.len(), 1);
         assert_eq!(opened[0].0, "https://cdn.example/play.m3u8");
@@ -9989,6 +11915,509 @@ mod tests {
             Some("https://example.com/play/1")
         );
         assert_eq!(opened[0].1.user_agent.as_deref(), Some("CustomUA/1.0"));
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn stage1_playback_speed_tracks_resume_auto_watched_and_auto_next_work() {
+        let paths = temp_app_paths("stage1-playback");
+        let mut app =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+
+        // Speed presets & cycle
+        app.dispatch(AppAction::SetPlaybackSpeed(1.5));
+        assert!((app.playback.speed - 1.5).abs() < 1e-6);
+        app.dispatch(AppAction::CyclePlaybackSpeed(1));
+        assert!((app.playback.speed - 2.0).abs() < 1e-6);
+        app.dispatch(AppAction::CycleAudioTrack);
+        app.dispatch(AppAction::CycleSubtitleTrack);
+        app.dispatch(AppAction::AddExternalSubtitle("C:\\subs\\ep01.ass".into()));
+        assert!(app.playback.tracks.iter().any(|t| t.external));
+
+        // Seek & save resume -> reload restores resume & history
+        let ep_id = app.playback.episode_id;
+        app.playback.duration_secs = 1400.0;
+        app.dispatch(AppAction::SeekPlayback(600.0));
+        assert_eq!(app.local_tracking.get_resume(400_602, ep_id), Some(600.0));
+        assert!(!app.continue_watching_entries(5).is_empty());
+
+        // Switching source on same episode preserves live position seamlessly
+        app.dispatch(AppAction::PlayEpisode {
+            subject_id: 400_602,
+            episode_id: Some(ep_id),
+            source_id: Some("alt-source".into()),
+        });
+        assert!((app.playback.position_secs - 600.0).abs() < 1e-6);
+
+        // Threshold auto-mark watched (85% default)
+        app.playback.duration_secs = 1000.0;
+        app.playback.auto_marked_current_ep = false;
+        app.dispatch(AppAction::SeekPlayback(860.0));
+        assert!(app.playback.auto_marked_current_ep);
+        assert_eq!(
+            app.subject(400_602)
+                .unwrap()
+                .episodes
+                .iter()
+                .find(|e| e.id == ep_id)
+                .unwrap()
+                .status,
+            EpisodeStatus::Watched
+        );
+
+        // Auto-next 5s countdown cancel and immediate trigger
+        app.playback.auto_next_countdown_secs = Some(5.0);
+        app.dispatch(AppAction::CancelAutoNext);
+        assert_eq!(app.playback.auto_next_countdown_secs, None);
+
+        app.playback.auto_next_countdown_secs = Some(3.0);
+        let prev_ep_id = app.playback.episode_id;
+        app.dispatch(AppAction::TriggerAutoNextNow);
+        assert_ne!(app.playback.episode_id, prev_ep_id);
+        assert_eq!(app.playback.auto_next_countdown_secs, None);
+
+        // Reopen from disk preserves resume and watch history
+        let reopened =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        assert_eq!(
+            reopened.local_tracking.get_resume(400_602, ep_id),
+            Some(860.0)
+        );
+        assert!(!reopened.watch_history.is_empty());
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn stage1_unauthenticated_local_tracking_and_post_login_merge_work() {
+        let hooks = Arc::new(CountingHooks::new());
+        let paths = temp_app_paths("stage1-local-merge");
+        let mut app = AninekoApp::load_or_default(paths.clone(), hooks.clone()).unwrap();
+        assert!(!app.settings.bangumi.connected);
+
+        // Collect a subject and mark an episode while logged out
+        app.dispatch(AppAction::SetSubjectCollection {
+            subject_id: 467_461,
+            status: CollectionStatus::Watching,
+        });
+        let ep1_id = app.subject(467_461).unwrap().episodes[0].id;
+        app.dispatch(AppAction::SetEpisodeStatus {
+            subject_id: 467_461,
+            episode_id: ep1_id,
+            status: EpisodeStatus::Watched,
+        });
+        assert_eq!(
+            app.local_tracking.collections.get(&467_461),
+            Some(&CollectionStatus::Watching)
+        );
+
+        // Reload without Bangumi login retains local tracking
+        let mut reopened = AninekoApp::load_or_default(paths.clone(), hooks.clone()).unwrap();
+        assert_eq!(
+            reopened.subject(467_461).unwrap().collection,
+            Some(CollectionStatus::Watching)
+        );
+
+        // Simulate Bangumi AuthSucceeded with empty cloud collection -> sets pending merge banner
+        reopened.apply_bangumi_event(BangumiAsyncEvent::AuthSucceeded {
+            account: BangumiAccountConfig {
+                user_id: Some(42),
+                username: Some("tester".into()),
+                nickname: Some("Tester".into()),
+                avatar_url: None,
+                connected: true,
+            },
+            collections: Vec::new(),
+            synced_at_unix: 1_700_000_000,
+            silent: false,
+        });
+        assert!(reopened.pending_local_bangumi_merge.is_some());
+
+        reopened.dispatch(AppAction::ConfirmMergeLocalToBangumi);
+        assert!(reopened.pending_local_bangumi_merge.is_none());
+        assert!(hooks.collection_updates.load(Ordering::SeqCst) >= 1);
+        assert!(hooks.episode_updates.load(Ordering::SeqCst) >= 1);
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn stage2_rss_quick_follow_rule_crud_and_poll_results_work() {
+        let paths = temp_app_paths("stage2-rss");
+        let mut app =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+
+        // 1. Quick-follow creates SingleAnime rule persisted to rss_subscriptions.json
+        assert!(!app.has_rss_rule_for_subject(400_602));
+        app.dispatch(AppAction::QuickFollowCurrentAnimeRss);
+        assert!(app.has_rss_rule_for_subject(400_602));
+        assert_eq!(app.rss_store.rules.len(), 1);
+        let rule_id = app.rss_store.rules[0].id.clone();
+
+        // Reload restores RSS store from disk
+        let reopened =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        assert!(reopened.has_rss_rule_for_subject(400_602));
+
+        // 2. Applying poll results queues AutoDownload + PendingSystemNotification
+        let dl_before = app.catalog.downloads.len();
+        let item = MediaSourceItem {
+            id: "rss-hit-1".into(),
+            provider: "Mikan".into(),
+            title: "[LoliHouse] Sousou no Frieren - 15 [WebRip 1080p HEVC-10bit AAC].mkv".into(),
+            protocol: SourceProtocol::BitTorrent,
+            uri: "magnet:?xt=urn:btih:deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+            info_hash: Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into()),
+            fansub_group: Some("LoliHouse".into()),
+            episode: Some(15.0),
+            resolution: Some("1080p".into()),
+            video_codec: Some("HEVC".into()),
+            subtitle_tags: vec!["CHS".into()],
+            file_size_bytes: Some(700_000_000),
+            seeders: Some(80),
+            leechers: Some(4),
+            published_at: None,
+            quality_score: 90,
+            score_reasons: Vec::new(),
+            referer: None,
+            user_agent: None,
+            http_headers: Vec::new(),
+            tier: Some(2),
+            tags: Vec::new(),
+        };
+        let poll = RssPollResult {
+            rule_id: rule_id.clone(),
+            checked_at_unix: 1_700_000_123,
+            matched: vec![anineko_source::RssMatchedCandidate {
+                rule_id: rule_id.clone(),
+                subject_id: Some(400_602),
+                episode_key: "bg:400602:ep:15.0".into(),
+                episode_number: Some(15.0),
+                revision: 1,
+                score: 90,
+                decision: RssMatchDecision::NewEpisode,
+                item,
+            }],
+            error: None,
+        };
+        assert!(app.apply_rss_poll_results(vec![poll]));
+        assert_eq!(app.rss_store.seen_episodes.len(), 1);
+        assert_eq!(app.catalog.downloads.len(), dl_before + 1);
+        let sys_notifs = app.take_pending_system_notifications();
+        assert_eq!(sys_notifs.len(), 1);
+        assert!(app.take_pending_system_notifications().is_empty());
+
+        // 3. Rule CRUD & toggle/poll settings
+        app.dispatch(AppAction::ToggleRssRuleEnabled(rule_id.clone()));
+        assert!(!app.rss_store.rules[0].enabled);
+        app.dispatch(AppAction::SetRssPollIntervalMins(30));
+        assert_eq!(app.rss_store.poll_interval_mins, 30);
+        app.dispatch(AppAction::SetRssWindowsNotifications(false));
+        assert!(!app.rss_store.windows_notifications_enabled);
+
+        let custom_rule = RssSubscriptionRule {
+            id: String::new(),
+            name: "Global Custom RSS".into(),
+            enabled: true,
+            kind: RssRuleKind::GlobalFeed,
+            rss_url: Some("https://mikanani.me/RSS/Bangumi?bangumiId=1".into()),
+            include_regex: "1080p".into(),
+            exclude_regex: "720p".into(),
+            preferred_fansub: Some("LoliHouse".into()),
+            preferred_resolution: Some("1080p".into()),
+            action: RssRuleAction::NotifyOnly,
+            created_at_unix: 0,
+            last_checked_unix: None,
+        };
+        app.dispatch(AppAction::SaveRssRule(Box::new(custom_rule)));
+        assert_eq!(app.rss_store.rules.len(), 2);
+
+        app.dispatch(AppAction::DeleteRssRule(rule_id));
+        assert_eq!(app.rss_store.rules.len(), 1);
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn stage3_source_memory_alias_and_watch_filters_persist() {
+        let paths = temp_app_paths("stage3-source-memory");
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
+        let mut app =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+        let sid = 400_602_u64;
+
+        // Global preferences parsing (supports ASCII and full-width comma)
+        app.dispatch(AppAction::SetPreferredFansubGroups("LoliHouse，ANi".into()));
+        app.dispatch(AppAction::SetPreferredSubtitleLangs("CHS, CHT".into()));
+        assert_eq!(
+            app.settings.preferred_fansub_groups,
+            vec!["LoliHouse", "ANi"]
+        );
+        assert_eq!(app.settings.preferred_subtitle_langs, vec!["CHS", "CHT"]);
+
+        // Record remembered source & save alias
+        let chosen = MediaSourceItem {
+            id: "mem-chosen".into(),
+            provider: "mikan".into(),
+            title: "[桜都字幕组] Frieren - 09 [1080p][CHS]".into(),
+            protocol: SourceProtocol::BitTorrent,
+            uri: "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc".into(),
+            info_hash: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+            fansub_group: Some("桜都字幕组".into()),
+            episode: Some(9.0),
+            resolution: Some("1080p".into()),
+            video_codec: Some("HEVC".into()),
+            subtitle_tags: vec!["CHS".into()],
+            file_size_bytes: None,
+            seeders: Some(25),
+            leechers: None,
+            published_at: None,
+            quality_score: 50,
+            score_reasons: Vec::new(),
+            referer: None,
+            user_agent: None,
+            http_headers: Vec::new(),
+            tier: None,
+            tags: Vec::new(),
+        };
+        app.record_subject_source_memory(sid, &chosen);
+        app.dispatch(AppAction::SetWatchSourceSearchQuery("葬送的芙莉莲".into()));
+        app.dispatch(AppAction::SaveWatchSourceAlias);
+
+        // Reload from disk and verify source_memory.json persisted
+        let reloaded =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        let mem = reloaded
+            .source_memory
+            .subjects
+            .get(&sid)
+            .expect("source_memory saved for subject");
+        assert_eq!(mem.preferred_provider_id.as_deref(), Some("mikan"));
+        assert_eq!(mem.preferred_fansub.as_deref(), Some("桜都字幕组"));
+        assert_eq!(mem.custom_search_aliases, vec!["葬送的芙莉莲"]);
+
+        // Ranking boost applies for matching source over otherwise identical unremembered item
+        let other = MediaSourceItem {
+            id: "mem-other".into(),
+            provider: "dmhy".into(),
+            title: "[OtherGroup] Frieren - 09 [1080p][CHT]".into(),
+            protocol: SourceProtocol::Http,
+            uri: "https://example.com/ep09.mp4".into(),
+            info_hash: None,
+            fansub_group: Some("OtherGroup".into()),
+            episode: Some(9.0),
+            resolution: Some("2160p".into()),
+            video_codec: Some("HEVC".into()),
+            subtitle_tags: vec!["CHT".into()],
+            file_size_bytes: None,
+            seeders: Some(25),
+            leechers: None,
+            published_at: None,
+            quality_score: 50,
+            score_reasons: Vec::new(),
+            referer: None,
+            user_agent: None,
+            http_headers: Vec::new(),
+            tier: None,
+            tags: Vec::new(),
+        };
+        let mut items = vec![other.clone(), chosen.clone()];
+        app.apply_source_memory_bonus(sid, &mut items);
+        assert_eq!(items[0].id, "mem-chosen");
+        assert!(items[0].quality_score > items[1].quality_score);
+
+        // Watch source filters narrow items deterministically
+        app.sources_subject_id = Some(sid);
+        app.sources_episode = Some(9.0);
+        app.catalog.sources = items;
+        app.dispatch(AppAction::SetWatchSourceProtocolFilter(Some(
+            SourceProtocol::Http,
+        )));
+        let http_only = app.filtered_sources_for_episode(sid, Some(9.0));
+        assert_eq!(http_only.len(), 1);
+        assert_eq!(http_only[0].id, "mem-other");
+
+        app.dispatch(AppAction::ClearWatchSourceFilters);
+        app.dispatch(AppAction::SetWatchSourceFansubFilter(Some(
+            "桜都字幕组".into(),
+        )));
+        let fansub_only = app.filtered_sources_for_episode(sid, Some(9.0));
+        assert_eq!(fansub_only.len(), 1);
+        assert_eq!(fansub_only[0].id, "mem-chosen");
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn stage3_skip_op_ed_tiers_auto_skip_and_boundary_only_structural() {
+        struct SkipStubHooks {
+            snap: std::sync::Mutex<Option<anineko_media::PlaybackSnapshot>>,
+        }
+        impl AppServiceHooks for SkipStubHooks {
+            fn poll_playback_snapshot(&self) -> Option<anineko_media::PlaybackSnapshot> {
+                self.snap.lock().unwrap().clone()
+            }
+        }
+
+        let stub = Arc::new(SkipStubHooks {
+            snap: std::sync::Mutex::new(None),
+        });
+        let paths = temp_app_paths("stage3-skip-oped");
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
+        let mut app = AninekoApp::new(paths.clone(), stub.clone());
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+
+        // Tier 3: fixed fallback when neither chapters nor AniSkip exist
+        app.playback.duration_secs = 1440.0;
+        app.playback.chapters.clear();
+        app.playback.aniskip_segments.clear();
+        app.dispatch(AppAction::SetFixedSkipSecs(85));
+        assert_eq!(app.playback.skip_segments.len(), 1);
+        assert_eq!(
+            app.playback.skip_segments[0].source,
+            SkipSegmentSource::FixedFallback
+        );
+        assert!((app.playback.skip_segments[0].end_secs - 85.0).abs() < 0.01);
+
+        // Tier 2: AniSkip OP + ED replaces fixed fallback
+        app.playback.aniskip_segments = vec![
+            SkipSegment {
+                kind: SkipSegmentKind::Op,
+                start_secs: 60.0,
+                end_secs: 150.0,
+                source: SkipSegmentSource::AniSkip,
+            },
+            SkipSegment {
+                kind: SkipSegmentKind::Ed,
+                start_secs: 1280.0,
+                end_secs: 1370.0,
+                source: SkipSegmentSource::AniSkip,
+            },
+        ];
+        app.recompute_skip_segments();
+        assert_eq!(app.playback.skip_segments.len(), 2);
+        assert_eq!(
+            app.playback.skip_segments[0].source,
+            SkipSegmentSource::AniSkip
+        );
+
+        // Tier 1: Chapter OP overrides AniSkip OP, while AniSkip ED stays
+        app.playback.chapters = vec![
+            anineko_media::MediaChapter {
+                title: "Prologue".into(),
+                start_secs: 0.0,
+                end_secs: Some(45.0),
+            },
+            anineko_media::MediaChapter {
+                title: "OP".into(),
+                start_secs: 45.0,
+                end_secs: Some(135.0),
+            },
+            anineko_media::MediaChapter {
+                title: "Main".into(),
+                start_secs: 135.0,
+                end_secs: None,
+            },
+        ];
+        app.recompute_skip_segments();
+        assert_eq!(
+            app.playback.skip_segments[0].source,
+            SkipSegmentSource::Chapter
+        );
+        assert!((app.playback.skip_segments[0].end_secs - 135.0).abs() < 0.01);
+        assert_eq!(app.playback.skip_segments[1].kind, SkipSegmentKind::Ed);
+        assert_eq!(
+            app.playback.skip_segments[1].source,
+            SkipSegmentSource::AniSkip
+        );
+
+        // Boundary-only playback_structural: enter OP -> true; stay inside OP -> false; leave OP -> true
+        let base_uri = app.playback.stream_uri.clone();
+        let backend = app.playback.backend;
+        let make_snap =
+            |pos: f64, ch: Vec<anineko_media::MediaChapter>| anineko_media::PlaybackSnapshot {
+                source: Some(base_uri.clone()),
+                state: PlaybackState::Playing,
+                playing: true,
+                position_secs: pos,
+                duration_secs: 1440.0,
+                buffered_until_secs: 1440.0,
+                chapters: ch,
+                backend: Some(backend),
+                ..Default::default()
+            };
+        let ch_copy = app.playback.chapters.clone();
+        *stub.snap.lock().unwrap() = Some(make_snap(60.0, ch_copy.clone()));
+        let ch_enter = app.tick_live_services_detailed();
+        assert!(ch_enter.playback_structural);
+        assert_eq!(
+            app.playback.active_skip_segment.as_ref().map(|s| s.kind),
+            Some(SkipSegmentKind::Op)
+        );
+
+        *stub.snap.lock().unwrap() = Some(make_snap(75.0, ch_copy.clone()));
+        let ch_inside = app.tick_live_services_detailed();
+        assert!(!ch_inside.playback_structural);
+        assert!(ch_inside.playback_time_only);
+
+        // Manual SkipOpEd jumps to segment end (135.0)
+        app.dispatch(AppAction::SkipOpEd);
+        assert!((app.playback.position_secs - 135.0).abs() < 0.01);
+        assert!(app.playback.active_skip_segment.is_none());
+
+        // Auto-skip OP/ED triggers once when entering ED window
+        app.dispatch(AppAction::SetAutoSkipOpEd(true));
+        *stub.snap.lock().unwrap() = Some(make_snap(1290.0, ch_copy));
+        let _ = app.tick_live_services_detailed();
+        assert!((app.playback.position_secs - 1370.0).abs() < 0.01);
+        assert!(!app.playback.auto_skipped_keys.is_empty());
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn stage3_anime4k_preset_and_super_resolution_persist() {
+        let paths = temp_app_paths("stage3-anime4k");
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
+        let mut app =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        assert_eq!(app.settings.player.anime4k_preset, Anime4kPreset::ModeB);
+
+        // Cycle Off -> NvidiaVsr -> QualityScaler -> Anime4k
+        app.dispatch(AppAction::SetSuperResolution(
+            SuperResolutionPreference::QualityScaler,
+        ));
+        app.dispatch(AppAction::CycleSuperResolution);
+        assert_eq!(
+            app.settings.player.super_resolution,
+            SuperResolutionPreference::Anime4k
+        );
+        assert_eq!(
+            app.playback.enhancement.vsr_effective_label,
+            format!("Anime4K {}", Anime4kPreset::ModeB.label_zh())
+        );
+
+        app.dispatch(AppAction::SetAnime4kPreset(Anime4kPreset::ModeAA));
+        assert_eq!(app.settings.player.anime4k_preset, Anime4kPreset::ModeAA);
+        assert_eq!(
+            app.playback.enhancement.vsr_effective_label,
+            format!("Anime4K {}", Anime4kPreset::ModeAA.label_zh())
+        );
+
+        let reloaded =
+            AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
+        assert_eq!(
+            reloaded.settings.player.super_resolution,
+            SuperResolutionPreference::Anime4k
+        );
+        assert_eq!(
+            reloaded.settings.player.anime4k_preset,
+            Anime4kPreset::ModeAA
+        );
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

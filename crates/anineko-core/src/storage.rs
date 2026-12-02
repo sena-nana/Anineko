@@ -95,6 +95,36 @@ impl AppPaths {
     }
 
     #[must_use]
+    pub fn local_tracking_file(&self) -> PathBuf {
+        self.data_dir.join("local_tracking.json")
+    }
+
+    #[must_use]
+    pub fn watch_history_file(&self) -> PathBuf {
+        self.data_dir.join("watch_history.json")
+    }
+
+    #[must_use]
+    pub fn rss_state_file(&self) -> PathBuf {
+        self.data_dir.join("rss_subscriptions.json")
+    }
+
+    #[must_use]
+    pub fn source_memory_file(&self) -> PathBuf {
+        self.data_dir.join("source_memory.json")
+    }
+
+    #[must_use]
+    pub fn shaders_dir(&self) -> PathBuf {
+        self.cache_dir.join("shaders")
+    }
+
+    #[must_use]
+    pub fn aniskip_cache_file(&self) -> PathBuf {
+        self.cache_dir.join("aniskip_cache.json")
+    }
+
+    #[must_use]
     pub fn stream_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("stream_cache")
     }

@@ -25,8 +25,8 @@ use anineko_app::{
     fetch_bangumi_hydration,
 };
 use anineko_core::{
-    AppPaths, BangumiSubject, CollectionStatus, StorageIntent, StreamingSourceConfig,
-    StreamingSourceKind, ThemePreference,
+    AppPaths, BangumiSubject, CollectionStatus, RssRuleAction, RssRuleKind, StorageIntent,
+    StreamingSourceConfig, StreamingSourceKind, ThemePreference,
 };
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, switch, text_input};
 use nana_ui::runtime::{
@@ -124,6 +124,7 @@ enum FileDialogPurpose {
     StreamCacheDir,
     PermanentLibraryDir,
     SourceJsonFile,
+    ExternalSubtitle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -203,6 +204,18 @@ pub(crate) struct AninekoShell {
     src_custom_key_sig: Signal<String>,
     src_custom_user_sig: Signal<String>,
     src_custom_root_sig: Signal<String>,
+    rss_dialog: Entity<Dialog>,
+    rss_dialog_body_host: StableNodeId,
+    rss_dialog_footer_host: StableNodeId,
+    mounted_rss_body: Option<MountedView>,
+    mounted_rss_footer: Option<MountedView>,
+    rss_name_sig: Signal<String>,
+    rss_url_sig: Signal<String>,
+    rss_include_sig: Signal<String>,
+    rss_exclude_sig: Signal<String>,
+    rss_fansub_sig: Signal<String>,
+    rss_res_sig: Signal<String>,
+    rss_autodl_sig: Signal<bool>,
     toast_stack: Entity<ToastStack>,
     last_toast_id: u64,
     file_dialog_req_id: u64,
@@ -255,6 +268,13 @@ impl AninekoShell {
         let src_custom_key_sig = signal(String::new());
         let src_custom_user_sig = signal(String::new());
         let src_custom_root_sig = signal(String::from("/"));
+        let rss_name_sig = signal(String::new());
+        let rss_url_sig = signal(String::new());
+        let rss_include_sig = signal(String::new());
+        let rss_exclude_sig = signal(String::new());
+        let rss_fansub_sig = signal(String::new());
+        let rss_res_sig = signal(String::from("1080p"));
+        let rss_autodl_sig = signal(true);
 
         let (
             _,
@@ -270,16 +290,19 @@ impl AninekoShell {
                         delete_body_host,
                         delete_footer_host,
                     ),
-                    (source_body_host, source_footer_host),
+                    ((source_body_host, source_footer_host), (rss_body_host, rss_footer_host)),
                 ),
                 (
-                    overlay_entity,
-                    palette_entity,
-                    dialog_entity,
-                    add_lib_dialog_entity,
-                    bangumi_dialog_entity,
-                    delete_dialog_entity,
-                    source_dialog_entity,
+                    (
+                        overlay_entity,
+                        palette_entity,
+                        dialog_entity,
+                        add_lib_dialog_entity,
+                        bangumi_dialog_entity,
+                        delete_dialog_entity,
+                        source_dialog_entity,
+                        rss_dialog_entity,
+                    ),
                     toast_entity,
                 ),
             ),
@@ -294,6 +317,8 @@ impl AninekoShell {
             let delete_footer_ref = view::node_ref();
             let source_body_ref = view::node_ref();
             let source_footer_ref = view::node_ref();
+            let rss_body_ref = view::node_ref();
+            let rss_footer_ref = view::node_ref();
             let overlay_ref = view::entity_ref::<OverlayHost>();
             let palette_ref = view::entity_ref::<CommandPalette>();
             let dialog_ref = view::entity_ref::<Dialog>();
@@ -301,6 +326,7 @@ impl AninekoShell {
             let bangumi_dialog_ref = view::entity_ref::<Dialog>();
             let delete_dialog_ref = view::entity_ref::<Dialog>();
             let source_dialog_ref = view::entity_ref::<Dialog>();
+            let rss_dialog_ref = view::entity_ref::<Dialog>();
             let toast_ref = view::entity_ref::<ToastStack>();
 
             let leading_slot = view::widget(Stack::row(0.0).with_layout(|l| {
@@ -532,6 +558,29 @@ impl AninekoShell {
                         }
                     });
 
+            let rss_body_slot = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            )
+            .node_ref(rss_body_ref);
+            let rss_footer_slot = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .node_ref(rss_footer_ref);
+            let rss_dialog_view =
+                view::widget(Dialog::new("编辑 RSS 自动追新规则").size(DialogSize::Medium))
+                    .entity_ref(rss_dialog_ref)
+                    .body(rss_body_slot)
+                    .footer(rss_footer_slot)
+                    .on_cx::<DialogToggled>(|_, ev, cx| {
+                        if !ev.open {
+                            send_action(cx, AppAction::CloseRssRuleDialog);
+                        }
+                    });
+
             let mut overlay_host = OverlayHost::new();
             {
                 let l = Arc::make_mut(&mut overlay_host.style.layout);
@@ -547,6 +596,7 @@ impl AninekoShell {
                     bangumi_dialog_view,
                     delete_dialog_view,
                     source_dialog_view,
+                    rss_dialog_view,
                 ));
 
             // Toast stack
@@ -581,16 +631,22 @@ impl AninekoShell {
                             delete_body_ref,
                             delete_footer_ref,
                         ),
-                        (source_body_ref, source_footer_ref),
+                        (
+                            (source_body_ref, source_footer_ref),
+                            (rss_body_ref, rss_footer_ref),
+                        ),
                     ),
                     (
-                        overlay_ref,
-                        palette_ref,
-                        dialog_ref,
-                        add_lib_dialog_ref,
-                        bangumi_dialog_ref,
-                        delete_dialog_ref,
-                        source_dialog_ref,
+                        (
+                            overlay_ref,
+                            palette_ref,
+                            dialog_ref,
+                            add_lib_dialog_ref,
+                            bangumi_dialog_ref,
+                            delete_dialog_ref,
+                            source_dialog_ref,
+                            rss_dialog_ref,
+                        ),
                         toast_ref,
                     ),
                 ),
@@ -645,6 +701,18 @@ impl AninekoShell {
             src_custom_key_sig,
             src_custom_user_sig,
             src_custom_root_sig,
+            rss_dialog: rss_dialog_entity,
+            rss_dialog_body_host: rss_body_host,
+            rss_dialog_footer_host: rss_footer_host,
+            mounted_rss_body: None,
+            mounted_rss_footer: None,
+            rss_name_sig,
+            rss_url_sig,
+            rss_include_sig,
+            rss_exclude_sig,
+            rss_fansub_sig,
+            rss_res_sig,
+            rss_autodl_sig,
             toast_stack: toast_entity,
             last_toast_id: 0,
             file_dialog_req_id: 0,
@@ -669,6 +737,14 @@ impl AninekoShell {
             last_smtc_pushed_at: None,
             last_smtc_snapshot: None,
         };
+        shell.textures.set_cover_proxy(
+            shell
+                .app
+                .settings
+                .proxy
+                .effective_http_proxy_url()
+                .as_deref(),
+        );
         shell
             .app
             .set_watch_surface_active(matches!(shell.app.route, Route::Watch(_)));
@@ -746,12 +822,25 @@ impl AninekoShell {
         let prev_bangumi_dialog = self.app.bangumi_dialog_open;
         let prev_delete_dialog = self.app.delete_confirm_target.is_some();
         let prev_source_dialog = self.app.source_dialog_open;
+        let prev_rss_dialog = self.app.rss_rule_dialog_open;
+        let prev_proxy = self.app.settings.proxy.clone();
+        let prev_auto_next = self.app.playback.auto_next_countdown_secs;
 
         let is_bangumi_text_edit = matches!(
             action,
             AppAction::SetBangumiTokenInput(_)
                 | AppAction::SetBangumiOAuthClientId(_)
                 | AppAction::SetBangumiOAuthClientSecret(_)
+        );
+        let is_inline_text_edit = matches!(
+            action,
+            AppAction::SetProxyHost(_)
+                | AppAction::SetProxyPort(_)
+                | AppAction::SetProxyUsername(_)
+                | AppAction::SetProxyPassword(_)
+                | AppAction::SetWatchSourceSearchQuery(_)
+                | AppAction::SetPreferredFansubGroups(_)
+                | AppAction::SetPreferredSubtitleLangs(_)
         );
         let clear_bangumi_secrets = matches!(
             action,
@@ -816,6 +905,8 @@ impl AninekoShell {
                 | AppAction::OpenSourceDialog(_)
                 | AppAction::CloseSourceDialog
                 | AppAction::SetSourceDialogTab(_)
+                | AppAction::OpenRssRuleDialog(_)
+                | AppAction::CloseRssRuleDialog
                 | AppAction::DismissToast(_)
         );
         let needs_source_dialog_remount = matches!(
@@ -823,6 +914,10 @@ impl AninekoShell {
             AppAction::OpenSourceDialog(_)
                 | AppAction::CloseSourceDialog
                 | AppAction::SetSourceDialogTab(_)
+        );
+        let needs_rss_dialog_remount = matches!(
+            action,
+            AppAction::OpenRssRuleDialog(_) | AppAction::CloseRssRuleDialog
         );
         let needs_delete_dialog_remount = matches!(
             action,
@@ -845,6 +940,15 @@ impl AninekoShell {
             }
         }
         self.app.dispatch(action);
+        if self.app.settings.proxy != prev_proxy {
+            self.textures.set_cover_proxy(
+                self.app
+                    .settings
+                    .proxy
+                    .effective_http_proxy_url()
+                    .as_deref(),
+            );
+        }
         if self.live_polling && matches!(self.app.route, Route::Discover) {
             self.ensure_bangumi_hydration_started();
         }
@@ -874,8 +978,11 @@ impl AninekoShell {
                 self.app.playback.state,
                 PlaybackState::Idle | PlaybackState::Buffering
             ));
-        let needs_page_remount = (!is_in_place_watch_control || state_crossed_notice_boundary)
-            && !is_non_page_overlay_action;
+        let auto_next_boundary = prev_auto_next != self.app.playback.auto_next_countdown_secs;
+        let needs_page_remount =
+            (!is_in_place_watch_control || state_crossed_notice_boundary || auto_next_boundary)
+                && !is_non_page_overlay_action
+                && !is_inline_text_edit;
 
         if clear_bangumi_secrets {
             self.bangumi_token_sig.set(String::new());
@@ -911,6 +1018,12 @@ impl AninekoShell {
         if needs_source_dialog_remount {
             self.remount_source_dialog()?;
         }
+        if needs_rss_dialog_remount {
+            if self.app.rss_rule_dialog_open {
+                self.sync_rss_dialog_signals();
+            }
+            self.remount_rss_dialog()?;
+        }
 
         if self.app.command_palette_open != prev_palette {
             self.sync_overlay(self.palette_entity, self.app.command_palette_open)?;
@@ -944,7 +1057,12 @@ impl AninekoShell {
             self.sync_overlay(self.source_dialog, self.app.source_dialog_open)?;
         }
 
+        if self.app.rss_rule_dialog_open != prev_rss_dialog {
+            self.sync_overlay(self.rss_dialog, self.app.rss_rule_dialog_open)?;
+        }
+
         self.drain_pending_external_urls();
+        self.drain_pending_system_notifications();
         self.sync_toasts()?;
         self.sync_smtc(false);
         self.document.context_mut().flush_reactive()?;
@@ -1117,7 +1235,9 @@ impl AninekoShell {
             || self.app.new_download_dialog_open
             || self.app.add_library_dialog_open
             || self.app.bangumi_dialog_open
-            || self.app.delete_confirm_target.is_some();
+            || self.app.delete_confirm_target.is_some()
+            || self.app.source_dialog_open
+            || self.app.rss_rule_dialog_open;
 
         if matches!(self.app.route, Route::Watch(_))
             && !modal_open
@@ -1296,6 +1416,14 @@ impl AninekoShell {
                     self.apply_action(AppAction::CloseDeleteConfirmDialog)?;
                     return Ok(self.redraw_with_viewport_sync());
                 }
+                if self.app.source_dialog_open {
+                    self.apply_action(AppAction::CloseSourceDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if self.app.rss_rule_dialog_open {
+                    self.apply_action(AppAction::CloseRssRuleDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
                 if self.app.is_special_watch_viewport() {
                     self.apply_action(AppAction::ExitSpecialViewportMode)?;
                     return Ok(self.redraw_with_viewport_sync());
@@ -1343,6 +1471,30 @@ impl AninekoShell {
                         let _ = self.sync_watch_playback_in_place();
                         let _ = self.document.context_mut().flush_reactive();
                     }
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical == "[" {
+                    self.apply_action(AppAction::CyclePlaybackSpeed(-1))?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical == "]" {
+                    self.apply_action(AppAction::CyclePlaybackSpeed(1))?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical == "Backspace" {
+                    self.apply_action(AppAction::SetPlaybackSpeed(1.0))?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("s") {
+                    self.apply_action(AppAction::CycleSubtitleTrack)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("a") {
+                    self.apply_action(AppAction::CycleAudioTrack)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if logical.eq_ignore_ascii_case("k") {
+                    self.apply_action(AppAction::SkipOpEd)?;
                     return Ok(self.redraw_with_viewport_sync());
                 }
                 if !input.disposition.prevent_default {
@@ -1565,6 +1717,72 @@ impl AninekoShell {
         self.mounted_source_footer =
             Some(cx.mount_view(self.source_dialog_footer_host, || footer_view)?);
         Ok(())
+    }
+
+    fn sync_rss_dialog_signals(&self) {
+        if let Some(rule) = &self.app.rss_editing_rule {
+            self.rss_name_sig.set(rule.name.clone());
+            self.rss_url_sig
+                .set(rule.rss_url.clone().unwrap_or_default());
+            self.rss_include_sig.set(rule.include_regex.clone());
+            self.rss_exclude_sig.set(rule.exclude_regex.clone());
+            self.rss_fansub_sig
+                .set(rule.preferred_fansub.clone().unwrap_or_default());
+            self.rss_res_sig
+                .set(rule.preferred_resolution.clone().unwrap_or_default());
+            self.rss_autodl_sig
+                .set(rule.action == RssRuleAction::AutoDownload);
+        } else {
+            self.rss_name_sig.set(String::new());
+            self.rss_url_sig.set(String::new());
+            self.rss_include_sig.set(String::new());
+            self.rss_exclude_sig.set(String::new());
+            self.rss_fansub_sig.set(String::new());
+            self.rss_res_sig.set("1080p".to_owned());
+            self.rss_autodl_sig.set(true);
+        }
+    }
+
+    fn remount_rss_dialog(&mut self) -> Result<(), FrameworkError> {
+        let body_view = build_rss_dialog_body(
+            self.rss_name_sig,
+            self.rss_url_sig,
+            self.rss_include_sig,
+            self.rss_exclude_sig,
+            self.rss_fansub_sig,
+            self.rss_res_sig,
+            self.rss_autodl_sig,
+        );
+        let footer_view = build_rss_dialog_footer(
+            &self.app,
+            self.rss_name_sig,
+            self.rss_url_sig,
+            self.rss_include_sig,
+            self.rss_exclude_sig,
+            self.rss_fansub_sig,
+            self.rss_res_sig,
+            self.rss_autodl_sig,
+        );
+        let cx = self.document.context_mut();
+        if let Some(prev) = self.mounted_rss_body.take() {
+            prev.unmount(cx)?;
+        }
+        if let Some(prev) = self.mounted_rss_footer.take() {
+            prev.unmount(cx)?;
+        }
+        self.mounted_rss_body = Some(cx.mount_view(self.rss_dialog_body_host, || body_view)?);
+        self.mounted_rss_footer = Some(cx.mount_view(self.rss_dialog_footer_host, || footer_view)?);
+        Ok(())
+    }
+
+    fn drain_pending_system_notifications(&mut self) {
+        let pending = self.app.take_pending_system_notifications();
+        if !self.live_polling {
+            return;
+        }
+        for item in pending {
+            crate::notify::send_toast(&item.title, &item.body);
+        }
     }
 
     fn drain_pending_external_urls(&mut self) {
@@ -1940,6 +2158,9 @@ impl AninekoShell {
                         Some(FileDialogPurpose::PermanentLibraryDir) => {
                             AppAction::SetPermanentLibraryDir(path_str)
                         }
+                        Some(FileDialogPurpose::ExternalSubtitle) => {
+                            AppAction::AddExternalSubtitle(path_str)
+                        }
                         Some(
                             FileDialogPurpose::LocalLibraryFolder
                             | FileDialogPurpose::LocalLibraryFile,
@@ -2028,15 +2249,14 @@ impl AninekoShell {
             }
 
             self.drain_pending_external_urls();
+            self.drain_pending_system_notifications();
             let _ = self.sync_toasts();
             self.sync_smtc(false);
             let _ = self.document.context_mut().flush_reactive();
         }
 
         // 3. Once initial Bangumi session/collection sync settles, warm up Discover hydration gently.
-        if self.live_polling
-            && !self.hydration_started
-            && !self.app.has_pending_bangumi_activity()
+        if self.live_polling && !self.hydration_started && !self.app.has_pending_bangumi_activity()
         {
             self.ensure_bangumi_hydration_started();
         }
@@ -2178,6 +2398,25 @@ impl AninekoShell {
                 let request = FileDialogRequest::new(req_id, FileDialogKind::OpenFile)
                     .title("选择 Animeko / Kazumi 规则 JSON 文件")
                     .filters([FileFilter::new("JSON 规则文件", ["json"])]);
+                return RuntimeProgramUpdate {
+                    window_commands: vec![WindowCommand::OpenFileDialog {
+                        id: WindowId::PRIMARY,
+                        request,
+                    }],
+                    ..Default::default()
+                };
+            }
+            UiMsg::PickExternalSubtitle => {
+                self.file_dialog_req_id = self.file_dialog_req_id.saturating_add(1);
+                let req_id = self.file_dialog_req_id;
+                self.pending_file_dialogs
+                    .insert(req_id, FileDialogPurpose::ExternalSubtitle);
+                let request = FileDialogRequest::new(req_id, FileDialogKind::OpenFile)
+                    .title("选择外挂字幕文件")
+                    .filters([FileFilter::new(
+                        "字幕文件 (ASS / SSA / SRT / VTT)",
+                        ["ass", "ssa", "srt", "vtt"],
+                    )]);
                 return RuntimeProgramUpdate {
                     window_commands: vec![WindowCommand::OpenFileDialog {
                         id: WindowId::PRIMARY,
@@ -3485,201 +3724,304 @@ fn build_source_dialog_footer(
     custom_user_sig: Signal<String>,
     custom_root_sig: Signal<String>,
 ) -> view::AnyView {
-    let cancel_btn = view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(
-        |_, _, cx| {
+    let cancel_btn =
+        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, AppAction::CloseSourceDialog);
-        },
-    );
+        });
 
-    let confirm_btn = match app.source_dialog_tab {
-        SourceDialogTab::AnimekoSubscription => {
-            view::widget(primary_button("拉取并导入订阅", ControlSize::Small).icon(LINK_ICON))
-                .on_cx::<Activate>(move |_, _, cx| {
+    let confirm_btn =
+        match app.source_dialog_tab {
+            SourceDialogTab::AnimekoSubscription => {
+                view::widget(primary_button("拉取并导入订阅", ControlSize::Small).icon(LINK_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
                     let name = sub_name_sig.get();
                     let url = sub_url_sig.get();
                     send_action(cx, AppAction::AddSourceSubscription { name, url });
                 })
-        }
-        SourceDialogTab::RuleJson => {
-            view::widget(primary_button("解析并导入规则", ControlSize::Small)).on_cx::<Activate>(
-                move |_, _, cx| {
-                    let raw = json_sig.get();
-                    send_action(cx, AppAction::ImportSourcesFromJson(raw));
-                },
-            )
-        }
-        SourceDialogTab::CustomServer => {
-            view::widget(primary_button("添加并立即启用", ControlSize::Small)).on_cx::<Activate>(
-                move |_, _, cx| {
-                    let kind_code = custom_kind_sig
-                        .get()
-                        .unwrap_or_else(|| Arc::<str>::from("jellyfin"));
-                    let raw_url = custom_url_sig.get().trim().to_owned();
-                    if raw_url.is_empty() {
+            }
+            SourceDialogTab::RuleJson => {
+                view::widget(primary_button("解析并导入规则", ControlSize::Small))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        let raw = json_sig.get();
+                        send_action(cx, AppAction::ImportSourcesFromJson(raw));
+                    })
+            }
+            SourceDialogTab::CustomServer => {
+                view::widget(primary_button("添加并立即启用", ControlSize::Small))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        let kind_code = custom_kind_sig
+                            .get()
+                            .unwrap_or_else(|| Arc::<str>::from("jellyfin"));
+                        let raw_url = custom_url_sig.get().trim().to_owned();
+                        if raw_url.is_empty() {
+                            send_action(
+                                cx,
+                                AppAction::AddSourceSubscription {
+                                    name: String::new(),
+                                    url: String::new(),
+                                },
+                            );
+                            return;
+                        }
+                        let raw_name = custom_name_sig.get().trim().to_owned();
+                        let key_val = {
+                            let k = custom_key_sig.get();
+                            let t = k.trim().to_owned();
+                            (!t.is_empty()).then_some(t)
+                        };
+                        let user_val = {
+                            let u = custom_user_sig.get();
+                            let t = u.trim().to_owned();
+                            (!t.is_empty()).then_some(t)
+                        };
+                        let root_val = {
+                            let r = custom_root_sig.get();
+                            let t = r.trim().to_owned();
+                            if t.is_empty() { "/".into() } else { t }
+                        };
+
+                        let (default_name, tier, kind) = match kind_code.as_ref() {
+                            "emby" => (
+                                "Emby 媒体库",
+                                0,
+                                StreamingSourceKind::Emby {
+                                    server_url: raw_url.clone(),
+                                    api_key: key_val.unwrap_or_default(),
+                                    user_id: user_val,
+                                },
+                            ),
+                            "webdav" => (
+                                "WebDAV 网盘",
+                                0,
+                                StreamingSourceKind::WebDav {
+                                    base_url: raw_url.clone(),
+                                    username: user_val,
+                                    password: key_val,
+                                    root_path: root_val,
+                                },
+                            ),
+                            "alist" => (
+                                "Alist 网盘",
+                                0,
+                                StreamingSourceKind::Alist {
+                                    server_url: raw_url.clone(),
+                                    token: key_val,
+                                    root_path: root_val,
+                                },
+                            ),
+                            "custom_api" => (
+                                "自定义 HTTP API",
+                                1,
+                                StreamingSourceKind::CustomHttpApi {
+                                    endpoint_url: raw_url.clone(),
+                                    api_key: key_val,
+                                    headers: Vec::new(),
+                                },
+                            ),
+                            "rss" => (
+                                "自定义 RSS 源",
+                                2,
+                                StreamingSourceKind::GenericRss {
+                                    feed_url: raw_url.clone(),
+                                },
+                            ),
+                            "mikan" => (
+                                "Mikan 镜像站",
+                                2,
+                                StreamingSourceKind::Mikan {
+                                    base_url: raw_url.clone(),
+                                },
+                            ),
+                            "dmhy" => (
+                                "DMHY 镜像站",
+                                2,
+                                StreamingSourceKind::Dmhy {
+                                    base_url: raw_url.clone(),
+                                },
+                            ),
+                            "animes_garden" => (
+                                "Animes.Garden 镜像 API",
+                                2,
+                                StreamingSourceKind::AnimesGarden {
+                                    base_url: raw_url.clone(),
+                                },
+                            ),
+                            "acg_rip" => (
+                                "ACG.RIP",
+                                2,
+                                StreamingSourceKind::AcgRip {
+                                    base_url: raw_url.clone(),
+                                },
+                            ),
+                            "nyaa" => (
+                                "Nyaa",
+                                2,
+                                StreamingSourceKind::Nyaa {
+                                    base_url: raw_url.clone(),
+                                },
+                            ),
+                            "bangumi_moe" => (
+                                "萌番组 (Bangumi.moe)",
+                                2,
+                                StreamingSourceKind::BangumiMoe {
+                                    base_url: raw_url.clone(),
+                                },
+                            ),
+                            "kisssub" => (
+                                "爱恋/漫猫 RSS",
+                                2,
+                                StreamingSourceKind::Kisssub {
+                                    base_url: raw_url.clone(),
+                                },
+                            ),
+                            _ => (
+                                "Jellyfin 媒体库",
+                                0,
+                                StreamingSourceKind::Jellyfin {
+                                    server_url: raw_url.clone(),
+                                    api_key: key_val.unwrap_or_default(),
+                                    user_id: user_val,
+                                },
+                            ),
+                        };
+
+                        let final_name = if raw_name.is_empty() {
+                            default_name.to_owned()
+                        } else {
+                            raw_name
+                        };
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        let id = format!("custom-{kind_code}-{ts}");
+
                         send_action(
                             cx,
-                            AppAction::AddSourceSubscription {
-                                name: String::new(),
-                                url: String::new(),
-                            },
+                            AppAction::UpsertStreamingSource(StreamingSourceConfig {
+                                id,
+                                name: final_name,
+                                enabled: true,
+                                tier,
+                                tags: Vec::new(),
+                                subscription_url: None,
+                                kind,
+                            }),
                         );
-                        return;
-                    }
-                    let raw_name = custom_name_sig.get().trim().to_owned();
-                    let key_val = {
-                        let k = custom_key_sig.get();
-                        let t = k.trim().to_owned();
-                        (!t.is_empty()).then_some(t)
-                    };
-                    let user_val = {
-                        let u = custom_user_sig.get();
-                        let t = u.trim().to_owned();
-                        (!t.is_empty()).then_some(t)
-                    };
-                    let root_val = {
-                        let r = custom_root_sig.get();
-                        let t = r.trim().to_owned();
-                        if t.is_empty() { "/".into() } else { t }
-                    };
-
-                    let (default_name, tier, kind) = match kind_code.as_ref() {
-                        "emby" => (
-                            "Emby 媒体库",
-                            0,
-                            StreamingSourceKind::Emby {
-                                server_url: raw_url.clone(),
-                                api_key: key_val.unwrap_or_default(),
-                                user_id: user_val,
-                            },
-                        ),
-                        "webdav" => (
-                            "WebDAV 网盘",
-                            0,
-                            StreamingSourceKind::WebDav {
-                                base_url: raw_url.clone(),
-                                username: user_val,
-                                password: key_val,
-                                root_path: root_val,
-                            },
-                        ),
-                        "alist" => (
-                            "Alist 网盘",
-                            0,
-                            StreamingSourceKind::Alist {
-                                server_url: raw_url.clone(),
-                                token: key_val,
-                                root_path: root_val,
-                            },
-                        ),
-                        "custom_api" => (
-                            "自定义 HTTP API",
-                            1,
-                            StreamingSourceKind::CustomHttpApi {
-                                endpoint_url: raw_url.clone(),
-                                api_key: key_val,
-                                headers: Vec::new(),
-                            },
-                        ),
-                        "rss" => (
-                            "自定义 RSS 源",
-                            2,
-                            StreamingSourceKind::GenericRss {
-                                feed_url: raw_url.clone(),
-                            },
-                        ),
-                        "mikan" => (
-                            "Mikan 镜像站",
-                            2,
-                            StreamingSourceKind::Mikan {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "dmhy" => (
-                            "DMHY 镜像站",
-                            2,
-                            StreamingSourceKind::Dmhy {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "animes_garden" => (
-                            "Animes.Garden 镜像 API",
-                            2,
-                            StreamingSourceKind::AnimesGarden {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "acg_rip" => (
-                            "ACG.RIP",
-                            2,
-                            StreamingSourceKind::AcgRip {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "nyaa" => (
-                            "Nyaa",
-                            2,
-                            StreamingSourceKind::Nyaa {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "bangumi_moe" => (
-                            "萌番组 (Bangumi.moe)",
-                            2,
-                            StreamingSourceKind::BangumiMoe {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "kisssub" => (
-                            "爱恋/漫猫 RSS",
-                            2,
-                            StreamingSourceKind::Kisssub {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        _ => (
-                            "Jellyfin 媒体库",
-                            0,
-                            StreamingSourceKind::Jellyfin {
-                                server_url: raw_url.clone(),
-                                api_key: key_val.unwrap_or_default(),
-                                user_id: user_val,
-                            },
-                        ),
-                    };
-
-                    let final_name = if raw_name.is_empty() {
-                        default_name.to_owned()
-                    } else {
-                        raw_name
-                    };
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    let id = format!("custom-{kind_code}-{ts}");
-
-                    send_action(
-                        cx,
-                        AppAction::UpsertStreamingSource(StreamingSourceConfig {
-                            id,
-                            name: final_name,
-                            enabled: true,
-                            tier,
-                            tags: Vec::new(),
-                            subscription_url: None,
-                            kind,
-                        }),
-                    );
-                },
-            )
-        }
-    };
+                    })
+            }
+        };
 
     view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
         l.justify_content = JustifySpec::End;
         l.align_items = AlignSpec::Center;
     }))
     .children((cancel_btn, confirm_btn))
+    .into_any()
+}
+
+fn build_rss_dialog_body(
+    name_sig: Signal<String>,
+    url_sig: Signal<String>,
+    include_sig: Signal<String>,
+    exclude_sig: Signal<String>,
+    fansub_sig: Signal<String>,
+    res_sig: Signal<String>,
+    autodl_sig: Signal<bool>,
+) -> view::AnyView {
+    view::widget(
+        Stack::column(10.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((
+        view::widget(muted_text("规则名称：")),
+        text_input()
+            .placeholder("例如：葬送的芙莉莲 / Mikan 首页订阅")
+            .model(name_sig),
+        view::widget(muted_text(
+            "自定义 RSS / Atom URL（留空则仅匹配单番 BT 聚合）：",
+        )),
+        text_input()
+            .placeholder("https://mikanani.me/RSS/Bangumi?bangumiId=...")
+            .model(url_sig),
+        view::widget(muted_text("包含正则（可选，大小写不敏感）：")),
+        text_input()
+            .placeholder("例如：1080p|HEVC")
+            .model(include_sig),
+        view::widget(muted_text("排除正则（可选，大小写不敏感）：")),
+        text_input()
+            .placeholder("例如：720p|CAM|合集")
+            .model(exclude_sig),
+        view::widget(muted_text("偏好字幕组 / 分辨率（可选）：")),
+        view::widget(Stack::row(8.0).width(LengthSpec::Fill)).children((
+            text_input().placeholder("LoliHouse").model(fansub_sig),
+            text_input().placeholder("1080p").model(res_sig),
+        )),
+        view::widget(Stack::row(8.0).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.justify_content = JustifySpec::SpaceBetween;
+        }))
+        .children((
+            view::widget(body_text("命中后自动下载入库（关闭则仅提醒）")),
+            switch("").model(autodl_sig),
+        )),
+    ))
+    .into_any()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rss_dialog_footer(
+    app: &AninekoApp,
+    name_sig: Signal<String>,
+    url_sig: Signal<String>,
+    include_sig: Signal<String>,
+    exclude_sig: Signal<String>,
+    fansub_sig: Signal<String>,
+    res_sig: Signal<String>,
+    autodl_sig: Signal<bool>,
+) -> view::AnyView {
+    let existing = app.rss_editing_rule.clone();
+    let cancel_btn =
+        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::CloseRssRuleDialog);
+        });
+    let save_btn = view::widget(primary_button("保存规则", ControlSize::Small)).on_cx::<Activate>(
+        move |_, _, cx| {
+            let name = name_sig.get().trim().to_owned();
+            if name.is_empty() {
+                return;
+            }
+            let raw_url = url_sig.get().trim().to_owned();
+            let include_regex = include_sig.get().trim().to_owned();
+            let exclude_regex = exclude_sig.get().trim().to_owned();
+            let fansub = fansub_sig.get().trim().to_owned();
+            let res = res_sig.get().trim().to_owned();
+            let autodl = autodl_sig.get();
+
+            let mut rule = existing.clone().unwrap_or_default();
+            rule.name = name;
+            rule.rss_url = (!raw_url.is_empty()).then_some(raw_url);
+            rule.include_regex = include_regex;
+            rule.exclude_regex = exclude_regex;
+            rule.preferred_fansub = (!fansub.is_empty()).then_some(fansub);
+            rule.preferred_resolution = (!res.is_empty()).then_some(res);
+            rule.action = if autodl {
+                RssRuleAction::AutoDownload
+            } else {
+                RssRuleAction::NotifyOnly
+            };
+            if existing.is_none() && rule.rss_url.is_none() {
+                rule.kind = RssRuleKind::GlobalFeed;
+            }
+            send_action(cx, AppAction::SaveRssRule(Box::new(rule)));
+        },
+    );
+    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::End;
+        l.align_items = AlignSpec::Center;
+    }))
+    .children((cancel_btn, save_btn))
     .into_any()
 }
 

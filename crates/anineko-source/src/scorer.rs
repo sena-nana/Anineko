@@ -1,7 +1,10 @@
 //! Deterministic media source quality scorer (`0..=100`) driven by
 //! `anineko_core::parser::parse_anime_title` and user [`SourcePreference`].
 
-use anineko_core::{AppSettings, MediaSourceItem, ParsedAnimeTitle, SourceProtocol, parse_anime_title};
+use anineko_core::{
+    AppSettings, MediaSourceItem, ParsedAnimeTitle, SourceProtocol, SubjectSourceMemory,
+    parse_anime_title,
+};
 use serde::{Deserialize, Serialize};
 
 /// User preferences controlling deterministic source ranking.
@@ -282,6 +285,92 @@ pub fn score_source_item(item: &MediaSourceItem, pref: &SourcePreference) -> Sco
     }
 }
 
+/// Deterministically scores a [`MediaSourceItem`] with optional per-subject [`SubjectSourceMemory`]
+/// bonus points (`+12` provider, `+10` fansub, `+6` resolution, `+4` subtitle tag).
+#[must_use]
+pub fn score_source_item_with_memory(
+    item: &MediaSourceItem,
+    pref: &SourcePreference,
+    memory: Option<&SubjectSourceMemory>,
+) -> ScoreBreakdown {
+    let mut breakdown = score_source_item(item, pref);
+    let Some(mem) = memory else {
+        return breakdown;
+    };
+    let mut bonus: i32 = 0;
+
+    if let Some(prov) = mem
+        .preferred_provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && item.provider.eq_ignore_ascii_case(prov)
+    {
+        bonus += 12;
+        breakdown.reasons.push(format!("记忆首选源 ({prov}) +12"));
+    }
+
+    let fansub = breakdown
+        .parsed
+        .fansub_group
+        .as_deref()
+        .or(item.fansub_group.as_deref());
+    if let (Some(mem_fansub), Some(got_fansub)) = (
+        mem.preferred_fansub
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        fansub,
+    ) && got_fansub
+        .to_ascii_lowercase()
+        .contains(&mem_fansub.to_ascii_lowercase())
+    {
+        bonus += 10;
+        breakdown
+            .reasons
+            .push(format!("记忆字幕组 ({mem_fansub}) +10"));
+    }
+
+    let res = breakdown
+        .parsed
+        .resolution
+        .as_deref()
+        .or(item.resolution.as_deref());
+    if let (Some(mem_res), Some(got_res)) = (
+        mem.preferred_resolution
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        res,
+    ) && got_res.eq_ignore_ascii_case(mem_res)
+    {
+        bonus += 6;
+        breakdown.reasons.push(format!("记忆清晰度 ({mem_res}) +6"));
+    }
+
+    if let Some(mem_sub) = mem
+        .preferred_subtitle_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let matched = item
+            .subtitle_tags
+            .iter()
+            .chain(breakdown.parsed.subtitle_tags.iter())
+            .any(|t| t.eq_ignore_ascii_case(mem_sub));
+        if matched {
+            bonus += 4;
+            breakdown.reasons.push(format!("记忆字幕 ({mem_sub}) +4"));
+        }
+    }
+
+    if bonus > 0 {
+        breakdown.score = (breakdown.score + bonus).clamp(0, 100);
+    }
+    breakdown
+}
+
 /// Applies [`score_source_item`] to `item` in place, hydrating missing parsed metadata fields.
 pub fn apply_score(item: &mut MediaSourceItem, pref: &SourcePreference) {
     let breakdown = score_source_item(item, pref);
@@ -322,4 +411,50 @@ pub fn rank_source_items(
             .then_with(|| a.title.cmp(&b.title))
     });
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_memory_boosts_matching_provider_fansub_res_and_sub() {
+        let item = MediaSourceItem {
+            id: "s1".into(),
+            provider: "Mikan".into(),
+            title: "[ANi] Test Show - 01 [1080p][AVC][CHS].mp4".into(),
+            protocol: SourceProtocol::BitTorrent,
+            uri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            info_hash: None,
+            fansub_group: Some("ANi".into()),
+            episode: Some(1.0),
+            resolution: Some("1080p".into()),
+            video_codec: Some("AVC".into()),
+            subtitle_tags: vec!["CHS".into()],
+            file_size_bytes: None,
+            seeders: Some(25),
+            leechers: Some(2),
+            published_at: None,
+            quality_score: 0,
+            score_reasons: Vec::new(),
+            referer: None,
+            user_agent: None,
+            http_headers: Vec::new(),
+            tier: Some(2),
+            tags: Vec::new(),
+        };
+        let pref = SourcePreference::default();
+        let base = score_source_item(&item, &pref);
+        let mem = SubjectSourceMemory {
+            subject_id: 400_602,
+            preferred_provider_id: Some("Mikan".into()),
+            preferred_fansub: Some("ANi".into()),
+            preferred_resolution: Some("1080p".into()),
+            preferred_subtitle_tag: Some("CHS".into()),
+            custom_search_aliases: Vec::new(),
+        };
+        let boosted = score_source_item_with_memory(&item, &pref, Some(&mem));
+        assert!(boosted.score > base.score);
+        assert!(boosted.reasons.iter().any(|r| r.contains("记忆首选源")));
+    }
 }

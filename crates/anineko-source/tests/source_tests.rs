@@ -701,17 +701,30 @@ fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
         .expect("aggregated search");
     assert_eq!(items.len(), 2);
 
-    let ws = items.iter().find(|i| i.provider == "MockWeb").expect("web item");
+    let ws = items
+        .iter()
+        .find(|i| i.provider == "MockWeb")
+        .expect("web item");
     assert_eq!(ws.protocol, SourceProtocol::Hls);
     assert_eq!(ws.uri, "https://cdn.example.net/v/ep01/index.m3u8");
     assert_eq!(ws.tier, Some(0)); // channelTiers["直连线"] overrides source tier 2 -> 0
-    assert!(ws.referer.as_deref().is_some_and(|r| r.contains("/play/42-1")));
+    assert!(
+        ws.referer
+            .as_deref()
+            .is_some_and(|r| r.contains("/play/42-1"))
+    );
 
-    let ja = items.iter().find(|i| i.provider == "MockJsonApi").expect("json api item");
+    let ja = items
+        .iter()
+        .find(|i| i.provider == "MockJsonApi")
+        .expect("json api item");
     assert_eq!(ja.protocol, SourceProtocol::Http);
     assert_eq!(ja.uri, "https://api-cdn.example.net/ep01.mp4");
     assert!(!ja.http_headers.iter().any(|(k, _)| k == "X-Secret-Api-Key"));
-    assert_eq!(ja.http_headers, vec![("Origin".into(), "https://player.example".into())]);
+    assert_eq!(
+        ja.http_headers,
+        vec![("Origin".into(), "https://player.example".into())]
+    );
 
     drop(handle);
 }
@@ -727,13 +740,45 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
     let base_clone = base.clone();
 
     let handle = std::thread::spawn(move || {
-        for _ in 0..10 {
+        for _ in 0..20 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut raw = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 2048];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            let clen = hdr
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + clen);
+                        }
+                        if let Some(target) = expected_total
+                            && raw.len() >= target
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
             let first_line = req.lines().next().unwrap_or("");
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("GET");
@@ -791,7 +836,9 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
                 (
                     "200 OK",
                     "application/json",
-                    format!(r#"{{"code":200,"data":{{"raw_url":"{base_clone}/alist/raw/ep02.mp4"}}}}"#),
+                    format!(
+                        r#"{{"code":200,"data":{{"raw_url":"{base_clone}/alist/raw/ep02.mp4"}}}}"#
+                    ),
                 )
             } else {
                 ("404 Not Found", "text/plain", "not found".to_owned())
@@ -802,6 +849,8 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
 
@@ -886,7 +935,11 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
         &SourceQuery::new("Frieren").with_episode(2.0),
         &SourcePreference::default(),
     );
-    assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
+    assert!(
+        report.failures.is_empty(),
+        "failures: {:?}",
+        report.failures
+    );
     assert_eq!(report.items.len(), 5);
 
     let dav_item = report
@@ -894,14 +947,23 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
         .iter()
         .find(|i| i.provider == "WebDavMock")
         .expect("dav item");
-    assert!(dav_item.http_headers.iter().any(|(k, v)| k == "Authorization" && v.starts_with("Basic ")));
+    assert!(
+        dav_item
+            .http_headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v.starts_with("Basic "))
+    );
 
     let jf_item = report
         .items
         .iter()
         .find(|i| i.provider == "JellyfinMock")
         .expect("jellyfin item");
-    assert!(jf_item.uri.contains("/jf/Videos/ep-2/stream?static=true&api_key=jf-key"));
+    assert!(
+        jf_item
+            .uri
+            .contains("/jf/Videos/ep-2/stream?static=true&api_key=jf-key")
+    );
 
     let kz_item = report
         .items
@@ -1126,7 +1188,11 @@ fn all_bt_magnet_sites_and_animeko_factory_ids_work_over_loopback_http() {
         &SourceQuery::new("Frieren").with_episode(8.0),
         &SourcePreference::default(),
     );
-    assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
+    assert!(
+        report.failures.is_empty(),
+        "failures: {:?}",
+        report.failures
+    );
     assert_eq!(report.items.len(), 5);
 
     let nyaa_item = report

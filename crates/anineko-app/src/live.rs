@@ -14,8 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anineko_core::{
     AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
     DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
-    MediaSourceItem, PlayerSettings, ScheduleDay, SpeedLimitMode, StorageIntent,
-    StreamingSourceConfig, SuperResolutionPreference, parse_anime_title,
+    MediaSourceItem, NetworkProxySettings, PlayerSettings, RssRuleKind, RssSeenEpisodeRecord,
+    RssSubscriptionRule, ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
+    StreamingSourceKind, SuperResolutionPreference, parse_anime_title,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
@@ -28,18 +29,20 @@ use anineko_media::{
 };
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
-    fetch_animeko_subscription,
+    default_source_agent_with_proxy, evaluate_rss_candidates,
+    fetch_animeko_subscription_with_proxy, fetch_rss_feed_with_agent,
 };
 use anineko_tracker::{
-    BangumiSort, BangumiTracker, OAuthLoopbackSession, SearchSort, SearchSubjectsRequest,
-    StoredToken, TrackerError, TrackerService, calendar_to_schedule_days,
+    AniSkipCacheStore, BangumiClient, BangumiClientConfig, BangumiSort, BangumiTracker,
+    OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, StoredToken, TrackerError,
+    TrackerService, calendar_to_schedule_days, fetch_aniskip_segments,
 };
 
 use crate::SubjectId;
 use crate::services::{
     AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DiscoverQueryRequest,
-    DiscoverQueryResponse, DownloadAsyncEvent, LocalLibraryScanResult, SourcesQueryResponse,
-    SubscriptionAsyncEvent,
+    DiscoverQueryResponse, DownloadAsyncEvent, LocalLibraryScanResult, ProxyTestResult,
+    RssPollResult, SkipSegmentsResponse, SourcesQueryResponse, SubscriptionAsyncEvent,
 };
 
 /// Target cadence for the dedicated background video playback pump (~30 FPS).
@@ -50,10 +53,15 @@ enum PlayerCommand {
     Open {
         uri: String,
         headers: MediaPlaybackHeaders,
+        start_position_secs: Option<f64>,
     },
     SetPlaying(bool),
     Seek(f64),
     SetVolume(f32),
+    SetSpeed(f64),
+    SetAudioTrack(Option<i64>),
+    SetSubtitleTrack(Option<i64>),
+    AddExternalSubtitle(String),
     SetEnhancement(VideoEnhancementConfig),
     Shutdown,
 }
@@ -112,6 +120,8 @@ impl LiveRuntimeConfig {
 pub struct LiveServiceHooks {
     tokio_rt: tokio::runtime::Runtime,
     offline_mode: bool,
+    proxy: RwLock<NetworkProxySettings>,
+    streaming_sources_cache: RwLock<Vec<StreamingSourceConfig>>,
     tracker: Arc<TrackerService>,
     sources: RwLock<Arc<SourceAggregator>>,
     source_pref: RwLock<SourcePreference>,
@@ -137,6 +147,14 @@ pub struct LiveServiceHooks {
     library_scan_rx: Mutex<mpsc::Receiver<Vec<LocalMediaItem>>>,
     library_scan_full_tx: mpsc::Sender<LocalLibraryScanResult>,
     library_scan_full_rx: Mutex<mpsc::Receiver<LocalLibraryScanResult>>,
+    proxy_test_tx: mpsc::Sender<ProxyTestResult>,
+    proxy_test_rx: Mutex<mpsc::Receiver<ProxyTestResult>>,
+    rss_tx: mpsc::Sender<Vec<RssPollResult>>,
+    rss_rx: Mutex<mpsc::Receiver<Vec<RssPollResult>>>,
+    aniskip_cache_path: PathBuf,
+    aniskip_cache: Arc<Mutex<AniSkipCacheStore>>,
+    aniskip_tx: mpsc::Sender<SkipSegmentsResponse>,
+    aniskip_rx: Mutex<mpsc::Receiver<SkipSegmentsResponse>>,
     oauth_cancel: Mutex<Option<Arc<AtomicBool>>>,
     shut_down: AtomicBool,
 }
@@ -166,13 +184,21 @@ impl LiveServiceHooks {
             .build()
             .map_err(|err| format!("failed to build tokio runtime: {err}"))?;
 
+        let http_proxy = if config.offline_mode {
+            None
+        } else {
+            config.settings.proxy.effective_http_proxy_url()
+        };
+
         // 1. Bangumi TrackerService (with versioned cache + OS keyring/file token store)
         let tracker = if config.offline_mode {
             Arc::new(TrackerService::offline_only(
                 config.paths.cache_dir.join("tracker_cache.json"),
             ))
         } else {
-            Arc::new(TrackerService::with_app_paths(&config.paths))
+            let svc = Arc::new(TrackerService::with_app_paths(&config.paths));
+            svc.set_proxy(http_proxy.clone());
+            svc
         };
 
         // 2. Multi-source aggregator built from persisted streaming_sources in production;
@@ -184,8 +210,9 @@ impl LiveServiceHooks {
             )));
             RwLock::new(Arc::new(agg))
         } else {
-            RwLock::new(Arc::new(SourceAggregator::from_configs(
+            RwLock::new(Arc::new(SourceAggregator::from_configs_with_proxy(
                 &config.settings.streaming_sources,
+                http_proxy.as_deref(),
             )))
         };
         let source_pref = SourcePreference::from_app_settings(&config.settings);
@@ -198,6 +225,11 @@ impl LiveServiceHooks {
         dl_cfg.enable_torrent_engine = config.enable_librqbit;
         dl_cfg.enable_stream_bridge = true;
         dl_cfg.snapshot_interval = Duration::from_millis(250);
+        dl_cfg.socks5_proxy_url = if config.offline_mode {
+            None
+        } else {
+            config.settings.proxy.effective_bt_socks5_url()
+        };
         let downloads = tokio_rt
             .block_on(DownloadManager::start(dl_cfg))
             .map_err(|err| format!("failed to start DownloadManager: {err}"))?;
@@ -280,10 +312,23 @@ impl LiveServiceHooks {
         let (download_events_tx, download_events_rx) = mpsc::channel();
         let (library_scan_tx, library_scan_rx) = mpsc::channel();
         let (library_scan_full_tx, library_scan_full_rx) = mpsc::channel();
+        let (proxy_test_tx, proxy_test_rx) = mpsc::channel();
+        let (rss_tx, rss_rx) = mpsc::channel();
+        let (aniskip_tx, aniskip_rx) = mpsc::channel();
+        let aniskip_cache_path = config.paths.aniskip_cache_file();
+        let initial_aniskip_cache =
+            anineko_core::storage::load_json_versioned::<AniSkipCacheStore>(&aniskip_cache_path, 1)
+                .ok()
+                .flatten()
+                .map(|env| env.payload)
+                .unwrap_or_default();
+        let aniskip_cache = Arc::new(Mutex::new(initial_aniskip_cache));
 
         Ok(Arc::new(Self {
             tokio_rt,
             offline_mode: config.offline_mode,
+            proxy: RwLock::new(config.settings.proxy.clone()),
+            streaming_sources_cache: RwLock::new(config.settings.streaming_sources.clone()),
             tracker,
             sources,
             source_pref: RwLock::new(source_pref),
@@ -309,6 +354,14 @@ impl LiveServiceHooks {
             library_scan_rx: Mutex::new(library_scan_rx),
             library_scan_full_tx,
             library_scan_full_rx: Mutex::new(library_scan_full_rx),
+            proxy_test_tx,
+            proxy_test_rx: Mutex::new(proxy_test_rx),
+            rss_tx,
+            rss_rx: Mutex::new(rss_rx),
+            aniskip_cache_path,
+            aniskip_cache,
+            aniskip_tx,
+            aniskip_rx: Mutex::new(aniskip_rx),
             oauth_cancel: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         }))
@@ -338,7 +391,11 @@ impl LiveServiceHooks {
                 PlayerCommand::Shutdown => {
                     queue.shutdown = true;
                 }
-                PlayerCommand::SetEnhancement(_) => {}
+                PlayerCommand::SetSpeed(_)
+                | PlayerCommand::SetAudioTrack(_)
+                | PlayerCommand::SetSubtitleTrack(_)
+                | PlayerCommand::AddExternalSubtitle(_)
+                | PlayerCommand::SetEnhancement(_) => {}
             }
             queue.commands.push_back(cmd);
             cvar.notify_one();
@@ -874,7 +931,21 @@ impl AppServiceHooks for LiveServiceHooks {
     }
 
     fn on_streaming_sources_changed(&self, configs: &[StreamingSourceConfig]) {
-        let updated = Arc::new(SourceAggregator::from_configs(configs));
+        if let Ok(mut cache) = self.streaming_sources_cache.write() {
+            *cache = configs.to_vec();
+        }
+        if self.offline_mode {
+            return;
+        }
+        let proxy_url = self
+            .proxy
+            .read()
+            .ok()
+            .and_then(|p| p.effective_http_proxy_url());
+        let updated = Arc::new(SourceAggregator::from_configs_with_proxy(
+            configs,
+            proxy_url.as_deref(),
+        ));
         if let Ok(mut guard) = self.sources.write() {
             *guard = updated;
         }
@@ -882,8 +953,16 @@ impl AppServiceHooks for LiveServiceHooks {
 
     fn submit_fetch_source_subscription(&self, subscription_id: String, url: String) -> bool {
         let tx = self.subscription_tx.clone();
+        let proxy_url = if self.offline_mode {
+            None
+        } else {
+            self.proxy
+                .read()
+                .ok()
+                .and_then(|p| p.effective_http_proxy_url())
+        };
         self.tokio_rt.spawn_blocking(move || {
-            match fetch_animeko_subscription(&url) {
+            match fetch_animeko_subscription_with_proxy(&url, proxy_url.as_deref()) {
                 Ok(sources) => {
                     let _ = tx.send(SubscriptionAsyncEvent::Synced {
                         subscription_id,
@@ -1301,23 +1380,46 @@ impl AppServiceHooks for LiveServiceHooks {
         self.downloads.latest_snapshot_if_newer(&mut last_rev)
     }
 
-    fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
-        self.enqueue_player_command(PlayerCommand::Open {
-            uri: uri.to_owned(),
-            headers: MediaPlaybackHeaders::default(),
-        });
+    fn on_playback_open(&self, uri: &str, subject_id: u64, episode_id: u64) {
+        self.on_playback_open_at(
+            uri,
+            &MediaPlaybackHeaders::default(),
+            subject_id,
+            episode_id,
+            None,
+        );
     }
 
     fn on_playback_open_with_headers(
         &self,
         uri: &str,
         headers: &MediaPlaybackHeaders,
+        subject_id: u64,
+        episode_id: u64,
+    ) {
+        self.on_playback_open_at(uri, headers, subject_id, episode_id, None);
+    }
+
+    fn on_playback_open_at(
+        &self,
+        uri: &str,
+        headers: &MediaPlaybackHeaders,
         _subject_id: u64,
         _episode_id: u64,
+        start_position_secs: Option<f64>,
     ) {
+        let mut effective_headers = headers.clone();
+        if !self.offline_mode && effective_headers.http_proxy.is_none() {
+            effective_headers.http_proxy = self
+                .proxy
+                .read()
+                .ok()
+                .and_then(|p| p.effective_http_proxy_url());
+        }
         self.enqueue_player_command(PlayerCommand::Open {
             uri: uri.to_owned(),
-            headers: headers.clone(),
+            headers: effective_headers,
+            start_position_secs,
         });
     }
 
@@ -1331,6 +1433,242 @@ impl AppServiceHooks for LiveServiceHooks {
 
     fn on_playback_volume(&self, volume: f32) {
         self.enqueue_player_command(PlayerCommand::SetVolume(volume));
+    }
+
+    fn on_playback_set_speed(&self, speed: f64) {
+        self.enqueue_player_command(PlayerCommand::SetSpeed(speed));
+    }
+
+    fn on_playback_set_audio_track(&self, track_id: Option<i64>) {
+        self.enqueue_player_command(PlayerCommand::SetAudioTrack(track_id));
+    }
+
+    fn on_playback_set_subtitle_track(&self, track_id: Option<i64>) {
+        self.enqueue_player_command(PlayerCommand::SetSubtitleTrack(track_id));
+    }
+
+    fn on_playback_add_external_subtitle(&self, path_or_url: &str) {
+        self.enqueue_player_command(PlayerCommand::AddExternalSubtitle(path_or_url.to_owned()));
+    }
+
+    fn on_proxy_changed(&self, proxy: &NetworkProxySettings) {
+        if let Ok(mut guard) = self.proxy.write() {
+            *guard = proxy.clone();
+        }
+        if self.offline_mode {
+            return;
+        }
+        let http_proxy = proxy.effective_http_proxy_url();
+        self.tracker.set_proxy(http_proxy.clone());
+        if let Ok(configs) = self.streaming_sources_cache.read() {
+            let updated = Arc::new(SourceAggregator::from_configs_with_proxy(
+                &configs,
+                http_proxy.as_deref(),
+            ));
+            if let Ok(mut guard) = self.sources.write() {
+                *guard = updated;
+            }
+        }
+    }
+
+    fn submit_proxy_test(&self, proxy: NetworkProxySettings) -> bool {
+        let tx = self.proxy_test_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let proxy_url = proxy.effective_http_proxy_url();
+            let client = BangumiClient::new(BangumiClientConfig {
+                proxy_url: proxy_url.clone(),
+                timeout: Duration::from_secs(8),
+                ..BangumiClientConfig::default()
+            });
+            let start = Instant::now();
+            let result = match client.fetch_calendar() {
+                Ok(days) => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let total: usize = days.iter().map(|(_, list)| list.len()).sum();
+                    let route_label = proxy_url.as_deref().unwrap_or("直连 (未启用代理)");
+                    ProxyTestResult {
+                        success: true,
+                        latency_ms: Some(ms),
+                        message: format!(
+                            "Bangumi 连通成功 ({ms} ms · {total} 部放送 · {route_label})"
+                        ),
+                    }
+                }
+                Err(err) => ProxyTestResult {
+                    success: false,
+                    latency_ms: None,
+                    message: format!("探测失败：{}", tracker_error_zh(&err)),
+                },
+            };
+            let _ = tx.send(result);
+        });
+        true
+    }
+
+    fn poll_proxy_test_result(&self) -> Option<ProxyTestResult> {
+        self.proxy_test_rx.lock().ok()?.try_recv().ok()
+    }
+
+    fn on_source_preferences_changed(&self, settings: &AppSettings) {
+        self.update_source_preferences(settings);
+    }
+
+    fn submit_rss_poll(
+        &self,
+        rules: Vec<RssSubscriptionRule>,
+        seen: Vec<RssSeenEpisodeRecord>,
+        settings: AppSettings,
+    ) -> bool {
+        if self.offline_mode || rules.is_empty() {
+            return false;
+        }
+        let bt_configs: Vec<StreamingSourceConfig> = self
+            .streaming_sources_cache
+            .read()
+            .map(|list| {
+                list.iter()
+                    .filter(|c| {
+                        c.enabled
+                            && matches!(
+                                c.kind,
+                                StreamingSourceKind::Mikan { .. }
+                                    | StreamingSourceKind::Dmhy { .. }
+                                    | StreamingSourceKind::BangumiMoe { .. }
+                                    | StreamingSourceKind::AcgRip { .. }
+                                    | StreamingSourceKind::Nyaa { .. }
+                                    | StreamingSourceKind::AnimesGarden { .. }
+                                    | StreamingSourceKind::Kisssub { .. }
+                                    | StreamingSourceKind::GenericRss { .. }
+                            )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tx = self.rss_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let proxy_url = settings.proxy.effective_http_proxy_url();
+            let prefs = SourcePreference::from_app_settings(&settings);
+            let agent = default_source_agent_with_proxy(proxy_url.as_deref());
+            let bt_agg =
+                SourceAggregator::from_configs_with_proxy(&bt_configs, proxy_url.as_deref());
+            let checked_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let mut results = Vec::with_capacity(rules.len());
+            for rule in rules {
+                if !rule.enabled {
+                    continue;
+                }
+                let seen_for_rule: Vec<RssSeenEpisodeRecord> = seen
+                    .iter()
+                    .filter(|s| s.rule_id == rule.id)
+                    .cloned()
+                    .collect();
+
+                let (raw_items, error) = if let Some(url) = rule
+                    .rss_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match fetch_rss_feed_with_agent(url, &rule.id, &rule.name, &agent) {
+                        Ok(items) => (items, None),
+                        Err(err) => (Vec::new(), Some(err.to_string())),
+                    }
+                } else if let RssRuleKind::SingleAnime {
+                    subject_id, title, ..
+                } = &rule.kind
+                {
+                    let query = SourceQuery::new(title.clone()).with_subject(*subject_id);
+                    let report = bt_agg.search_with_report(&query, &prefs);
+                    let err = if report.items.is_empty() && !report.failures.is_empty() {
+                        Some(
+                            report
+                                .failures
+                                .iter()
+                                .map(|f| format!("{}: {}", f.provider_id, f.error))
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        )
+                    } else {
+                        None
+                    };
+                    (report.items, err)
+                } else {
+                    (Vec::new(), Some("未指定 RSS 地址".to_owned()))
+                };
+
+                let matched = evaluate_rss_candidates(&rule, &raw_items, &seen_for_rule, &prefs);
+                results.push(RssPollResult {
+                    rule_id: rule.id.clone(),
+                    checked_at_unix: checked_at,
+                    matched,
+                    error,
+                });
+            }
+            let _ = tx.send(results);
+        });
+        true
+    }
+
+    fn poll_rss_results(&self) -> Vec<RssPollResult> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rss_rx.lock() {
+            while let Ok(mut batch) = rx.try_recv() {
+                out.append(&mut batch);
+            }
+        }
+        out
+    }
+
+    fn submit_aniskip_query(&self, subject_id: SubjectId, episode_number: f32) -> bool {
+        if self.offline_mode || subject_id == 0 || episode_number <= 0.0 {
+            return false;
+        }
+        let proxy_url = self
+            .proxy
+            .read()
+            .ok()
+            .and_then(|p| p.effective_http_proxy_url());
+        let cache_arc = Arc::clone(&self.aniskip_cache);
+        let cache_path = self.aniskip_cache_path.clone();
+        let tx = self.aniskip_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let mut local_cache = cache_arc.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Ok(segments) = fetch_aniskip_segments(
+                subject_id,
+                episode_number,
+                proxy_url.as_deref(),
+                &mut local_cache,
+            ) {
+                if let Ok(mut guard) = cache_arc.lock() {
+                    *guard = local_cache.clone();
+                }
+                if let Some(parent) = cache_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = anineko_core::storage::save_json_atomic(&cache_path, 1, &local_cache);
+                let _ = tx.send(SkipSegmentsResponse {
+                    subject_id,
+                    episode_number,
+                    segments,
+                });
+            }
+        });
+        true
+    }
+
+    fn poll_aniskip_responses(&self) -> Vec<SkipSegmentsResponse> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.aniskip_rx.lock() {
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+        }
+        out
     }
 
     fn on_video_enhancement_changed(&self, settings: &PlayerSettings) {
@@ -1430,9 +1768,13 @@ fn run_player_pump_loop(
 
         for cmd in pending_cmds.drain(..) {
             match cmd {
-                PlayerCommand::Open { uri, headers } => {
+                PlayerCommand::Open {
+                    uri,
+                    headers,
+                    start_position_secs,
+                } => {
                     let gen_before = player.frame_slot().generation();
-                    let _ = player.open_with_headers(&uri, &headers);
+                    let _ = player.open_at(&uri, &headers, start_position_secs);
                     let _ = player.play();
                     last_tick = Instant::now();
                     next_tick = last_tick + PLAYER_PUMP_CADENCE;
@@ -1457,6 +1799,20 @@ fn run_player_pump_loop(
                 }
                 PlayerCommand::SetVolume(volume) => {
                     let _ = player.set_volume(volume);
+                }
+                PlayerCommand::SetSpeed(speed) => {
+                    let _ = player.set_speed(speed);
+                }
+                PlayerCommand::SetAudioTrack(track_id) => {
+                    let _ = player.set_audio_track(track_id);
+                }
+                PlayerCommand::SetSubtitleTrack(track_id) => {
+                    let _ = player.set_subtitle_track(track_id);
+                    force_render = true;
+                }
+                PlayerCommand::AddExternalSubtitle(path_or_url) => {
+                    let _ = player.add_external_subtitle(&path_or_url);
+                    force_render = true;
                 }
                 PlayerCommand::SetEnhancement(cfg) => {
                     let _ = player.set_enhancement_config(cfg);
@@ -1506,6 +1862,7 @@ fn player_settings_to_enhancement_config(settings: &PlayerSettings) -> VideoEnha
         SuperResolutionPreference::Off => SuperResolutionMode::Off,
         SuperResolutionPreference::NvidiaVsr => SuperResolutionMode::NvidiaVsr,
         SuperResolutionPreference::QualityScaler => SuperResolutionMode::QualityScaler,
+        SuperResolutionPreference::Anime4k => SuperResolutionMode::Anime4k(settings.anime4k_preset),
     };
     let hdr_mode = match settings.hdr_mode {
         HdrPreference::Auto => HdrMode::Auto,
@@ -1534,12 +1891,18 @@ fn enhancement_telemetry_from_media(
         SuperResolutionMode::Off => "VSR 关".to_owned(),
         SuperResolutionMode::NvidiaVsr => format!("RTX VSR L{}", status.vsr_quality.clamp(1, 4)),
         SuperResolutionMode::QualityScaler => {
-            if status.requested_super_resolution == SuperResolutionMode::NvidiaVsr {
+            if status.requested_super_resolution == SuperResolutionMode::NvidiaVsr
+                || matches!(
+                    status.requested_super_resolution,
+                    SuperResolutionMode::Anime4k(_)
+                )
+            {
                 "高质量回退".to_owned()
             } else {
                 "高质量缩放".to_owned()
             }
         }
+        SuperResolutionMode::Anime4k(preset) => format!("Anime4K {}", preset.label_zh()),
     };
     let hdr_active = status.active_hdr_mode != HdrMode::Off;
     let hdr_effective_label = match status.active_hdr_mode {

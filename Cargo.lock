@@ -144,6 +144,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "winreg",
 ]
 
 [[package]]
@@ -164,6 +165,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "windows",
+ "winreg",
 ]
 
 [[package]]
@@ -5075,6 +5077,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "socks"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0c3dbbd9ae980613c6dd8e28a9407b50509d3803b57624d5dfe8315218cd58b"
+dependencies = [
+ "byteorder",
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "spinning_top"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5622,9 +5635,11 @@ dependencies = [
  "percent-encoding",
  "rustls",
  "rustls-pki-types",
+ "socks",
  "ureq-proto",
  "utf8-zero",
  "webpki-roots",
+ "winreg",
 ]
 
 [[package]]
