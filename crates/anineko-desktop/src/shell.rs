@@ -202,6 +202,7 @@ pub(crate) struct AninekoShell {
     stage_last_click: Option<StageClick>,
     live_polling: bool,
     next_service_tick: Instant,
+    hydration_started: bool,
     hydration_rx: Option<mpsc::Receiver<BangumiHydrationPayload>>,
     smtc: Option<SmtcController>,
     last_smtc_pushed_at: Option<Instant>,
@@ -585,6 +586,7 @@ impl AninekoShell {
             stage_last_click: None,
             live_polling: false,
             next_service_tick: Instant::now() + Duration::from_millis(250),
+            hydration_started: false,
             hydration_rx: None,
             smtc: None,
             last_smtc_pushed_at: None,
@@ -602,22 +604,35 @@ impl AninekoShell {
     }
 
     /// Enables throttled background polling (`DownloadManager`, `MediaPlayer`, async cover uploads)
-    /// and starts asynchronous live Bangumi calendar/trending hydration plus saved session restore
-    /// off the UI thread (idempotent if startup session restore was already started before mount).
+    /// and starts saved session restore off the UI thread (idempotent if startup session restore
+    /// was already started before mount). Discover hydration starts immediately only if already on
+    /// `Route::Discover`; otherwise it defers until navigating to Discover or until initial
+    /// Bangumi account/collection sync settles.
     pub(crate) fn enable_live_polling(&mut self) {
         self.live_polling = true;
         self.next_service_tick = Instant::now() + Duration::from_millis(16);
         self.app
             .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
         let started_restore = self.app.request_bangumi_session_restore();
-        self.app.bangumi_hydrating = true;
         if started_restore {
             let _ = self.remount_chrome();
             let _ = self.remount_active_page();
             let _ = self.remount_bangumi_dialog();
             let _ = self.document.context_mut().flush_reactive();
         }
+        if matches!(self.app.route, Route::Discover) {
+            self.ensure_bangumi_hydration_started();
+        }
+    }
 
+    fn ensure_bangumi_hydration_started(&mut self) {
+        if self.hydration_started || self.hydration_rx.is_some() {
+            return;
+        }
+        self.hydration_started = true;
+        if !self.app.bangumi_hydrated {
+            self.app.bangumi_hydrating = true;
+        }
         let services = self.app.services();
         let (tx, rx) = mpsc::channel();
         self.hydration_rx = Some(rx);
@@ -742,6 +757,9 @@ impl AninekoShell {
             }
         }
         self.app.dispatch(action);
+        if self.live_polling && matches!(self.app.route, Route::Discover) {
+            self.ensure_bangumi_hydration_started();
+        }
         if self.app.route != prev_route {
             self.app
                 .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
@@ -1859,12 +1877,20 @@ impl AninekoShell {
             let _ = self.document.context_mut().flush_reactive();
         }
 
-        // 3. Only redraw for covers when at least one newly decoded cover is actually ready to upload.
+        // 3. Once initial Bangumi session/collection sync settles, warm up Discover hydration gently.
+        if self.live_polling
+            && !self.hydration_started
+            && !self.app.has_pending_bangumi_activity()
+        {
+            self.ensure_bangumi_hydration_started();
+        }
+
+        // 4. Only redraw for covers when at least one newly decoded cover is actually ready to upload.
         if self.textures.has_ready_covers() {
             needs_redraw = true;
         }
 
-        // 4. On Watch, redraw immediately when the background player has published a newer video frame.
+        // 5. On Watch, redraw immediately when the background player has published a newer video frame.
         if matches!(self.app.route, Route::Watch(_))
             && let Some(slot) = self.app.video_frame_slot()
             && self.textures.has_new_video_frame(&slot)
@@ -2004,6 +2030,13 @@ impl AninekoShell {
                     let _ = self.document.context_mut().flush_reactive();
                 }
             }
+            UiMsg::CoversReady => {
+                return if self.textures.has_ready_covers() {
+                    RuntimeProgramUpdate::redraw_all()
+                } else {
+                    RuntimeProgramUpdate::default()
+                };
+            }
         }
         self.redraw_with_viewport_sync()
     }
@@ -2037,9 +2070,13 @@ impl RuntimeProgram for AninekoShell {
             }
         };
         // Start checking Bangumi credentials immediately before mounting frame 0 so the UI
-        // optimistically renders the logged-in placeholder without flashing "未登录".
+        // optimistically renders cached state or the checking placeholder without flashing "未登录".
         app.request_bangumi_session_restore();
         let mut shell = Self::mount(app)?;
+        let cover_ctx = context.clone();
+        shell.textures.set_cover_wake_callback(Arc::new(move || {
+            cover_ctx.dispatch(UiMsg::CoversReady);
+        }));
         let ctx_dispatch = context.clone();
         shell.smtc = SmtcController::start(Arc::new(move |action| {
             ctx_dispatch.dispatch(UiMsg::Action(action));

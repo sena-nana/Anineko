@@ -134,6 +134,25 @@ pub fn save_json_atomic<T: Serialize>(
     schema_version: u32,
     payload: &T,
 ) -> Result<(), StorageError> {
+    save_json_atomic_inner(path, schema_version, payload, true)
+}
+
+/// Atomically writes a compact (single-line) versioned JSON envelope to `path`, avoiding
+/// pretty-printing overhead on large cache payloads such as `tracker_cache.json`.
+pub fn save_json_atomic_compact<T: Serialize>(
+    path: &Path,
+    schema_version: u32,
+    payload: &T,
+) -> Result<(), StorageError> {
+    save_json_atomic_inner(path, schema_version, payload, false)
+}
+
+fn save_json_atomic_inner<T: Serialize>(
+    path: &Path,
+    schema_version: u32,
+    payload: &T,
+    pretty: bool,
+) -> Result<(), StorageError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -149,7 +168,12 @@ pub fn save_json_atomic<T: Serialize>(
         payload,
     };
 
-    let bytes = serde_json::to_vec_pretty(&envelope).map_err(|source| StorageError::Serialize {
+    let bytes = if pretty {
+        serde_json::to_vec_pretty(&envelope)
+    } else {
+        serde_json::to_vec(&envelope)
+    }
+    .map_err(|source| StorageError::Serialize {
         path: path.to_path_buf(),
         source,
     })?;

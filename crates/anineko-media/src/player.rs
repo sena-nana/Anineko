@@ -164,29 +164,60 @@ impl MediaPlayer {
     /// otherwise.
     #[must_use]
     pub fn new(config: MediaPlayerConfig) -> Self {
+        Self::with_frame_slot(config, Arc::new(VideoFrameSlot::new()))
+    }
+
+    /// Creates a [`MediaPlayer`] using a caller-supplied [`VideoFrameSlot`] so the
+    /// UI/host can hold the slot before background player probing/initialization finishes.
+    #[must_use]
+    pub fn with_frame_slot(config: MediaPlayerConfig, frame_slot: Arc<VideoFrameSlot>) -> Self {
         let probe = probe_libmpv();
-        Self::from_probe_result(config, probe, probe_angle_available())
+        Self::from_probe_result_with_slot(config, probe, probe_angle_available(), frame_slot)
     }
 
     /// Creates a deterministic simulated player regardless of whether `libmpv` is installed.
     /// Ideal for UI integration tests and `--visual-capture`.
     #[must_use]
     pub fn with_simulated_preview(config: MediaPlayerConfig) -> Self {
+        Self::with_simulated_preview_and_slot(config, Arc::new(VideoFrameSlot::new()))
+    }
+
+    /// Creates a deterministic simulated player sharing a caller-supplied [`VideoFrameSlot`].
+    #[must_use]
+    pub fn with_simulated_preview_and_slot(
+        config: MediaPlayerConfig,
+        frame_slot: Arc<VideoFrameSlot>,
+    ) -> Self {
         let reason = "explicit simulated preview mode".to_string();
-        Self::build_simulated(config, reason)
+        Self::build_simulated(config, reason, frame_slot)
     }
 
     /// Creates a player explicitly configured as unavailable (for testing missing-DLL handling).
     #[must_use]
     pub fn unavailable(config: MediaPlayerConfig, reason: impl Into<String>) -> Self {
         let reason = reason.into();
-        Self::build_unavailable(config, reason)
+        Self::build_unavailable(config, reason, Arc::new(VideoFrameSlot::new()))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_probe_result(
         config: MediaPlayerConfig,
         probe: LibmpvProbeStatus,
         angle_available: bool,
+    ) -> Self {
+        Self::from_probe_result_with_slot(
+            config,
+            probe,
+            angle_available,
+            Arc::new(VideoFrameSlot::new()),
+        )
+    }
+
+    pub(crate) fn from_probe_result_with_slot(
+        config: MediaPlayerConfig,
+        probe: LibmpvProbeStatus,
+        angle_available: bool,
+        frame_slot: Arc<VideoFrameSlot>,
     ) -> Self {
         let display_capabilities = config
             .display_capabilities_override
@@ -235,7 +266,7 @@ impl MediaPlayer {
                             backend_state,
                             render_mode: target_mode,
                             display_capabilities,
-                            frame_slot: Arc::new(VideoFrameSlot::new()),
+                            frame_slot,
                             snapshot,
                             next_external_sub_id: 100,
                             force_render_next: true,
@@ -245,24 +276,28 @@ impl MediaPlayer {
                     Err(err) => {
                         let reason = err.to_string();
                         if config.allow_simulated_fallback {
-                            Self::build_simulated(config, reason)
+                            Self::build_simulated(config, reason, frame_slot)
                         } else {
-                            Self::build_unavailable(config, reason)
+                            Self::build_unavailable(config, reason, frame_slot)
                         }
                     }
                 }
             }
             LibmpvProbeStatus::Unavailable { reason, .. } => {
                 if config.allow_simulated_fallback {
-                    Self::build_simulated(config, reason)
+                    Self::build_simulated(config, reason, frame_slot)
                 } else {
-                    Self::build_unavailable(config, reason)
+                    Self::build_unavailable(config, reason, frame_slot)
                 }
             }
         }
     }
 
-    fn build_simulated(config: MediaPlayerConfig, reason: String) -> Self {
+    fn build_simulated(
+        config: MediaPlayerConfig,
+        reason: String,
+        frame_slot: Arc<VideoFrameSlot>,
+    ) -> Self {
         let vol = config.default_volume.clamp(0.0, 1.0);
         let backend_state = PlayerBackendState::DegradedSimulated { reason };
         let display_capabilities = config
@@ -287,7 +322,7 @@ impl MediaPlayer {
             backend_state,
             render_mode: RenderPipelineMode::SimulatedPreview,
             display_capabilities,
-            frame_slot: Arc::new(VideoFrameSlot::new()),
+            frame_slot,
             snapshot,
             next_external_sub_id: 100,
             force_render_next: true,
@@ -295,7 +330,11 @@ impl MediaPlayer {
         }
     }
 
-    fn build_unavailable(config: MediaPlayerConfig, reason: String) -> Self {
+    fn build_unavailable(
+        config: MediaPlayerConfig,
+        reason: String,
+        frame_slot: Arc<VideoFrameSlot>,
+    ) -> Self {
         let vol = config.default_volume.clamp(0.0, 1.0);
         let backend_state = PlayerBackendState::Unavailable {
             reason: reason.clone(),
@@ -323,7 +362,7 @@ impl MediaPlayer {
             backend_state,
             render_mode: RenderPipelineMode::CpuRgbaFallback,
             display_capabilities,
-            frame_slot: Arc::new(VideoFrameSlot::new()),
+            frame_slot,
             snapshot,
             next_external_sub_id: 100,
             force_render_next: true,

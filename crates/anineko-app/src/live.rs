@@ -36,8 +36,8 @@ use anineko_tracker::{
 
 use crate::SubjectId;
 use crate::services::{
-    AppServiceHooks, BangumiAsyncEvent, DiscoverQueryRequest, DiscoverQueryResponse,
-    DownloadAsyncEvent, LocalLibraryScanResult, SourcesQueryResponse,
+    AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DiscoverQueryRequest,
+    DiscoverQueryResponse, DownloadAsyncEvent, LocalLibraryScanResult, SourcesQueryResponse,
 };
 
 /// Target cadence for the dedicated background video playback pump (~30 FPS).
@@ -193,6 +193,8 @@ impl LiveServiceHooks {
             .map_err(|err| format!("failed to start DownloadManager: {err}"))?;
 
         // 4. MediaPlayer (dynamic libmpv + DX12/ANGLE zero-copy / CPU RGBA fallback / unavailable)
+        //    In production mode, defer DLL probing, DXGI enumeration, and libmpv context creation
+        //    onto `anineko-player-pump` so desktop startup is never blocked before frame 0.
         let player_cfg = MediaPlayerConfig {
             prefer_dx12_zero_copy: config.settings.player.prefer_dx12_zero_copy,
             allow_simulated_fallback: config.allow_simulated_player_fallback
@@ -204,31 +206,59 @@ impl LiveServiceHooks {
             enhancement: player_settings_to_enhancement_config(&config.settings.player),
             display_capabilities_override: None,
         };
-        let player = if config.force_simulated_player {
-            MediaPlayer::with_simulated_preview(player_cfg)
-        } else {
-            MediaPlayer::new(player_cfg)
-        };
-        let player_unavailable_reason = match player.backend_state() {
-            PlayerBackendState::Unavailable { reason } => Some(reason.clone()),
-            _ => None,
-        };
-        let frame_slot = player.frame_slot();
-        let initial_enhancement = enhancement_telemetry_from_media(
-            player.display_capabilities(),
-            player.enhancement_status(),
-        );
+        let frame_slot = Arc::new(VideoFrameSlot::new());
+        let (prebuilt_player, initial_enhancement, initial_unavailable) =
+            if config.force_simulated_player {
+                let player = MediaPlayer::with_simulated_preview_and_slot(
+                    player_cfg.clone(),
+                    Arc::clone(&frame_slot),
+                );
+                let enhancement = enhancement_telemetry_from_media(
+                    player.display_capabilities(),
+                    player.enhancement_status(),
+                );
+                let unavailable = match player.backend_state() {
+                    PlayerBackendState::Unavailable { reason } => Some(reason.clone()),
+                    _ => None,
+                };
+                (Some(player), enhancement, unavailable)
+            } else {
+                (
+                    None,
+                    crate::EnhancementTelemetry::from_settings(&config.settings.player),
+                    None,
+                )
+            };
+
         let latest_playback_snapshot = Arc::new(RwLock::new(None));
         let latest_enhancement = Arc::new(RwLock::new(initial_enhancement));
-        let player_unavailable_reason = Arc::new(RwLock::new(player_unavailable_reason));
+        let player_unavailable_reason = Arc::new(RwLock::new(initial_unavailable));
         let player_pump = Arc::new((Mutex::new(PlayerPumpQueue::default()), Condvar::new()));
 
         let pump_queue = Arc::clone(&player_pump);
         let pump_snapshot = Arc::clone(&latest_playback_snapshot);
         let pump_enhancement = Arc::clone(&latest_enhancement);
+        let pump_unavailable = Arc::clone(&player_unavailable_reason);
+        let pump_slot = Arc::clone(&frame_slot);
         let player_thread = std::thread::Builder::new()
             .name("anineko-player-pump".into())
             .spawn(move || {
+                let player = prebuilt_player
+                    .unwrap_or_else(|| MediaPlayer::with_frame_slot(player_cfg, pump_slot));
+                let unavailable = match player.backend_state() {
+                    PlayerBackendState::Unavailable { reason } => Some(reason.clone()),
+                    _ => None,
+                };
+                if let Ok(mut guard) = pump_unavailable.write() {
+                    *guard = unavailable;
+                }
+                let enhancement = enhancement_telemetry_from_media(
+                    player.display_capabilities(),
+                    player.enhancement_status(),
+                );
+                if let Ok(mut guard) = pump_enhancement.write() {
+                    *guard = enhancement;
+                }
                 run_player_pump_loop(player, pump_queue, pump_snapshot, pump_enhancement);
             })
             .map_err(|err| format!("failed to spawn anineko-player-pump thread: {err}"))?;
@@ -376,6 +406,18 @@ impl Drop for LiveServiceHooks {
 impl AppServiceHooks for LiveServiceHooks {
     fn is_live_bangumi_service(&self) -> bool {
         !self.offline_mode
+    }
+
+    fn load_cached_bangumi_state(&self) -> Option<CachedBangumiStartupState> {
+        if self.offline_mode {
+            return None;
+        }
+        let (account, subjects, schedule) = self.tracker.cached_authenticated_state()?;
+        Some(CachedBangumiStartupState {
+            account,
+            subjects,
+            schedule,
+        })
     }
 
     fn on_bangumi_connect(

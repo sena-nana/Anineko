@@ -136,7 +136,7 @@ pub(crate) fn should_push_smtc_update(
 #[cfg(windows)]
 mod imp {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
 
@@ -182,39 +182,31 @@ mod imp {
     pub(crate) struct SmtcController {
         tx: mpsc::Sender<SmtcCmd>,
         hwnd_raw: Arc<AtomicIsize>,
+        shutdown: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl SmtcController {
         pub(crate) fn start(dispatch_action: Arc<dyn Fn(AppAction) + Send + Sync>) -> Option<Self> {
             let (tx, rx) = mpsc::channel::<SmtcCmd>();
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
             let hwnd_raw = Arc::new(AtomicIsize::new(0));
             let hwnd_clone = Arc::clone(&hwnd_raw);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_clone = Arc::clone(&shutdown);
 
             let thread = std::thread::Builder::new()
                 .name("anineko-smtc".into())
                 .spawn(move || {
-                    run_smtc_thread(rx, ready_tx, hwnd_clone, dispatch_action);
+                    run_smtc_thread(rx, hwnd_clone, shutdown_clone, dispatch_action);
                 })
                 .ok()?;
 
-            match ready_rx.recv() {
-                Ok(Ok(raw)) if raw != 0 => Some(Self {
-                    tx,
-                    hwnd_raw,
-                    thread: Some(thread),
-                }),
-                Ok(Err(err)) => {
-                    eprintln!("Anineko SMTC disabled: {err}");
-                    let _ = thread.join();
-                    None
-                }
-                _ => {
-                    let _ = thread.join();
-                    None
-                }
-            }
+            Some(Self {
+                tx,
+                hwnd_raw,
+                shutdown,
+                thread: Some(thread),
+            })
         }
 
         pub(crate) fn update(&self, snapshot: SmtcSnapshot) {
@@ -233,6 +225,7 @@ mod imp {
 
     impl Drop for SmtcController {
         fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
             let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
             if raw != 0 {
                 let hwnd = HWND(raw as *mut core::ffi::c_void);
@@ -269,14 +262,17 @@ mod imp {
 
     fn run_smtc_thread(
         rx: mpsc::Receiver<SmtcCmd>,
-        ready_tx: mpsc::SyncSender<Result<isize, String>>,
         hwnd_slot: Arc<AtomicIsize>,
+        shutdown: Arc<AtomicBool>,
         dispatch_action: Arc<dyn Fn(AppAction) + Send + Sync>,
     ) {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: Initializing single-threaded COM/WinRT apartment for this dedicated thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_err() {
-            let _ = ready_tx.send(Err(format!("CoInitializeEx failed: {hr:?}")));
+            eprintln!("Anineko SMTC disabled: CoInitializeEx failed: {hr:?}");
             return;
         }
         let _com_guard = ComGuard(true);
@@ -294,7 +290,7 @@ mod imp {
         if atom == 0 {
             let last_err = windows::core::Error::from_thread();
             if last_err.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-                let _ = ready_tx.send(Err(format!("RegisterClassW failed: {last_err}")));
+                eprintln!("Anineko SMTC disabled: RegisterClassW failed: {last_err}");
                 return;
             }
         }
@@ -319,11 +315,11 @@ mod imp {
         } {
             Ok(h) if !h.0.is_null() => h,
             Ok(_) => {
-                let _ = ready_tx.send(Err("CreateWindowExW returned null HWND".into()));
+                eprintln!("Anineko SMTC disabled: CreateWindowExW returned null HWND");
                 return;
             }
             Err(err) => {
-                let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {err}")));
+                eprintln!("Anineko SMTC disabled: CreateWindowExW failed: {err}");
                 return;
             }
         };
@@ -335,18 +331,36 @@ mod imp {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
-                let _ = ready_tx.send(Err(err));
+                eprintln!("Anineko SMTC disabled: {err}");
                 return;
             }
         };
 
+        if shutdown.load(Ordering::Acquire) {
+            // SAFETY: Clean up created HWND if controller dropped while SMTC was initializing.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        }
+
         let raw = hwnd.0 as isize;
         hwnd_slot.store(raw, Ordering::Release);
-        let _ = ready_tx.send(Ok(raw));
 
         let mut last_display_key: Option<DisplayKey> = None;
+        let mut initial_latest = None;
+        while let Ok(SmtcCmd::Update(snap)) = rx.try_recv() {
+            initial_latest = Some(snap);
+        }
+        if let Some(snap) = initial_latest {
+            apply_smtc_snapshot(&smtc, &snap, &mut last_display_key);
+        }
+
         let mut msg = MSG::default();
         loop {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             // SAFETY: Standard Win32 message loop for the thread-owned `hwnd`.
             let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if ret.0 <= 0 {

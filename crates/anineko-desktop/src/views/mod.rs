@@ -40,6 +40,7 @@ pub(crate) enum UiMsg {
     OpenLocalPath(String),
     OpenExternalUrl(String),
     RemoveToast { id: u64, entity: Entity<Toast> },
+    CoversReady,
 }
 
 /// Dispatches an [`AppAction`] to the runtime program message queue.

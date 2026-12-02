@@ -4,6 +4,7 @@
 //! and the BitTorrent Piece Map visualization.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_core::{BangumiSubject, PieceState};
@@ -17,7 +18,7 @@ const PLACEHOLDER_WIDTH: u32 = 180;
 const PLACEHOLDER_HEIGHT: u32 = 270;
 
 /// Maximum number of real Bangumi cover textures kept resident in GPU VRAM simultaneously.
-pub(crate) const MAX_RESIDENT_COVER_TEXTURES: usize = 120;
+pub(crate) const MAX_RESIDENT_COVER_TEXTURES: usize = 240;
 
 /// Stable texture slot name for a 2:3 vertical anime poster.
 #[must_use]
@@ -97,7 +98,8 @@ impl CoverVramLru {
     }
 
     /// Evicts least-recently-used cover subject IDs until `resident.len() <= max_resident`.
-    /// Prefers evicting subjects not currently visible (`protected`).
+    /// Never evicts currently visible (`protected`) subjects, preventing infinite eviction/reload
+    /// thrashing when a collection tab displays more than `max_resident` posters.
     pub(crate) fn evict_overflow(&mut self, protected: &HashSet<u64>) -> Vec<u64> {
         let mut evicted = Vec::new();
         while self.resident.len() > self.max_resident {
@@ -106,11 +108,6 @@ impl CoverVramLru {
                 .iter()
                 .filter(|(sid, _)| !protected.contains(sid))
                 .min_by_key(|&(&sid, &frame)| (frame, sid))
-                .or_else(|| {
-                    self.resident
-                        .iter()
-                        .min_by_key(|&(&sid, &frame)| (frame, sid))
-                })
                 .map(|(&sid, _)| sid);
             let Some(sid) = victim else {
                 break;
@@ -190,6 +187,10 @@ impl TextureStore {
         self.covers.reset_for_device_loss();
     }
 
+    pub(crate) fn set_cover_wake_callback(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.covers.set_wake_callback(wake);
+    }
+
     /// Ensures the active viewport's visible subjects have shared placeholder handles registered
     /// immediately, enqueues real Bangumi HTTP cover fetches only for visible subjects, uploads
     /// newly decoded covers, and enforces the VRAM LRU cap (`MAX_RESIDENT_COVER_TEXTURES`).
@@ -217,12 +218,17 @@ impl TextureStore {
         self.last_visible_ids.clear();
         self.last_visible_ids.reserve(visible_subjects.len());
         let mut protected = HashSet::with_capacity(visible_subjects.len());
+        for subject in visible_subjects {
+            self.last_visible_ids.push(subject.id);
+            protected.insert(subject.id);
+        }
+
+        if !unchanged {
+            self.covers.prioritize_visible(&protected);
+        }
 
         for subject in visible_subjects {
             let sid = subject.id;
-            self.last_visible_ids.push(sid);
-            protected.insert(sid);
-
             if self.cover_lru.contains(sid) {
                 self.cover_lru.touch(sid);
                 if let Some(owned) = self.owned.get_mut(&poster_slot(sid)) {
@@ -787,6 +793,27 @@ mod tests {
         assert_eq!(evicted2, vec![101]);
         assert!(lru.contains(103));
         assert!(!lru.contains(101));
+    }
+
+    #[test]
+    fn cover_vram_lru_never_evicts_protected_when_visible_exceeds_cap() {
+        let mut lru = CoverVramLru::new(2);
+        lru.advance_frame();
+        lru.mark_resident(1);
+        lru.advance_frame();
+        lru.mark_resident(2);
+        lru.advance_frame();
+        lru.mark_resident(3);
+
+        // All 3 are protected: must not evict any visible item (avoids thrashing).
+        let protected_all = HashSet::from([1, 2, 3]);
+        assert!(lru.evict_overflow(&protected_all).is_empty());
+        assert_eq!(lru.len(), 3);
+
+        // Once 1 leaves the protected set, it is evicted immediately.
+        let protected_two = HashSet::from([2, 3]);
+        assert_eq!(lru.evict_overflow(&protected_two), vec![1]);
+        assert_eq!(lru.len(), 2);
     }
 
     #[test]

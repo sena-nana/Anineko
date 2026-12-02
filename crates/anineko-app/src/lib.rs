@@ -8,9 +8,9 @@ pub mod persistence;
 pub mod seed;
 pub mod services;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
@@ -39,9 +39,9 @@ pub use live::{LiveRuntimeConfig, LiveServiceHooks};
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
 pub use services::{
-    AppServiceHooks, BangumiAsyncEvent, DiscoverQueryRequest, DiscoverQueryResponse,
-    DiscoverQueryTarget, DownloadAsyncEvent, LocalLibraryScanResult, NoopServiceHooks,
-    SourcesQueryResponse,
+    AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DiscoverQueryRequest,
+    DiscoverQueryResponse, DiscoverQueryTarget, DownloadAsyncEvent, LocalLibraryScanResult,
+    NoopServiceHooks, SourcesQueryResponse,
 };
 
 /// Strongly-typed Bangumi subject identifier.
@@ -698,65 +698,128 @@ impl BangumiHydrationPayload {
 }
 
 /// Fetches live Bangumi calendar, trending subjects, seasonal anime, top-ranked masterpieces,
-/// default genre showcase, and optional subject details concurrently.
+/// default genre showcase, and optional subject details through a bounded 3-worker pool.
 #[must_use]
 pub fn fetch_bangumi_hydration(
     services: &dyn AppServiceHooks,
     detail_ids: &[SubjectId],
 ) -> BangumiHydrationPayload {
+    const HYDRATION_WORKERS: usize = 3;
+
+    enum HydrationTask {
+        Calendar,
+        Trending,
+        Season(usize, u16, u8, usize),
+        TopRanked,
+        Genre,
+        Detail(SubjectId),
+    }
+
+    let mut queue = VecDeque::from([
+        HydrationTask::Calendar,
+        HydrationTask::Trending,
+        HydrationTask::Season(0, 2026, 4, 20),
+        HydrationTask::Season(1, 2026, 3, 15),
+        HydrationTask::Season(2, 2026, 2, 15),
+        HydrationTask::Season(3, 2026, 1, 15),
+        HydrationTask::TopRanked,
+        HydrationTask::Genre,
+    ]);
+    for &id in detail_ids {
+        queue.push_back(HydrationTask::Detail(id));
+    }
+
+    let jobs = Mutex::new(queue);
+    let calendar_res: Mutex<Option<(Vec<ScheduleDay>, Vec<BangumiSubject>)>> = Mutex::new(None);
+    let trending_res: Mutex<Vec<BangumiSubject>> = Mutex::new(Vec::new());
+    let seasonal_res: [Mutex<Vec<BangumiSubject>>; 4] = Default::default();
+    let rank_res: Mutex<Vec<BangumiSubject>> = Mutex::new(Vec::new());
+    let genre_res: Mutex<Vec<BangumiSubject>> = Mutex::new(Vec::new());
+    let details_res: Mutex<Vec<BangumiSubject>> = Mutex::new(Vec::new());
+
     std::thread::scope(|s| {
-        let cal_handle = s.spawn(|| services.fetch_live_calendar());
-        let trend_handle = s.spawn(|| services.fetch_live_trending(25));
-        let autumn_handle = s.spawn(|| services.fetch_live_season(2026, 4, BangumiSort::Heat, 20));
-        let summer_handle = s.spawn(|| services.fetch_live_season(2026, 3, BangumiSort::Heat, 15));
-        let spring_handle = s.spawn(|| services.fetch_live_season(2026, 2, BangumiSort::Heat, 15));
-        let winter_handle = s.spawn(|| services.fetch_live_season(2026, 1, BangumiSort::Heat, 15));
-        let rank_handle = s.spawn(|| {
-            let req = SearchSubjectsRequest::anime("").with_sort(BangumiSort::Rank);
-            services.search_bangumi_request(&req, 20)
-        });
-        let genre_handle = s.spawn(|| {
-            let req = SearchSubjectsRequest::anime("")
-                .with_sort(BangumiSort::Heat)
-                .with_tag("奇幻");
-            services.search_bangumi_request(&req, 15)
-        });
-        let detail_handles: Vec<_> = detail_ids
-            .iter()
-            .copied()
-            .map(|id| s.spawn(move || services.fetch_subject_detail(id)))
-            .collect();
-
-        let (schedule, calendar_subjects) = cal_handle
-            .join()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| (Vec::new(), Vec::new()));
-        let trending_subjects = trend_handle.join().ok().flatten().unwrap_or_default();
-
-        let mut seasonal_subjects = Vec::new();
-        for handle in [autumn_handle, summer_handle, spring_handle, winter_handle] {
-            if let Some(items) = handle.join().ok().flatten() {
-                seasonal_subjects.extend(items);
-            }
+        for _ in 0..HYDRATION_WORKERS {
+            s.spawn(|| loop {
+                let next = jobs.lock().ok().and_then(|mut q| q.pop_front());
+                let Some(task) = next else {
+                    break;
+                };
+                match task {
+                    HydrationTask::Calendar => {
+                        if let Some(cal) = services.fetch_live_calendar()
+                            && let Ok(mut guard) = calendar_res.lock()
+                        {
+                            *guard = Some(cal);
+                        }
+                    }
+                    HydrationTask::Trending => {
+                        if let Some(items) = services.fetch_live_trending(25)
+                            && let Ok(mut guard) = trending_res.lock()
+                        {
+                            *guard = items;
+                        }
+                    }
+                    HydrationTask::Season(slot, year, quarter, limit) => {
+                        if let Some(items) =
+                            services.fetch_live_season(year, quarter, BangumiSort::Heat, limit)
+                            && let Ok(mut guard) = seasonal_res[slot].lock()
+                        {
+                            *guard = items;
+                        }
+                    }
+                    HydrationTask::TopRanked => {
+                        let req = SearchSubjectsRequest::anime("").with_sort(BangumiSort::Rank);
+                        if let Some(items) = services.search_bangumi_request(&req, 20)
+                            && let Ok(mut guard) = rank_res.lock()
+                        {
+                            *guard = items;
+                        }
+                    }
+                    HydrationTask::Genre => {
+                        let req = SearchSubjectsRequest::anime("")
+                            .with_sort(BangumiSort::Heat)
+                            .with_tag("奇幻");
+                        if let Some(items) = services.search_bangumi_request(&req, 15)
+                            && let Ok(mut guard) = genre_res.lock()
+                        {
+                            *guard = items;
+                        }
+                    }
+                    HydrationTask::Detail(id) => {
+                        if let Some(sub) = services.fetch_subject_detail(id)
+                            && let Ok(mut guard) = details_res.lock()
+                        {
+                            guard.push(sub);
+                        }
+                    }
+                }
+            });
         }
-        let top_ranked_subjects = rank_handle.join().ok().flatten().unwrap_or_default();
-        let genre_subjects = genre_handle.join().ok().flatten().unwrap_or_default();
-        let detailed_subjects = detail_handles
-            .into_iter()
-            .filter_map(|h| h.join().ok().flatten())
-            .collect();
+    });
 
-        BangumiHydrationPayload {
-            schedule,
-            calendar_subjects,
-            trending_subjects,
-            seasonal_subjects,
-            top_ranked_subjects,
-            genre_subjects,
-            detailed_subjects,
-        }
-    })
+    let (schedule, calendar_subjects) = calendar_res
+        .into_inner()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (Vec::new(), Vec::new()));
+    let trending_subjects = trending_res.into_inner().unwrap_or_default();
+    let mut seasonal_subjects = Vec::new();
+    for slot in seasonal_res {
+        seasonal_subjects.extend(slot.into_inner().unwrap_or_default());
+    }
+    let top_ranked_subjects = rank_res.into_inner().unwrap_or_default();
+    let genre_subjects = genre_res.into_inner().unwrap_or_default();
+    let detailed_subjects = details_res.into_inner().unwrap_or_default();
+
+    BangumiHydrationPayload {
+        schedule,
+        calendar_subjects,
+        trending_subjects,
+        seasonal_subjects,
+        top_ranked_subjects,
+        genre_subjects,
+        detailed_subjects,
+    }
 }
 
 /// Severity level for transient toast notifications.
@@ -1172,6 +1235,7 @@ pub struct AninekoApp {
     pub bangumi_auth_error: Option<String>,
     pub bangumi_sync_busy: bool,
     pub bangumi_session_checking: bool,
+    bangumi_cached_session_unverified: bool,
     pending_external_urls: Vec<String>,
 
     // 找番 (Discover) state
@@ -1275,6 +1339,15 @@ impl AninekoApp {
     /// Constructs a new `AninekoApp` defaulting to `Route::Tracking` (`我的追番`).
     #[must_use]
     pub fn new(paths: AppPaths, services: Arc<dyn AppServiceHooks>) -> Self {
+        Self::new_inner(paths, services, true)
+    }
+
+    #[must_use]
+    fn new_inner(
+        paths: AppPaths,
+        services: Arc<dyn AppServiceHooks>,
+        auto_scan_library: bool,
+    ) -> Self {
         let is_live = services.is_live_runtime();
         let mut settings = AppSettings::default();
         if settings.download.permanent_library_dir.trim().is_empty()
@@ -1422,6 +1495,7 @@ impl AninekoApp {
             bangumi_auth_error: None,
             bangumi_sync_busy: false,
             bangumi_session_checking: false,
+            bangumi_cached_session_unverified: false,
             pending_external_urls: Vec::new(),
             discover_tab: DiscoverTab::Featured,
             discover_day: AirDay::Friday,
@@ -1486,7 +1560,9 @@ impl AninekoApp {
         if is_live && let Some(dl_snap) = app.services.poll_download_manager_snapshot() {
             app.apply_download_manager_snapshot(dl_snap);
         }
-        app.request_local_library_rescan(false);
+        if auto_scan_library {
+            app.request_local_library_rescan(false);
+        }
         app
     }
 
@@ -1495,7 +1571,7 @@ impl AninekoApp {
         paths: AppPaths,
         services: Arc<dyn AppServiceHooks>,
     ) -> Result<Self, StorageError> {
-        let mut app = Self::new(paths.clone(), services);
+        let mut app = Self::new_inner(paths.clone(), services, false);
         if paths.settings_file().exists() {
             app.settings = load_settings(&paths)?;
             let mut migrated = false;
@@ -1524,7 +1600,8 @@ impl AninekoApp {
                 let _ = save_settings(&paths, &app.settings);
             }
             // In live mode, never blindly trust a persisted `connected = true` flag until
-            // Windows Credential Manager confirms a real saved token via `restore_saved_session()`.
+            // Windows Credential Manager confirms a real saved token via `load_cached_bangumi_state()`
+            // and `restore_saved_session()`.
             if app.services.is_live_bangumi_service() {
                 app.settings.bangumi = BangumiAccountConfig::default();
                 app.clear_all_collection_flags();
@@ -1555,9 +1632,58 @@ impl AninekoApp {
                 app.free_disk_bytes = free;
                 app.free_disk_gib = free as f32 / (1024.0 * 1024.0 * 1024.0);
             }
-            app.request_local_library_rescan(false);
         }
+        if app.services.is_live_bangumi_service() {
+            app.hydrate_from_cached_bangumi_state();
+        }
+        app.request_local_library_rescan(false);
         Ok(app)
+    }
+
+    fn hydrate_from_cached_bangumi_state(&mut self) {
+        let Some(cached) = self.services.load_cached_bangumi_state() else {
+            return;
+        };
+        if !cached.account.connected || cached.subjects.is_empty() {
+            return;
+        }
+        self.settings.bangumi = cached.account;
+        self.bangumi_cached_session_unverified = true;
+
+        let subjects: Vec<BangumiSubject> = cached
+            .subjects
+            .into_iter()
+            .filter(|s| !s.display_title().trim().is_empty())
+            .collect();
+        if subjects.is_empty() {
+            return;
+        }
+
+        let mut trending_pool: Vec<&BangumiSubject> = subjects
+            .iter()
+            .filter(|s| s.images.poster_url.starts_with("http"))
+            .collect();
+        trending_pool.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let trending_ids: Vec<SubjectId> = trending_pool.into_iter().take(25).map(|s| s.id).collect();
+
+        let mut ranked: Vec<&BangumiSubject> = subjects.iter().collect();
+        ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
+        let top_ranked_ids: Vec<SubjectId> = ranked.into_iter().map(|s| s.id).collect();
+
+        self.replace_subjects(subjects);
+        self.trending_subject_ids = trending_ids;
+        self.top_ranked_subject_ids = top_ranked_ids;
+
+        if !cached.schedule.is_empty() {
+            self.catalog.schedule = cached.schedule;
+            if self.schedule_for_day(self.discover_day).is_empty()
+                && let Some(first_non_empty) =
+                    self.catalog.schedule.iter().find(|d| !d.items.is_empty())
+            {
+                self.discover_day = first_non_empty.day;
+            }
+            self.bangumi_hydrated = true;
+        }
     }
 
     /// Returns `true` when Bangumi is connected or startup session verification is still in flight,
@@ -1571,12 +1697,18 @@ impl AninekoApp {
     ///
     /// Returns `true` when a new background check was started. Idempotent while connected or checking.
     pub fn request_bangumi_session_restore(&mut self) -> bool {
-        if self.settings.bangumi.connected || self.bangumi_session_checking {
+        if (self.settings.bangumi.connected && !self.bangumi_cached_session_unverified)
+            || self.bangumi_session_checking
+        {
             return false;
         }
         if self.services.request_restore_bangumi_session() {
-            self.bangumi_session_checking = true;
+            let had_cached_session = self.settings.bangumi.connected;
+            self.bangumi_cached_session_unverified = false;
             self.bangumi_sync_busy = true;
+            if !had_cached_session {
+                self.bangumi_session_checking = true;
+            }
             true
         } else {
             false
@@ -3449,6 +3581,7 @@ impl AninekoApp {
                 self.bangumi_oauth_waiting = false;
                 self.bangumi_sync_busy = false;
                 self.bangumi_session_checking = false;
+                self.bangumi_cached_session_unverified = false;
                 self.bangumi_auth_error = None;
                 self.bangumi_token_input.clear();
                 self.bangumi_oauth_client_secret.clear();
@@ -4767,6 +4900,7 @@ impl AninekoApp {
         match event {
             BangumiAsyncEvent::SessionMissing => {
                 self.bangumi_session_checking = false;
+                self.bangumi_cached_session_unverified = false;
                 self.bangumi_sync_busy = false;
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
@@ -4781,6 +4915,7 @@ impl AninekoApp {
             }
             BangumiAsyncEvent::SessionExpired(msg) => {
                 self.bangumi_session_checking = false;
+                self.bangumi_cached_session_unverified = false;
                 self.bangumi_sync_busy = false;
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
@@ -4812,6 +4947,7 @@ impl AninekoApp {
                 self.bangumi_oauth_waiting = false;
                 self.bangumi_sync_busy = false;
                 self.bangumi_session_checking = false;
+                self.bangumi_cached_session_unverified = false;
                 self.bangumi_auth_error = None;
                 self.bangumi_token_input.clear();
                 self.bangumi_oauth_client_secret.clear();
@@ -4827,6 +4963,7 @@ impl AninekoApp {
             }
             BangumiAsyncEvent::AuthFailed(message) => {
                 self.bangumi_session_checking = false;
+                self.bangumi_cached_session_unverified = false;
                 self.bangumi_auth_busy = false;
                 self.bangumi_oauth_waiting = false;
                 self.bangumi_sync_busy = false;
@@ -4864,6 +5001,7 @@ impl AninekoApp {
             }
             BangumiAsyncEvent::SyncError { operation, message } => {
                 self.bangumi_session_checking = false;
+                self.bangumi_cached_session_unverified = false;
                 self.bangumi_sync_busy = false;
                 self.push_toast(
                     format!("Bangumi {operation}失败"),
@@ -8829,6 +8967,76 @@ mod tests {
         assert!(app.tick_live_services());
         assert!(!app.bangumi_session_checking);
         assert!(!app.bangumi_sync_busy);
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn load_or_default_hydrates_cached_bangumi_state_immediately_and_syncs_in_background() {
+        struct CachedStub {
+            restore_calls: AtomicUsize,
+            cached_subject: BangumiSubject,
+        }
+
+        impl AppServiceHooks for CachedStub {
+            fn is_live_bangumi_service(&self) -> bool {
+                true
+            }
+            fn load_cached_bangumi_state(&self) -> Option<CachedBangumiStartupState> {
+                Some(CachedBangumiStartupState {
+                    account: BangumiAccountConfig {
+                        user_id: Some(777),
+                        username: Some("cached_user".into()),
+                        nickname: Some("缓存用户".into()),
+                        avatar_url: None,
+                        connected: true,
+                    },
+                    subjects: vec![self.cached_subject.clone()],
+                    schedule: vec![ScheduleDay {
+                        day: AirDay::Friday,
+                        items: vec![ScheduleEntry {
+                            subject_id: self.cached_subject.id,
+                            title: self.cached_subject.name.clone(),
+                            title_cn: self.cached_subject.name_cn.clone(),
+                            poster_url: self.cached_subject.images.poster_url.clone(),
+                            air_time: "23:00".into(),
+                            latest_episode: 1,
+                            score: 8.5,
+                            has_source: false,
+                            best_fansub: None,
+                        }],
+                    }],
+                })
+            }
+            fn request_restore_bangumi_session(&self) -> bool {
+                self.restore_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let mut subject = rich_demo_catalog().subjects.into_iter().next().unwrap();
+        subject.collection = Some(CollectionStatus::Watching);
+
+        let stub = Arc::new(CachedStub {
+            restore_calls: AtomicUsize::new(0),
+            cached_subject: subject.clone(),
+        });
+        let paths = temp_app_paths("bangumi-cached-startup");
+        let mut app = AninekoApp::load_or_default(paths.clone(), stub.clone())
+            .expect("load_or_default succeeds");
+
+        // Cached account, watching list, and schedule are immediately available before network sync.
+        assert!(app.settings.bangumi.connected);
+        assert_eq!(app.subjects_in_collection(CollectionStatus::Watching).len(), 1);
+        assert!(app.bangumi_hydrated);
+        assert!(!app.bangumi_session_checking);
+
+        // Background restore runs once without replacing the cached list with a loading skeleton.
+        assert!(app.request_bangumi_session_restore());
+        assert!(!app.request_bangumi_session_restore());
+        assert_eq!(stub.restore_calls.load(Ordering::SeqCst), 1);
+        assert!(!app.bangumi_session_checking);
+        assert!(app.bangumi_sync_busy);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

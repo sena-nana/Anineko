@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anineko_core::storage::{AppPaths, load_json_versioned, save_json_atomic};
+use anineko_core::storage::{AppPaths, load_json_versioned, save_json_atomic_compact};
 use anineko_core::{
     AirDay, BangumiAccountConfig, BangumiSubject, CollectionStatus, DemoCatalog, EpisodeInfo,
     EpisodeStatus, ScheduleDay, demo_catalog,
@@ -50,9 +50,9 @@ impl TrackerCache {
         }
     }
 
-    /// Saves the cache atomically via `anineko_core::storage::save_json_atomic`.
+    /// Saves the cache atomically via `anineko_core::storage::save_json_atomic_compact`.
     pub fn save_atomic(&self, path: &Path) -> Result<(), TrackerError> {
-        save_json_atomic(path, TRACKER_CACHE_SCHEMA_VERSION, self)
+        save_json_atomic_compact(path, TRACKER_CACHE_SCHEMA_VERSION, self)
             .map_err(|err| TrackerError::Storage(err.to_string()))
     }
 }
@@ -183,6 +183,26 @@ impl TrackerService {
     #[must_use]
     pub fn cache_path(&self) -> &Path {
         &self.cache_path
+    }
+
+    /// Returns cached authenticated Bangumi account, subjects, and schedule so startup
+    /// can render immediately while background verification/sync refreshes from network.
+    #[must_use]
+    pub fn cached_authenticated_state(
+        &self,
+    ) -> Option<(BangumiAccountConfig, Vec<BangumiSubject>, Vec<ScheduleDay>)> {
+        let guard = self.state.read().ok()?;
+        if !guard.client.has_token()
+            || !guard.cache.account.connected
+            || guard.cache.subjects.is_empty()
+        {
+            return None;
+        }
+        Some((
+            guard.cache.account.clone(),
+            guard.cache.subjects.values().cloned().collect(),
+            calendar_to_schedule_days(&guard.cache.calendar),
+        ))
     }
 
     /// Returns a snapshot of the in-memory [`TrackerCache`].
@@ -462,7 +482,7 @@ impl TrackerService {
                         .set_access_token(Some(stored.access_token.clone()));
                     guard.cache.account = account.clone();
                 }
-                let _ = self.save_cache();
+                let _ = self.mark_cache_dirty_and_maybe_save();
                 Ok(Some(account))
             }
             Err(TrackerError::Unauthorized) => {

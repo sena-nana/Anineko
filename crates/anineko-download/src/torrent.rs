@@ -9,10 +9,11 @@ use anineko_core::{
     FilePriority, PeerInfo, PieceState, SpeedSample, StorageIntent, TrackerInfo,
 };
 use librqbit::api::TorrentIdOrHash;
+use librqbit::dht::Id20;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    Magnet, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -157,6 +158,28 @@ impl LibrqbitEngine {
         &self.session
     }
 
+    /// Attempts to attach to a torrent already managed by the persisted `librqbit::Session`
+    /// without invoking `session.add_torrent` (which would re-resolve magnet metadata over the network).
+    pub async fn try_attach_existing_torrent(
+        &self,
+        request: AddDownloadRequest,
+        only_files: Option<Vec<usize>>,
+        preferred_task_id: Option<DownloadId>,
+    ) -> Option<DownloadId> {
+        let info_hash = parse_uri_info_hash(request.uri.trim())?;
+        let (librqbit_id, handle) = self.find_managed_torrent(info_hash)?;
+        Some(
+            self.register_managed_torrent(
+                librqbit_id,
+                handle,
+                request,
+                only_files,
+                preferred_task_id,
+            )
+            .await,
+        )
+    }
+
     /// Adds a magnet URI, `.torrent` URL, or local `.torrent` file path to the session.
     pub async fn add_torrent(
         &self,
@@ -167,6 +190,20 @@ impl LibrqbitEngine {
         let uri = request.uri.trim();
         if uri.is_empty() {
             return Err(DownloadError::InvalidUri("empty torrent URI".to_owned()));
+        }
+
+        if let Some(info_hash) = parse_uri_info_hash(uri)
+            && let Some((librqbit_id, handle)) = self.find_managed_torrent(info_hash)
+        {
+            return Ok(self
+                .register_managed_torrent(
+                    librqbit_id,
+                    handle,
+                    request,
+                    only_files,
+                    preferred_task_id,
+                )
+                .await);
         }
 
         std::fs::create_dir_all(&request.save_dir)?;
@@ -211,6 +248,40 @@ impl LibrqbitEngine {
             }
         };
 
+        Ok(self
+            .register_managed_torrent(
+                librqbit_id,
+                handle,
+                request,
+                only_files,
+                preferred_task_id,
+            )
+            .await)
+    }
+
+    fn find_managed_torrent(&self, info_hash: Id20) -> Option<(usize, Arc<ManagedTorrent>)> {
+        self.session.with_torrents(|iter| {
+            for (id, t) in iter {
+                if t.info_hash() == info_hash {
+                    return Some((id, t.clone()));
+                }
+            }
+            None
+        })
+    }
+
+    async fn register_managed_torrent(
+        &self,
+        librqbit_id: usize,
+        handle: Arc<ManagedTorrent>,
+        request: AddDownloadRequest,
+        only_files: Option<Vec<usize>>,
+        preferred_task_id: Option<DownloadId>,
+    ) -> DownloadId {
+        if request.start_paused && !handle.is_paused() {
+            let _ = self.session.pause(&handle).await;
+        }
+
         let task_id = preferred_task_id.unwrap_or_else(|| {
             let seq = self.id_counter.fetch_add(1, Ordering::Relaxed);
             DownloadId::new(format!("bt-{seq}"))
@@ -251,7 +322,7 @@ impl LibrqbitEngine {
             guard.insert(task_id.clone(), meta);
         }
 
-        Ok(task_id)
+        task_id
     }
 
     /// Adds a torrent directly from raw `.torrent` bencoded bytes (handy for local tests & drag-drop).
@@ -849,6 +920,22 @@ pub(crate) fn is_video_filename(path: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
+fn parse_uri_info_hash(uri: &str) -> Option<Id20> {
+    let trimmed = uri.trim();
+    if trimmed.starts_with("magnet:") {
+        return Magnet::parse(trimmed).ok()?.as_id20();
+    }
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut bytes = [0u8; 20];
+        for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let hex_pair = std::str::from_utf8(chunk).ok()?;
+            bytes[idx] = u8::from_str_radix(hex_pair, 16).ok()?;
+        }
+        return Some(Id20::new(bytes));
+    }
+    None
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -861,4 +948,32 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_uri_info_hash;
+
+    #[test]
+    fn parse_uri_info_hash_supports_base32_hex_magnets_and_bare_hashes() {
+        let base32 = "magnet:?xt=urn:btih:BBGGCX4C6HUVO7HDX4IVA2OPHRMRCEDF&tr=http://example.com";
+        assert_eq!(
+            parse_uri_info_hash(base32).map(|h| h.as_string()),
+            Some("084c615f82f1e9577ce3bf115069cf3c59111065".to_owned())
+        );
+
+        let hex_magnet = "magnet:?xt=urn:btih:7f52f73e32d2f789740a94c7f13816b17d6f8c20";
+        assert_eq!(
+            parse_uri_info_hash(hex_magnet).map(|h| h.as_string()),
+            Some("7f52f73e32d2f789740a94c7f13816b17d6f8c20".to_owned())
+        );
+
+        let bare_hex = "cc6e9b95b1b484d7e808e070f6ac46bf25ffd02c";
+        assert_eq!(
+            parse_uri_info_hash(bare_hex).map(|h| h.as_string()),
+            Some(bare_hex.to_owned())
+        );
+
+        assert!(parse_uri_info_hash("https://example.com/test.torrent").is_none());
+    }
 }

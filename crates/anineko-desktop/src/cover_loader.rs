@@ -2,22 +2,55 @@
 //! (`%LOCALAPPDATA%\Anineko\cover_cache`), disk LRU pruning, and RGBA decoder
 //! (`ureq = "=3.4.2"` + `image` crate) running strictly off the UI thread.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use anineko_core::AppPaths;
 use image::ImageEncoder;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
-const WORKER_COUNT: usize = 6;
+const DISK_WORKER_COUNT: usize = 2;
+const NET_WORKER_COUNT: usize = 6;
+const MAX_RETRY_ATTEMPTS: u8 = 3;
 const USER_AGENT: &str = "Anineko/0.1 (Windows; https://github.com/sena-nana/Anineko)";
 const MAX_COVER_WIDTH: u32 = 360;
 const MAX_COVER_HEIGHT: u32 = 540;
 const DISK_CACHE_JPEG_QUALITY: u8 = 88;
 const MAX_DISK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const STALE_TMP_AGE: Duration = Duration::from_secs(300);
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Resolver that prioritizes IPv4 addresses ahead of IPv6 while retaining IPv6 fallback.
+#[derive(Debug, Default)]
+struct Ipv4PreferredResolver(DefaultResolver);
+
+impl Resolver for Ipv4PreferredResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.0.resolve(uri, config, timeout)?;
+        let mut out = self.empty();
+        for &addr in resolved.iter() {
+            if addr.is_ipv4() {
+                out.push(addr);
+            }
+        }
+        for &addr in resolved.iter() {
+            if !addr.is_ipv4() {
+                out.push(addr);
+            }
+        }
+        Ok(out)
+    }
+}
 
 /// Decoded RGBA8 cover image ready to upload onto the GPU (`HostTexture`).
 pub(crate) struct DecodedCover {
@@ -28,10 +61,13 @@ pub(crate) struct DecodedCover {
 }
 
 struct SharedQueue {
-    jobs: Mutex<VecDeque<(u64, String)>>,
-    cv: Condvar,
+    disk_jobs: Mutex<VecDeque<(u64, String)>>,
+    disk_cv: Condvar,
+    net_jobs: Mutex<VecDeque<(u64, String)>>,
+    net_cv: Condvar,
     shutdown: AtomicBool,
     inflight: AtomicUsize,
+    wake_ui: RwLock<Option<WakeCallback>>,
 }
 
 /// Non-blocking background cover fetcher with persistent pre-resized disk caching.
@@ -39,9 +75,11 @@ pub(crate) struct CoverImageLoader {
     cache_dir: PathBuf,
     queue: Arc<SharedQueue>,
     rx: mpsc::Receiver<DecodedCover>,
+    failed_rx: mpsc::Receiver<(u64, String)>,
     ready_count: Arc<AtomicUsize>,
     requested: HashSet<(u64, String)>,
     loaded_subjects: HashSet<u64>,
+    failed_attempts: HashMap<(u64, String), (u8, Instant)>,
 }
 
 impl CoverImageLoader {
@@ -56,13 +94,28 @@ impl CoverImageLoader {
     pub(crate) fn with_cache_dir(cache_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
         let (tx, rx) = mpsc::channel();
+        let (failed_tx, failed_rx) = mpsc::channel();
         let ready_count = Arc::new(AtomicUsize::new(0));
         let queue = Arc::new(SharedQueue {
-            jobs: Mutex::new(VecDeque::new()),
-            cv: Condvar::new(),
+            disk_jobs: Mutex::new(VecDeque::new()),
+            disk_cv: Condvar::new(),
+            net_jobs: Mutex::new(VecDeque::new()),
+            net_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
+            wake_ui: RwLock::new(None),
         });
+
+        let agent_cfg = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(15)))
+            .max_idle_connections_per_host(8)
+            .build();
+        let shared_agent = ureq::Agent::with_parts(
+            agent_cfg,
+            DefaultConnector::default(),
+            Ipv4PreferredResolver::default(),
+        );
 
         // Prune oversized disk cache asynchronously so UI startup is never blocked.
         let prune_dir = cache_dir.clone();
@@ -72,41 +125,159 @@ impl CoverImageLoader {
                 let _ = prune_disk_cache(&prune_dir, MAX_DISK_CACHE_BYTES);
             });
 
-        for worker_idx in 0..WORKER_COUNT {
+        for worker_idx in 0..DISK_WORKER_COUNT {
             let q = Arc::clone(&queue);
             let tx_clone = tx.clone();
+            let failed_clone = failed_tx.clone();
             let ready_clone = Arc::clone(&ready_count);
             let dir = cache_dir.clone();
+            let agent = shared_agent.clone();
             let _ = std::thread::Builder::new()
-                .name(format!("anineko-cover-{worker_idx}"))
-                .spawn(move || worker_loop(q, tx_clone, ready_clone, dir, worker_idx));
+                .name(format!("anineko-cover-disk-{worker_idx}"))
+                .spawn(move || {
+                    disk_worker_loop(
+                        q,
+                        agent,
+                        tx_clone,
+                        failed_clone,
+                        ready_clone,
+                        dir,
+                        worker_idx,
+                    )
+                });
+        }
+
+        for worker_idx in 0..NET_WORKER_COUNT {
+            let q = Arc::clone(&queue);
+            let tx_clone = tx.clone();
+            let failed_clone = failed_tx.clone();
+            let ready_clone = Arc::clone(&ready_count);
+            let dir = cache_dir.clone();
+            let agent = shared_agent.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("anineko-cover-net-{worker_idx}"))
+                .spawn(move || {
+                    net_worker_loop(
+                        q,
+                        agent,
+                        tx_clone,
+                        failed_clone,
+                        ready_clone,
+                        dir,
+                        DISK_WORKER_COUNT + worker_idx,
+                    )
+                });
         }
 
         Self {
             cache_dir,
             queue,
             rx,
+            failed_rx,
             ready_count,
             requested: HashSet::new(),
             loaded_subjects: HashSet::new(),
+            failed_attempts: HashMap::new(),
+        }
+    }
+
+    /// Registers a callback invoked when decoded covers transition from empty to ready
+    /// so the UI uploads them immediately instead of waiting for a periodic timer.
+    pub(crate) fn set_wake_callback(&mut self, wake: WakeCallback) {
+        if let Ok(mut guard) = self.queue.wake_ui.write() {
+            *guard = Some(wake);
+        }
+    }
+
+    fn drain_failed(&mut self) {
+        while let Ok(key) = self.failed_rx.try_recv() {
+            self.requested.remove(&key);
+            let now = Instant::now();
+            let entry = self.failed_attempts.entry(key).or_insert((0, now));
+            entry.0 = entry.0.saturating_add(1);
+            let cooldown = match entry.0 {
+                1 => Duration::from_secs(3),
+                2 => Duration::from_secs(8),
+                _ => Duration::from_secs(3600),
+            };
+            entry.1 = now + cooldown;
+        }
+    }
+
+    /// Drops queued (not-yet-started) off-screen jobs when the user switches tabs/routes so
+    /// newly visible covers are never stuck behind stale off-screen downloads.
+    pub(crate) fn prioritize_visible(&mut self, visible_ids: &HashSet<u64>) {
+        self.drain_failed();
+        let mut removed_keys = Vec::new();
+
+        if let Ok(mut guard) = self.queue.disk_jobs.lock() {
+            let mut kept = VecDeque::with_capacity(guard.len());
+            for item in guard.drain(..) {
+                if visible_ids.contains(&item.0) {
+                    kept.push_back(item);
+                } else {
+                    removed_keys.push(item);
+                }
+            }
+            *guard = kept;
+        }
+        if let Ok(mut guard) = self.queue.net_jobs.lock() {
+            let mut kept = VecDeque::with_capacity(guard.len());
+            for item in guard.drain(..) {
+                if visible_ids.contains(&item.0) {
+                    kept.push_back(item);
+                } else {
+                    removed_keys.push(item);
+                }
+            }
+            *guard = kept;
+        }
+
+        if !removed_keys.is_empty() {
+            let removed_count = removed_keys.len();
+            self.queue
+                .inflight
+                .fetch_sub(removed_count, Ordering::SeqCst);
+            for key in removed_keys {
+                self.requested.remove(&key);
+            }
         }
     }
 
     /// Enqueues an HTTP(S) cover URL for background download/decode if not yet requested.
     pub(crate) fn enqueue(&mut self, subject_id: u64, url: &str) {
+        self.drain_failed();
         let trimmed = url.trim();
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
             return;
         }
         let key = (subject_id, trimmed.to_owned());
+        if let Some(&(attempts, retry_after)) = self.failed_attempts.get(&key)
+            && (attempts >= MAX_RETRY_ATTEMPTS || Instant::now() < retry_after)
+        {
+            return;
+        }
         if !self.requested.insert(key.clone()) {
             return;
         }
+        let is_cached = cache_file_path(&self.cache_dir, subject_id, trimmed).is_file();
         self.queue.inflight.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut guard) = self.queue.jobs.lock() {
+        let pushed = if is_cached {
+            if let Ok(mut guard) = self.queue.disk_jobs.lock() {
+                guard.push_back(key);
+                self.queue.disk_cv.notify_one();
+                true
+            } else {
+                false
+            }
+        } else if let Ok(mut guard) = self.queue.net_jobs.lock() {
             guard.push_back(key);
-            self.queue.cv.notify_one();
+            self.queue.net_cv.notify_one();
+            true
         } else {
+            false
+        };
+        if !pushed {
             self.queue.inflight.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -115,6 +286,7 @@ impl CoverImageLoader {
     pub(crate) fn reset_for_device_loss(&mut self) {
         self.requested.clear();
         self.loaded_subjects.clear();
+        self.failed_attempts.clear();
     }
 
     /// Evicts a subject from the loaded/requested sets after VRAM LRU eviction so scrolling
@@ -126,10 +298,13 @@ impl CoverImageLoader {
 
     /// Non-blocking drain of all covers decoded since the last frame.
     pub(crate) fn drain_ready(&mut self) -> Vec<DecodedCover> {
+        self.drain_failed();
         let mut out = Vec::new();
         while let Ok(cover) = self.rx.try_recv() {
             self.ready_count.fetch_sub(1, Ordering::AcqRel);
             self.loaded_subjects.insert(cover.subject_id);
+            self.failed_attempts
+                .retain(|(sid, _), _| *sid != cover.subject_id);
             out.push(cover);
         }
         out
@@ -196,29 +371,74 @@ impl CoverImageLoader {
 impl Drop for CoverImageLoader {
     fn drop(&mut self) {
         self.queue.shutdown.store(true, Ordering::SeqCst);
-        self.queue.cv.notify_all();
+        self.queue.disk_cv.notify_all();
+        self.queue.net_cv.notify_all();
     }
 }
 
-fn worker_loop(
+fn disk_worker_loop(
     queue: Arc<SharedQueue>,
+    agent: ureq::Agent,
     tx: mpsc::Sender<DecodedCover>,
+    failed_tx: mpsc::Sender<(u64, String)>,
     ready_count: Arc<AtomicUsize>,
     cache_dir: PathBuf,
     worker_idx: usize,
 ) {
-    let agent_cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8)))
-        .build();
-    let agent = ureq::Agent::new_with_config(agent_cfg);
+    worker_loop_impl(
+        &queue,
+        &queue.disk_jobs,
+        &queue.disk_cv,
+        &agent,
+        &tx,
+        &failed_tx,
+        &ready_count,
+        &cache_dir,
+        worker_idx,
+    );
+}
 
+fn net_worker_loop(
+    queue: Arc<SharedQueue>,
+    agent: ureq::Agent,
+    tx: mpsc::Sender<DecodedCover>,
+    failed_tx: mpsc::Sender<(u64, String)>,
+    ready_count: Arc<AtomicUsize>,
+    cache_dir: PathBuf,
+    worker_idx: usize,
+) {
+    worker_loop_impl(
+        &queue,
+        &queue.net_jobs,
+        &queue.net_cv,
+        &agent,
+        &tx,
+        &failed_tx,
+        &ready_count,
+        &cache_dir,
+        worker_idx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop_impl(
+    queue: &SharedQueue,
+    jobs: &Mutex<VecDeque<(u64, String)>>,
+    cv: &Condvar,
+    agent: &ureq::Agent,
+    tx: &mpsc::Sender<DecodedCover>,
+    failed_tx: &mpsc::Sender<(u64, String)>,
+    ready_count: &AtomicUsize,
+    cache_dir: &Path,
+    worker_idx: usize,
+) {
     loop {
         let job = {
-            let Ok(mut guard) = queue.jobs.lock() else {
+            let Ok(mut guard) = jobs.lock() else {
                 return;
             };
             while guard.is_empty() && !queue.shutdown.load(Ordering::SeqCst) {
-                let Ok(next) = queue.cv.wait(guard) else {
+                let Ok(next) = cv.wait(guard) else {
                     return;
                 };
                 guard = next;
@@ -233,12 +453,19 @@ fn worker_loop(
             continue;
         };
 
-        if let Some(decoded) = fetch_or_load_cover(&agent, &cache_dir, worker_idx, subject_id, &url)
+        if let Some(decoded) = fetch_or_load_cover(agent, cache_dir, worker_idx, subject_id, &url)
         {
-            ready_count.fetch_add(1, Ordering::AcqRel);
+            let prev_ready = ready_count.fetch_add(1, Ordering::AcqRel);
             if tx.send(decoded).is_err() {
                 ready_count.fetch_sub(1, Ordering::AcqRel);
+            } else if prev_ready == 0
+                && let Ok(guard) = queue.wake_ui.read()
+                && let Some(wake) = guard.as_ref()
+            {
+                wake();
             }
+        } else {
+            let _ = failed_tx.send((subject_id, url));
         }
         queue.inflight.fetch_sub(1, Ordering::SeqCst);
     }
@@ -305,7 +532,12 @@ fn write_cache_file_atomic(cache_path: &Path, worker_idx: usize, bytes: &[u8]) {
     }
 }
 
-fn download_image_bytes(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
+fn prefer_resized_bgm_cover_url(url: &str) -> Option<String> {
+    url.strip_prefix("https://lain.bgm.tv/pic/cover/l/")
+        .map(|rest| format!("https://lain.bgm.tv/r/400/pic/cover/l/{rest}"))
+}
+
+fn fetch_image_once(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     let mut resp = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
@@ -318,7 +550,16 @@ fn download_image_bytes(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
         .limit(8 * 1024 * 1024)
         .read_to_vec()
         .ok()?;
-    Some(bytes)
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn download_image_bytes(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
+    if let Some(resized_url) = prefer_resized_bgm_cover_url(url)
+        && let Some(bytes) = fetch_image_once(agent, &resized_url)
+    {
+        return Some(bytes);
+    }
+    fetch_image_once(agent, url)
 }
 
 fn decode_cover_bytes(subject_id: u64, bytes: &[u8]) -> Option<(DecodedCover, bool)> {
@@ -565,6 +806,70 @@ mod tests {
         assert!(!f1.exists());
         assert!(!f2.exists());
         assert!(f3.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefer_resized_bgm_cover_url_rewrites_raw_large_urls_only() {
+        assert_eq!(
+            prefer_resized_bgm_cover_url("https://lain.bgm.tv/pic/cover/l/c2/4c/253_t3XWb.jpg")
+                .as_deref(),
+            Some("https://lain.bgm.tv/r/400/pic/cover/l/c2/4c/253_t3XWb.jpg")
+        );
+        assert_eq!(
+            prefer_resized_bgm_cover_url(
+                "https://lain.bgm.tv/r/400/pic/cover/l/ef/8f/283643_2bcm7.jpg"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn prioritize_visible_prunes_offscreen_queued_jobs_and_fires_wake_callback() {
+        let dir = temp_test_dir("prioritize_and_wake");
+        let u1 = "https://example.invalid/cover-1.jpg";
+        let u2 = "https://example.invalid/cover-2.jpg";
+        let u3 = "https://example.invalid/cover-3.jpg";
+        let png = make_solid_png(60, 90, [32, 96, 200, 255]);
+        std::fs::write(cache_file_path(&dir, 1, u1), &png).expect("seed cover 1");
+
+        // 1. Verify prioritize_visible deterministically prunes off-screen queued jobs
+        // without racing against worker threads.
+        {
+            let mut loader = CoverImageLoader::with_cache_dir(dir.clone());
+            {
+                let mut net = loader.queue.net_jobs.lock().unwrap();
+                loader.queue.shutdown.store(true, Ordering::SeqCst);
+                loader.queue.net_cv.notify_all();
+                loader.requested.insert((2, u2.to_owned()));
+                loader.requested.insert((3, u3.to_owned()));
+                loader.queue.inflight.fetch_add(2, Ordering::SeqCst);
+                net.push_back((2, u2.to_owned()));
+                net.push_back((3, u3.to_owned()));
+            }
+            loader.prioritize_visible(&HashSet::from([3]));
+            assert!(!loader.requested.contains(&(2, u2.to_owned())));
+            assert!(loader.requested.contains(&(3, u3.to_owned())));
+            assert_eq!(loader.queue.inflight.load(Ordering::SeqCst), 1);
+            let net = loader.queue.net_jobs.lock().unwrap();
+            assert_eq!(net.len(), 1);
+            assert_eq!(net.front().map(|(id, _)| *id), Some(3));
+        }
+
+        // 2. Verify active disk worker decodes cached cover and fires wake callback on 0 -> 1.
+        let mut loader = CoverImageLoader::with_cache_dir(dir.clone());
+        let woke = Arc::new(AtomicUsize::new(0));
+        let woke_clone = Arc::clone(&woke);
+        loader.set_wake_callback(Arc::new(move || {
+            woke_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        loader.enqueue(1, u1);
+        let decoded = loader.wait_until_idle(Duration::from_secs(3));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].subject_id, 1);
+        assert!(woke.load(Ordering::SeqCst) >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

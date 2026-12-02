@@ -119,6 +119,14 @@ pub enum DownloadAsyncEvent {
     },
 }
 
+/// Cached Bangumi account, subject catalog, and airing schedule loaded from disk at startup.
+#[derive(Debug, Clone, Default)]
+pub struct CachedBangumiStartupState {
+    pub account: BangumiAccountConfig,
+    pub subjects: Vec<BangumiSubject>,
+    pub schedule: Vec<ScheduleDay>,
+}
+
 /// Clean service integration boundary connecting all 4 real backend crates
 /// (`TrackerService`, `SourceAggregator`, `DownloadManager`, `MediaPlayer`)
 /// into [`crate::AninekoApp`].
@@ -132,6 +140,12 @@ pub trait AppServiceHooks: Send + Sync {
     /// Returns `true` when running in real production live mode (no demo/mock catalog seeding).
     fn is_live_runtime(&self) -> bool {
         self.is_live_bangumi_service()
+    }
+
+    /// Loads previously persisted authenticated Bangumi account, subjects, and schedule
+    /// from local cache so startup renders instantly while background sync refreshes.
+    fn load_cached_bangumi_state(&self) -> Option<CachedBangumiStartupState> {
+        None
     }
 
     /// Connects a Bangumi account token via `TrackerService`.

@@ -611,6 +611,7 @@ impl DownloadManager {
         };
 
         let mut records: HashMap<DownloadId, PersistedTaskRecord> = HashMap::new();
+        let mut deferred_bt_records: Vec<PersistedTaskRecord> = Vec::new();
         for record in persisted.tasks {
             let restored = match record.backend {
                 DownloadBackendKind::HttpSegmented | DownloadBackendKind::Hls => {
@@ -643,16 +644,21 @@ impl DownloadManager {
                             start_paused: true,
                         };
                         if bt
-                            .add_torrent(req, record.only_files.clone(), Some(record.id.clone()))
+                            .try_attach_existing_torrent(
+                                req,
+                                record.only_files.clone(),
+                                Some(record.id.clone()),
+                            )
                             .await
-                            .is_ok()
+                            .is_some()
                         {
                             if let Some(hl) = &record.hardlink_target {
                                 bt.set_hardlink_target(&record.id, hl.clone());
                             }
                             true
                         } else {
-                            false
+                            deferred_bt_records.push(record);
+                            continue;
                         }
                     } else {
                         true
@@ -664,6 +670,10 @@ impl DownloadManager {
                 records.insert(record.id.clone(), record);
             }
         }
+
+        let initial_free_disk_bytes = available_disk_space_bytes(&domains.permanent_library_dir)
+            .or_else(|| available_disk_space_bytes(&domains.stream_cache_dir))
+            .unwrap_or(0);
 
         let initial_snapshot = DownloadManagerSnapshot {
             revision: 0,
@@ -678,19 +688,69 @@ impl DownloadManager {
             speed_limit_mode: persisted.speed_limit_mode,
             effective_download_limit_bps: initial_limits.download_bps,
             effective_upload_limit_bps: initial_limits.upload_bps,
-            stream_cache_used_bytes: dir_size_bytes(&domains.stream_cache_dir).unwrap_or(0),
+            stream_cache_used_bytes: 0,
             stream_cache_quota_bytes: domains.stream_cache_quota_bytes,
-            permanent_library_used_bytes: dir_size_bytes(&domains.permanent_library_dir)
-                .unwrap_or(0),
-            free_disk_bytes: available_disk_space_bytes(&domains.permanent_library_dir)
-                .or_else(|| available_disk_space_bytes(&domains.stream_cache_dir))
-                .unwrap_or(0),
+            permanent_library_used_bytes: 0,
+            free_disk_bytes: initial_free_disk_bytes,
             stream_bridge_base_url: stream_bridge.as_ref().map(LocalStreamBridge::base_url),
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (internal_tx, internal_rx) = tokio::sync::mpsc::unbounded_channel();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
         let snapshot_revision = Arc::new(AtomicU64::new(0));
+
+        let bg_domains = domains.clone();
+        let bg_disk_tx = internal_tx.clone();
+        tokio::spawn(async move {
+            if let Ok((stream_used, perm_used, free_bytes)) =
+                tokio::task::spawn_blocking(move || {
+                    let stream_used = dir_size_bytes(&bg_domains.stream_cache_dir).unwrap_or(0);
+                    let perm_used = dir_size_bytes(&bg_domains.permanent_library_dir).unwrap_or(0);
+                    let free_bytes = available_disk_space_bytes(&bg_domains.permanent_library_dir)
+                        .or_else(|| available_disk_space_bytes(&bg_domains.stream_cache_dir))
+                        .unwrap_or(0);
+                    (stream_used, perm_used, free_bytes)
+                })
+                .await
+                && (stream_used > 0 || perm_used > 0)
+            {
+                let _ = bg_disk_tx.send(InternalEvent::DiskUsageComputed {
+                    stream_cache_used_bytes: stream_used,
+                    permanent_library_used_bytes: perm_used,
+                    free_disk_bytes: free_bytes,
+                });
+            }
+        });
+
+        if !deferred_bt_records.is_empty()
+            && let Some(bt) = torrent_engine.clone()
+        {
+            let bg_bt_tx = internal_tx;
+            tokio::spawn(async move {
+                for record in deferred_bt_records {
+                    let req = AddDownloadRequest {
+                        uri: record.uri.clone(),
+                        save_dir: record.save_dir.clone(),
+                        intent: record.intent,
+                        subject_id: record.subject_id,
+                        episode_number: record.episode_number,
+                        start_paused: true,
+                    };
+                    if let Ok(Ok(_)) = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        bt.add_torrent(req, record.only_files.clone(), Some(record.id.clone())),
+                    )
+                    .await
+                    {
+                        if let Some(hl) = &record.hardlink_target {
+                            bt.set_hardlink_target(&record.id, hl.clone());
+                        }
+                        let _ = bg_bt_tx.send(InternalEvent::RestoredBtRecord(record));
+                    }
+                }
+            });
+        }
 
         let mut actor = ManagerActor {
             state_file,
@@ -710,10 +770,11 @@ impl DownloadManager {
             id_seq: AtomicU64::new(1),
             snapshot_tx,
             snapshot_revision: Arc::clone(&snapshot_revision),
+            pending_disk_stats: None,
         };
 
-        actor.publish_snapshot(true);
-        tokio::spawn(actor.run(cmd_rx));
+        actor.publish_snapshot_inner(true, false);
+        tokio::spawn(actor.run(cmd_rx, internal_rx));
 
         Ok(DownloadHandle {
             cmd_tx,
@@ -721,6 +782,15 @@ impl DownloadManager {
             snapshot_revision,
         })
     }
+}
+
+enum InternalEvent {
+    DiskUsageComputed {
+        stream_cache_used_bytes: u64,
+        permanent_library_used_bytes: u64,
+        free_disk_bytes: u64,
+    },
+    RestoredBtRecord(PersistedTaskRecord),
 }
 
 struct ManagerActor {
@@ -741,10 +811,15 @@ struct ManagerActor {
     id_seq: AtomicU64,
     snapshot_tx: watch::Sender<DownloadManagerSnapshot>,
     snapshot_revision: Arc<AtomicU64>,
+    pending_disk_stats: Option<(u64, u64, u64)>,
 }
 
 impl ManagerActor {
-    async fn run(mut self, mut cmd_rx: mpsc::Receiver<DownloadCommand>) {
+    async fn run(
+        mut self,
+        mut cmd_rx: mpsc::Receiver<DownloadCommand>,
+        mut internal_rx: tokio::sync::mpsc::UnboundedReceiver<InternalEvent>,
+    ) {
         let mut ticker = tokio::time::interval(self.snapshot_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -753,6 +828,28 @@ impl ManagerActor {
                 _ = ticker.tick() => {
                     self.refresh_effective_speed_limits();
                     self.publish_snapshot(false);
+                }
+                maybe_ev = internal_rx.recv() => {
+                    if let Some(ev) = maybe_ev {
+                        match ev {
+                            InternalEvent::DiskUsageComputed {
+                                stream_cache_used_bytes,
+                                permanent_library_used_bytes,
+                                free_disk_bytes,
+                            } => {
+                                self.pending_disk_stats = Some((
+                                    stream_cache_used_bytes,
+                                    permanent_library_used_bytes,
+                                    free_disk_bytes,
+                                ));
+                                self.publish_snapshot_inner(false, false);
+                            }
+                            InternalEvent::RestoredBtRecord(record) => {
+                                self.records.insert(record.id.clone(), record);
+                                self.publish_snapshot_inner(true, false);
+                            }
+                        }
+                    }
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
@@ -1454,24 +1551,26 @@ impl ManagerActor {
             prev_ul_bps,
         ) = {
             let prev = self.snapshot_tx.borrow();
-            let refresh_disk = force || rescan_cache_dir || has_active_transfer;
-            let stream_cache_used_bytes = if refresh_disk {
-                dir_size_bytes(&self.domains.stream_cache_dir).unwrap_or(0)
-            } else {
-                prev.stream_cache_used_bytes
-            };
-            let permanent_library_used_bytes = if refresh_disk {
-                dir_size_bytes(&self.domains.permanent_library_dir).unwrap_or(0)
-            } else {
-                prev.permanent_library_used_bytes
-            };
-            let free_disk_bytes = if refresh_disk {
-                available_disk_space_bytes(&self.domains.permanent_library_dir)
-                    .or_else(|| available_disk_space_bytes(&self.domains.stream_cache_dir))
-                    .unwrap_or(0)
-            } else {
-                prev.free_disk_bytes
-            };
+            let refresh_disk = rescan_cache_dir || has_active_transfer;
+            let (stream_cache_used_bytes, permanent_library_used_bytes, free_disk_bytes) =
+                if refresh_disk {
+                    self.pending_disk_stats = None;
+                    (
+                        dir_size_bytes(&self.domains.stream_cache_dir).unwrap_or(0),
+                        dir_size_bytes(&self.domains.permanent_library_dir).unwrap_or(0),
+                        available_disk_space_bytes(&self.domains.permanent_library_dir)
+                            .or_else(|| available_disk_space_bytes(&self.domains.stream_cache_dir))
+                            .unwrap_or(0),
+                    )
+                } else if let Some((s, p, f)) = self.pending_disk_stats.take() {
+                    (s, p, f)
+                } else {
+                    (
+                        prev.stream_cache_used_bytes,
+                        prev.permanent_library_used_bytes,
+                        prev.free_disk_bytes,
+                    )
+                };
             let manager_changed = prev.dht_nodes != dht_nodes
                 || prev.speed_limit_mode != self.speed_limit_mode
                 || prev.effective_download_limit_bps != limits.download_bps

@@ -3,6 +3,8 @@
 //! Uses `ureq` (`=3.4.2`) with the required `User-Agent` header and optional OAuth2 /
 //! Personal Access Token (`Authorization: Bearer <token>`).
 
+use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
@@ -10,6 +12,8 @@ use anineko_core::{
     ScheduleDay, ScheduleEntry, SubjectImages,
 };
 use serde::{Deserialize, Serialize};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::Url;
 
 use crate::TrackerError;
@@ -473,6 +477,37 @@ impl From<&BangumiUserProfile> for BangumiAccountConfig {
     }
 }
 
+/// Resolver that orders IPv4 addresses ahead of IPv6 while retaining IPv6 fallback.
+/// This avoids slow or stalled TLS handshakes on dual-stack / fake-IPv6 setups.
+#[derive(Debug, Default)]
+struct Ipv4PreferredResolver(DefaultResolver);
+
+fn prioritize_ipv4_addrs(addrs: &ResolvedSocketAddrs, mut out: ResolvedSocketAddrs) -> ResolvedSocketAddrs {
+    for &addr in addrs.iter() {
+        if addr.is_ipv4() {
+            out.push(addr);
+        }
+    }
+    for &addr in addrs.iter() {
+        if !addr.is_ipv4() {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+impl Resolver for Ipv4PreferredResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.0.resolve(uri, config, timeout)?;
+        Ok(prioritize_ipv4_addrs(&resolved, self.empty()))
+    }
+}
+
 /// Blocking HTTP client for Bangumi REST API (`api.bgm.tv`).
 #[derive(Clone)]
 pub struct BangumiClient {
@@ -503,9 +538,15 @@ impl BangumiClient {
     #[must_use]
     pub fn new(config: BangumiClientConfig) -> Self {
         let agent_config = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(6)))
             .timeout_global(Some(config.timeout))
+            .max_idle_connections_per_host(8)
             .build();
-        let agent = ureq::Agent::new_with_config(agent_config);
+        let agent = ureq::Agent::with_parts(
+            agent_config,
+            DefaultConnector::default(),
+            Ipv4PreferredResolver::default(),
+        );
         Self {
             agent,
             api_base: config.api_base.trim_end_matches('/').to_owned(),
@@ -701,35 +742,111 @@ impl BangumiClient {
             return Ok(Vec::new());
         }
         const PAGE_SIZE: usize = 50;
-        let mut all = Vec::new();
-        let mut offset = 0usize;
+        const CONCURRENT_PAGE_WORKERS: usize = 4;
 
-        while all.len() < max_items {
-            let remaining = max_items.saturating_sub(all.len());
-            let req_limit = remaining.min(PAGE_SIZE);
-            let page = self.fetch_user_collections_page(username, status, req_limit, offset)?;
-            let page_count = page.items.len();
-            if page_count == 0 {
-                break;
-            }
-            for item in page.items {
-                if !all
-                    .iter()
-                    .any(|existing: &BangumiSubject| existing.id == item.id)
-                {
-                    all.push(item);
-                    if all.len() >= max_items {
-                        break;
-                    }
+        let first_limit = max_items.min(PAGE_SIZE);
+        let first_page =
+            self.fetch_user_collections_page(username, status, first_limit, 0)?;
+        let first_count = first_page.items.len();
+
+        let mut all = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for item in first_page.items {
+            if seen_ids.insert(item.id) {
+                all.push(item);
+                if all.len() >= max_items {
+                    return Ok(all);
                 }
             }
-            offset = offset.saturating_add(page_count);
-            if page.total > 0 {
-                if offset >= page.total as usize {
+        }
+
+        if first_count == 0
+            || first_count < first_limit
+            || (first_page.total > 0 && first_count >= first_page.total as usize)
+        {
+            return Ok(all);
+        }
+
+        if first_page.total == 0 {
+            // Mock/minimal responses without `total`: preserve sequential pagination until short page.
+            let mut offset = first_count;
+            while all.len() < max_items {
+                let remaining = max_items.saturating_sub(all.len());
+                let req_limit = remaining.min(PAGE_SIZE);
+                let page =
+                    self.fetch_user_collections_page(username, status, req_limit, offset)?;
+                let page_count = page.items.len();
+                if page_count == 0 {
                     break;
                 }
-            } else if page_count < req_limit {
-                break;
+                for item in page.items {
+                    if seen_ids.insert(item.id) {
+                        all.push(item);
+                        if all.len() >= max_items {
+                            break;
+                        }
+                    }
+                }
+                offset = offset.saturating_add(page_count);
+                if page_count < req_limit {
+                    break;
+                }
+            }
+            return Ok(all);
+        }
+
+        let target_total = (first_page.total as usize).min(max_items);
+        let mut remaining_pages = VecDeque::new();
+        let mut offset = first_count;
+        let mut idx = 0usize;
+        while offset < target_total {
+            let lim = (target_total - offset).min(PAGE_SIZE);
+            remaining_pages.push_back((idx, offset, lim));
+            offset += lim;
+            idx += 1;
+        }
+        if remaining_pages.is_empty() {
+            return Ok(all);
+        }
+
+        let page_count_total = remaining_pages.len();
+        let worker_count = page_count_total.min(CONCURRENT_PAGE_WORKERS);
+        let jobs = Mutex::new(remaining_pages);
+        let results: Vec<Mutex<Option<Result<UserCollectionsPage, TrackerError>>>> =
+            (0..page_count_total).map(|_| Mutex::new(None)).collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let next = jobs.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((slot, page_offset, page_limit)) = next else {
+                        break;
+                    };
+                    let res = self.fetch_user_collections_page(
+                        username,
+                        status,
+                        page_limit,
+                        page_offset,
+                    );
+                    if let Ok(mut guard) = results[slot].lock() {
+                        *guard = Some(res);
+                    }
+                });
+            }
+        });
+
+        for slot_res in results {
+            let Some(res) = slot_res.into_inner().ok().flatten() else {
+                continue;
+            };
+            let page = res?;
+            for item in page.items {
+                if seen_ids.insert(item.id) {
+                    all.push(item);
+                    if all.len() >= max_items {
+                        return Ok(all);
+                    }
+                }
             }
         }
 
@@ -1671,4 +1788,94 @@ fn parse_duration_secs(raw: &str) -> Option<u32> {
         return Some(secs);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+    #[test]
+    fn ipv4_preferred_resolver_orders_ipv4_before_ipv6_preserving_fallback() {
+        let mut input = ResolvedSocketAddrs::from_fn(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(28, 0, 3, 217)), 443);
+        let v6_b = SocketAddr::new(IpAddr::V6("fc00::3bf".parse().unwrap()), 443);
+        let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        input.push(v6_a);
+        input.push(v4_a);
+        input.push(v6_b);
+        input.push(v4_b);
+
+        let resolver = Ipv4PreferredResolver::default();
+        let ordered = prioritize_ipv4_addrs(&input, resolver.empty());
+        let ordered_vec: Vec<SocketAddr> = ordered.iter().copied().collect();
+        assert_eq!(ordered_vec, vec![v4_a, v4_b, v6_a, v6_b]);
+    }
+
+    #[test]
+    fn fetch_all_user_collections_concurrent_pagination_preserves_order_and_dedups() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = std::thread::spawn(move || {
+            // Expect 3 pages: offset 0 (50 items), offset 50 (50 items), offset 100 (20 items) => total 120.
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let offset: usize = req
+                        .split("offset=")
+                        .nth(1)
+                        .and_then(|s| s.split(['&', ' ', '\r', '\n']).next())
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let total = 120usize;
+                    let count = total.saturating_sub(offset).min(50);
+                    let mut items = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let id = if offset == 50 && i == 0 {
+                            1 // intentional duplicate of first item to verify dedup
+                        } else {
+                            offset + i + 1
+                        };
+                        items.push(format!(
+                            r#"{{"subject_id":{id},"type":3,"ep_status":1,"subject":{{"id":{id},"name":"Anime {id}","name_cn":"动画 {id}","eps":12}}}}"#
+                        ));
+                    }
+                    let body = format!(
+                        r#"{{"data":[{}],"total":{total},"limit":50,"offset":{offset}}}"#,
+                        items.join(",")
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let client = BangumiClient::new(BangumiClientConfig {
+            api_base: format!("http://{addr}"),
+            access_token: Some("test-token".into()),
+            ..BangumiClientConfig::default()
+        });
+        let items = client
+            .fetch_all_user_collections("test_user", None, 500)
+            .expect("fetch paginated collections");
+        let _ = server.join();
+
+        assert_eq!(items.len(), 119);
+        assert_eq!(items[0].id, 1);
+        assert_eq!(items[49].id, 50);
+        assert_eq!(items[50].id, 52);
+        assert_eq!(items[118].id, 120);
+    }
 }
