@@ -465,9 +465,16 @@ pub fn extract_info_hash_from_url(url: &str) -> Option<String> {
     let stem = last_seg
         .strip_suffix(".torrent")
         .or_else(|| last_seg.strip_suffix(".TORRENT"))
+        .or_else(|| last_seg.strip_suffix(".html"))
+        .or_else(|| last_seg.strip_suffix(".HTML"))
+        .or_else(|| last_seg.strip_suffix(".htm"))
         .unwrap_or(last_seg);
-    if stem.len() == 40 && stem.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Some(stem.to_ascii_lowercase());
+    let candidate = stem
+        .strip_prefix("show-")
+        .or_else(|| stem.strip_prefix("SHOW-"))
+        .unwrap_or(stem);
+    if candidate.len() == 40 && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(candidate.to_ascii_lowercase());
     }
     None
 }

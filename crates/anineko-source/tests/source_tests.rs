@@ -87,7 +87,7 @@ struct FixtureProvider {
 }
 
 impl MediaSourceProvider for FixtureProvider {
-    fn provider_id(&self) -> &'static str {
+    fn provider_id(&self) -> &str {
         self.id
     }
 
@@ -99,7 +99,7 @@ impl MediaSourceProvider for FixtureProvider {
 struct FailingProvider(&'static str);
 
 impl MediaSourceProvider for FailingProvider {
-    fn provider_id(&self) -> &'static str {
+    fn provider_id(&self) -> &str {
         self.0
     }
 
@@ -127,6 +127,11 @@ fn make_item(title: &str, seeders: Option<u32>) -> MediaSourceItem {
         published_at: None,
         quality_score: 0,
         score_reasons: Vec::new(),
+        referer: None,
+        user_agent: None,
+        http_headers: Vec::new(),
+        tier: None,
+        tags: Vec::new(),
     }
 }
 
@@ -430,7 +435,20 @@ fn mikan_and_dmhy_providers_fetch_rss_over_loopback_http() {
 fn default_aggregator_registers_only_real_providers_without_mock_hls() {
     let agg = SourceAggregator::with_default_providers();
     let ids = agg.provider_ids();
-    assert_eq!(ids, vec!["mikan", "dmhy"]);
+    assert_eq!(
+        ids,
+        vec![
+            "builtin-mikan",
+            "builtin-mikan-cn",
+            "builtin-dmhy",
+            "builtin-animes-garden",
+            "builtin-acgrip",
+            "builtin-nyaa",
+            "builtin-bangumi-moe",
+            "builtin-kisssub",
+        ]
+    );
+    assert!(!ids.contains(&"builtin-comicat"));
     assert!(!ids.contains(&"online-hls-mock"));
 }
 
@@ -439,7 +457,7 @@ fn aggregator_uses_fallback_keywords_and_unnumbered_episode_flag() {
     struct KeywordProvider;
 
     impl MediaSourceProvider for KeywordProvider {
-        fn provider_id(&self) -> &'static str {
+        fn provider_id(&self) -> &str {
             "kw-test"
         }
 
@@ -463,6 +481,11 @@ fn aggregator_uses_fallback_keywords_and_unnumbered_episode_flag() {
                     published_at: None,
                     quality_score: 0,
                     score_reasons: vec![],
+                    referer: None,
+                    user_agent: None,
+                    http_headers: Vec::new(),
+                    tier: None,
+                    tags: Vec::new(),
                 }])
             } else {
                 Ok(Vec::new())
@@ -488,4 +511,669 @@ fn aggregator_uses_fallback_keywords_and_unnumbered_episode_flag() {
         .expect("fallback movie search");
     assert_eq!(movie_items.len(), 1);
     assert_eq!(movie_items[0].id, "kw-1");
+}
+
+#[test]
+fn parses_animeko_v2_subscription_and_kazumi_json_preserving_tiers_and_tags() {
+    let animeko_json = r#"{
+        "schemaVersion": 2,
+        "mediaSources": [
+            {
+                "id": "demo-web",
+                "tags": ["hls-ads"],
+                "factoryId": "web-selector",
+                "version": 2,
+                "arguments": {
+                    "name": "测试Web源",
+                    "tier": 0,
+                    "channelTiers": { "直连线": 0, "备用线": 2 },
+                    "searchConfig": {
+                        "searchUrl": "https://example.com/search?wd={keyword}",
+                        "selectorSubjectFormatA": { "selectLists": "a.item" }
+                    }
+                }
+            },
+            {
+                "id": "demo-rss",
+                "factoryId": "rss",
+                "version": 2,
+                "arguments": {
+                    "name": "自定义RSS",
+                    "tier": 1,
+                    "feedUrl": "https://rss.example.com/search?q={keyword}"
+                }
+            }
+        ]
+    }"#;
+
+    let parsed = anineko_source::parse_animeko_sources_json(
+        animeko_json,
+        Some("https://example.com/sub.json"),
+    )
+    .expect("parse animeko v2");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].id, "demo-web");
+    assert_eq!(parsed[0].tier, 0);
+    assert_eq!(parsed[0].tags, vec!["hls-ads"]);
+    assert_eq!(
+        parsed[0].subscription_url.as_deref(),
+        Some("https://example.com/sub.json")
+    );
+    assert_eq!(parsed[1].kind.factory_id(), "rss");
+
+    let kazumi_json = r#"{
+        "name": "Kazumi测试站",
+        "baseURL": "https://k.example.com",
+        "searchURL": "https://k.example.com/search?wd=@keyword",
+        "searchList": "//div[@class='list']//li",
+        "searchName": "//h3/a/text()",
+        "searchResult": "//h3/a",
+        "chapterRoads": "//div[@class='playlist']",
+        "chapterResult": "//a"
+    }"#;
+    let kz = anineko_source::parse_animeko_sources_json(kazumi_json, None).expect("parse kazumi");
+    assert_eq!(kz.len(), 1);
+    assert_eq!(kz[0].name, "Kazumi测试站");
+    assert_eq!(kz[0].kind.factory_id(), "kazumi");
+}
+
+#[test]
+fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+
+    let handle = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+
+            let (ctype, body) = if path.starts_with("/search") {
+                (
+                    "text/html; charset=utf-8",
+                    r#"<html><body><div class="res"><a class="item" href="/anime/42">葬送的芙莉莲</a></div></body></html>"#,
+                )
+            } else if path.starts_with("/anime/42") {
+                (
+                    "text/html; charset=utf-8",
+                    r#"<html><body>
+                        <div class="tabs"><span class="tab">直连线</span></div>
+                        <div class="playlist"><a href="/play/42-1">第01集</a><a href="/play/42-2">第02集</a></div>
+                    </body></html>"#,
+                )
+            } else if path.starts_with("/play/42-1") {
+                (
+                    "text/html; charset=utf-8",
+                    r#"<html><body><script>var player_aaaa={"url":"https://cdn.example.net/v/ep01/index.m3u8"};</script></body></html>"#,
+                )
+            } else if path.starts_with("/api/search") {
+                (
+                    "application/json",
+                    r#"{"data":{"list":[{"id":"s1","name":"葬送的芙莉莲"}]}}"#,
+                )
+            } else if path.starts_with("/api/eps") {
+                (
+                    "application/json",
+                    r#"[{"name":"第01集","url":"https://api-cdn.example.net/ep01.mp4"}]"#,
+                )
+            } else {
+                ("text/plain", "not found")
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let cfg_web = anineko_core::StreamingSourceConfig {
+        id: "ws-1".into(),
+        name: "MockWeb".into(),
+        enabled: true,
+        tier: 2,
+        tags: vec!["hls-ads".into()],
+        subscription_url: None,
+        kind: anineko_core::StreamingSourceKind::AnimekoWebSelector {
+            arguments: serde_json::json!({
+                "name": "MockWeb",
+                "tier": 2,
+                "channelTiers": { "直连线": 0 },
+                "searchConfig": {
+                    "searchUrl": format!("{base}/search?wd={{keyword}}"),
+                    "subjectFormatId": "a",
+                    "selectorSubjectFormatA": { "selectLists": "a.item" },
+                    "channelFormatId": "index-grouped",
+                    "selectorChannelFormatFlattened": {
+                        "selectChannelNames": ".tabs .tab",
+                        "selectEpisodeLists": ".playlist",
+                        "selectEpisodesFromList": "a",
+                        "matchEpisodeSortFromName": "第(?<sort>\\d+)集"
+                    }
+                }
+            }),
+        },
+    };
+
+    let cfg_json = anineko_core::StreamingSourceConfig {
+        id: "ja-1".into(),
+        name: "MockJsonApi".into(),
+        enabled: true,
+        tier: 1,
+        tags: Vec::new(),
+        subscription_url: None,
+        kind: anineko_core::StreamingSourceKind::AnimekoJsonApi {
+            arguments: serde_json::json!({
+                "searchConfig": {
+                    "searchUrl": format!("{base}/api/search?q={{keyword}}"),
+                    "selectNames": "$.data.list[*].name",
+                    "selectIds": "$.data.list[*].id",
+                    "episodesUrl": format!("{base}/api/eps?id={{id}}"),
+                    "selectEpisodeNames": "$[*].name",
+                    "selectVideoUrl": "$[*].url",
+                    "headers": { "X-Secret-Api-Key": "must-not-leak" },
+                    "videoHeaders": { "Origin": "https://player.example" },
+                    "referer": "https://player.example/"
+                }
+            }),
+        },
+    };
+
+    let agg = SourceAggregator::from_configs(&[cfg_web, cfg_json]);
+    let items = agg
+        .search(
+            &SourceQuery::new("葬送的芙莉莲").with_episode(1.0),
+            &SourcePreference::default(),
+        )
+        .expect("aggregated search");
+    assert_eq!(items.len(), 2);
+
+    let ws = items.iter().find(|i| i.provider == "MockWeb").expect("web item");
+    assert_eq!(ws.protocol, SourceProtocol::Hls);
+    assert_eq!(ws.uri, "https://cdn.example.net/v/ep01/index.m3u8");
+    assert_eq!(ws.tier, Some(0)); // channelTiers["直连线"] overrides source tier 2 -> 0
+    assert!(ws.referer.as_deref().is_some_and(|r| r.contains("/play/42-1")));
+
+    let ja = items.iter().find(|i| i.provider == "MockJsonApi").expect("json api item");
+    assert_eq!(ja.protocol, SourceProtocol::Http);
+    assert_eq!(ja.uri, "https://api-cdn.example.net/ep01.mp4");
+    assert!(!ja.http_headers.iter().any(|(k, _)| k == "X-Secret-Api-Key"));
+    assert_eq!(ja.http_headers, vec![("Origin".into(), "https://player.example".into())]);
+
+    drop(handle);
+}
+
+#[test]
+fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+    let base_clone = base.clone();
+
+    let handle = std::thread::spawn(move || {
+        for _ in 0..10 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+
+            let (status, ctype, body) = if path.starts_with("/kz/search") {
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<html><body><ul class="kz-list"><li><h2><a href="/kz/detail/1">葬送的芙莉莲</a></h2></li></ul></body></html>"#.to_owned(),
+                )
+            } else if path.starts_with("/kz/detail/1") {
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<html><body><div id="playlist"><a href="/kz/play/1-2">第02话</a></div></body></html>"#.to_owned(),
+                )
+            } else if path.starts_with("/kz/play/1-2") {
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    r#"<html><body><video src="https://kz-cdn.example/ep02.m3u8"></video></body></html>"#.to_owned(),
+                )
+            } else if path.starts_with("/custom/api") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"items":[{"title":"[Custom] Frieren - 02 [1080p]","url":"https://custom.example/ep02.m3u8","episode":2,"referer":"https://custom.example/"}]}"#.to_owned(),
+                )
+            } else if path.starts_with("/jf/Items") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"Items":[{"Id":"ser-1","Name":"葬送的芙莉莲"}]}"#.to_owned(),
+                )
+            } else if path.starts_with("/jf/Shows/ser-1/Episodes") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"Items":[{"Id":"ep-2","Name":"魔法之梦","IndexNumber":2,"MediaSources":[{"Size":123456,"MediaStreams":[{"Type":"Video","Height":1080,"Codec":"hevc"}]}]}]}"#.to_owned(),
+                )
+            } else if method == "PROPFIND" && path.starts_with("/dav/") {
+                (
+                    "207 Multi-Status",
+                    "application/xml; charset=utf-8",
+                    r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Frieren%20-%2002%20%5B1080p%5D.mkv</d:href><d:propstat><d:prop><d:displayname>Frieren - 02 [1080p].mkv</d:displayname><d:getcontentlength>99999</d:getcontentlength><d:resourcetype/></d:prop></d:propstat></d:response></d:multistatus>"#.to_owned(),
+                )
+            } else if path == "/alist/api/fs/search" {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"code":200,"data":{"content":[{"parent":"/Anime","name":"Frieren - 02 [1080p].mp4","is_dir":false,"size":88888}]}}"#.to_owned(),
+                )
+            } else if path == "/alist/api/fs/get" {
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(r#"{{"code":200,"data":{{"raw_url":"{base_clone}/alist/raw/ep02.mp4"}}}}"#),
+                )
+            } else {
+                ("404 Not Found", "text/plain", "not found".to_owned())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let configs = vec![
+        anineko_core::StreamingSourceConfig {
+            id: "kz-1".into(),
+            name: "KazumiMock".into(),
+            enabled: true,
+            tier: 1,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::KazumiRule {
+                rule: serde_json::json!({
+                    "name": "KazumiMock",
+                    "baseURL": base,
+                    "searchURL": format!("{base}/kz/search?wd=@keyword"),
+                    "searchList": "//ul[@class='kz-list']//li",
+                    "searchName": "//h2/a/text()",
+                    "searchResult": "//h2/a",
+                    "chapterRoads": "//div[@id='playlist']",
+                    "chapterResult": "//a"
+                }),
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "api-1".into(),
+            name: "CustomApiMock".into(),
+            enabled: true,
+            tier: 1,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::CustomHttpApi {
+                endpoint_url: format!("{base}/custom/api?q={{keyword}}&ep={{episode}}"),
+                api_key: Some("tok-123".into()),
+                headers: Vec::new(),
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "jf-1".into(),
+            name: "JellyfinMock".into(),
+            enabled: true,
+            tier: 0,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::Jellyfin {
+                server_url: format!("{base}/jf"),
+                api_key: "jf-key".into(),
+                user_id: None,
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "dav-1".into(),
+            name: "WebDavMock".into(),
+            enabled: true,
+            tier: 0,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::WebDav {
+                base_url: format!("{base}/dav"),
+                username: Some("user".into()),
+                password: Some("pass".into()),
+                root_path: "/".into(),
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "al-1".into(),
+            name: "AlistMock".into(),
+            enabled: true,
+            tier: 0,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::Alist {
+                server_url: format!("{base}/alist"),
+                token: Some("alist-tok".into()),
+                root_path: "/Anime".into(),
+            },
+        },
+    ];
+
+    let agg = SourceAggregator::from_configs(&configs);
+    let report = agg.search_with_report(
+        &SourceQuery::new("Frieren").with_episode(2.0),
+        &SourcePreference::default(),
+    );
+    assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
+    assert_eq!(report.items.len(), 5);
+
+    let dav_item = report
+        .items
+        .iter()
+        .find(|i| i.provider == "WebDavMock")
+        .expect("dav item");
+    assert!(dav_item.http_headers.iter().any(|(k, v)| k == "Authorization" && v.starts_with("Basic ")));
+
+    let jf_item = report
+        .items
+        .iter()
+        .find(|i| i.provider == "JellyfinMock")
+        .expect("jellyfin item");
+    assert!(jf_item.uri.contains("/jf/Videos/ep-2/stream?static=true&api_key=jf-key"));
+
+    let kz_item = report
+        .items
+        .iter()
+        .find(|i| i.provider == "KazumiMock")
+        .expect("kazumi item");
+    assert_eq!(kz_item.uri, "https://kz-cdn.example/ep02.m3u8");
+
+    drop(handle);
+}
+
+#[test]
+fn all_bt_magnet_sites_and_animeko_factory_ids_work_over_loopback_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+
+    let handle = thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+            let (status, ctype, body) = if path.starts_with("/.xml") {
+                (
+                    "200 OK",
+                    "application/xml; charset=utf-8",
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>ACG.RIP</title>
+<item>
+  <title>[LoliHouse] Frieren - 08 [1080p]</title>
+  <link>https://acg.rip/t/123456</link>
+  <description>Size: 420.5 MiB</description>
+  <enclosure url="https://acg.rip/t/123456.torrent" length="440926208" type="application/x-bittorrent" />
+</item>
+</channel></rss>"#
+                        .to_owned(),
+                )
+            } else if path.starts_with("/?page=rss") {
+                (
+                    "200 OK",
+                    "application/xml; charset=utf-8",
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa"><channel><title>Nyaa</title>
+<item>
+  <title>[SubsPlease] Frieren - 08 (1080p) [ABC12345].mkv</title>
+  <link>https://nyaa.si/view/1900001</link>
+  <nyaa:seeders>188</nyaa:seeders>
+  <nyaa:leechers>14</nyaa:leechers>
+  <nyaa:size>1.3 GiB</nyaa:size>
+  <nyaa:infoHash>1111111111111111111111111111111111111111</nyaa:infoHash>
+</item>
+</channel></rss>"#
+                        .to_owned(),
+                )
+            } else if path.starts_with("/api/v2/torrent/search") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"torrents":[{
+                        "_id":"bm-1",
+                        "title":"[ANi] Frieren - 08 [1080P][WEB-DL]",
+                        "infoHash":"2222222222222222222222222222222222222222",
+                        "magnet":"magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+                        "size":"512 MB",
+                        "seeders":64,
+                        "leechers":5
+                    }]}"#
+                        .to_owned(),
+                )
+            } else if path.starts_with("/resources") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"ok":true,"resources":[{
+                        "id":991,
+                        "title":"[Nekomoe] Frieren - 08 [1080p]",
+                        "magnet":"magnet:?xt=urn:btih:3333333333333333333333333333333333333333&tr=https://t.example/announce",
+                        "size":"610 MB",
+                        "pubDate":"2025-10-18T14:20:00Z",
+                        "provider":"dmhy"
+                    }]}"#
+                        .to_owned(),
+                )
+            } else if path.starts_with("/rss-") {
+                (
+                    "200 OK",
+                    "application/xml; charset=utf-8",
+                    r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>Kisssub</title>
+<item>
+  <title>[KisssubTest] Frieren - 08 [1080p]</title>
+  <link>https://www.kisssub.org/show-4444444444444444444444444444444444444444.html</link>
+  <description>大小：480 MB</description>
+</item>
+</channel></rss>"#
+                        .to_owned(),
+                )
+            } else {
+                ("404 Not Found", "text/plain", "not found".into())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // 1. Animeko factoryId recognition for all BT sources
+    let animeko_bt_json = r#"{
+        "schemaVersion": 2,
+        "mediaSources": [
+            { "id": "bt-mikancn", "factoryId": "mikan-cn", "arguments": { "name": "Mikan CN" } },
+            { "id": "bt-ag", "factoryId": "animes.garden", "arguments": { "name": "AnimesGarden" } },
+            { "id": "bt-acg", "factoryId": "acg.rip", "arguments": { "name": "AcgRip" } },
+            { "id": "bt-nyaa", "factoryId": "nyaa", "arguments": { "name": "Nyaa" } },
+            { "id": "bt-bm", "factoryId": "bangumi.moe", "arguments": { "name": "BangumiMoe" } },
+            { "id": "bt-kiss", "factoryId": "kisssub", "arguments": { "name": "Kisssub" } },
+            { "id": "bt-comicat", "factoryId": "comicat", "arguments": { "name": "Comicat" } }
+        ]
+    }"#;
+    let parsed_bt = anineko_source::parse_animeko_sources_json(animeko_bt_json, None)
+        .expect("parse animeko bt factoryIds");
+    assert_eq!(parsed_bt.len(), 7);
+    assert!(matches!(
+        &parsed_bt[0].kind,
+        anineko_core::StreamingSourceKind::Mikan { base_url } if base_url == "https://mikanime.tv"
+    ));
+    assert!(matches!(
+        &parsed_bt[1].kind,
+        anineko_core::StreamingSourceKind::AnimesGarden { .. }
+    ));
+    assert!(matches!(
+        &parsed_bt[2].kind,
+        anineko_core::StreamingSourceKind::AcgRip { .. }
+    ));
+    assert!(matches!(
+        &parsed_bt[3].kind,
+        anineko_core::StreamingSourceKind::Nyaa { .. }
+    ));
+    assert!(matches!(
+        &parsed_bt[4].kind,
+        anineko_core::StreamingSourceKind::BangumiMoe { .. }
+    ));
+    assert!(matches!(
+        &parsed_bt[6].kind,
+        anineko_core::StreamingSourceKind::Kisssub { base_url } if base_url == "https://www.comicat.org"
+    ));
+
+    // 2. Distinct provider_ids on custom Mikan instances
+    let m1 = MikanProvider::with_meta("mikan-primary", "Mikan 主站", &base, 2, Vec::new());
+    let m2 = MikanProvider::with_meta("mikan-cn", "Mikan CN", &base, 2, Vec::new());
+    assert_eq!(m1.provider_id(), "mikan-primary");
+    assert_eq!(m2.provider_id(), "mikan-cn");
+
+    // 3. Aggregate all 5 new BT sites against loopback server
+    let configs = vec![
+        anineko_core::StreamingSourceConfig {
+            id: "acgrip-test".into(),
+            name: "ACG.RIP".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::AcgRip {
+                base_url: base.clone(),
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "nyaa-test".into(),
+            name: "Nyaa".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::Nyaa {
+                base_url: base.clone(),
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "bm-test".into(),
+            name: "萌番组".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::BangumiMoe {
+                base_url: base.clone(),
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "ag-test".into(),
+            name: "Animes.Garden".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::AnimesGarden {
+                base_url: base.clone(),
+            },
+        },
+        anineko_core::StreamingSourceConfig {
+            id: "kiss-test".into(),
+            name: "爱恋".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::Kisssub { base_url: base },
+        },
+    ];
+
+    let agg = SourceAggregator::from_configs(&configs);
+    let report = agg.search_with_report(
+        &SourceQuery::new("Frieren").with_episode(8.0),
+        &SourcePreference::default(),
+    );
+    assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
+    assert_eq!(report.items.len(), 5);
+
+    let nyaa_item = report
+        .items
+        .iter()
+        .find(|i| i.provider == "Nyaa")
+        .expect("nyaa item");
+    assert_eq!(nyaa_item.seeders, Some(188));
+    assert_eq!(nyaa_item.leechers, Some(14));
+    assert_eq!(
+        nyaa_item.info_hash.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    assert!(
+        nyaa_item
+            .uri
+            .starts_with("magnet:?xt=urn:btih:1111111111111111111111111111111111111111")
+    );
+
+    let kiss_item = report
+        .items
+        .iter()
+        .find(|i| i.provider == "爱恋")
+        .expect("kisssub item");
+    assert_eq!(
+        kiss_item.info_hash.as_deref(),
+        Some("4444444444444444444444444444444444444444")
+    );
+    assert!(
+        kiss_item
+            .uri
+            .starts_with("magnet:?xt=urn:btih:4444444444444444444444444444444444444444")
+    );
+
+    let bm_item = report
+        .items
+        .iter()
+        .find(|i| i.provider == "萌番组")
+        .expect("bangumi.moe item");
+    assert_eq!(bm_item.seeders, Some(64));
+
+    let ag_item = report
+        .items
+        .iter()
+        .find(|i| i.provider == "Animes.Garden")
+        .expect("animes.garden item");
+    assert!(ag_item.tags.iter().any(|t| t == "mirror:dmhy"));
+
+    drop(handle);
 }

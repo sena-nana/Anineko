@@ -17,12 +17,14 @@ use anineko_core::{
     AirDay, AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus,
     DemoCatalog, DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState,
     DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference, MediaSourceItem,
-    PieceState, PlayerSettings, ScheduleDay, ScheduleEntry, SourceProtocol, SpeedLimitMode,
-    StorageError, StorageIntent, SubjectImages, SuperResolutionPreference, ThemePreference,
-    WindowMaterialPreference, format_jellyfin_episode_path, parse_anime_title,
+    PieceState, PlayerSettings, ScheduleDay, ScheduleEntry, SourceProtocol,
+    SourceSubscriptionConfig, SpeedLimitMode, StorageError, StorageIntent, StreamingSourceConfig,
+    SubjectImages, SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
+    default_streaming_sources, format_jellyfin_episode_path, parse_anime_title,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot, available_disk_space_bytes};
-use anineko_source::SourceQuery;
+use anineko_media::MediaPlaybackHeaders;
+use anineko_source::{SourceQuery, parse_animeko_sources_json};
 use anineko_tracker::{
     SearchSort, SearchSubjectsRequest, season_air_date_bounds, year_air_date_bounds,
 };
@@ -41,7 +43,7 @@ pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
 pub use services::{
     AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DiscoverQueryRequest,
     DiscoverQueryResponse, DiscoverQueryTarget, DownloadAsyncEvent, LocalLibraryScanResult,
-    NoopServiceHooks, SourcesQueryResponse,
+    NoopServiceHooks, SourcesQueryResponse, SubscriptionAsyncEvent,
 };
 
 /// Strongly-typed Bangumi subject identifier.
@@ -936,6 +938,36 @@ impl PlaybackSession {
     }
 }
 
+/// Active tab inside the Settings streaming source configuration dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceDialogTab {
+    #[default]
+    AnimekoSubscription,
+    RuleJson,
+    CustomServer,
+}
+
+impl SourceDialogTab {
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [
+            Self::AnimekoSubscription,
+            Self::RuleJson,
+            Self::CustomServer,
+        ]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::AnimekoSubscription => "Animeko 订阅",
+            Self::RuleJson => "规则 JSON",
+            Self::CustomServer => "自建库 / API",
+        }
+    }
+}
+
 /// Target queued for the delete confirmation dialog in `缓存`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteConfirmTarget {
@@ -1105,6 +1137,30 @@ pub enum AppAction {
     CloseNewDownloadDialog,
     DismissToast(u64),
 
+    // Streaming Sources & Animeko Subscriptions
+    OpenSourceDialog(SourceDialogTab),
+    CloseSourceDialog,
+    SetSourceDialogTab(SourceDialogTab),
+    ToggleStreamingSource {
+        id: String,
+        enabled: bool,
+    },
+    RemoveStreamingSource(String),
+    UpsertStreamingSource(StreamingSourceConfig),
+    ResetDefaultStreamingSources,
+    ImportSourcesFromJson(String),
+    AddSourceSubscription {
+        name: String,
+        url: String,
+    },
+    ToggleSourceSubscription {
+        id: String,
+        enabled: bool,
+    },
+    RefreshSourceSubscription(String),
+    RefreshAllSourceSubscriptions,
+    RemoveSourceSubscription(String),
+
     // Settings & Persistence
     SetTheme(ThemePreference),
     SetColorfulDomains(bool),
@@ -1176,7 +1232,9 @@ impl TickChanges {
             Route::Library => {
                 self.library_changed || self.downloads_changed || self.bangumi_changed
             }
-            Route::Settings => self.bangumi_changed || self.playback_structural,
+            Route::Settings => {
+                self.bangumi_changed || self.playback_structural || self.sources_changed
+            }
         }
     }
 
@@ -1298,6 +1356,10 @@ pub struct AninekoApp {
     pending_autoplay_target: Option<(SubjectId, f32)>,
     pub sources_subject_id: Option<SubjectId>,
     pub sources_episode: Option<f32>,
+    pub last_source_failures: Vec<(String, String)>,
+    pending_subscription_syncs: usize,
+    pub source_dialog_open: bool,
+    pub source_dialog_tab: SourceDialogTab,
     pending_download_ops: usize,
     pending_stream_target: Option<(SubjectId, u64)>,
 
@@ -1375,7 +1437,6 @@ impl AninekoApp {
                     sources: Vec::new(),
                     downloads: Vec::new(),
                     library: Vec::new(),
-                    danmaku: Vec::new(),
                 },
                 Vec::new(),
             )
@@ -1546,6 +1607,10 @@ impl AninekoApp {
             pending_autoplay_target: None,
             sources_subject_id: None,
             sources_episode: None,
+            last_source_failures: Vec::new(),
+            pending_subscription_syncs: 0,
+            source_dialog_open: false,
+            source_dialog_tab: SourceDialogTab::AnimekoSubscription,
             pending_download_ops: 0,
             pending_stream_target: None,
             command_palette_open: false,
@@ -1615,6 +1680,8 @@ impl AninekoApp {
                 .sync_from_settings(&app.settings.player);
             app.services
                 .on_video_enhancement_changed(&app.settings.player);
+            app.services
+                .on_streaming_sources_changed(&app.settings.streaming_sources);
             if let Some(telemetry) = app.services.query_enhancement_telemetry() {
                 app.playback.enhancement = telemetry;
             }
@@ -2302,6 +2369,7 @@ impl AninekoApp {
                 if matches_target && (is_live || !resp.items.is_empty()) {
                     self.sources_subject_id = Some(resp.subject_id);
                     self.sources_episode = Some(resp.episode_number);
+                    self.last_source_failures = resp.failures;
                     self.catalog.sources = resp.items;
                     changes.sources_changed = true;
 
@@ -2323,6 +2391,42 @@ impl AninekoApp {
             if self.pending_sources_queries == 0 {
                 self.pending_sources_target = None;
             }
+        }
+
+        // Poll completed asynchronous Animeko source subscription sync events.
+        let sub_events = self.services.poll_subscription_events();
+        if !sub_events.is_empty() {
+            for ev in sub_events {
+                self.pending_subscription_syncs = self.pending_subscription_syncs.saturating_sub(1);
+                match ev {
+                    SubscriptionAsyncEvent::Synced {
+                        subscription_id,
+                        sources,
+                        synced_at_unix,
+                    } => {
+                        self.apply_subscription_sync_success(
+                            &subscription_id,
+                            sources,
+                            synced_at_unix,
+                        );
+                    }
+                    SubscriptionAsyncEvent::Failed {
+                        subscription_id,
+                        error,
+                    } => {
+                        if let Some(sub) = self
+                            .settings
+                            .source_subscriptions
+                            .iter_mut()
+                            .find(|s| s.id == subscription_id)
+                        {
+                            sub.last_error = Some(error.clone());
+                        }
+                        self.push_toast("刷新订阅源失败", Some(error), ToastSeverity::Error);
+                    }
+                }
+            }
+            changes.sources_changed = true;
         }
 
         // Poll completed asynchronous full local library & archived disk scans.
@@ -2432,6 +2536,7 @@ impl AninekoApp {
             || self.has_pending_discover_queries()
             || self.has_pending_bangumi_activity()
             || self.has_pending_sources_queries()
+            || self.pending_subscription_syncs > 0
             || self.has_pending_local_library_scan()
     }
 
@@ -3718,6 +3823,259 @@ impl AninekoApp {
                     );
                 }
             }
+            AppAction::OpenSourceDialog(tab) => {
+                self.source_dialog_open = true;
+                self.source_dialog_tab = tab;
+            }
+            AppAction::CloseSourceDialog => {
+                self.source_dialog_open = false;
+            }
+            AppAction::SetSourceDialogTab(tab) => {
+                self.source_dialog_tab = tab;
+            }
+            AppAction::ToggleStreamingSource { id, enabled } => {
+                if let Some(src) = self
+                    .settings
+                    .streaming_sources
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                {
+                    src.enabled = enabled;
+                    let name = src.name.clone();
+                    self.apply_streaming_sources_update();
+                    self.push_toast(
+                        format!("{}：{}", if enabled { "已启用源" } else { "已停用源" }, name),
+                        None,
+                        ToastSeverity::Info,
+                    );
+                }
+            }
+            AppAction::RemoveStreamingSource(id) => {
+                if let Some(pos) = self
+                    .settings
+                    .streaming_sources
+                    .iter()
+                    .position(|s| s.id == id)
+                {
+                    let removed = self.settings.streaming_sources.remove(pos);
+                    self.apply_streaming_sources_update();
+                    self.push_toast(
+                        format!("已移除数据源：{}", removed.name),
+                        None,
+                        ToastSeverity::Info,
+                    );
+                }
+            }
+            AppAction::UpsertStreamingSource(cfg) => {
+                let name = cfg.name.clone();
+                if let Some(existing) = self
+                    .settings
+                    .streaming_sources
+                    .iter_mut()
+                    .find(|s| s.id == cfg.id)
+                {
+                    *existing = cfg;
+                } else {
+                    self.settings.streaming_sources.push(cfg);
+                }
+                self.source_dialog_open = false;
+                self.apply_streaming_sources_update();
+                self.push_toast(
+                    format!("已添加/更新流媒体源：{name}"),
+                    Some("已热重载并保存至本地配置".into()),
+                    ToastSeverity::Success,
+                );
+            }
+            AppAction::ResetDefaultStreamingSources => {
+                self.settings.streaming_sources = default_streaming_sources();
+                self.settings.source_subscriptions.clear();
+                self.apply_streaming_sources_update();
+                self.push_toast(
+                    "已恢复默认流媒体数据源（Mikan / DMHY）",
+                    None,
+                    ToastSeverity::Info,
+                );
+            }
+            AppAction::ImportSourcesFromJson(raw) => match parse_animeko_sources_json(&raw, None) {
+                Ok(parsed) => {
+                    let count = parsed.len();
+                    for item in parsed {
+                        if let Some(existing) = self
+                            .settings
+                            .streaming_sources
+                            .iter_mut()
+                            .find(|s| s.id == item.id)
+                        {
+                            *existing = item;
+                        } else {
+                            self.settings.streaming_sources.push(item);
+                        }
+                    }
+                    self.source_dialog_open = false;
+                    self.apply_streaming_sources_update();
+                    self.push_toast(
+                        format!("成功导入 {count} 个流媒体源"),
+                        Some("已立即启用并保存".into()),
+                        ToastSeverity::Success,
+                    );
+                }
+                Err(err) => {
+                    self.push_toast("导入规则 JSON 失败", Some(err.to_string()), ToastSeverity::Error);
+                }
+            },
+            AppAction::AddSourceSubscription { name, url } => {
+                let trimmed_url = url.trim().to_owned();
+                if trimmed_url.is_empty() {
+                    self.push_toast("请输入订阅地址 URL", None, ToastSeverity::Warning);
+                    return;
+                }
+                let sub_name = if name.trim().is_empty() {
+                    trimmed_url
+                        .split('/')
+                        .rfind(|s| !s.is_empty())
+                        .unwrap_or("Animeko 订阅")
+                        .to_owned()
+                } else {
+                    name.trim().to_owned()
+                };
+                let sub_id = if let Some(existing) = self
+                    .settings
+                    .source_subscriptions
+                    .iter_mut()
+                    .find(|s| s.url == trimmed_url)
+                {
+                    existing.name = sub_name;
+                    existing.enabled = true;
+                    existing.id.clone()
+                } else {
+                    let id = format!(
+                        "sub-{:x}",
+                        now_unix_secs().wrapping_add(self.settings.source_subscriptions.len() as u64)
+                    );
+                    self.settings.source_subscriptions.push(SourceSubscriptionConfig {
+                        id: id.clone(),
+                        name: sub_name,
+                        url: trimmed_url,
+                        enabled: true,
+                        last_updated_unix: None,
+                        source_count: 0,
+                        last_error: None,
+                    });
+                    id
+                };
+                self.source_dialog_open = false;
+                let _ = save_settings(&self.paths, &self.settings);
+                self.dispatch(AppAction::RefreshSourceSubscription(sub_id));
+            }
+            AppAction::ToggleSourceSubscription { id, enabled } => {
+                let mut target_url = None;
+                let mut sub_name = String::new();
+                if let Some(sub) = self
+                    .settings
+                    .source_subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                {
+                    sub.enabled = enabled;
+                    target_url = Some(sub.url.clone());
+                    sub_name = sub.name.clone();
+                }
+                if let Some(url) = target_url {
+                    for src in &mut self.settings.streaming_sources {
+                        if src.subscription_url.as_deref() == Some(url.as_str()) {
+                            src.enabled = enabled;
+                        }
+                    }
+                    self.apply_streaming_sources_update();
+                    self.push_toast(
+                        format!(
+                            "{}订阅：{}",
+                            if enabled { "已启用" } else { "已停用" },
+                            sub_name
+                        ),
+                        None,
+                        ToastSeverity::Info,
+                    );
+                }
+            }
+            AppAction::RefreshSourceSubscription(id) => {
+                if let Some(sub) = self
+                    .settings
+                    .source_subscriptions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .cloned()
+                {
+                    if self
+                        .services
+                        .submit_fetch_source_subscription(sub.id.clone(), sub.url.clone())
+                    {
+                        self.pending_subscription_syncs =
+                            self.pending_subscription_syncs.saturating_add(1);
+                        self.push_toast(
+                            format!("正在拉取 Animeko 订阅：{}", sub.name),
+                            Some(sub.url),
+                            ToastSeverity::Info,
+                        );
+                    } else {
+                        self.push_toast(
+                            "离线/测试模式无法拉取远程订阅",
+                            None,
+                            ToastSeverity::Warning,
+                        );
+                    }
+                }
+            }
+            AppAction::RefreshAllSourceSubscriptions => {
+                let enabled_subs: Vec<_> = self
+                    .settings
+                    .source_subscriptions
+                    .iter()
+                    .filter(|s| s.enabled)
+                    .cloned()
+                    .collect();
+                if enabled_subs.is_empty() {
+                    self.push_toast("暂无启用的远程订阅", None, ToastSeverity::Info);
+                } else {
+                    let mut queued = 0usize;
+                    for sub in enabled_subs {
+                        if self
+                            .services
+                            .submit_fetch_source_subscription(sub.id, sub.url)
+                        {
+                            self.pending_subscription_syncs =
+                                self.pending_subscription_syncs.saturating_add(1);
+                            queued += 1;
+                        }
+                    }
+                    if queued > 0 {
+                        self.push_toast(
+                            format!("正在刷新 {queued} 个远程订阅源"),
+                            None,
+                            ToastSeverity::Info,
+                        );
+                    }
+                }
+            }
+            AppAction::RemoveSourceSubscription(id) => {
+                if let Some(pos) = self
+                    .settings
+                    .source_subscriptions
+                    .iter()
+                    .position(|s| s.id == id)
+                {
+                    let removed = self.settings.source_subscriptions.remove(pos);
+                    self.settings
+                        .streaming_sources
+                        .retain(|s| s.subscription_url.as_deref() != Some(removed.url.as_str()));
+                    self.apply_streaming_sources_update();
+                    self.push_toast(
+                        format!("已移除订阅及对应源：{}", removed.name),
+                        None,
+                        ToastSeverity::Info,
+                    );
+                }
+            }
             AppAction::SaveSettings => match save_settings(&self.paths, &self.settings) {
                 Ok(()) => self.push_toast(
                     "设置已原子保存",
@@ -3733,6 +4091,8 @@ impl AninekoApp {
                     self.settings = loaded;
                     self.playback.volume = self.settings.player.volume;
                     self.apply_video_enhancement_settings();
+                    self.services
+                        .on_streaming_sources_changed(&self.settings.streaming_sources);
                     self.request_local_library_rescan(false);
                     self.push_toast("已重新载入本地设置", None, ToastSeverity::Info);
                 }
@@ -5516,6 +5876,7 @@ impl AninekoApp {
         let next_state;
         let source_label;
         let mut effective_uri = String::new();
+        let mut open_headers = MediaPlaybackHeaders::default();
         let mut download_id = None;
         let mut open_immediately = false;
         let mut toast_detail: Option<String> = None;
@@ -5525,6 +5886,7 @@ impl AninekoApp {
                 self.prepare_live_source_playback(subject_id, ep_id, ep_num, &src);
             source_label = label;
             effective_uri = uri;
+            open_headers = headers_from_source(&src);
             download_id = dl_id;
             next_state = state;
             open_immediately = open_now;
@@ -5551,6 +5913,7 @@ impl AninekoApp {
                 self.prepare_live_source_playback(subject_id, ep_id, ep_num, &src);
             source_label = label;
             effective_uri = uri;
+            open_headers = headers_from_source(&src);
             download_id = dl_id;
             next_state = state;
             open_immediately = open_now;
@@ -5584,8 +5947,12 @@ impl AninekoApp {
             enhancement: self.playback.enhancement.clone(),
         };
         if open_immediately && !effective_uri.is_empty() {
-            self.services
-                .on_playback_open(&effective_uri, subject_id, ep_id);
+            self.services.on_playback_open_with_headers(
+                &effective_uri,
+                &open_headers,
+                subject_id,
+                ep_id,
+            );
         }
         if emit_toast && open_immediately {
             self.push_toast(
@@ -5713,6 +6080,7 @@ impl AninekoApp {
         };
 
         let ep_id = self.playback.episode_id;
+        let open_headers = headers_from_source(&best_src);
         let (label, uri, dl_id, state, open_now, _) =
             self.prepare_live_source_playback(subject_id, ep_id, ep_num, &best_src);
         self.playback.source_label = label;
@@ -5720,9 +6088,74 @@ impl AninekoApp {
         self.playback.download_id = dl_id;
         self.playback.state = state;
         if open_now && !uri.is_empty() {
-            self.services.on_playback_open(&uri, subject_id, ep_id);
+            self.services
+                .on_playback_open_with_headers(&uri, &open_headers, subject_id, ep_id);
         }
         true
+    }
+
+    fn apply_streaming_sources_update(&mut self) {
+        self.services
+            .on_streaming_sources_changed(&self.settings.streaming_sources);
+        let _ = save_settings(&self.paths, &self.settings);
+    }
+
+    fn apply_subscription_sync_success(
+        &mut self,
+        subscription_id: &str,
+        mut incoming_sources: Vec<StreamingSourceConfig>,
+        synced_at_unix: u64,
+    ) {
+        let Some((sub_url, sub_enabled, sub_name)) = self
+            .settings
+            .source_subscriptions
+            .iter()
+            .find(|s| s.id == subscription_id)
+            .map(|s| (s.url.clone(), s.enabled, s.name.clone()))
+        else {
+            return;
+        };
+
+        let prev_overrides: HashMap<String, bool> = self
+            .settings
+            .streaming_sources
+            .iter()
+            .filter(|s| s.subscription_url.as_deref() == Some(sub_url.as_str()))
+            .map(|s| (s.id.clone(), s.enabled))
+            .collect();
+
+        for src in &mut incoming_sources {
+            src.subscription_url = Some(sub_url.clone());
+            src.enabled = if !sub_enabled {
+                false
+            } else {
+                prev_overrides.get(&src.id).copied().unwrap_or(src.enabled)
+            };
+        }
+
+        let count = incoming_sources.len();
+        self.settings
+            .streaming_sources
+            .retain(|s| s.subscription_url.as_deref() != Some(sub_url.as_str()));
+        self.settings.streaming_sources.extend(incoming_sources);
+
+        if let Some(sub) = self
+            .settings
+            .source_subscriptions
+            .iter_mut()
+            .find(|s| s.id == subscription_id)
+        {
+            sub.last_updated_unix = Some(synced_at_unix);
+            sub.source_count = count;
+            sub.last_error = None;
+        }
+
+        self.apply_streaming_sources_update();
+        self.push_toast(
+            format!("订阅《{sub_name}》同步成功"),
+            Some(format!("共更新 {count} 个流媒体源")),
+            ToastSeverity::Success,
+        );
     }
 
     fn enqueue_download(&mut self, draft: NewDownloadDraft) {
@@ -6495,6 +6928,14 @@ fn build_subject_index(subjects: &[BangumiSubject]) -> HashMap<SubjectId, usize>
         map.insert(sub.id, idx);
     }
     map
+}
+
+fn headers_from_source(src: &MediaSourceItem) -> MediaPlaybackHeaders {
+    MediaPlaybackHeaders {
+        referer: src.referer.clone(),
+        user_agent: src.user_agent.clone(),
+        http_headers: src.http_headers.clone(),
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -8163,6 +8604,7 @@ mod tests {
             subject_id: 400_602,
             episode_number: app.playback.episode_number,
             items: vec![fake_src],
+            failures: Vec::new(),
         });
         let ch_src = app.tick_live_services_detailed();
         assert!(ch_src.sources_changed);
@@ -8644,6 +9086,11 @@ mod tests {
                     published_at: None,
                     quality_score: 40,
                     score_reasons: vec![],
+                    referer: None,
+                    user_agent: None,
+                    http_headers: Vec::new(),
+                    tier: None,
+                    tags: Vec::new(),
                 },
                 MediaSourceItem {
                     id: "best-bt".into(),
@@ -8663,8 +9110,14 @@ mod tests {
                     published_at: None,
                     quality_score: 96,
                     score_reasons: vec![],
+                    referer: None,
+                    user_agent: None,
+                    http_headers: Vec::new(),
+                    tier: None,
+                    tags: Vec::new(),
                 },
             ],
+            failures: Vec::new(),
         });
         let ch = app.tick_live_services_detailed();
         assert!(ch.sources_changed);
@@ -8786,7 +9239,13 @@ mod tests {
                 published_at: None,
                 quality_score: 99,
                 score_reasons: vec![],
+                referer: None,
+                user_agent: None,
+                http_headers: Vec::new(),
+                tier: None,
+                tags: Vec::new(),
             }],
+            failures: Vec::new(),
         });
         let _ = app.tick_live_services_detailed();
         assert_eq!(app.playback.state, PlaybackState::Playing);
@@ -8813,6 +9272,7 @@ mod tests {
             subject_id: 910_002,
             episode_number: 1.0,
             items: Vec::new(),
+            failures: Vec::new(),
         });
         let ch_empty = app.tick_live_services_detailed();
         assert!(ch_empty.playback_structural);
@@ -8842,7 +9302,13 @@ mod tests {
                 published_at: None,
                 quality_score: 90,
                 score_reasons: vec![],
+                referer: None,
+                user_agent: None,
+                http_headers: Vec::new(),
+                tier: None,
+                tags: Vec::new(),
             }],
+            failures: Vec::new(),
         });
         let _ = app.tick_live_services_detailed();
         assert_eq!(app.playback.state, PlaybackState::Playing);
@@ -9299,5 +9765,231 @@ mod tests {
         assert!((app.playback.episode_number - 7.0).abs() < 0.05);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streaming_source_json_import_subscription_sync_and_legacy_settings_compat() {
+        #[derive(Default)]
+        struct SourceStub {
+            reloaded_counts: std::sync::Mutex<Vec<usize>>,
+            sub_requests: std::sync::Mutex<Vec<(String, String)>>,
+            sub_events: std::sync::Mutex<Vec<SubscriptionAsyncEvent>>,
+            opened_headers: std::sync::Mutex<Vec<(String, MediaPlaybackHeaders)>>,
+            sources_out: std::sync::Mutex<Vec<SourcesQueryResponse>>,
+        }
+
+        impl AppServiceHooks for SourceStub {
+            fn is_live_bangumi_service(&self) -> bool {
+                true
+            }
+            fn on_streaming_sources_changed(&self, configs: &[StreamingSourceConfig]) {
+                self.reloaded_counts
+                    .lock()
+                    .unwrap()
+                    .push(configs.iter().filter(|c| c.enabled).count());
+            }
+            fn submit_fetch_source_subscription(&self, subscription_id: String, url: String) -> bool {
+                self.sub_requests
+                    .lock()
+                    .unwrap()
+                    .push((subscription_id, url));
+                true
+            }
+            fn poll_subscription_events(&self) -> Vec<SubscriptionAsyncEvent> {
+                std::mem::take(&mut *self.sub_events.lock().unwrap())
+            }
+            fn submit_sources_query(
+                &self,
+                _subject_id: SubjectId,
+                _episode_number: f32,
+                _query: SourceQuery,
+            ) -> bool {
+                true
+            }
+            fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
+                std::mem::take(&mut *self.sources_out.lock().unwrap())
+            }
+            fn on_playback_open_with_headers(
+                &self,
+                uri: &str,
+                headers: &MediaPlaybackHeaders,
+                _subject_id: u64,
+                _episode_id: u64,
+            ) {
+                self.opened_headers
+                    .lock()
+                    .unwrap()
+                    .push((uri.to_owned(), headers.clone()));
+            }
+        }
+
+        let paths = temp_app_paths("streaming-sources-app");
+        let stub = Arc::new(SourceStub::default());
+        let mut app = AninekoApp::new(paths.clone(), stub.clone());
+
+        // 1. Legacy settings.json with removed extra fields deserializes cleanly.
+        let legacy_json = r#"{
+            "theme": "dark",
+            "colorful_domains": true,
+            "window_material": "mica",
+            "window_width": 1280.0,
+            "window_height": 820.0,
+            "preferred_fansub_groups": ["LoliHouse"],
+            "preferred_subtitle_langs": ["CHS"],
+            "download": {
+                "permanent_library_dir": "D:\\Anime\\Library",
+                "stream_cache_dir": "D:\\Anime\\Cache",
+                "stream_cache_quota_gib": 20,
+                "max_active_downloads": 4,
+                "enable_dht": true,
+                "enable_upnp": true,
+                "auto_hardlink_on_complete": true,
+                "speed_limit_mode": "unlimited",
+                "manual_max_download_kib_s": 0,
+                "manual_max_upload_kib_s": 0,
+                "schedule": {
+                    "enabled": false,
+                    "start_hour": 19,
+                    "end_hour": 23,
+                    "max_download_kib_s": 4096,
+                    "max_upload_kib_s": 512,
+                    "active_days": ["monday"]
+                }
+            },
+            "player": {
+                "prefer_dx12_zero_copy": true,
+                "enable_anime4k_wgsl": false,
+                "auto_mark_watched_threshold": 0.85,
+                "volume": 0.8
+            },
+            "bangumi": { "user_id": null, "username": null, "nickname": null, "avatar_url": null, "connected": false }
+        }"#;
+        let legacy_parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy settings without streaming_sources");
+        assert_eq!(
+            legacy_parsed.streaming_sources.len(),
+            anineko_core::default_streaming_sources().len()
+        );
+
+        // 2. Import Animeko v2 JSON updates settings and hot-reloads sources.
+        let import_json = r#"{
+            "schemaVersion": 2,
+            "mediaSources": [{
+                "id": "anm-test",
+                "factoryId": "web-selector",
+                "version": 2,
+                "arguments": {
+                    "name": "测试Web源",
+                    "tier": 0,
+                    "searchConfig": { "searchUrl": "https://example.com/s?q={keyword}" }
+                }
+            }]
+        }"#;
+        app.dispatch(AppAction::ImportSourcesFromJson(import_json.into()));
+        assert!(app
+            .settings
+            .streaming_sources
+            .iter()
+            .any(|s| s.id == "anm-test" && s.tier == 0));
+        assert!(!stub.reloaded_counts.lock().unwrap().is_empty());
+
+        // 3. Add subscription -> queues fetch; Synced event replaces subscription sources and Toggle disables batch.
+        app.dispatch(AppAction::AddSourceSubscription {
+            name: "测试订阅".into(),
+            url: "https://sub.example/animeko.json".into(),
+        });
+        assert_eq!(stub.sub_requests.lock().unwrap().len(), 1);
+        let sub_id = app.settings.source_subscriptions[0].id.clone();
+
+        stub.sub_events
+            .lock()
+            .unwrap()
+            .push(SubscriptionAsyncEvent::Synced {
+                subscription_id: sub_id.clone(),
+                sources: vec![StreamingSourceConfig {
+                    id: "sub-src-1".into(),
+                    name: "订阅源1".into(),
+                    enabled: true,
+                    tier: 0,
+                    tags: Vec::new(),
+                    subscription_url: None,
+                    kind: anineko_core::StreamingSourceKind::GenericRss {
+                        feed_url: "https://sub.example/rss?q={keyword}".into(),
+                    },
+                }],
+                synced_at_unix: 1_800_000_000,
+            });
+        let ch_sub = app.tick_live_services_detailed();
+        assert!(ch_sub.sources_changed);
+        assert!(app
+            .settings
+            .streaming_sources
+            .iter()
+            .any(|s| s.id == "sub-src-1" && s.enabled));
+
+        app.dispatch(AppAction::ToggleSourceSubscription {
+            id: sub_id.clone(),
+            enabled: false,
+        });
+        assert!(!app
+            .settings
+            .streaming_sources
+            .iter()
+            .find(|s| s.id == "sub-src-1")
+            .unwrap()
+            .enabled);
+
+        // 4. Playback header passthrough + source failure propagation on Watch.
+        let mut sub = test_subject(999_001, "测试番", "2026-10-01", 8.0, None, &["奇幻"], None);
+        sub.episodes = synth_episodes_for_subject(&sub, 1);
+        app.push_subject(sub);
+        app.dispatch(AppAction::Navigate(Route::Watch(999_001)));
+
+        stub.sources_out.lock().unwrap().push(SourcesQueryResponse {
+            subject_id: 999_001,
+            episode_number: 1.0,
+            items: vec![MediaSourceItem {
+                id: "hls-hdr".into(),
+                provider: "测试Web源".into(),
+                title: "[测试Web源] 测试番 - 01".into(),
+                protocol: SourceProtocol::Hls,
+                uri: "https://cdn.example/play.m3u8".into(),
+                info_hash: None,
+                fansub_group: Some("直连线".into()),
+                episode: Some(1.0),
+                resolution: Some("1080p".into()),
+                video_codec: Some("AVC".into()),
+                subtitle_tags: vec!["CHS".into()],
+                file_size_bytes: None,
+                seeders: None,
+                leechers: None,
+                published_at: None,
+                quality_score: 95,
+                score_reasons: vec![],
+                referer: Some("https://example.com/play/1".into()),
+                user_agent: Some("CustomUA/1.0".into()),
+                http_headers: vec![("Origin".into(), "https://example.com".into())],
+                tier: Some(0),
+                tags: vec![],
+            }],
+            failures: vec![("dmhy".into(), "timeout".into())],
+        });
+        app.dispatch(AppAction::PlayEpisode {
+            subject_id: 999_001,
+            episode_id: None,
+            source_id: None,
+        });
+        let _ = app.tick_live_services_detailed();
+        assert_eq!(app.last_source_failures, vec![("dmhy".into(), "timeout".into())]);
+        let opened = stub.opened_headers.lock().unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, "https://cdn.example/play.m3u8");
+        assert_eq!(
+            opened[0].1.referer.as_deref(),
+            Some("https://example.com/play/1")
+        );
+        assert_eq!(opened[0].1.user_agent.as_deref(), Some("CustomUA/1.0"));
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

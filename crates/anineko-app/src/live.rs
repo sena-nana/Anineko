@@ -15,19 +15,20 @@ use anineko_core::{
     AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
     DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
     MediaSourceItem, PlayerSettings, ScheduleDay, SpeedLimitMode, StorageIntent,
-    SuperResolutionPreference, parse_anime_title,
+    StreamingSourceConfig, SuperResolutionPreference, parse_anime_title,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
     DownloadManagerSnapshot,
 };
 use anineko_media::{
-    DisplayCapabilities, EnhancementStatus, HdrMode, MediaPlayer, MediaPlayerConfig,
-    PlaybackSnapshot, PlayerBackendState, SuperResolutionMode, VideoEnhancementConfig,
-    VideoFrameSlot,
+    DisplayCapabilities, EnhancementStatus, HdrMode, MediaPlaybackHeaders, MediaPlayer,
+    MediaPlayerConfig, PlaybackSnapshot, PlayerBackendState, SuperResolutionMode,
+    VideoEnhancementConfig, VideoFrameSlot,
 };
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
+    fetch_animeko_subscription,
 };
 use anineko_tracker::{
     BangumiSort, BangumiTracker, OAuthLoopbackSession, SearchSort, SearchSubjectsRequest,
@@ -38,6 +39,7 @@ use crate::SubjectId;
 use crate::services::{
     AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DiscoverQueryRequest,
     DiscoverQueryResponse, DownloadAsyncEvent, LocalLibraryScanResult, SourcesQueryResponse,
+    SubscriptionAsyncEvent,
 };
 
 /// Target cadence for the dedicated background video playback pump (~30 FPS).
@@ -45,7 +47,10 @@ const PLAYER_PUMP_CADENCE: Duration = Duration::from_millis(33);
 
 #[derive(Debug)]
 enum PlayerCommand {
-    Open { uri: String },
+    Open {
+        uri: String,
+        headers: MediaPlaybackHeaders,
+    },
     SetPlaying(bool),
     Seek(f64),
     SetVolume(f32),
@@ -108,7 +113,7 @@ pub struct LiveServiceHooks {
     tokio_rt: tokio::runtime::Runtime,
     offline_mode: bool,
     tracker: Arc<TrackerService>,
-    sources: Arc<SourceAggregator>,
+    sources: RwLock<Arc<SourceAggregator>>,
     source_pref: RwLock<SourcePreference>,
     downloads: DownloadHandle,
     last_dl_revision: Mutex<u64>,
@@ -124,6 +129,8 @@ pub struct LiveServiceHooks {
     bangumi_rx: Mutex<mpsc::Receiver<BangumiAsyncEvent>>,
     sources_tx: mpsc::Sender<SourcesQueryResponse>,
     sources_rx: Mutex<mpsc::Receiver<SourcesQueryResponse>>,
+    subscription_tx: mpsc::Sender<SubscriptionAsyncEvent>,
+    subscription_rx: Mutex<mpsc::Receiver<SubscriptionAsyncEvent>>,
     download_events_tx: mpsc::Sender<DownloadAsyncEvent>,
     download_events_rx: Mutex<mpsc::Receiver<DownloadAsyncEvent>>,
     library_scan_tx: mpsc::Sender<Vec<LocalMediaItem>>,
@@ -168,15 +175,18 @@ impl LiveServiceHooks {
             Arc::new(TrackerService::with_app_paths(&config.paths))
         };
 
-        // 2. Multi-source aggregator (Mikan + DMHY + MockHLS in production; MockHLS in offline tests)
+        // 2. Multi-source aggregator built from persisted streaming_sources in production;
+        //    MockHLS in offline tests.
         let sources = if config.offline_mode {
             let mut agg = SourceAggregator::new();
             agg.register(Box::new(OnlineSourceProvider::new(
                 MockHlsAdapter::default(),
             )));
-            Arc::new(agg)
+            RwLock::new(Arc::new(agg))
         } else {
-            Arc::new(SourceAggregator::with_default_providers())
+            RwLock::new(Arc::new(SourceAggregator::from_configs(
+                &config.settings.streaming_sources,
+            )))
         };
         let source_pref = SourcePreference::from_app_settings(&config.settings);
 
@@ -266,6 +276,7 @@ impl LiveServiceHooks {
         let (discover_tx, discover_rx) = mpsc::channel();
         let (bangumi_tx, bangumi_rx) = mpsc::channel();
         let (sources_tx, sources_rx) = mpsc::channel();
+        let (subscription_tx, subscription_rx) = mpsc::channel();
         let (download_events_tx, download_events_rx) = mpsc::channel();
         let (library_scan_tx, library_scan_rx) = mpsc::channel();
         let (library_scan_full_tx, library_scan_full_rx) = mpsc::channel();
@@ -290,6 +301,8 @@ impl LiveServiceHooks {
             bangumi_rx: Mutex::new(bangumi_rx),
             sources_tx,
             sources_rx: Mutex::new(sources_rx),
+            subscription_tx,
+            subscription_rx: Mutex::new(subscription_rx),
             download_events_tx,
             download_events_rx: Mutex::new(download_events_rx),
             library_scan_tx,
@@ -360,8 +373,11 @@ impl LiveServiceHooks {
 
     /// Direct reference to the underlying [`SourceAggregator`].
     #[must_use]
-    pub fn sources(&self) -> &Arc<SourceAggregator> {
-        &self.sources
+    pub fn sources(&self) -> Arc<SourceAggregator> {
+        self.sources
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|_| Arc::new(SourceAggregator::new()))
     }
 
     /// Updates the cached source scoring preference from refreshed [`AppSettings`].
@@ -810,7 +826,7 @@ impl AppServiceHooks for LiveServiceHooks {
             .read()
             .map(|p| p.clone())
             .unwrap_or_default();
-        self.sources
+        self.sources()
             .search(query, &pref)
             .ok()
             .filter(|items| !items.is_empty())
@@ -822,7 +838,7 @@ impl AppServiceHooks for LiveServiceHooks {
         episode_number: f32,
         query: SourceQuery,
     ) -> bool {
-        let sources = Arc::clone(&self.sources);
+        let sources = self.sources();
         let pref = self
             .source_pref
             .read()
@@ -830,11 +846,17 @@ impl AppServiceHooks for LiveServiceHooks {
             .unwrap_or_default();
         let tx = self.sources_tx.clone();
         self.tokio_rt.spawn_blocking(move || {
-            let items = sources.search(&query, &pref).unwrap_or_default();
+            let report = sources.search_with_report(&query, &pref);
+            let failures = report
+                .failures
+                .into_iter()
+                .map(|f| (f.provider_id, f.error))
+                .collect();
             let _ = tx.send(SourcesQueryResponse {
                 subject_id,
                 episode_number,
-                items,
+                items: report.items,
+                failures,
             });
         });
         true
@@ -847,6 +869,46 @@ impl AppServiceHooks for LiveServiceHooks {
         let mut out = Vec::new();
         while let Ok(resp) = rx.try_recv() {
             out.push(resp);
+        }
+        out
+    }
+
+    fn on_streaming_sources_changed(&self, configs: &[StreamingSourceConfig]) {
+        let updated = Arc::new(SourceAggregator::from_configs(configs));
+        if let Ok(mut guard) = self.sources.write() {
+            *guard = updated;
+        }
+    }
+
+    fn submit_fetch_source_subscription(&self, subscription_id: String, url: String) -> bool {
+        let tx = self.subscription_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            match fetch_animeko_subscription(&url) {
+                Ok(sources) => {
+                    let _ = tx.send(SubscriptionAsyncEvent::Synced {
+                        subscription_id,
+                        sources,
+                        synced_at_unix: now_unix_secs(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(SubscriptionAsyncEvent::Failed {
+                        subscription_id,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        });
+        true
+    }
+
+    fn poll_subscription_events(&self) -> Vec<SubscriptionAsyncEvent> {
+        let Ok(rx) = self.subscription_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
         }
         out
     }
@@ -989,7 +1051,7 @@ impl AppServiceHooks for LiveServiceHooks {
         if episodes.is_empty() {
             return false;
         }
-        let sources = Arc::clone(&self.sources);
+        let sources = self.sources();
         let pref = self
             .source_pref
             .read()
@@ -1242,6 +1304,20 @@ impl AppServiceHooks for LiveServiceHooks {
     fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
         self.enqueue_player_command(PlayerCommand::Open {
             uri: uri.to_owned(),
+            headers: MediaPlaybackHeaders::default(),
+        });
+    }
+
+    fn on_playback_open_with_headers(
+        &self,
+        uri: &str,
+        headers: &MediaPlaybackHeaders,
+        _subject_id: u64,
+        _episode_id: u64,
+    ) {
+        self.enqueue_player_command(PlayerCommand::Open {
+            uri: uri.to_owned(),
+            headers: headers.clone(),
         });
     }
 
@@ -1354,9 +1430,9 @@ fn run_player_pump_loop(
 
         for cmd in pending_cmds.drain(..) {
             match cmd {
-                PlayerCommand::Open { uri } => {
+                PlayerCommand::Open { uri, headers } => {
                     let gen_before = player.frame_slot().generation();
-                    let _ = player.open(&uri);
+                    let _ = player.open_with_headers(&uri, &headers);
                     let _ = player.play();
                     last_tick = Instant::now();
                     next_tick = last_tick + PLAYER_PUMP_CADENCE;

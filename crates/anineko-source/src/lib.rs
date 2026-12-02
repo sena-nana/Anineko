@@ -2,9 +2,17 @@
 //! quality ranking (`0..=100`) based on parsed release attributes and user preferences.
 
 pub mod aggregator;
+pub mod animeko;
+pub mod bt_sites;
+pub mod custom_api;
 pub mod dmhy;
+pub mod html_dom;
+pub mod http;
+pub mod kazumi;
+pub mod media_server;
 pub mod mikan;
 pub mod online;
+pub mod rss;
 pub mod scorer;
 pub mod xml;
 
@@ -12,11 +20,26 @@ use anineko_core::{MediaSourceItem, ParsedAnimeTitle, SourceProtocol};
 use thiserror::Error;
 
 pub use aggregator::{AggregatedSources, ProviderFailure, SourceAggregator};
+pub use animeko::{
+    AnimekoJsonApiProvider, AnimekoWebSelectorProvider, fetch_animeko_subscription,
+    parse_animeko_sources_json,
+};
+pub use bt_sites::{
+    AcgRipProvider, AnimesGardenProvider, BangumiMoeProvider, DEFAULT_ACGRIP_BASE,
+    DEFAULT_ANIMES_GARDEN_BASE, DEFAULT_BANGUMI_MOE_BASE, DEFAULT_COMICAT_BASE,
+    DEFAULT_KISSSUB_BASE, DEFAULT_NYAA_BASE, KisssubProvider, NyaaProvider,
+    parse_acgrip_rss, parse_animes_garden_json, parse_bangumi_moe_json, parse_kisssub_rss,
+    parse_nyaa_rss,
+};
+pub use custom_api::{CustomHttpApiProvider, parse_custom_api_json};
 pub use dmhy::{DEFAULT_DMHY_BASE, DmhyProvider, parse_dmhy_rss};
+pub use kazumi::{KazumiRuleProvider, xpath_to_css};
+pub use media_server::{AlistProvider, JellyfinEmbyProvider, WebDavProvider};
 pub use mikan::{DEFAULT_MIKAN_BASE, MikanProvider, parse_mikan_rss};
 pub use online::{
     MockHlsAdapter, OnlineSourceAdapter, OnlineSourceProvider, OnlineStreamCandidate,
 };
+pub use rss::{GenericRssProvider, parse_generic_rss_or_atom};
 pub use scorer::{
     ScoreBreakdown, SourcePreference, apply_score, rank_source_items, score_source_item,
 };
@@ -88,9 +111,9 @@ impl SourceQuery {
     }
 }
 
-/// Pluggable media source provider contract (Mikan, DMHY, Nyaa, online streams).
+/// Pluggable media source provider contract (Mikan, DMHY, Animeko, Kazumi, media servers, online streams).
 pub trait MediaSourceProvider: Send + Sync {
-    fn provider_id(&self) -> &'static str;
+    fn provider_id(&self) -> &str;
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError>;
 }
 
@@ -123,6 +146,11 @@ pub fn evaluate_release_title(
         published_at: None,
         quality_score: 0,
         score_reasons: Vec::new(),
+        referer: None,
+        user_agent: None,
+        http_headers: Vec::new(),
+        tier: None,
+        tags: Vec::new(),
     };
     let breakdown = score_source_item(&probe, &pref);
     (breakdown.parsed, breakdown.score, breakdown.reasons)

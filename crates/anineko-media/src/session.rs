@@ -17,6 +17,15 @@ use crate::{MediaError, MediaTrack, TrackKind};
 
 const BUFFER_ALIGN: usize = 64;
 
+/// Optional HTTP headers (`Referer`, `User-Agent`, custom headers) passed to `libmpv`
+/// when opening remote HTTP/HLS streaming URLs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaPlaybackHeaders {
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub http_headers: Vec<(String, String)>,
+}
+
 /// Low-level lifecycle events drained from `libmpv`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MpvSessionEvent {
@@ -270,11 +279,56 @@ impl MpvSession {
     }
 
     pub fn load(&mut self, uri: &str) -> Result<(), MediaError> {
+        self.load_with_headers(uri, &MediaPlaybackHeaders::default())
+    }
+
+    /// Loads `uri` into `libmpv` after applying (or clearing) HTTP `referrer`, `user-agent`,
+    /// and `http-header-fields` so stale headers from a previous stream never leak across opens.
+    pub fn load_with_headers(
+        &mut self,
+        uri: &str,
+        headers: &MediaPlaybackHeaders,
+    ) -> Result<(), MediaError> {
         if uri.trim().is_empty() {
             return Err(MediaError::OpenFailed {
                 uri: uri.to_string(),
                 reason: "empty source URI".into(),
             });
+        }
+        if let Some(api) = self.api()
+            && !self.dead
+        {
+            let sanitize = |s: &str| -> String {
+                s.replace(['\r', '\n', '\0'], " ").trim().to_owned()
+            };
+            let referer = headers
+                .referer
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_default();
+            let user_agent = headers
+                .user_agent
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_default();
+            let header_fields = headers
+                .http_headers
+                .iter()
+                .filter_map(|(k, v)| {
+                    let key = sanitize(k);
+                    let val = sanitize(v);
+                    if key.is_empty() || val.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{key}: {val}"))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+
+            let _ = set_mpv_property_string(api, self.mpv, "referrer", &referer);
+            let _ = set_mpv_property_string(api, self.mpv, "user-agent", &user_agent);
+            let _ = set_mpv_property_string(api, self.mpv, "http-header-fields", &header_fields);
         }
         self.rendered_frame = false;
         self.command(&["loadfile", uri, "replace"])

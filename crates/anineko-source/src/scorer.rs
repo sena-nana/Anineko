@@ -1,7 +1,7 @@
 //! Deterministic media source quality scorer (`0..=100`) driven by
 //! `anineko_core::parser::parse_anime_title` and user [`SourcePreference`].
 
-use anineko_core::{AppSettings, MediaSourceItem, ParsedAnimeTitle, parse_anime_title};
+use anineko_core::{AppSettings, MediaSourceItem, ParsedAnimeTitle, SourceProtocol, parse_anime_title};
 use serde::{Deserialize, Serialize};
 
 /// User preferences controlling deterministic source ranking.
@@ -246,7 +246,23 @@ pub fn score_source_item(item: &MediaSourceItem, pref: &SourcePreference) -> Sco
         reasons.push("FLAC 无损音轨 +2".into());
     }
 
-    // 8. BitTorrent swarm health (seeder count, up to +10, 0 seeders -10)
+    // 8. BitTorrent swarm health vs direct streaming & Animeko tier bonus
+    if matches!(item.protocol, SourceProtocol::Http | SourceProtocol::Hls) {
+        score += 14;
+        reasons.push("流媒体直连秒播 +14".to_owned());
+    }
+    match item.tier {
+        Some(0) => {
+            score += 16;
+            reasons.push("Animeko T0 高优源 +16".to_owned());
+        }
+        Some(1) => {
+            score += 8;
+            reasons.push("Animeko T1 优先源 +8".to_owned());
+        }
+        _ => {}
+    }
+
     if let Some(seeders) = item.seeders {
         let (seeder_pts, label) = match seeders {
             0 => (-10, "无做种 -10"),
@@ -301,6 +317,7 @@ pub fn rank_source_items(
     items.sort_by(|a, b| {
         b.quality_score
             .cmp(&a.quality_score)
+            .then_with(|| a.tier.unwrap_or(2).cmp(&b.tier.unwrap_or(2)))
             .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
             .then_with(|| a.title.cmp(&b.title))
     });

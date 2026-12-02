@@ -1,10 +1,9 @@
 //! Mikan Project (`mikanani.me`) RSS search provider and pure-Rust feed parser.
 
-use std::time::Duration;
-
 use anineko_core::{MediaSourceItem, SourceProtocol, parse_anime_title};
 use url::Url;
 
+use crate::http::default_source_agent;
 use crate::xml::{extract_info_hash_from_url, extract_rss_items};
 use crate::{DEFAULT_SOURCE_USER_AGENT, MediaSourceProvider, SourceError, SourceQuery};
 
@@ -14,14 +13,19 @@ pub const DEFAULT_MIKAN_BASE: &str = "https://mikanani.me";
 /// Mikan Project RSS provider (`GET /RSS/Search?searchstr=<keyword>`).
 #[derive(Clone)]
 pub struct MikanProvider {
+    id: String,
+    name: String,
     agent: ureq::Agent,
     base_url: String,
+    tier: u8,
+    tags: Vec<String>,
     user_agent: String,
 }
 
 impl std::fmt::Debug for MikanProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MikanProvider")
+            .field("id", &self.id)
             .field("base_url", &self.base_url)
             .finish()
     }
@@ -36,12 +40,24 @@ impl Default for MikanProvider {
 impl MikanProvider {
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
-        let cfg = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build();
+        Self::with_meta("mikan", "mikan", base_url, 2, Vec::new())
+    }
+
+    #[must_use]
+    pub fn with_meta(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        tier: u8,
+        tags: Vec<String>,
+    ) -> Self {
         Self {
-            agent: ureq::Agent::new_with_config(cfg),
+            id: id.into(),
+            name: name.into(),
+            agent: default_source_agent(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
+            tier,
+            tags,
             user_agent: DEFAULT_SOURCE_USER_AGENT.to_owned(),
         }
     }
@@ -56,8 +72,8 @@ impl MikanProvider {
 }
 
 impl MediaSourceProvider for MikanProvider {
-    fn provider_id(&self) -> &'static str {
-        "mikan"
+    fn provider_id(&self) -> &str {
+        &self.id
     }
 
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
@@ -73,7 +89,18 @@ impl MediaSourceProvider for MikanProvider {
             .body_mut()
             .read_to_string()
             .map_err(|err| SourceError::Network(err.to_string()))?;
-        parse_mikan_rss(&xml)
+        let mut items = parse_mikan_rss(&xml)?;
+        for (idx, item) in items.iter_mut().enumerate() {
+            item.provider = self.name.clone();
+            item.tier = Some(self.tier);
+            item.tags = self.tags.clone();
+            item.id = item
+                .info_hash
+                .as_ref()
+                .map(|h| format!("{}:{h}", self.id))
+                .unwrap_or_else(|| format!("{}:{idx}", self.id));
+        }
+        Ok(items)
     }
 }
 
@@ -151,6 +178,11 @@ pub fn parse_mikan_rss(xml: &str) -> Result<Vec<MediaSourceItem>, SourceError> {
             published_at,
             quality_score: 0,
             score_reasons: Vec::new(),
+            referer: None,
+            user_agent: None,
+            http_headers: Vec::new(),
+            tier: Some(2),
+            tags: Vec::new(),
         });
     }
 

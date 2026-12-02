@@ -60,7 +60,7 @@ impl<A: OnlineSourceAdapter> OnlineSourceProvider<A> {
 }
 
 impl<A: OnlineSourceAdapter> MediaSourceProvider for OnlineSourceProvider<A> {
-    fn provider_id(&self) -> &'static str {
+    fn provider_id(&self) -> &str {
         self.adapter.adapter_id()
     }
 
@@ -104,6 +104,11 @@ impl<A: OnlineSourceAdapter> MediaSourceProvider for OnlineSourceProvider<A> {
                 published_at: None,
                 quality_score: 0,
                 score_reasons: Vec::new(),
+                referer: candidate.referer,
+                user_agent: None,
+                http_headers: candidate.headers,
+                tier: Some(1),
+                tags: Vec::new(),
             });
         }
 

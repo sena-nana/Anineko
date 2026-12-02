@@ -271,6 +271,11 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             "简日双语字幕 +20".into(),
             "活跃做种 +19".into(),
         ],
+        referer: None,
+        user_agent: None,
+        http_headers: Vec::new(),
+        tier: Some(2),
+        tags: Vec::new(),
     });
     catalog.sources.push(MediaSourceItem {
         id: "hls-frieren-09-cdn".into(),
@@ -294,6 +299,11 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             "1080p +20".into(),
             "简体字幕 +15".into(),
         ],
+        referer: None,
+        user_agent: None,
+        http_headers: Vec::new(),
+        tier: Some(1),
+        tags: Vec::new(),
     });
 
     // Enrich speed history & piece_states on the primary download so the ECharts line chart

@@ -454,6 +454,16 @@ impl MediaPlayer {
 
     /// Opens a local file path or streaming URL (including local HTTP Range bridge URLs).
     pub fn open(&mut self, source_url_or_path: &str) -> Result<(), MediaError> {
+        self.open_with_headers(source_url_or_path, &crate::MediaPlaybackHeaders::default())
+    }
+
+    /// Opens a local file path or streaming URL with explicit HTTP `Referer`, `User-Agent`,
+    /// and custom headers applied to `libmpv`.
+    pub fn open_with_headers(
+        &mut self,
+        source_url_or_path: &str,
+        headers: &crate::MediaPlaybackHeaders,
+    ) -> Result<(), MediaError> {
         let trimmed = source_url_or_path.trim();
         if trimmed.is_empty() {
             return Err(MediaError::OpenFailed {
@@ -470,7 +480,7 @@ impl MediaPlayer {
             }
             BackendImpl::LiveSoftware(session) => {
                 self.frame_slot.clear();
-                session.load(trimmed)?;
+                session.load_with_headers(trimmed, headers)?;
                 let _ = session.play();
                 self.snapshot.source = Some(trimmed.to_string());
                 self.snapshot.state = PlaybackState::Buffering;

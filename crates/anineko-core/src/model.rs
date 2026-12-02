@@ -1,4 +1,4 @@
-//! Core domain models for Bangumi tracking, media sources, danmaku,
+//! Core domain models for Bangumi tracking, media sources,
 //! pure-Rust downloads, dual-domain media library, and user settings.
 
 use serde::{Deserialize, Serialize};
@@ -347,49 +347,16 @@ pub struct MediaSourceItem {
     /// Deterministic quality score computed by `anineko-source` (higher is better).
     pub quality_score: i32,
     pub score_reasons: Vec<String>,
-}
-
-/// Danmaku display mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DanmakuMode {
-    Scroll,
-    Top,
-    Bottom,
-}
-
-/// Single timed danmaku comment.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DanmakuComment {
-    pub id: String,
-    pub time_secs: f64,
-    pub mode: DanmakuMode,
-    /// Packed 24-bit RGB hex color (e.g. `0xFFFFFF`).
-    pub color_rgb: u32,
-    pub font_size: u16,
-    pub text: String,
-    pub sender_hash: Option<String>,
-    pub source: String,
-}
-
-/// Matching strategy for a danmaku block rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DanmakuFilterKind {
-    Keyword,
-    Regex,
-    SenderHash,
-    Mode,
-}
-
-/// User-configured danmaku filter rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DanmakuFilterRule {
-    pub id: String,
-    pub enabled: bool,
-    pub kind: DanmakuFilterKind,
-    pub pattern: String,
-    pub case_sensitive: bool,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub http_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub tier: Option<u8>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Underlying download engine backend handling a task.
@@ -890,9 +857,6 @@ fn default_vsr_quality() -> u8 {
 pub struct PlayerSettings {
     pub prefer_dx12_zero_copy: bool,
     pub enable_anime4k_wgsl: bool,
-    pub danmaku_enabled: bool,
-    pub danmaku_opacity: f32,
-    pub danmaku_density: f32,
     /// Playback fraction (`0.0..=1.0`) at which Anineko offers/performs Bangumi episode check-in.
     pub auto_mark_watched_threshold: f32,
     pub volume: f32,
@@ -909,9 +873,6 @@ impl Default for PlayerSettings {
         Self {
             prefer_dx12_zero_copy: true,
             enable_anime4k_wgsl: false,
-            danmaku_enabled: true,
-            danmaku_opacity: 0.85,
-            danmaku_density: 0.65,
             auto_mark_watched_threshold: 0.85,
             volume: 0.8,
             super_resolution: SuperResolutionPreference::Off,
@@ -935,6 +896,262 @@ fn default_true() -> bool {
     true
 }
 
+fn default_source_tier() -> u8 {
+    2
+}
+
+/// Kind & configuration payload for a persisted streaming media source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamingSourceKind {
+    /// Mikan Project RSS source (`https://mikanani.me`, `https://mikanime.tv`, or mirror).
+    Mikan { base_url: String },
+    /// DMHY RSS source (`https://share.dmhy.org` or mirror).
+    Dmhy { base_url: String },
+    /// ACG.RIP RSS source (`https://acg.rip`).
+    AcgRip { base_url: String },
+    /// Nyaa RSS source (`https://nyaa.si`).
+    Nyaa { base_url: String },
+    /// Bangumi.moe JSON search API (`https://bangumi.moe`).
+    BangumiMoe { base_url: String },
+    /// Animes.Garden DMHY/Mikan mirror JSON API (`https://api.animes.garden`).
+    AnimesGarden { base_url: String },
+    /// Kisssub / Comicat RSS source (`https://www.kisssub.org`, `https://www.comicat.org`).
+    Kisssub { base_url: String },
+    /// Generic RSS / Atom source (Animeko `factoryId: "rss"`).
+    GenericRss { feed_url: String },
+    /// Animeko `factoryId: "web-selector"` v2 arguments JSON.
+    AnimekoWebSelector { arguments: serde_json::Value },
+    /// Animeko `factoryId: "json-api"` v2 arguments JSON.
+    AnimekoJsonApi { arguments: serde_json::Value },
+    /// Kazumi JSON rule object.
+    KazumiRule { rule: serde_json::Value },
+    /// Custom HTTP JSON aggregation/resolution API endpoint.
+    CustomHttpApi {
+        endpoint_url: String,
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+    },
+    /// Self-hosted Jellyfin media library.
+    Jellyfin {
+        server_url: String,
+        api_key: String,
+        #[serde(default)]
+        user_id: Option<String>,
+    },
+    /// Self-hosted Emby media library.
+    Emby {
+        server_url: String,
+        api_key: String,
+        #[serde(default)]
+        user_id: Option<String>,
+    },
+    /// WebDAV directory source.
+    WebDav {
+        base_url: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        root_path: String,
+    },
+    /// Alist cloud storage / drive server.
+    Alist {
+        server_url: String,
+        #[serde(default)]
+        token: Option<String>,
+        #[serde(default)]
+        root_path: String,
+    },
+}
+
+impl StreamingSourceKind {
+    #[must_use]
+    pub const fn kind_label_zh(&self) -> &'static str {
+        match self {
+            Self::Mikan { .. } => "Mikan",
+            Self::Dmhy { .. } => "DMHY",
+            Self::AcgRip { .. } => "ACG.RIP",
+            Self::Nyaa { .. } => "Nyaa",
+            Self::BangumiMoe { .. } => "萌番组",
+            Self::AnimesGarden { .. } => "Animes.Garden",
+            Self::Kisssub { .. } => "爱恋/漫猫",
+            Self::GenericRss { .. } => "RSS",
+            Self::AnimekoWebSelector { .. } => "Web Selector",
+            Self::AnimekoJsonApi { .. } => "JSON API",
+            Self::KazumiRule { .. } => "Kazumi",
+            Self::CustomHttpApi { .. } => "HTTP API",
+            Self::Jellyfin { .. } => "Jellyfin",
+            Self::Emby { .. } => "Emby",
+            Self::WebDav { .. } => "WebDAV",
+            Self::Alist { .. } => "Alist",
+        }
+    }
+
+    #[must_use]
+    pub const fn factory_id(&self) -> &'static str {
+        match self {
+            Self::Mikan { .. } => "mikan",
+            Self::Dmhy { .. } => "dmhy",
+            Self::AcgRip { .. } => "acg.rip",
+            Self::Nyaa { .. } => "nyaa",
+            Self::BangumiMoe { .. } => "bangumi.moe",
+            Self::AnimesGarden { .. } => "animes.garden",
+            Self::Kisssub { .. } => "kisssub",
+            Self::GenericRss { .. } => "rss",
+            Self::AnimekoWebSelector { .. } => "web-selector",
+            Self::AnimekoJsonApi { .. } => "json-api",
+            Self::KazumiRule { .. } => "kazumi",
+            Self::CustomHttpApi { .. } => "custom-http-api",
+            Self::Jellyfin { .. } => "jellyfin",
+            Self::Emby { .. } => "emby",
+            Self::WebDav { .. } => "webdav",
+            Self::Alist { .. } => "alist",
+        }
+    }
+}
+
+/// Persisted streaming media source entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamingSourceConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_source_tier")]
+    pub tier: u8,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub subscription_url: Option<String>,
+    pub kind: StreamingSourceKind,
+}
+
+/// Persisted Animeko-compatible remote source subscription entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSubscriptionConfig {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_updated_unix: Option<u64>,
+    #[serde(default)]
+    pub source_count: usize,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Default built-in streaming & BitTorrent sources.
+#[must_use]
+pub fn default_streaming_sources() -> Vec<StreamingSourceConfig> {
+    vec![
+        StreamingSourceConfig {
+            id: "builtin-mikan".into(),
+            name: "蜜柑计划 (Mikan)".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::Mikan {
+                base_url: "https://mikanani.me".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-mikan-cn".into(),
+            name: "蜜柑计划 CN (Mikanime)".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::Mikan {
+                base_url: "https://mikanime.tv".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-dmhy".into(),
+            name: "动漫花园 (DMHY)".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::Dmhy {
+                base_url: "https://share.dmhy.org".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-animes-garden".into(),
+            name: "动漫花园镜像 (Animes.Garden)".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::AnimesGarden {
+                base_url: "https://api.animes.garden".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-acgrip".into(),
+            name: "ACG.RIP".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::AcgRip {
+                base_url: "https://acg.rip".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-nyaa".into(),
+            name: "Nyaa (国际动漫 BT)".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::Nyaa {
+                base_url: "https://nyaa.si".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-bangumi-moe".into(),
+            name: "萌番组 (Bangumi.moe)".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::BangumiMoe {
+                base_url: "https://bangumi.moe".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-kisssub".into(),
+            name: "爱恋动漫 (Kisssub)".into(),
+            enabled: true,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::Kisssub {
+                base_url: "https://www.kisssub.org".into(),
+            },
+        },
+        StreamingSourceConfig {
+            id: "builtin-comicat".into(),
+            name: "漫猫动漫 (Comicat)".into(),
+            enabled: false,
+            tier: 2,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::Kisssub {
+                base_url: "https://www.comicat.org".into(),
+            },
+        },
+    ]
+}
+
 /// Top-level persisted application settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -955,11 +1172,15 @@ pub struct AppSettings {
     /// Non-secret Bangumi OAuth2 App ID remembered across restarts (client secrets & tokens are NEVER persisted here).
     #[serde(default)]
     pub bangumi_oauth_client_id: Option<String>,
-    #[serde(default)]
-    pub danmaku_filters: Vec<DanmakuFilterRule>,
     /// User-added local anime folders or video file paths indexed by `本地库`.
     #[serde(default)]
     pub user_library_dirs: Vec<String>,
+    /// Configured streaming & media sources (Animeko, Kazumi, Jellyfin/Emby/WebDAV/Alist, HTTP API, RSS).
+    #[serde(default = "default_streaming_sources")]
+    pub streaming_sources: Vec<StreamingSourceConfig>,
+    /// Subscribed remote Animeko source list URLs.
+    #[serde(default)]
+    pub source_subscriptions: Vec<SourceSubscriptionConfig>,
 }
 
 impl Default for AppSettings {
@@ -982,8 +1203,9 @@ impl Default for AppSettings {
             bangumi: BangumiAccountConfig::default(),
             bangumi_last_sync_unix: None,
             bangumi_oauth_client_id: None,
-            danmaku_filters: Vec::new(),
             user_library_dirs: Vec::new(),
+            streaming_sources: default_streaming_sources(),
+            source_subscriptions: Vec::new(),
         }
     }
 }
@@ -996,10 +1218,9 @@ pub struct DemoCatalog {
     pub sources: Vec<MediaSourceItem>,
     pub downloads: Vec<DownloadTaskSnapshot>,
     pub library: Vec<LibraryEntry>,
-    pub danmaku: Vec<DanmakuComment>,
 }
 
-/// Generates realistic, deterministic Bangumi + download + danmaku demo fixtures.
+/// Generates realistic, deterministic Bangumi + download demo fixtures.
 #[must_use]
 pub fn demo_catalog() -> DemoCatalog {
     const FRIEREN_TITLES: [&str; 12] = [
@@ -1317,6 +1538,11 @@ pub fn demo_catalog() -> DemoCatalog {
                 "简繁内封字幕 +20".into(),
                 "高活跃做种数 +21".into(),
             ],
+            referer: None,
+            user_agent: None,
+            http_headers: Vec::new(),
+            tier: Some(2),
+            tags: Vec::new(),
         },
         MediaSourceItem {
             id: "dmhy-frieren-09-ani".into(),
@@ -1341,6 +1567,11 @@ pub fn demo_catalog() -> DemoCatalog {
                 "繁体字幕 +15".into(),
                 "稳定做种 +24".into(),
             ],
+            referer: None,
+            user_agent: None,
+            http_headers: Vec::new(),
+            tier: Some(2),
+            tags: Vec::new(),
         },
     ];
 
@@ -1522,36 +1753,12 @@ pub fn demo_catalog() -> DemoCatalog {
         last_accessed_unix: 1_760_810_000,
     }];
 
-    let danmaku = vec![
-        DanmakuComment {
-            id: "dmk-1".into(),
-            time_secs: 12.4,
-            mode: DanmakuMode::Scroll,
-            color_rgb: 0xFF_FF_FF,
-            font_size: 25,
-            text: "欢迎回来，芙莉莲！".into(),
-            sender_hash: Some("a1b2c3d4".into()),
-            source: "DanDanPlay".into(),
-        },
-        DanmakuComment {
-            id: "dmk-2".into(),
-            time_secs: 88.0,
-            mode: DanmakuMode::Top,
-            color_rgb: 0x93_C5_FD,
-            font_size: 26,
-            text: "OP 画面每一帧都能当壁纸".into(),
-            sender_hash: Some("e5f6a7b8".into()),
-            source: "DanDanPlay".into(),
-        },
-    ];
-
     DemoCatalog {
         subjects,
         schedule,
         sources,
         downloads,
         library,
-        danmaku,
     }
 }
 

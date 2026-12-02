@@ -1,7 +1,7 @@
 //! Anineko desktop views styled with Anineko's native Clear Azure Blue Capsule identity:
 //! - `tracking`: 我的追番 (default landing, 5-column real Bangumi poster grid / tracking rows)
 //! - `discover`: 找番 (每日放送 / Bangumi 热门 / 番剧检索, 5-column poster wall)
-//! - `watch`: Unified Watch Page (16:9 cinema viewport, metadata, full-pill text tabs `选集`/`数据源`/`弹幕`)
+//! - `watch`: Unified Watch Page (16:9 cinema viewport, metadata, full-pill text tabs `选集`/`数据源`)
 //! - `cache`: 缓存 (Pro PC Download Center, Inspector, Local Media Library & view-local bottom status bar)
 //! - `settings`: 设置 (Clean rounded `SettingsGroup` sections with clear blue pills & toggles)
 
@@ -37,6 +37,7 @@ pub(crate) enum UiMsg {
     PickLocalLibraryFile,
     PickStreamCacheDir,
     PickPermanentLibraryDir,
+    PickSourceJsonFile,
     OpenLocalPath(String),
     OpenExternalUrl(String),
     RemoveToast { id: u64, entity: Entity<Toast> },

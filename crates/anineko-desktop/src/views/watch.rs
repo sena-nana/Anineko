@@ -1752,7 +1752,7 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
         l.justify_content = JustifySpec::SpaceBetween;
     }))
     .children((
-        view::widget(muted_text("Mikan / DMHY 实时检索与评分排序")),
+        view::widget(muted_text("多源流媒体实时检索与评分排序")),
         refresh_btn,
     ));
 
@@ -1763,11 +1763,27 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
     )
     .with(|col| {
         col.add(header_row);
+        if !app.last_source_failures.is_empty() {
+            let summary = app
+                .last_source_failures
+                .iter()
+                .take(3)
+                .map(|(pid, err)| {
+                    let short_err: String = err.chars().take(36).collect();
+                    format!("{pid}: {short_err}")
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            col.add(
+                view::widget(subtle_row(8.0, 10.0, 8.0))
+                    .children((warning_pill_badge("部分源异常"), view::widget(muted_text(summary)))),
+            );
+        }
         if sources.is_empty() {
             let empty_msg = if app.has_pending_sources_queries() {
-                "正在从 Mikan / DMHY 检索真实资源…"
+                "正在从已配置流媒体源与 RSS 检索可用资源…"
             } else {
-                "暂未在 Mikan / DMHY 找到本话可用资源，可在「缓存 → 新建任务」手动添加磁力链"
+                "暂未在已启用数据源找到本话资源，可前往「设置 → 流媒体数据源管理」导入 Animeko 订阅 / Kazumi / 自建库"
             };
             col.add(
                 view::widget(subtle_row(12.0, 14.0, 14.0))
@@ -1790,6 +1806,10 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
             let size_str = src
                 .file_size_bytes
                 .map_or_else(|| "流媒体".into(), format_bytes);
+            let tier_badge = src
+                .tier
+                .filter(|&t| t <= 1)
+                .map(|t| quiet_badge(format!("T{t}"), SemanticColorRole::Selected, SemanticColorRole::AccentOnSoft));
 
             let row = view::widget(subtle_row(8.0, 10.0, 9.0)).children((
                 view::widget(Stack::column(3.0).with_layout(|l| {
@@ -1801,9 +1821,12 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                     view::widget(
                         Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
                     )
-                    .children((
-                        accent_pill_badge(format!("{} 分", src.quality_score), false),
-                        view::widget(styled_text(
+                    .with(|badge_row| {
+                        badge_row.add(accent_pill_badge(format!("{} 分", src.quality_score), false));
+                        if let Some(tb) = tier_badge {
+                            badge_row.add(tb);
+                        }
+                        badge_row.add(view::widget(styled_text(
                             format!(
                                 "{} · {}",
                                 src.fansub_group.as_deref().unwrap_or(&src.provider),
@@ -1813,8 +1836,8 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                             TextWeight::Semibold,
                             None,
                             Some(1),
-                        )),
-                    )),
+                        )));
+                    }),
                     view::widget(muted_text(format!(
                         "{} ({proto}) · {} · {size_str} · {seeds_str}",
                         src.provider,

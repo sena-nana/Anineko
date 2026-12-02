@@ -4,7 +4,6 @@ members = [
     "crates/anineko-tracker",
     "crates/anineko-source",
     "crates/anineko-download",
-    "crates/anineko-danmaku",
     "crates/anineko-media",
     "crates/anineko-app",
     "crates/anineko-desktop",
@@ -23,7 +22,6 @@ anineko-core = { path = "crates/anineko-core" }
 anineko-tracker = { path = "crates/anineko-tracker" }
 anineko-source = { path = "crates/anineko-source" }
 anineko-download = { path = "crates/anineko-download" }
-anineko-danmaku = { path = "crates/anineko-danmaku" }
 anineko-media = { path = "crates/anineko-media" }
 anineko-app = { path = "crates/anineko-app" }
 

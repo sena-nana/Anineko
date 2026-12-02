@@ -32,7 +32,7 @@ pub use frame::{
 pub use player::{
     MediaPlayer, MediaPlayerConfig, MediaTrack, PlayerBackendState, RenderPipelineMode, TrackKind,
 };
-pub use session::{MpvSession, MpvSessionEvent, MpvSessionOptions};
+pub use session::{MediaPlaybackHeaders, MpvSession, MpvSessionEvent, MpvSessionOptions};
 
 /// Errors produced by media playback initialization or decoding.
 #[derive(Debug, Error)]

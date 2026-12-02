@@ -3,10 +3,18 @@
 
 use std::collections::HashMap;
 
-use anineko_core::{MediaSourceItem, parse_anime_title};
+use anineko_core::{MediaSourceItem, StreamingSourceConfig, StreamingSourceKind, parse_anime_title};
 
+use crate::animeko::{AnimekoJsonApiProvider, AnimekoWebSelectorProvider};
+use crate::bt_sites::{
+    AcgRipProvider, AnimesGardenProvider, BangumiMoeProvider, KisssubProvider, NyaaProvider,
+};
+use crate::custom_api::CustomHttpApiProvider;
 use crate::dmhy::DmhyProvider;
+use crate::kazumi::KazumiRuleProvider;
+use crate::media_server::{AlistProvider, JellyfinEmbyProvider, WebDavProvider};
 use crate::mikan::MikanProvider;
+use crate::rss::GenericRssProvider;
 use crate::scorer::{SourcePreference, rank_source_items};
 use crate::{MediaSourceProvider, SourceError, SourceQuery};
 
@@ -53,12 +61,172 @@ impl SourceAggregator {
         }
     }
 
-    /// Creates an aggregator pre-populated with real RSS providers (Mikan Project and DMHY).
+    /// Creates an aggregator pre-populated with all default enabled built-in BitTorrent providers.
     #[must_use]
     pub fn with_default_providers() -> Self {
-        Self::new()
-            .with_provider(Box::new(MikanProvider::default()))
-            .with_provider(Box::new(DmhyProvider::default()))
+        Self::from_configs(&anineko_core::default_streaming_sources())
+    }
+
+    /// Instantiates a [`SourceAggregator`] from persisted [`StreamingSourceConfig`] entries,
+    /// registering every enabled source in configuration order.
+    #[must_use]
+    pub fn from_configs(configs: &[StreamingSourceConfig]) -> Self {
+        let mut agg = Self::new();
+        for cfg in configs {
+            if !cfg.enabled {
+                continue;
+            }
+            let provider: Box<dyn MediaSourceProvider> = match &cfg.kind {
+                StreamingSourceKind::Mikan { base_url } => Box::new(MikanProvider::with_meta(
+                    &cfg.id,
+                    &cfg.name,
+                    base_url,
+                    cfg.tier,
+                    cfg.tags.clone(),
+                )),
+                StreamingSourceKind::Dmhy { base_url } => Box::new(DmhyProvider::with_meta(
+                    &cfg.id,
+                    &cfg.name,
+                    base_url,
+                    cfg.tier,
+                    cfg.tags.clone(),
+                )),
+                StreamingSourceKind::AcgRip { base_url } => Box::new(AcgRipProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    base_url,
+                    cfg.tier,
+                    cfg.tags.clone(),
+                )),
+                StreamingSourceKind::Nyaa { base_url } => Box::new(NyaaProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    base_url,
+                    cfg.tier,
+                    cfg.tags.clone(),
+                )),
+                StreamingSourceKind::BangumiMoe { base_url } => Box::new(BangumiMoeProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    base_url,
+                    cfg.tier,
+                    cfg.tags.clone(),
+                )),
+                StreamingSourceKind::AnimesGarden { base_url } => {
+                    Box::new(AnimesGardenProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        base_url,
+                        cfg.tier,
+                        cfg.tags.clone(),
+                    ))
+                }
+                StreamingSourceKind::Kisssub { base_url } => Box::new(KisssubProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    base_url,
+                    cfg.tier,
+                    cfg.tags.clone(),
+                )),
+                StreamingSourceKind::GenericRss { feed_url } => Box::new(GenericRssProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    feed_url,
+                    cfg.tier,
+                    cfg.tags.clone(),
+                )),
+                StreamingSourceKind::AnimekoWebSelector { arguments } => {
+                    Box::new(AnimekoWebSelectorProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        cfg.tier,
+                        cfg.tags.clone(),
+                        arguments.clone(),
+                    ))
+                }
+                StreamingSourceKind::AnimekoJsonApi { arguments } => {
+                    Box::new(AnimekoJsonApiProvider::new(
+                        &cfg.id,
+                        &cfg.name,
+                        cfg.tier,
+                        cfg.tags.clone(),
+                        arguments.clone(),
+                    ))
+                }
+                StreamingSourceKind::KazumiRule { rule } => Box::new(KazumiRuleProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    cfg.tier,
+                    rule.clone(),
+                )),
+                StreamingSourceKind::CustomHttpApi {
+                    endpoint_url,
+                    api_key,
+                    headers,
+                } => Box::new(CustomHttpApiProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    cfg.tier,
+                    endpoint_url,
+                    api_key.clone(),
+                    headers.clone(),
+                )),
+                StreamingSourceKind::Jellyfin {
+                    server_url,
+                    api_key,
+                    user_id,
+                } => Box::new(JellyfinEmbyProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    cfg.tier,
+                    false,
+                    server_url,
+                    api_key,
+                    user_id.clone(),
+                )),
+                StreamingSourceKind::Emby {
+                    server_url,
+                    api_key,
+                    user_id,
+                } => Box::new(JellyfinEmbyProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    cfg.tier,
+                    true,
+                    server_url,
+                    api_key,
+                    user_id.clone(),
+                )),
+                StreamingSourceKind::WebDav {
+                    base_url,
+                    username,
+                    password,
+                    root_path,
+                } => Box::new(WebDavProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    cfg.tier,
+                    base_url,
+                    username.clone(),
+                    password.clone(),
+                    root_path,
+                )),
+                StreamingSourceKind::Alist {
+                    server_url,
+                    token,
+                    root_path,
+                } => Box::new(AlistProvider::new(
+                    &cfg.id,
+                    &cfg.name,
+                    cfg.tier,
+                    server_url,
+                    token.clone(),
+                    root_path,
+                )),
+            };
+            agg.register(provider);
+        }
+        agg
     }
 
     /// Registers a provider in place.
@@ -75,7 +243,7 @@ impl SourceAggregator {
 
     /// Returns the list of registered provider IDs.
     #[must_use]
-    pub fn provider_ids(&self) -> Vec<&'static str> {
+    pub fn provider_ids(&self) -> Vec<&str> {
         self.providers.iter().map(|p| p.provider_id()).collect()
     }
 
@@ -142,15 +310,39 @@ impl SourceAggregator {
         query: &SourceQuery,
         failures: &mut Vec<ProviderFailure>,
     ) -> Vec<MediaSourceItem> {
-        let mut collected = Vec::new();
+        let results: Vec<Result<Vec<MediaSourceItem>, ProviderFailure>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .providers
+                    .iter()
+                    .map(|provider| {
+                        scope.spawn(move || {
+                            provider.search(query).map_err(|err| ProviderFailure {
+                                provider_id: provider.provider_id().to_owned(),
+                                error: err.to_string(),
+                            })
+                        })
+                    })
+                    .collect();
 
-        for provider in &self.providers {
-            match provider.search(query) {
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(ProviderFailure {
+                                provider_id: "unknown".into(),
+                                error: "provider worker panicked".into(),
+                            })
+                        })
+                    })
+                    .collect()
+            });
+
+        let mut collected = Vec::new();
+        for res in results {
+            match res {
                 Ok(items) => collected.extend(items),
-                Err(err) => failures.push(ProviderFailure {
-                    provider_id: provider.provider_id().to_owned(),
-                    error: err.to_string(),
-                }),
+                Err(failure) => failures.push(failure),
             }
         }
 

@@ -12,10 +12,10 @@ use std::sync::Arc;
 use anineko_core::{
     BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId, DownloadTaskSnapshot,
     EpisodeStatus, FilePriority, LibraryEntry, LocalMediaItem, MediaSourceItem, PlayerSettings,
-    ScheduleDay, SpeedLimitMode, StorageIntent,
+    ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
-use anineko_media::{PlaybackSnapshot, VideoFrameSlot};
+use anineko_media::{MediaPlaybackHeaders, PlaybackSnapshot, VideoFrameSlot};
 use anineko_source::SourceQuery;
 use anineko_tracker::{BangumiSort, SearchSort, SearchSubjectsRequest};
 
@@ -86,6 +86,21 @@ pub struct SourcesQueryResponse {
     pub subject_id: SubjectId,
     pub episode_number: f32,
     pub items: Vec<MediaSourceItem>,
+    pub failures: Vec<(String, String)>,
+}
+
+/// Completed asynchronous Animeko source subscription sync event.
+#[derive(Debug, Clone)]
+pub enum SubscriptionAsyncEvent {
+    Synced {
+        subscription_id: String,
+        sources: Vec<StreamingSourceConfig>,
+        synced_at_unix: u64,
+    },
+    Failed {
+        subscription_id: String,
+        error: String,
+    },
 }
 
 /// Completed asynchronous local library & archived media scan result.
@@ -289,6 +304,19 @@ pub trait AppServiceHooks: Send + Sync {
         Vec::new()
     }
 
+    /// Hot-reloads the runtime `SourceAggregator` with updated streaming source configurations.
+    fn on_streaming_sources_changed(&self, _configs: &[StreamingSourceConfig]) {}
+
+    /// Fetches and parses an Animeko-compatible remote subscription URL asynchronously.
+    fn submit_fetch_source_subscription(&self, _subscription_id: String, _url: String) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed asynchronous source subscription sync events.
+    fn poll_subscription_events(&self) -> Vec<SubscriptionAsyncEvent> {
+        Vec::new()
+    }
+
     /// Enqueues a download task into the live `DownloadManager` (`librqbit` / HTTP / HLS).
     /// Returning `Some(snapshot)` lets the engine supply the authoritative task snapshot.
     fn on_download_enqueued(&self, _request: &AddDownloadRequest) -> Option<DownloadTaskSnapshot> {
@@ -433,6 +461,17 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Starts or switches media playback in `libmpv` (DX12 zero-copy, CPU fallback, or simulated).
     fn on_playback_open(&self, _uri: &str, _subject_id: u64, _episode_id: u64) {}
+
+    /// Starts or switches media playback in `libmpv` with HTTP `Referer`, `User-Agent`, and custom headers.
+    fn on_playback_open_with_headers(
+        &self,
+        uri: &str,
+        _headers: &MediaPlaybackHeaders,
+        subject_id: u64,
+        episode_id: u64,
+    ) {
+        self.on_playback_open(uri, subject_id, episode_id);
+    }
 
     /// Sends play/pause toggle to the media player.
     fn on_playback_set_playing(&self, _playing: bool) {}
