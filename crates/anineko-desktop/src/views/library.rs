@@ -24,12 +24,12 @@ use nana_ui::runtime::{
     NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
     SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, TextWeight, TypeRole};
+use nana_ui::theme::{TextWeight, TypeRole};
 use nana_ui::{ButtonKind, ThemeAppearance};
 
 use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, full_pill_radii,
-    subtle_row, surface_panel,
+    icon_medallion, subtle_row, surface_panel,
 };
 use crate::design::{
     CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
@@ -39,7 +39,9 @@ use crate::design::{
 use crate::shell::resolve_theme;
 use crate::textures::poster_slot;
 use crate::theme::paint_rgba;
-use crate::views::{poster_hit_button, poster_rows, poster_title_hit_button, send_action};
+use crate::views::{
+    poster_art_frame, poster_hit_button, poster_rows, poster_title_hit_button, send_action,
+};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let is_dark = resolve_theme(app.settings.theme) == ThemeAppearance::Dark;
@@ -68,7 +70,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         l.align_items = AlignSpec::Stretch;
         l.padding_left = Some(LengthSpec::Px(24.0));
         l.padding_right = Some(LengthSpec::Px(24.0));
-        l.padding_top = Some(LengthSpec::Px(4.0));
+        l.padding_top = Some(LengthSpec::Px(10.0));
         l.padding_bottom = Some(LengthSpec::Px(28.0));
         l.min_width = Some(LengthSpec::Px(0.0));
     }))
@@ -317,11 +319,6 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
         view::widget(thumb).into_any()
     } else {
         // Stylized 2:3 fallback poster for unmatched user-added local anime
-        let bg_rgba = if is_dark {
-            paint_rgba([0.13, 0.17, 0.24, 1.0])
-        } else {
-            paint_rgba([0.89, 0.93, 0.98, 1.0])
-        };
         let mut fallback_title = styled_text(
             &group.title,
             TypeRole::Section,
@@ -338,12 +335,12 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
             Stack::column(10.0)
                 .width(LengthSpec::Fill)
                 .height(LengthSpec::Fill)
-                .with_layout(move |l| {
+                .surface(SemanticColorRole::Surface)
+                .with_layout(|l| {
                     l.align_items = AlignSpec::Center;
                     l.justify_content = JustifySpec::Center;
                     l.padding_left = Some(LengthSpec::Px(16.0));
                     l.padding_right = Some(LengthSpec::Px(16.0));
-                    l.paint_colors.background = Some(bg_rgba);
                 }),
         )
         .children((
@@ -428,8 +425,10 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
                         l.padding_right = Some(LengthSpec::Px(9.0));
                         l.padding_top = Some(LengthSpec::Px(2.0));
                         l.padding_bottom = Some(LengthSpec::Px(2.0));
+                        l.border_width = Some(1.0);
                         l.pointer_events = Some(PointerEventsSpec::None);
                         l.paint_colors.background = Some(bg);
+                        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.16]));
                     }),
             )
             .children((view::widget(label),))
@@ -456,8 +455,10 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
         l.padding_right = Some(LengthSpec::Px(9.0));
         l.padding_top = Some(LengthSpec::Px(2.0));
         l.padding_bottom = Some(LengthSpec::Px(2.0));
+        l.border_width = Some(1.0);
         l.pointer_events = Some(PointerEventsSpec::None);
-        l.paint_colors.background = Some(paint_rgba([0.07, 0.09, 0.13, 0.84]));
+        l.paint_colors.background = Some(paint_rgba([0.05, 0.07, 0.10, 0.78]));
+        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.16]));
     }))
     .children((view::widget(bottom_text),));
 
@@ -466,24 +467,11 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
     let play_title_art = play_title.clone();
     let play_path_art = play_path.clone();
 
-    let art_box = view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(308.0))
-            .radius(RadiusTier::Lg)
-            .elevation(ElevationRole::Surface)
-            .with_layout(|l| {
-                l.position = PositionSpec::Relative;
-                l.overflow_x = OverflowSpec::Hidden;
-                l.overflow_y = OverflowSpec::Hidden;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((
-        art_layer,
-        origin_badge,
-        bottom_pill,
-        view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
+    let art_box = poster_art_frame(|box_el| {
+        box_el.add(art_layer);
+        box_el.add(origin_badge);
+        box_el.add(bottom_pill);
+        box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
             send_action(
                 cx,
                 AppAction::PlayLocalFile {
@@ -493,8 +481,8 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
                     path: play_path_art.clone(),
                 },
             );
-        }),
-    ));
+        }));
+    });
 
     let title_hit = poster_title_hit_button();
 
@@ -691,25 +679,12 @@ fn build_empty_state(app: &AninekoApp) -> view::AnyView {
         l.align_items = AlignSpec::Center;
     }))
     .children((
-        view::widget(
-            Stack::row(0.0)
-                .width(LengthSpec::Px(48.0))
-                .height(LengthSpec::Px(48.0))
-                .radius(RadiusTier::Full)
-                .surface(SemanticColorRole::Selected)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.justify_content = JustifySpec::Center;
-                }),
-        )
-        .children((view::widget(
-            IconGlyph::new(FOLDER_OPEN_ICON)
-                .size(24.0)
-                .style(NodeStyle {
-                    foreground: Some(SemanticColorRole::AccentOnSoft),
-                    ..NodeStyle::default()
-                }),
-        ),)),
+        icon_medallion(
+            FOLDER_OPEN_ICON,
+            SemanticColorRole::Selected,
+            SemanticColorRole::AccentOnSoft,
+            48.0,
+        ),
         view::widget(styled_text(
             heading,
             TypeRole::Section,

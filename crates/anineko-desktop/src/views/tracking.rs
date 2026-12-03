@@ -16,11 +16,13 @@ use nana_ui::runtime::{
 use nana_ui::theme::{TextWeight, TypeRole};
 
 use crate::capsule::{
-    CAPSULE_HEIGHT, CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_panel,
+    CAPSULE_HEIGHT, CapsuleTabItem, capsule_tab_bar, icon_medallion, status_dot, subtle_row,
+    surface_panel,
 };
 use crate::design::{
-    CLOCK_ICON, CLOSE_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, TRASH_ICON,
-    meta_text, muted_text, primary_button, secondary_button, styled_text,
+    CALENDAR_ICON, CLOCK_ICON, CLOSE_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON,
+    SPARKLES_ICON, TRASH_ICON, meta_text, muted_text, primary_button, secondary_button,
+    styled_text,
 };
 use crate::textures::poster_slot;
 use crate::views::{poster_rows, poster_tile, send_action};
@@ -165,21 +167,37 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 "当前已启用本地追番模式，离线收藏与播放进度自动保存在本机；登录 Bangumi 后可跨设备云同步。",
             )),
         ));
-        let login_btn = view::widget(primary_button("立即登录 Bangumi", ControlSize::Small))
-            .on_cx::<Activate>(|_, _, cx| {
+        let mut login_btn_w = primary_button("立即登录 Bangumi", ControlSize::Small);
+        {
+            let l = Arc::make_mut(&mut login_btn_w.style.layout);
+            l.flex_shrink = Some(0.0);
+            l.white_space = WhiteSpaceSpec::Nowrap;
+        }
+        let login_btn = view::widget(login_btn_w).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, AppAction::OpenBangumiAccountDialog);
         });
+        let auth_icon = icon_medallion(
+            SPARKLES_ICON,
+            SemanticColorRole::Selected,
+            SemanticColorRole::AccentOnSoft,
+            40.0,
+        );
         let auth_banner = view::widget(surface_panel(0.0).with_layout(|l| {
             l.padding_left = Some(LengthSpec::Px(18.0));
             l.padding_right = Some(LengthSpec::Px(18.0));
             l.padding_top = Some(LengthSpec::Px(14.0));
             l.padding_bottom = Some(LengthSpec::Px(14.0));
         }))
-        .children((view::widget(Stack::row(14.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.justify_content = JustifySpec::SpaceBetween;
-        }))
-        .children((auth_text, login_btn)),));
+        .children((view::widget(
+            Stack::row(14.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }),
+        )
+        .children((auth_icon, auth_text, login_btn)),));
         body_sections.push(auth_banner.into_any());
     }
 
@@ -223,10 +241,15 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             l.padding_top = Some(LengthSpec::Px(14.0));
             l.padding_bottom = Some(LengthSpec::Px(14.0));
         }))
-        .children((view::widget(Stack::row(14.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.justify_content = JustifySpec::SpaceBetween;
-        }))
+        .children((view::widget(
+            Stack::row(14.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }),
+        )
         .children((merge_text, merge_actions)),));
         body_sections.push(merge_banner.into_any());
     }
@@ -247,6 +270,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.align_items = AlignSpec::Center;
             }))
             .children((
+                icon_medallion(
+                    CALENDAR_ICON,
+                    SemanticColorRole::Selected,
+                    SemanticColorRole::AccentOnSoft,
+                    48.0,
+                ),
                 view::widget(styled_text(
                     format!("「{}」暂无番剧", app.selected_collection_tab.label_zh()),
                     TypeRole::Section,
@@ -290,7 +319,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.align_items = AlignSpec::Stretch;
                 l.padding_left = Some(LengthSpec::Px(24.0));
                 l.padding_right = Some(LengthSpec::Px(24.0));
-                l.padding_top = Some(LengthSpec::Px(4.0));
+                l.padding_top = Some(LengthSpec::Px(10.0));
                 l.padding_bottom = Some(LengthSpec::Px(28.0));
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
@@ -458,7 +487,7 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 let mut t = Thumbnail::new(poster_slot(sid))
                     .fit(ContentFit::Cover)
                     .label(entry.title.clone());
-                t.style.radius = Some(RadiusTier::Md);
+                t.style.radius = Some(RadiusTier::Sm);
                 {
                     let l = Arc::make_mut(&mut t.style.layout);
                     l.width = Some(LengthSpec::Px(48.0));
@@ -610,7 +639,7 @@ fn build_placeholder_rows() -> view::AnyView {
                 Stack::column(0.0)
                     .width(LengthSpec::Px(54.0))
                     .height(LengthSpec::Px(80.0))
-                    .radius(RadiusTier::Md)
+                    .radius(RadiusTier::Sm)
                     .surface(SemanticColorRole::Hover)
                     .with_layout(|l| {
                         l.flex_shrink = Some(0.0);
@@ -671,7 +700,7 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                 l.width = Some(LengthSpec::Px(54.0));
                 l.height = Some(LengthSpec::Px(80.0));
                 l.flex_shrink = Some(0.0);
-                thumb.style.radius = Some(RadiusTier::Md);
+                thumb.style.radius = Some(RadiusTier::Sm);
             }
 
             let mid = view::widget(Stack::column(6.0).with_layout(|l| {

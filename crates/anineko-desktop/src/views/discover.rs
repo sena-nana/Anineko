@@ -118,7 +118,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.align_items = AlignSpec::Stretch;
                 l.padding_left = Some(LengthSpec::Px(24.0));
                 l.padding_right = Some(LengthSpec::Px(24.0));
-                l.padding_top = Some(LengthSpec::Px(4.0));
+                l.padding_top = Some(LengthSpec::Px(10.0));
                 l.padding_bottom = Some(LengthSpec::Px(32.0));
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
@@ -651,7 +651,7 @@ fn shelf_more_button(
     on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, nana_ui::runtime::Button>) + Send + 'static,
 ) -> view::AnyView {
     let mut btn = ghost_button(label, ControlSize::Small);
-    btn.style.foreground = Some(SemanticColorRole::Accent);
+    btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
     btn.style.radius = Some(RadiusTier::Full);
     {
         let l = Arc::make_mut(&mut btn.style.layout);

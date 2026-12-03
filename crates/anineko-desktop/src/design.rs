@@ -179,14 +179,14 @@ pub(crate) fn ghost_button(label: impl Into<String>, size: ControlSize) -> Butto
     Button::new(label.into()).kind(ButtonKind::Ghost).size(size)
 }
 
-/// Step-1 solid azure blue pill CTA button (`AccentText` on `Accent`).
+/// Primary Halo pill CTA button (`AccentText` on `Accent`).
 pub(crate) fn primary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Primary)
         .size(size)
 }
 
-/// Step-2 soft azure-tinted pill button (`AccentOnSoft` on `Selected`).
+/// Restrained neutral pill button (`Text` on `Hover`/`Background` + `1px BorderSoft`).
 pub(crate) fn secondary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Subtle)

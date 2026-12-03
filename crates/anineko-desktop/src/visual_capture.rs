@@ -145,8 +145,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     shell.sync_textures(&gpu.gpu);
     let textures = shell.textures.registry();
 
-    let dark_clear = rgba(DARK_PALETTE.background);
-    let light_clear = rgba(LIGHT_PALETTE.background);
+    let dark_clear = rgba(DARK_PALETTE.header);
+    let light_clear = rgba(LIGHT_PALETTE.header);
 
     struct CaptureScenario {
         filename: &'static str,

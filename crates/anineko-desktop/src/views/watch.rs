@@ -43,7 +43,7 @@ use crate::capsule::{
 use crate::design::{
     CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON,
     CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON,
-    HDR_ICON, LAYOUT_GRID_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON,
+    HAIRLINE, HDR_ICON, LAYOUT_GRID_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON,
     PLAY_ICON, PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, VSR_ICON, body_text, hairline_divider,
     meta_text, muted_text, on_media_text, overlay_hit_button, primary_button, quiet_badge,
     secondary_button, styled_text, transport_icons,
@@ -1700,23 +1700,23 @@ fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
-/// Compact top-right capsule switcher toggling between single-line `列表` and 5-state `格子`.
+/// Compact top-right Nana capsule switcher toggling between single-line `列表` and 5-state `格子`.
 fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
     let make_pill = |target: EpisodeDisplayMode, icon: nana_ui::Icon| {
         let active = mode == target;
         let mut btn = Button::new(target.label_zh())
-            .kind(if active {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Ghost
-            })
+            .kind(ButtonKind::Ghost)
             .size(ControlSize::Small)
             .icon(icon)
             .icon_size(13.0);
         btn.style.radius = Some(RadiusTier::Full);
         if active {
-            btn.style.background = Some(SemanticColorRole::Accent);
-            btn.style.foreground = Some(SemanticColorRole::AccentText);
+            btn = btn.colors_from_style();
+            btn.style.background = Some(SemanticColorRole::Selected);
+            btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
+            btn.style.border = Some(SemanticColorRole::BorderSoft);
+            btn.style.interaction.hovered.background = Some(SemanticColorRole::SelectedHover);
+            btn.style.interaction.pressed.background = Some(SemanticColorRole::SelectedPressed);
         } else {
             btn.style.foreground = Some(SemanticColorRole::Muted);
         }
@@ -1728,6 +1728,9 @@ fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
             l.padding_right = Some(LengthSpec::Px(9.0));
             l.flex_shrink = Some(0.0);
             l.white_space = WhiteSpaceSpec::Nowrap;
+            if active {
+                l.border_width = Some(1.0);
+            }
         }
         view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::SetEpisodeDisplayMode(target));
@@ -2027,28 +2030,51 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
         SemanticColorRole::Subtle
     };
 
-    view::widget(
-        Stack::row(6.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(36.0))
-            .surface(row_surface)
-            .radius(RadiusTier::Md)
-            .with_layout(|l| {
-                l.min_height = Some(LengthSpec::Px(36.0));
-                l.max_height = Some(LengthSpec::Px(36.0));
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(7.0));
-                l.padding_right = Some(LengthSpec::Px(6.0));
-                l.padding_top = Some(LengthSpec::Px(0.0));
-                l.padding_bottom = Some(LengthSpec::Px(0.0));
-                l.overflow_x = OverflowSpec::Hidden;
-                l.overflow_y = OverflowSpec::Hidden;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((leading_icon, middle_slot, trailing_actions))
-    .into_any()
+    let mut row_stack = Stack::row(6.0)
+        .width(LengthSpec::Fill)
+        .height(LengthSpec::Px(36.0))
+        .surface(row_surface)
+        .radius(RadiusTier::Md)
+        .with_layout(|l| {
+            l.position = PositionSpec::Relative;
+            l.min_height = Some(LengthSpec::Px(36.0));
+            l.max_height = Some(LengthSpec::Px(36.0));
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.align_items = AlignSpec::Center;
+            l.padding_left = Some(LengthSpec::Px(10.0));
+            l.padding_right = Some(LengthSpec::Px(6.0));
+            l.padding_top = Some(LengthSpec::Px(0.0));
+            l.padding_bottom = Some(LengthSpec::Px(0.0));
+            l.overflow_x = OverflowSpec::Hidden;
+            l.overflow_y = OverflowSpec::Hidden;
+            l.flex_shrink = Some(0.0);
+        });
+    if active {
+        row_stack = row_stack.border(SemanticColorRole::BorderSoft, HAIRLINE);
+    }
+
+    view::widget(row_stack)
+        .with(|row| {
+            if active {
+                row.add(view::widget(
+                    Stack::row(0.0)
+                        .width(LengthSpec::Px(3.0))
+                        .height(LengthSpec::Px(16.0))
+                        .radius(RadiusTier::Full)
+                        .surface(SemanticColorRole::Accent)
+                        .with_layout(|l| {
+                            l.position = PositionSpec::Absolute;
+                            l.offset_left = Some(LengthSpec::Px(0.0));
+                            l.offset_top = Some(LengthSpec::Px(10.0));
+                            l.pointer_events = Some(PointerEventsSpec::None);
+                        }),
+                ));
+            }
+            row.add(leading_icon);
+            row.add(middle_slot);
+            row.add(trailing_actions);
+        })
+        .into_any()
 }
 
 fn compact_episode_icon_btn(

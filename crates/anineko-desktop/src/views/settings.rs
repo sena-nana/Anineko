@@ -139,14 +139,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             group_row(
                 settings_row("色彩主题")
                     .hint(Some(Arc::from(
-                        "切换 Anineko 晴空蓝浅色 / 深石板深色外观，所有胶囊与海报即时适配",
+                        "切换 Anineko NanaDesign（Fluent 2 × Halo）浅色 / 深色外观，所有控件与海报即时适配",
                     )))
                     .control(theme_pills),
             ),
             group_row(
                 settings_row("窗口背景材质")
                     .hint(Some(Arc::from(
-                        "Windows 窗口当前使用 DX12 原生不透明呈现，确保拖动窗口与视频播放顺滑不卡顿",
+                        "支持 Windows 11 原生 Mica / Acrylic 壳层半透明材质，或切换纯色不透明以获得零透明开销呈现",
                     )))
                     .control(material_select),
             ),

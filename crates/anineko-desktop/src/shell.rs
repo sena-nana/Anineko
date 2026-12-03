@@ -26,16 +26,16 @@ use anineko_app::{
 };
 use anineko_core::{
     AppPaths, BangumiSubject, CollectionStatus, RssRuleAction, RssRuleKind, StorageIntent,
-    StreamingSourceConfig, StreamingSourceKind, ThemePreference,
+    StreamingSourceConfig, StreamingSourceKind, ThemePreference, WindowMaterialPreference,
 };
 use nana_ui::runtime::view::{self, IntoView, Signal, signal, switch, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
     ContentFit, ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton,
-    IconGlyph, JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayHost,
-    PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier, RuntimeDocument,
-    SemanticColorRole, StableNodeId, Stack, TextChanged, TextInput, TextSubmitted, Thumbnail,
-    Toast, ToastDismissed, ToastStack, ToastTone, View, WhiteSpaceSpec,
+    IconGlyph, JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverflowSpec,
+    OverlayHost, PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier,
+    RuntimeDocument, SemanticColorRole, StableNodeId, Stack, TextChanged, TextInput,
+    TextSubmitted, Thumbnail, Toast, ToastDismissed, ToastStack, ToastTone, View, WhiteSpaceSpec,
 };
 use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{
@@ -162,6 +162,8 @@ pub(crate) struct AninekoShell {
     pub(crate) textures: TextureStore,
     compiled_theme: Arc<CompiledTheme>,
     chrome_visible: Signal<bool>,
+    root_shell: Entity<Stack>,
+    primary_workspace: Entity<Stack>,
     title_leading_host: StableNodeId,
     title_trailing_host: StableNodeId,
     sidebar_host: StableNodeId,
@@ -303,7 +305,10 @@ impl AninekoShell {
                         source_dialog_entity,
                         rss_dialog_entity,
                     ),
-                    toast_entity,
+                    (
+                        toast_entity,
+                        (root_shell_entity, primary_workspace_entity),
+                    ),
                 ),
             ),
         ) = document.context_mut().mount_view_root(doc_id, || {
@@ -328,6 +333,8 @@ impl AninekoShell {
             let source_dialog_ref = view::entity_ref::<Dialog>();
             let rss_dialog_ref = view::entity_ref::<Dialog>();
             let toast_ref = view::entity_ref::<ToastStack>();
+            let root_shell_ref = view::entity_ref::<Stack>();
+            let primary_workspace_ref = view::entity_ref::<Stack>();
 
             let leading_slot = view::widget(Stack::row(0.0).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -347,7 +354,7 @@ impl AninekoShell {
                 .placeholder("搜索 Bangumi 番剧… Enter / Ctrl+K")
                 .size(ControlSize::Small);
             search_field.style.radius = Some(RadiusTier::Full);
-            search_field.style.background = Some(SemanticColorRole::Background);
+            search_field.style.background = Some(SemanticColorRole::Surface);
             search_field.style.border = Some(SemanticColorRole::BorderSoft);
             search_field.style.control_padding_x = None;
             {
@@ -406,21 +413,15 @@ impl AninekoShell {
             .center(title_center)
             .trailing(trailing_slot);
 
+            // Seamless transparent titlebar over the unified pale-blue translucent L-frame
             let top_header_bar = view::widget(
                 Stack::row(0.0)
                     .width(LengthSpec::Fill)
-                    .surface(SemanticColorRole::Header)
-                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
                     .with_layout(|l| {
                         l.padding_top = Some(LengthSpec::Px(4.0));
                         l.padding_bottom = Some(LengthSpec::Px(4.0));
                         l.flex_shrink = Some(0.0);
                         l.align_items = AlignSpec::Center;
-                        l.border_sides.top_width = Some(0.0);
-                        l.border_sides.left_width = Some(0.0);
-                        l.border_sides.right_width = Some(0.0);
-                        l.theme.border_bottom_width =
-                            Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
                     }),
             )
             .visible(chrome_visible_sig)
@@ -440,8 +441,10 @@ impl AninekoShell {
             .visible(chrome_visible_sig)
             .node_ref(sidebar_ref);
 
-            // Right primary page workspace
-            let primary_body = view::widget(
+            // Right primary page workspace (luminous translucent glass over Mica/Acrylic in normal
+            // window mode with a Fluent top-left corner; opaque Background in fullscreen/PiP).
+            let framed_workspace = !app.is_special_watch_viewport();
+            let primary_body_stack = apply_workspace_frame_style(
                 Stack::column(0.0)
                     .width(LengthSpec::Fill)
                     .height(LengthSpec::Fill)
@@ -451,8 +454,13 @@ impl AninekoShell {
                         l.min_height = Some(LengthSpec::Px(0.0));
                         l.align_items = AlignSpec::Stretch;
                     }),
-            )
-            .node_ref(primary_ref);
+                framed_workspace,
+                appearance,
+                app.settings.window_material,
+            );
+            let primary_body = view::widget(primary_body_stack)
+                .entity_ref(primary_workspace_ref)
+                .node_ref(primary_ref);
 
             let main_row = view::widget(
                 Stack::row(0.0)
@@ -605,17 +613,24 @@ impl AninekoShell {
             toast_corner.style.layout_mut().z_index = Some(1200);
             let toast_view = view::widget(toast_corner).entity_ref(toast_ref);
 
-            let root = view::widget(
-                Stack::column(0.0)
-                    .width(LengthSpec::Fill)
-                    .height(LengthSpec::Fill)
-                    .surface(SemanticColorRole::Background)
-                    .with_layout(|l| {
-                        l.position = PositionSpec::Relative;
-                        l.align_items = AlignSpec::Stretch;
-                    }),
-            )
-            .children((top_header_bar, main_row, overlay_view, toast_view));
+            let initial_material = app.settings.window_material;
+            let chrome_paint = theme::chrome_backdrop_paint(appearance, initial_material);
+            let mut root_stack = Stack::column(0.0)
+                .width(LengthSpec::Fill)
+                .height(LengthSpec::Fill)
+                .with_layout(move |l| {
+                    l.position = PositionSpec::Relative;
+                    l.align_items = AlignSpec::Stretch;
+                    if let Some(bg) = chrome_paint {
+                        l.paint_colors.background = Some(bg);
+                    }
+                });
+            if chrome_paint.is_none() {
+                root_stack = root_stack.surface(SemanticColorRole::Header);
+            }
+            let root = view::widget(root_stack)
+                .entity_ref(root_shell_ref)
+                .children((top_header_bar, main_row, overlay_view, toast_view));
 
             view::with_refs(
                 root,
@@ -647,7 +662,7 @@ impl AninekoShell {
                             source_dialog_ref,
                             rss_dialog_ref,
                         ),
-                        toast_ref,
+                        (toast_ref, (root_shell_ref, primary_workspace_ref)),
                     ),
                 ),
             )
@@ -659,6 +674,8 @@ impl AninekoShell {
             textures: TextureStore::new(),
             compiled_theme,
             chrome_visible: chrome_visible_sig,
+            root_shell: root_shell_entity,
+            primary_workspace: primary_workspace_entity,
             title_leading_host: leading_host,
             title_trailing_host: trailing_host,
             sidebar_host,
@@ -798,7 +815,8 @@ impl AninekoShell {
             });
     }
 
-    /// Reinstalls Anineko's compiled Clear Azure Blue `ThemeDefinition` for the current appearance.
+    /// Reinstalls Anineko's compiled NanaDesign `ThemeDefinition` for the current appearance
+    /// and syncs titlebar chrome translucency with `window_material`.
     pub(crate) fn install_theme(&mut self) -> Result<(), FrameworkError> {
         let appearance = resolve_theme(self.app.settings.theme);
         let compiled = compile_anineko_theme(appearance);
@@ -806,6 +824,33 @@ impl AninekoShell {
             .context_mut()
             .set_theme_tokens(Arc::clone(&compiled))?;
         self.compiled_theme = compiled;
+        let chrome_paint =
+            theme::chrome_backdrop_paint(appearance, self.app.settings.window_material);
+        let framed_workspace = !self.app.is_special_watch_viewport();
+        let material = self.app.settings.window_material;
+        self.document
+            .context_mut()
+            .update_component(self.root_shell, |root, _| {
+                let mut style = root.node_style();
+                if let Some(bg) = chrome_paint {
+                    style.background = None;
+                    Arc::make_mut(&mut style.layout).paint_colors.background = Some(bg);
+                } else {
+                    style.background = Some(SemanticColorRole::Header);
+                    Arc::make_mut(&mut style.layout).paint_colors.background = None;
+                }
+                *root = root.clone().style(style);
+            })?;
+        self.document
+            .context_mut()
+            .update_component(self.primary_workspace, |ws, _| {
+                *ws = apply_workspace_frame_style(
+                    ws.clone(),
+                    framed_workspace,
+                    appearance,
+                    material,
+                );
+            })?;
         Ok(())
     }
 
@@ -816,6 +861,7 @@ impl AninekoShell {
         let prev_viewport_mode = self.app.watch_viewport_mode;
         let prev_playback_state = self.app.playback.state;
         let prev_theme = self.app.settings.theme;
+        let prev_material = self.app.settings.window_material;
         let prev_palette = self.app.command_palette_open;
         let prev_dialog = self.app.new_download_dialog_open;
         let prev_add_lib_dialog = self.app.add_library_dialog_open;
@@ -967,8 +1013,15 @@ impl AninekoShell {
                 self.watch_overlay_hide_at = Some(Instant::now() + WATCH_OVERLAY_IDLE_HIDE);
             }
         }
-        self.chrome_visible
-            .set(!self.app.is_special_watch_viewport());
+        let special_viewport = self.app.is_special_watch_viewport();
+        let appearance = resolve_theme(self.app.settings.theme);
+        let material = self.app.settings.window_material;
+        self.chrome_visible.set(!special_viewport);
+        self.document
+            .context_mut()
+            .update_component(self.primary_workspace, |ws, _| {
+                *ws = apply_workspace_frame_style(ws.clone(), !special_viewport, appearance, material);
+            })?;
 
         let state_crossed_notice_boundary = (prev_playback_state != self.app.playback.state)
             && (matches!(
@@ -993,7 +1046,9 @@ impl AninekoShell {
                 .set(self.app.bangumi_oauth_client_id.clone());
         }
 
-        if self.app.settings.theme != prev_theme {
+        if self.app.settings.theme != prev_theme
+            || self.app.settings.window_material != prev_material
+        {
             self.install_theme()?;
         }
 
@@ -1599,6 +1654,7 @@ impl AninekoShell {
             route: self.app.route,
             previous_route: self.app.previous_route,
             active_dl_count: self.app.active_download_count(),
+            appearance,
         };
 
         let leading_view = build_top_leading(&self.app);
@@ -2621,11 +2677,69 @@ impl RuntimeProgram for AninekoShell {
         Some(theme::palette(self.theme_mode()).background)
     }
 
+    fn startup_window_material_mode() -> MaterialEffect {
+        MaterialEffect::Mica
+    }
+
     fn window_material_mode(&self) -> MaterialEffect {
-        // The root container paints an opaque `SemanticColorRole::Background` canvas,
-        // so requesting Mica/Acrylic only incurs DWM glass/redirection overhead (and
-        // severe drag lag on non-DX12 fallback backends) without visible translucency.
-        MaterialEffect::Solid
+        match self.app.settings.window_material {
+            WindowMaterialPreference::Mica => MaterialEffect::Mica,
+            WindowMaterialPreference::Acrylic => MaterialEffect::Acrylic,
+            WindowMaterialPreference::Solid => MaterialEffect::Solid,
+        }
+    }
+}
+
+fn apply_workspace_frame_style(
+    stack: Stack,
+    framed: bool,
+    appearance: ThemeAppearance,
+    material: WindowMaterialPreference,
+) -> Stack {
+    if framed {
+        let mut style = stack
+            .node_style()
+            .corner_radii([Some(RadiusTier::Lg), None, None, None])
+            .border(SemanticColorRole::BorderSoft, HAIRLINE);
+        if let Some(bg) = theme::workspace_backdrop_paint(appearance, material) {
+            style.background = None;
+            Arc::make_mut(&mut style.layout).paint_colors.background = Some(bg);
+        } else {
+            style.background = Some(SemanticColorRole::Background);
+            Arc::make_mut(&mut style.layout).paint_colors.background = None;
+        }
+        stack
+            .style(style)
+            .with_layout(|l| {
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.border_sides.top_width = None;
+                l.border_sides.left_width = None;
+                l.border_sides.right_width = Some(0.0);
+                l.border_sides.bottom_width = Some(0.0);
+                l.theme.border_top_width =
+                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
+                l.theme.border_left_width =
+                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
+            })
+    } else {
+        let mut style = stack.node_style();
+        style.clear_corners();
+        style.background = Some(SemanticColorRole::Background);
+        style.border = None;
+        let l = Arc::make_mut(&mut style.layout);
+        l.paint_colors.background = None;
+        l.overflow_x = OverflowSpec::Visible;
+        l.overflow_y = OverflowSpec::Visible;
+        l.border_width = None;
+        l.theme.border_width = None;
+        l.theme.border_top_width = None;
+        l.theme.border_left_width = None;
+        l.border_sides.top_width = Some(0.0);
+        l.border_sides.left_width = Some(0.0);
+        l.border_sides.right_width = Some(0.0);
+        l.border_sides.bottom_width = Some(0.0);
+        stack.style(style)
     }
 }
 
@@ -2782,7 +2896,7 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
             .surface(if assumed_logged_in {
                 SemanticColorRole::Selected
             } else {
-                SemanticColorRole::Subtle
+                SemanticColorRole::Surface
             })
             .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
@@ -4479,7 +4593,7 @@ mod tests {
         let is_button_kind = |kind: &nana_ui::runtime::NodeKind| matches!(kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "button");
 
         // 1. Sidebar active & inactive overlay hit buttons:
-        //    Active pill_row has background == Accent; its child hit_btn must NOT paint an opaque hover fill.
+        //    Active nav_row has background == Selected; its child hit_btn must NOT paint an opaque hover fill.
         {
             let world = shell.document.context().world();
             let nodes = world.extract_document(shell.document.document());
@@ -4493,7 +4607,7 @@ mod tests {
                     continue;
                 };
                 if style.layout.position != PositionSpec::Absolute
-                    || style.radius != Some(RadiusTier::Full)
+                    || style.radius != Some(RadiusTier::Md)
                 {
                     continue;
                 }
@@ -4503,10 +4617,13 @@ mod tests {
                 let Some(parent_style) = world.node_style(parent_id) else {
                     continue;
                 };
-                if parent_style.layout.height != Some(LengthSpec::Px(38.0)) {
+                if parent_style.layout.height != Some(LengthSpec::Px(36.0)) {
                     continue;
                 }
-                if parent_style.background == Some(SemanticColorRole::Accent) {
+                if matches!(
+                    parent_style.background,
+                    Some(SemanticColorRole::Selected | SemanticColorRole::Surface)
+                ) {
                     active_sidebar_hits += 1;
                     assert!(
                         style.interaction.hovered.background.is_none(),
@@ -4550,21 +4667,34 @@ mod tests {
                             style.interaction.hovered.background.is_none(),
                             "{label}: poster_hit must not paint solid hovered.background"
                         );
+                        assert!(
+                            style.interaction.hovered.background_mix.is_none(),
+                            "{label}: poster_hit must not paint blue hover mask"
+                        );
                         assert!(style.interaction.pressed.background.is_none());
+                        assert!(style.interaction.pressed.background_mix.is_none());
                         assert!(style.interaction.focused.background.is_none());
-                        assert!(style.interaction.hovered.background_mix.is_some());
-                        assert_eq!(
-                            style.interaction.hovered.border,
-                            Some(SemanticColorRole::Accent)
+                        assert!(
+                            style.interaction.hovered.border_mix.is_some(),
+                            "{label}: poster_hit must show Fluent rim border on hover"
                         );
                     }
                     Some(RadiusTier::Sm) => {
+                        // Exclude sidebar rows (height 36px on parent)
+                        if let Some(pid) = node.parent
+                            && let Some(pstyle) = world.node_style(pid)
+                            && pstyle.layout.height == Some(LengthSpec::Px(36.0))
+                        {
+                            continue;
+                        }
                         title_hits += 1;
                         assert!(
                             style.interaction.hovered.background.is_none(),
                             "{label}: title_hit must not paint solid hovered.background"
                         );
+                        assert!(style.interaction.hovered.background_mix.is_none());
                         assert!(style.interaction.pressed.background.is_none());
+                        assert!(style.interaction.pressed.background_mix.is_none());
                         assert!(style.interaction.focused.background.is_none());
                     }
                     _ => {}
@@ -4608,20 +4738,20 @@ mod tests {
     }
 
     #[test]
-    fn window_presentation_policy_uses_dx12_steady_solid_path() {
+    fn window_presentation_policy_wires_mica_acrylic_and_solid_materials() {
         assert_eq!(
             AninekoShell::gpu_backend_policy(),
             GpuBackendPolicy::CompositionCapable
         );
         assert_eq!(
             AninekoShell::startup_window_material_mode(),
-            MaterialEffect::Solid
+            MaterialEffect::Mica
         );
 
         let mut mica_app = AninekoApp::default();
         mica_app.settings.window_material = anineko_core::WindowMaterialPreference::Mica;
         let mica_shell = AninekoShell::mount(mica_app).expect("mount shell with mica pref");
-        assert_eq!(mica_shell.window_material_mode(), MaterialEffect::Solid);
+        assert_eq!(mica_shell.window_material_mode(), MaterialEffect::Mica);
         assert_eq!(
             mica_shell.startup_takeover(),
             nana_ui::StartupTakeover::Immediate
@@ -4633,7 +4763,12 @@ mod tests {
         acrylic_app.settings.window_material = anineko_core::WindowMaterialPreference::Acrylic;
         let mut acrylic_shell =
             AninekoShell::mount(acrylic_app).expect("mount shell with acrylic pref");
-        assert_eq!(acrylic_shell.window_material_mode(), MaterialEffect::Solid);
+        assert_eq!(acrylic_shell.window_material_mode(), MaterialEffect::Acrylic);
+
+        let mut solid_app = AninekoApp::default();
+        solid_app.settings.window_material = anineko_core::WindowMaterialPreference::Solid;
+        let solid_shell = AninekoShell::mount(solid_app).expect("mount shell with solid pref");
+        assert_eq!(solid_shell.window_material_mode(), MaterialEffect::Solid);
 
         let moved = acrylic_shell.handle_window_event(WindowEvent::Moved {
             id: WindowId::PRIMARY,

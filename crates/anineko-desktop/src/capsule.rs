@@ -1,40 +1,41 @@
-//! Anineko's native Clear Azure Blue Capsule primitives and Left Navigation Sidebar.
+//! Anineko's NanaDesign primitives and Left Navigation Sidebar (Windows Fluent 2 × Halo).
 //!
 //! Provides:
-//! - [`surface_panel`]: clean `Lg` (`15px`) rounded `Surface` panel with `1px BorderSoft` border.
-//! - [`subtle_row`]: soft `Subtle` `Md`-rounded interior row (`4-6px` list cadence).
-//! - [`capsule_tab_bar`]: horizontal full-pill tab strip where the active entry renders as a
-//!   lively solid azure blue pill (`AccentText` on `Accent`) and inactive entries stay crisp.
-//! - [`filter_pill`]: interactive full-pill filter button (azure blue solid when selected,
-//!   crisp `Surface` pill with soft border when unselected).
-//! - [`accent_pill_badge`]: full-pill azure blue badge (`solid` or soft `Selected` tint).
-//! - [`build_nav_sidebar`]: clean `180px` left navigation column (`Subtle` surface + `1px` right
-//!   hairline) with icon + readable label for all 4 Animeko entries (`我的追番`, `找番`, `缓存`
-//!   with playful numeric pill badge, footer `设置`) and solid azure blue capsule active state.
+//! - [`surface_panel`]: crisp `Lg` (`12px` Squircle) `Surface` panel with `1px BorderSoft` border.
+//! - [`subtle_row`]: soft `Subtle` `Md` (`8px` Squircle) interior row.
+//! - [`capsule_tab_bar`]: horizontal Fluent segmented strip (`Md` `8px` Squircle plate) where the
+//!   active tab uses soft Halo `Selected` + `AccentOnSoft` + `1px BorderSoft` (`Sm` `6px`).
+//! - [`filter_pill`]: Halo tactile full-pill filter button (`Selected` + `AccentOnSoft` + `Border`
+//!   when active, crisp `Surface` + `BorderSoft` when inactive).
+//! - [`accent_pill_badge`]: full-pill badge (`solid` or soft `Selected` tint).
+//! - [`build_nav_sidebar`]: translucent-ready `180px` left navigation column with `Sm` (`6px`)
+//!   Fluent items, soft `Selected` active surface, and a crisp `3px` vertical Accent indicator.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anineko_app::{AppAction, Route};
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, IconGlyph, JustifySpec, LengthSpec, NodeStyle,
-    PointerEventsSpec, PositionSpec, RadiusTier, SemanticColorRole, Stack, Text, ViewContext,
-    WhiteSpaceSpec,
+    Activate, AlignSpec, Button, ControlSize, Easing, IconGlyph, JustifySpec, LengthSpec,
+    NodeStyle, PaintTransform, PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier,
+    SemanticColorRole, Stack, Text, ViewContext, WhiteSpaceSpec,
 };
-use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
-use nana_ui::{ButtonKind, Icon};
+use nana_ui::theme::{TextWeight, TypeRole};
+use nana_ui::{ButtonKind, Icon, ThemeAppearance};
 
 use crate::design::{
     CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, SETTINGS_ICON,
     overlay_hit_button, styled_text,
 };
+use crate::theme::NANA_SNAPPY;
 use crate::views::send_action;
 
 /// Clean left navigation sidebar width (`180px`).
 pub(crate) const SIDEBAR_WIDTH: f32 = 180.0;
 
-/// Standard horizontal capsule tab height (`30px` pill + `2 * (3px pad + 1px border) = 38px`).
-pub(crate) const CAPSULE_ENTRY_HEIGHT: f32 = 30.0;
+/// Standard horizontal segmented tab height (`28px` entry + `2 * (3px pad + 1px border) = 36px`).
+pub(crate) const CAPSULE_ENTRY_HEIGHT: f32 = 28.0;
 pub(crate) const CAPSULE_PADDING: f32 = 3.0;
 pub(crate) const CAPSULE_HEIGHT: f32 = CAPSULE_ENTRY_HEIGHT + 2.0 * (CAPSULE_PADDING + 1.0);
 
@@ -44,7 +45,7 @@ pub(crate) fn full_pill_radii() -> [LengthSpec; 4] {
     [LengthSpec::Percent(50.0); 4]
 }
 
-/// Clean full-pill container plate (`Surface` fill + `1px BorderSoft` hairline, no heavy float).
+/// Clean Nana segmented capsule plate (`Surface` fill + `1px BorderSoft` hairline, `RadiusTier::Full`).
 #[must_use]
 pub(crate) fn capsule_strip(gap: f32) -> Stack {
     Stack::row(gap)
@@ -57,7 +58,7 @@ pub(crate) fn capsule_strip(gap: f32) -> Stack {
         })
 }
 
-/// Clean `Lg` (`15px`) rounded `Surface` panel with `1px BorderSoft` stroke.
+/// Clean `Lg` (`12px` Squircle) `Surface` panel with `1px BorderSoft` stroke.
 #[must_use]
 pub(crate) fn surface_panel(gap: f32) -> Stack {
     Stack::column(gap)
@@ -71,7 +72,7 @@ pub(crate) fn surface_panel(gap: f32) -> Stack {
         })
 }
 
-/// Soft interior row inside a `Surface` panel (`Subtle` fill, `Md` 11px radius).
+/// Soft interior row inside a `Surface` panel (`Subtle` fill, `Md` `8px` Squircle radius).
 #[must_use]
 pub(crate) fn subtle_row(gap: f32, pad_x: f32, pad_y: f32) -> Stack {
     Stack::row(gap)
@@ -120,7 +121,7 @@ pub(crate) fn warning_pill_badge(label: impl Into<String>) -> view::AnyView {
         l.padding_top = Some(LengthSpec::Px(2.0));
         l.padding_bottom = Some(LengthSpec::Px(2.0));
         l.flex_shrink = Some(0.0);
-        l.paint_colors.background = Some(crate::theme::paint_rgba([0.96, 0.62, 0.04, 0.16]));
+        l.paint_colors.background = Some(crate::theme::paint_rgba([0.76, 0.51, 0.0, 0.14]));
     }))
     .children((view::widget(text),))
     .into_any()
@@ -144,13 +145,13 @@ pub(crate) fn emerald_pill_badge(label: impl Into<String>) -> view::AnyView {
         l.padding_top = Some(LengthSpec::Px(2.0));
         l.padding_bottom = Some(LengthSpec::Px(2.0));
         l.flex_shrink = Some(0.0);
-        l.paint_colors.background = Some(crate::theme::paint_rgba([0.06, 0.72, 0.50, 0.16]));
+        l.paint_colors.background = Some(crate::theme::paint_rgba([0.04, 0.50, 0.36, 0.14]));
     }))
     .children((view::widget(text),))
     .into_any()
 }
 
-/// Single full-pill azure blue badge (`solid`: `AccentText` on `Accent`; soft: `AccentOnSoft` on `Selected`).
+/// Single full-pill Halo badge (`solid`: `AccentText` on `Accent`; soft: `AccentOnSoft` on `Selected`).
 pub(crate) fn accent_pill_badge(label: impl Into<String>, solid: bool) -> view::AnyView {
     let bg = if solid {
         SemanticColorRole::Accent
@@ -183,10 +184,10 @@ pub(crate) fn accent_pill_badge(label: impl Into<String>, solid: bool) -> view::
     .into_any()
 }
 
-/// Callback invoked when a [`Button`] inside a capsule tab bar is activated.
+/// Callback invoked when a [`Button`] inside a segmented tab bar is activated.
 pub(crate) type ButtonActivateCb = Box<dyn Fn(&mut ViewContext<'_, Button>) + Send + 'static>;
 
-/// Descriptor for one tab inside a horizontal Anineko capsule tab bar.
+/// Descriptor for one tab inside a horizontal Anineko segmented tab bar.
 pub(crate) struct CapsuleTabItem {
     pub label: String,
     pub icon: Option<Icon>,
@@ -194,15 +195,15 @@ pub(crate) struct CapsuleTabItem {
     pub on_select: ButtonActivateCb,
 }
 
-/// Horizontal full-pill azure blue capsule tab bar (`Surface` plate, `1px BorderSoft` border).
+/// Horizontal Fluent segmented tab bar (`Surface` `Md` plate, `1px BorderSoft` border).
 ///
-/// The active tab renders as a lively solid azure blue full pill (`AccentText` on `Accent`);
-/// inactive tabs stay crisp compact pills on the plate with subtle hover.
+/// The active tab renders with soft Halo `Selected` fill, `AccentOnSoft` foreground, and
+/// `1px BorderSoft` stroke (`Sm` concentric corners); inactive tabs stay crisp on the plate.
 pub(crate) fn capsule_tab_bar(items: Vec<CapsuleTabItem>) -> view::AnyView {
     capsule_tab_bar_inner(items, false)
 }
 
-/// Full-width horizontal capsule tab bar where all tabs share equal width (ideal for Watch right panel).
+/// Full-width horizontal segmented tab bar where all tabs share equal width.
 pub(crate) fn capsule_tab_bar_fill(items: Vec<CapsuleTabItem>) -> view::AnyView {
     capsule_tab_bar_inner(items, true)
 }
@@ -223,29 +224,35 @@ fn capsule_tab_bar_inner(items: Vec<CapsuleTabItem>, fill_width: bool) -> view::
         .with(|row| {
             for item in items {
                 let mut btn = Button::new(item.label)
-                    .kind(if item.active {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Ghost
-                    })
+                    .kind(ButtonKind::Ghost)
                     .size(ControlSize::Small);
                 if let Some(ic) = item.icon {
                     btn = btn.icon(ic);
                 }
-                btn.style.radius = Some(RadiusTier::Full);
                 if item.active {
-                    btn.style.background = Some(SemanticColorRole::Accent);
-                    btn.style.foreground = Some(SemanticColorRole::AccentText);
+                    btn = btn.colors_from_style();
+                    btn.style.radius = Some(RadiusTier::Full);
+                    btn.style.background = Some(SemanticColorRole::Selected);
+                    btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
+                    btn.style.border = Some(SemanticColorRole::BorderSoft);
+                    btn.style.interaction.hovered.background =
+                        Some(SemanticColorRole::SelectedHover);
+                    btn.style.interaction.pressed.background =
+                        Some(SemanticColorRole::SelectedPressed);
                 } else {
+                    btn.style.radius = Some(RadiusTier::Full);
                     btn.style.foreground = Some(SemanticColorRole::Muted);
                 }
                 {
                     let l = Arc::make_mut(&mut btn.style.layout);
                     l.height = Some(LengthSpec::Px(CAPSULE_ENTRY_HEIGHT));
                     l.min_height = Some(LengthSpec::Px(CAPSULE_ENTRY_HEIGHT));
-                    l.padding_left = Some(LengthSpec::Px(12.0));
-                    l.padding_right = Some(LengthSpec::Px(12.0));
+                    l.padding_left = Some(LengthSpec::Px(11.0));
+                    l.padding_right = Some(LengthSpec::Px(11.0));
                     l.white_space = WhiteSpaceSpec::Nowrap;
+                    if item.active {
+                        l.border_width = Some(1.0);
+                    }
                     if fill_width {
                         l.flex_grow = Some(1.0);
                         l.flex_basis = Some(LengthSpec::Px(0.0));
@@ -262,27 +269,61 @@ fn capsule_tab_bar_inner(items: Vec<CapsuleTabItem>, fill_width: bool) -> view::
         .into_any()
 }
 
-/// Interactive full-pill filter button (solid azure blue when selected, crisp `Surface` pill when unselected).
+/// Warm circular icon medallion used in onboarding banners and empty states.
+pub(crate) fn icon_medallion(
+    icon: Icon,
+    bg: SemanticColorRole,
+    fg: SemanticColorRole,
+    size: f32,
+) -> view::AnyView {
+    view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(size))
+            .height(LengthSpec::Px(size))
+            .radius(RadiusTier::Full)
+            .surface(bg)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((view::widget(
+        IconGlyph::new(icon)
+            .size((size * 0.48).round())
+            .style(NodeStyle {
+                foreground: Some(fg),
+                ..NodeStyle::default()
+            }),
+    ),))
+    .into_any()
+}
+
+/// Interactive Halo full-pill filter button (soft `Selected` + `AccentOnSoft` + `Border` when
+/// selected, crisp `Surface` + `BorderSoft` when unselected, with snappy hover lift).
 pub(crate) fn filter_pill(
     label: impl Into<String>,
     selected: bool,
     on_click: impl Fn(&mut ViewContext<'_, Button>) + Send + 'static,
 ) -> view::AnyView {
     let mut btn = Button::new(label.into())
-        .kind(if selected {
-            ButtonKind::Primary
-        } else {
-            ButtonKind::Ghost
-        })
+        .kind(ButtonKind::Ghost)
         .size(ControlSize::Small);
     btn.style.radius = Some(RadiusTier::Full);
     if selected {
-        btn.style.background = Some(SemanticColorRole::Accent);
-        btn.style.foreground = Some(SemanticColorRole::AccentText);
+        btn = btn.colors_from_style();
+        btn.style.background = Some(SemanticColorRole::Selected);
+        btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
+        btn.style.border = Some(SemanticColorRole::Border);
+        btn.style.interaction.hovered.background = Some(SemanticColorRole::SelectedHover);
+        btn.style.interaction.pressed.background = Some(SemanticColorRole::SelectedPressed);
     } else {
         btn.style.background = Some(SemanticColorRole::Surface);
         btn.style.foreground = Some(SemanticColorRole::Muted);
         btn.style.border = Some(SemanticColorRole::BorderSoft);
+        btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
+        btn.style.interaction.hovered.border = Some(SemanticColorRole::BorderStrong);
     }
     {
         let l = Arc::make_mut(&mut btn.style.layout);
@@ -292,13 +333,27 @@ pub(crate) fn filter_pill(
         l.padding_right = Some(LengthSpec::Px(12.0));
         l.flex_shrink = Some(0.0);
         l.white_space = WhiteSpaceSpec::Nowrap;
-        if !selected {
-            l.border_width = Some(1.0);
-        }
+        l.border_width = Some(1.0);
     }
 
     view::widget(btn)
         .on_cx::<Activate>(move |_, _, cx| on_click(cx))
+        .on_cx::<PointerHoverChanged>(|_, ev, cx| {
+            let scale = if ev.hovered { 1.025_f32 } else { 1.0_f32 };
+            cx.transition()
+                .transform(PaintTransform {
+                    a: scale,
+                    d: scale,
+                    ..PaintTransform::IDENTITY
+                })
+                .duration(Duration::from_millis(if ev.hovered { 170 } else { 130 }))
+                .ease(if ev.hovered {
+                    NANA_SNAPPY
+                } else {
+                    Easing::EaseOutCubic
+                })
+                .start();
+        })
         .into_any()
 }
 
@@ -308,6 +363,7 @@ pub(crate) struct NavSidebarSnapshot {
     pub route: Route,
     pub previous_route: Route,
     pub active_dl_count: usize,
+    pub appearance: ThemeAppearance,
 }
 
 impl NavSidebarSnapshot {
@@ -317,14 +373,15 @@ impl NavSidebarSnapshot {
     }
 }
 
-/// Builds Anineko's clean, airy **180px Left Navigation Sidebar**:
-/// - Soft `Subtle` tinted full-height column with a crisp `1px` right `BorderSoft` hairline
-/// - Top group: `我的追番`, `找番`, `缓存` (with playful azure blue numeric pill badge when downloads are active)
+/// Builds Anineko's clean **180px Left Navigation Sidebar**:
+/// - Transparent over the unified pale-blue translucent L-frame chrome (no double-alpha seam)
+/// - Top group: `我的追番`, `找番`, `缓存` (with numeric pill badge), `本地库`
 /// - Footer: subtle hairline divider + `设置`
-/// - Active item = full-pill solid azure blue capsule (`Accent` fill + `AccentText` icon & bold text)
-/// - Inactive item = clean icon + readable label with subtle pill hover
+/// - Active item = `Sm` (`6px`) elevated `Surface` (Light) / `Selected` (Dark) + `1px BorderSoft`
+///   + left `3px` vertical `Accent` pill
+/// - Inactive item = clean icon + readable label with subtle `Sm` hover
 pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
-    let top_group = view::widget(Stack::column(6.0).width(LengthSpec::Fill).with_layout(|l| {
+    let top_group = view::widget(Stack::column(4.0).width(LengthSpec::Fill).with_layout(|l| {
         l.align_items = AlignSpec::Stretch;
         l.flex_shrink = Some(0.0);
     }))
@@ -356,7 +413,7 @@ pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
             }),
     );
 
-    let footer_group = view::widget(Stack::column(6.0).width(LengthSpec::Fill).with_layout(|l| {
+    let footer_group = view::widget(Stack::column(4.0).width(LengthSpec::Fill).with_layout(|l| {
         l.align_items = AlignSpec::Stretch;
         l.flex_shrink = Some(0.0);
     }))
@@ -365,29 +422,22 @@ pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
         nav_sidebar_item("设置", SETTINGS_ICON, Route::Settings, snap, 0),
     ));
 
-    view::widget(
-        Stack::column(8.0)
-            .width(LengthSpec::Px(SIDEBAR_WIDTH))
-            .height(LengthSpec::Fill)
-            .surface(SemanticColorRole::Subtle)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .with_layout(|l| {
-                l.min_width = Some(LengthSpec::Px(SIDEBAR_WIDTH));
-                l.flex_shrink = Some(0.0);
-                l.align_items = AlignSpec::Stretch;
-                l.padding_left = Some(LengthSpec::Px(12.0));
-                l.padding_right = Some(LengthSpec::Px(12.0));
-                l.padding_top = Some(LengthSpec::Px(16.0));
-                l.padding_bottom = Some(LengthSpec::Px(14.0));
-                l.border_sides.top_width = Some(0.0);
-                l.border_sides.left_width = Some(0.0);
-                l.border_sides.bottom_width = Some(0.0);
-                l.theme.border_right_width =
-                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
-            }),
-    )
-    .children((top_group, spacer, footer_group))
-    .into_any()
+    let sidebar = Stack::column(8.0)
+        .width(LengthSpec::Px(SIDEBAR_WIDTH))
+        .height(LengthSpec::Fill)
+        .with_layout(|l| {
+            l.min_width = Some(LengthSpec::Px(SIDEBAR_WIDTH));
+            l.flex_shrink = Some(0.0);
+            l.align_items = AlignSpec::Stretch;
+            l.padding_left = Some(LengthSpec::Px(10.0));
+            l.padding_right = Some(LengthSpec::Px(10.0));
+            l.padding_top = Some(LengthSpec::Px(8.0));
+            l.padding_bottom = Some(LengthSpec::Px(12.0));
+        });
+
+    view::widget(sidebar)
+        .children((top_group, spacer, footer_group))
+        .into_any()
 }
 
 fn nav_sidebar_item(
@@ -400,12 +450,12 @@ fn nav_sidebar_item(
     let active = snap.is_active(target);
 
     let icon_role = if active {
-        SemanticColorRole::AccentText
+        SemanticColorRole::AccentOnSoft
     } else {
         SemanticColorRole::Muted
     };
     let text_role = if active {
-        SemanticColorRole::AccentText
+        SemanticColorRole::AccentOnSoft
     } else {
         SemanticColorRole::Text
     };
@@ -421,7 +471,7 @@ fn nav_sidebar_item(
         label,
         TypeRole::Body,
         if active {
-            TextWeight::Bold
+            TextWeight::Semibold
         } else {
             TextWeight::Medium
         },
@@ -435,72 +485,113 @@ fn nav_sidebar_item(
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let hit_btn = overlay_hit_button(Some(RadiusTier::Full), |s| {
+    let hit_btn = overlay_hit_button(Some(RadiusTier::Md), |s| {
         if !active {
             s.interaction.hovered.background = Some(SemanticColorRole::Hover);
             s.interaction.pressed.background = Some(SemanticColorRole::Active);
         }
     });
 
-    let mut pill_row = Stack::row(10.0)
+    let mut nav_row = Stack::row(10.0)
         .width(LengthSpec::Fill)
-        .height(LengthSpec::Px(38.0))
-        .radius(RadiusTier::Full)
+        .height(LengthSpec::Px(36.0))
+        .radius(RadiusTier::Md)
         .with_layout(|l| {
             l.position = PositionSpec::Relative;
             l.align_items = AlignSpec::Center;
-            l.padding_left = Some(LengthSpec::Px(14.0));
-            l.padding_right = Some(LengthSpec::Px(12.0));
+            l.padding_left = Some(LengthSpec::Px(12.0));
+            l.padding_right = Some(LengthSpec::Px(10.0));
             l.flex_shrink = Some(0.0);
         });
     if active {
-        pill_row = pill_row.surface(SemanticColorRole::Accent);
+        let active_surface = if snap.appearance == ThemeAppearance::Dark {
+            SemanticColorRole::Selected
+        } else {
+            SemanticColorRole::Surface
+        };
+        nav_row = nav_row
+            .surface(active_surface)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE);
     }
 
-    view::widget(pill_row)
-        .with(|row| {
-            row.add(view::widget(hit_btn).on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::Navigate(target));
-            }));
-            row.add(glyph);
-            row.add(view::widget(label_text));
-            if badge_count > 0 {
-                let badge_bg = if active {
-                    SemanticColorRole::Surface
-                } else {
-                    SemanticColorRole::Accent
-                };
-                let badge_fg = if active {
-                    SemanticColorRole::AccentOnSoft
-                } else {
-                    SemanticColorRole::AccentText
-                };
-                let mut badge_num = Text::new(badge_count.to_string())
-                    .typography(TypeRole::Meta)
-                    .text_weight(TextWeight::Bold);
-                badge_num.style.foreground = Some(badge_fg);
-                Arc::make_mut(&mut badge_num.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+    let mut row_el = view::widget(nav_row).with(|row| {
+        row.add(view::widget(hit_btn).on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, AppAction::Navigate(target));
+        }));
+        if active {
+            // Fluent 2 left vertical 3px Accent pill indicator
+            let indicator = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Px(3.0))
+                    .height(LengthSpec::Px(16.0))
+                    .radius(RadiusTier::Full)
+                    .surface(SemanticColorRole::Accent)
+                    .with_layout(|l| {
+                        l.position = PositionSpec::Absolute;
+                        l.offset_left = Some(LengthSpec::Px(0.0));
+                        l.offset_top = Some(LengthSpec::Px(10.0));
+                        l.pointer_events = Some(PointerEventsSpec::None);
+                    }),
+            );
+            row.add(indicator);
+        }
+        row.add(glyph);
+        row.add(view::widget(label_text));
+        if badge_count > 0 {
+            let badge_bg = if active {
+                SemanticColorRole::Accent
+            } else {
+                SemanticColorRole::Selected
+            };
+            let badge_fg = if active {
+                SemanticColorRole::AccentText
+            } else {
+                SemanticColorRole::AccentOnSoft
+            };
+            let mut badge_num = Text::new(badge_count.to_string())
+                .typography(TypeRole::Meta)
+                .text_weight(TextWeight::Bold);
+            badge_num.style.foreground = Some(badge_fg);
+            Arc::make_mut(&mut badge_num.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-                let badge = view::widget(
-                    Stack::row(0.0)
-                        .radius(RadiusTier::Full)
-                        .surface(badge_bg)
-                        .with_layout(|l| {
-                            l.min_width = Some(LengthSpec::Px(20.0));
-                            l.height = Some(LengthSpec::Px(20.0));
-                            l.padding_left = Some(LengthSpec::Px(6.0));
-                            l.padding_right = Some(LengthSpec::Px(6.0));
-                            l.align_items = AlignSpec::Center;
-                            l.justify_content = JustifySpec::Center;
-                            l.flex_shrink = Some(0.0);
-                            l.pointer_events = Some(PointerEventsSpec::None);
-                        }),
-                )
-                .children((view::widget(badge_num),));
-                row.add(badge);
-            }
-        })
-        .into_any()
+            let badge = view::widget(
+                Stack::row(0.0)
+                    .radius(RadiusTier::Full)
+                    .surface(badge_bg)
+                    .with_layout(|l| {
+                        l.min_width = Some(LengthSpec::Px(20.0));
+                        l.height = Some(LengthSpec::Px(20.0));
+                        l.padding_left = Some(LengthSpec::Px(6.0));
+                        l.padding_right = Some(LengthSpec::Px(6.0));
+                        l.align_items = AlignSpec::Center;
+                        l.justify_content = JustifySpec::Center;
+                        l.flex_shrink = Some(0.0);
+                        l.pointer_events = Some(PointerEventsSpec::None);
+                    }),
+            )
+            .children((view::widget(badge_num),));
+            row.add(badge);
+        }
+    });
+    if !active {
+        row_el = row_el.on_cx::<PointerHoverChanged>(|_, ev, cx| {
+            let scale = if ev.hovered { 1.015_f32 } else { 1.0_f32 };
+            cx.transition()
+                .transform(PaintTransform {
+                    a: scale,
+                    d: scale,
+                    ..PaintTransform::IDENTITY
+                })
+                .duration(Duration::from_millis(if ev.hovered { 160 } else { 120 }))
+                .ease(if ev.hovered {
+                    NANA_SNAPPY
+                } else {
+                    Easing::EaseOutCubic
+                })
+                .start();
+        });
+    }
+    row_el.into_any()
 }
 
 /// Compact inline status indicator dot (`7×7` circle) with semantic color.
@@ -518,7 +609,7 @@ pub(crate) fn status_dot(color: SemanticColorRole) -> view::AnyView {
     .into_any()
 }
 
-/// Helper for rendering an icon glyph tinted with Anineko's azure blue accent.
+/// Helper for rendering an icon glyph tinted with Anineko's Halo accent.
 pub(crate) fn accent_icon_glyph(icon: Icon, size: f32) -> view::AnyView {
     view::widget(IconGlyph::new(icon).size(size).style(NodeStyle {
         foreground: Some(SemanticColorRole::Accent),

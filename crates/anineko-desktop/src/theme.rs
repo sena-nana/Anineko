@@ -1,33 +1,44 @@
-//! Anineko's native Clear Azure Blue Capsule design system.
+//! Anineko's native NanaDesign system — fusing Windows Fluent 2 restraint with
+//! NanaLive「光环 Halo」palette and tactile capsule touchpoints.
 //!
-//! - **Light Mode**: crisp clean white surfaces (`#FFFFFF`) over a clean mist canvas
-//!   (`#F7F9FC`), soft azure-tinted sidebar/rows (`#EFF4FA`), deep slate-navy typography
-//!   (`#152438`), and vibrant clear azure blue accents (`#2580F5`).
-//! - **Dark Mode**: clean graphite-slate canvas (`#12151B`), softly layered slate panels
-//!   (`#181C24` / `#1F2530`), crisp pale-sky ink (`#EDF2F8`), and luminous sky blue
-//!   accents (`#5CA8FF`) with deep navy ink (`#0B1A2E`) on solid capsules.
-//! - **Lively Capsule Shape Language**: full pills (`RadiusTier::Full`) for buttons,
-//!   icon buttons, tags, active navigation items, and tabs; `Md` (`11px`) for fields and
-//!   rows; `Lg` (`15px`) for anime posters and surface panels.
-//! - **Two-Step Azure Blue Button Ladder**: solid `Primary` (`AccentText` on `Accent`) paired
-//!   with soft azure-tinted `Subtle` (`AccentOnSoft` on `Selected`).
-//! - **Lively Semantic Accents**: warm amber `#F59E0B` (ratings / downloading), emerald green
-//!   `#10B981` (watched / cached / online), and coral rose `#E5486D` (danger).
+//! - **Light Mode**: crisp white surfaces (`#FFFFFF`) over a pale sky wash (`#EAF4FB`),
+//!   soft sky-tinted header/sidebar (`#F3F9FD`), deep indigo-navy typography (`#1B2F4B`),
+//!   and calibrated sky blue accents (`#0876D0`).
+//! - **Dark Mode**: calm graphite-slate canvas (`#13151A`), layered slate panels
+//!   (`#1C1F26` / `#22262E`), crisp mist ink (`#E7EBF1`), and low-chroma mist blue
+//!   accents (`#97B7D7`) with deep slate ink (`#18212D`) on solid primary buttons.
+//! - **Squircle & Fluent Ladder**: `CornerShape::SQUIRCLE` across all GPU-rendered
+//!   surfaces; `Xs` (`3px`), `Sm` (`6px`), `Md` (`8px`), `Lg` (`12px`), `Xl` (`16px`),
+//!   `Xxl` (`20px`), paired with `RadiusTier::Full` capsule touchpoints for buttons,
+//!   icon buttons, and tags.
+//! - **Restrained Button & Scrollbar Recipes**: solid `Primary` (`AccentText` on `Accent`)
+//!   paired with neutral `Subtle` (`Text` on `Hover`/`Background` + `BorderSoft`) and soft
+//!   `Selected` (`AccentOnSoft` on `Selected`), plus Halo's thin neutral scrollbar.
 
 use std::sync::Arc;
 
-use nana_ui::runtime::SemanticColorRole as Role;
+use anineko_core::WindowMaterialPreference;
+use nana_ui::runtime::{Easing, SemanticColorRole as Role};
 use nana_ui::theme::{
-    DialogInsets, ElevationRole, RadiusTier, RecipeText, ScrollbarRecipe, SemanticColor,
-    SemanticColorMix, SemanticPalette, ShapeRecipe, TextWeight, ThemeDefinition, ThemeId,
-    ToastGlyphs, ToastIndicator, ToastProgressRecipe, ToastRecipe, TypeRole, space,
+    CornerShape, DialogInsets, DialogMotion, DialogRecipe, DialogTransition, ElevationRole,
+    RadiusTier, RecipeText, ScrollbarRecipe, SemanticColor, SemanticColorMix, SemanticPalette,
+    ShapeRecipe, TextWeight, ThemeDefinition, ThemeId, ToastGlyphs, ToastIndicator, ToastMotion,
+    ToastProgressRecipe, ToastRecipe, TypeRole, space,
 };
 use nana_ui::{ButtonKind, CompiledTheme, ThemeAppearance, ThemeAppearanceExt, ThemeMetrics};
 
+/// Spring-settle curve borrowed from NanaLive for tactile hovers, dialogs, and transitions.
+pub(crate) const NANA_SETTLE: Easing = Easing::CubicBezier([0.22, 1.3, 0.36, 1.0]);
+/// Slightly crisper spring-settle curve for small interactive pills and sidebar items.
+pub(crate) const NANA_SNAPPY: Easing = Easing::CubicBezier([0.22, 1.18, 0.36, 1.0]);
+
 /// Default medium corner radius for fields, selects, segmented controls, and rows (`11px`).
 pub(crate) const DEFAULT_RADIUS_MD: f32 = 11.0;
-/// Large corner radius for posters and surface panels (`15px`).
-pub(crate) const DEFAULT_RADIUS_LG: f32 = 15.0;
+/// Large corner radius for posters and surface panels (`14px`).
+pub(crate) const DEFAULT_RADIUS_LG: f32 = 14.0;
+/// Gentle superellipse corner curvature (`1.35`) preserving circular pills & dots alongside
+/// soft Nana-series surface corners.
+pub(crate) const CORNER_SHAPE: CornerShape = CornerShape::Superellipse(1.35);
 
 /// Subtle surface shadow geometry `(offset_y, blur_radius, spread_radius)`.
 pub(crate) const SURFACE_ELEVATION: (f32, f32, f32) = (4.0, 16.0, -6.0);
@@ -40,109 +51,123 @@ pub(crate) const TYPOGRAPHY_HEADING: f32 = 18.0;
 pub(crate) const TYPOGRAPHY_TITLE: f32 = 21.0;
 pub(crate) const TYPOGRAPHY_DISPLAY: f32 = 24.0;
 
-/// Clear azure blue wash base for Light Mode translucent accents (`#2580F5`).
-const AZURE_LIGHT: (u8, u8, u8) = (37, 128, 245);
-/// Luminous sky blue wash base for Dark Mode translucent accents (`#5CA8FF`).
-const SKY_BLUE_DARK: (u8, u8, u8) = (92, 168, 255);
+/// Bright ice-sky blue wash base for Light Mode translucent accents.
+const SKY_BLUE_LIGHT: (u8, u8, u8) = (22, 148, 248);
+/// Luminous ice-sky blue wash base for Dark Mode translucent accents.
+const ICE_SKY_DARK: (u8, u8, u8) = (116, 188, 255);
 
-/// Light Mode: crisp clean white + clear azure blue.
+/// Light Mode: crisp neutral off-white workspace + bright clear sky-blue + youthful Mint/Gold/Sakura accents.
 pub(crate) const LIGHT_PALETTE: SemanticPalette = SemanticPalette {
-    background: SemanticColor::rgb8(247, 249, 252), // #F7F9FC
+    background: SemanticColor::rgb8(247, 248, 250), // #F7F8FA
     surface: SemanticColor::rgb8(255, 255, 255),    // #FFFFFF
     raised: SemanticColor::rgb8(255, 255, 255),     // #FFFFFF
-    subtle: SemanticColor::rgb8(239, 244, 250),     // #EFF4FA
-    header: SemanticColor::rgb8(255, 255, 255),     // #FFFFFF
-    hover: SemanticColor::rgb8(228, 238, 249),      // #E4EEF9
-    active: SemanticColor::rgb8(207, 225, 247),     // #CFE1F7
-    selected: SemanticColor::rgb8(220, 235, 255),   // #DCEBFF
-    selected_hover: SemanticColor::rgb8(200, 224, 255),
-    selected_pressed: SemanticColor::rgb8(176, 210, 255),
-    border: SemanticColor::rgb8(200, 216, 236), // #C8D8EC
-    border_soft: SemanticColor::rgb8(223, 232, 243), // #DFE8F3
-    border_strong: SemanticColor::rgb8(166, 191, 224),
-    text: SemanticColor::rgb8(21, 36, 56),            // #152438
-    muted: SemanticColor::rgb8(82, 103, 128),         // #526780
-    faint: SemanticColor::rgb8(135, 154, 178),        // #879AB2
-    accent: SemanticColor::rgb8(37, 128, 245),        // #2580F5
-    accent_strong: SemanticColor::rgb8(21, 101, 216), // #1565D8
-    accent_soft: SemanticColor::rgba8(AZURE_LIGHT.0, AZURE_LIGHT.1, AZURE_LIGHT.2, 0.12),
-    accent_soft_hover: SemanticColor::rgba8(AZURE_LIGHT.0, AZURE_LIGHT.1, AZURE_LIGHT.2, 0.20),
-    accent_soft_pressed: SemanticColor::rgba8(AZURE_LIGHT.0, AZURE_LIGHT.1, AZURE_LIGHT.2, 0.28),
-    accent_on_soft: SemanticColor::rgb8(18, 84, 181), // #1254B5
-    accent_text: SemanticColor::rgb8(255, 255, 255),  // #FFFFFF
-    focus_surface: SemanticColor::rgba8(21, 101, 216, 0.94),
-    focus_border: SemanticColor::rgb8(21, 101, 216),
-    focus_text: SemanticColor::rgb8(255, 255, 255),
-    highlight: SemanticColor::rgb8(37, 128, 245),
-    highlight_hover: SemanticColor::rgb8(21, 101, 216),
-    highlight_pressed: SemanticColor::rgb8(18, 84, 181),
-    highlight_text: SemanticColor::rgb8(255, 255, 255),
-    success: SemanticColor::rgb8(16, 185, 129), // #10B981
-    warning: SemanticColor::rgb8(245, 158, 11), // #F59E0B
-    danger: SemanticColor::rgb8(229, 72, 109),  // #E5486D
-};
-
-/// Dark Mode: clean graphite-slate + luminous sky blue.
-pub(crate) const DARK_PALETTE: SemanticPalette = SemanticPalette {
-    background: SemanticColor::rgb8(18, 21, 27), // #12151B
-    surface: SemanticColor::rgb8(31, 37, 48),    // #1F2530
-    raised: SemanticColor::rgb8(31, 37, 48),     // #1F2530
-    subtle: SemanticColor::rgb8(24, 28, 36),     // #181C24
-    header: SemanticColor::rgb8(24, 28, 36),     // #181C24
-    hover: SemanticColor::rgb8(38, 46, 60),      // #262E3C
-    active: SemanticColor::rgb8(48, 59, 77),     // #303B4D
-    selected: SemanticColor::rgb8(29, 53, 84),   // #1D3554
-    selected_hover: SemanticColor::rgb8(36, 65, 102),
-    selected_pressed: SemanticColor::rgb8(24, 44, 70),
-    border: SemanticColor::rgb8(61, 73, 92),      // #3D495C
-    border_soft: SemanticColor::rgb8(43, 52, 66), // #2B3442
-    border_strong: SemanticColor::rgb8(83, 99, 124),
-    text: SemanticColor::rgb8(237, 242, 248),  // #EDF2F8
-    muted: SemanticColor::rgb8(155, 169, 188), // #9BA9BC
-    faint: SemanticColor::rgb8(109, 124, 146), // #6D7C92
-    accent: SemanticColor::rgb8(92, 168, 255), // #5CA8FF
-    accent_strong: SemanticColor::rgb8(128, 188, 255), // #80BCFF
-    accent_soft: SemanticColor::rgba8(SKY_BLUE_DARK.0, SKY_BLUE_DARK.1, SKY_BLUE_DARK.2, 0.14),
+    subtle: SemanticColor::rgb8(240, 242, 245),     // #F0F2F5
+    header: SemanticColor::rgb8(239, 243, 248),     // #EFF3F8
+    hover: SemanticColor::rgb8(235, 239, 244),      // #EBEFF4
+    active: SemanticColor::rgb8(223, 229, 236),     // #DFE5EC
+    selected: SemanticColor::rgb8(222, 240, 255),   // #DEF0FF
+    selected_hover: SemanticColor::rgb8(202, 230, 255),
+    selected_pressed: SemanticColor::rgb8(180, 218, 252),
+    border: SemanticColor::rgb8(213, 220, 229),      // #D5DCE5
+    border_soft: SemanticColor::rgb8(228, 232, 238), // #E4E8EE
+    border_strong: SemanticColor::rgb8(178, 190, 203),
+    text: SemanticColor::rgb8(26, 36, 51),    // #1A2433
+    muted: SemanticColor::rgb8(82, 96, 113),  // #526071
+    faint: SemanticColor::rgb8(133, 146, 163), // #8592A3
+    accent: SemanticColor::rgb8(11, 118, 214), // #0B76D6
+    accent_strong: SemanticColor::rgb8(8, 98, 186), // #0862BA
+    accent_soft: SemanticColor::rgba8(SKY_BLUE_LIGHT.0, SKY_BLUE_LIGHT.1, SKY_BLUE_LIGHT.2, 0.12),
     accent_soft_hover: SemanticColor::rgba8(
-        SKY_BLUE_DARK.0,
-        SKY_BLUE_DARK.1,
-        SKY_BLUE_DARK.2,
-        0.22,
+        SKY_BLUE_LIGHT.0,
+        SKY_BLUE_LIGHT.1,
+        SKY_BLUE_LIGHT.2,
+        0.20,
     ),
     accent_soft_pressed: SemanticColor::rgba8(
-        SKY_BLUE_DARK.0,
-        SKY_BLUE_DARK.1,
-        SKY_BLUE_DARK.2,
-        0.30,
+        SKY_BLUE_LIGHT.0,
+        SKY_BLUE_LIGHT.1,
+        SKY_BLUE_LIGHT.2,
+        0.29,
     ),
-    accent_on_soft: SemanticColor::rgb8(147, 197, 253), // #93C5FD
-    accent_text: SemanticColor::rgb8(11, 26, 46),       // #0B1A2E
-    focus_surface: SemanticColor::rgba8(92, 168, 255, 0.85),
-    focus_border: SemanticColor::rgb8(92, 168, 255),
-    focus_text: SemanticColor::rgb8(11, 26, 46),
-    highlight: SemanticColor::rgb8(92, 168, 255),
-    highlight_hover: SemanticColor::rgb8(128, 188, 255),
-    highlight_pressed: SemanticColor::rgb8(59, 142, 245),
-    highlight_text: SemanticColor::rgb8(11, 26, 46),
-    success: SemanticColor::rgb8(16, 185, 129), // #10B981
-    warning: SemanticColor::rgb8(245, 158, 11), // #F59E0B
-    danger: SemanticColor::rgb8(229, 72, 109),  // #E5486D
+    accent_on_soft: SemanticColor::rgb8(9, 82, 152), // #095298
+    accent_text: SemanticColor::rgb8(255, 255, 255), // #FFFFFF
+    focus_surface: SemanticColor::rgba8(8, 98, 186, 0.95),
+    focus_border: SemanticColor::rgb8(8, 98, 186),
+    focus_text: SemanticColor::rgb8(255, 255, 255),
+    highlight: SemanticColor::rgb8(24, 162, 224),
+    highlight_hover: SemanticColor::rgb8(14, 144, 206),
+    highlight_pressed: SemanticColor::rgb8(10, 126, 184),
+    highlight_text: SemanticColor::rgb8(255, 255, 255),
+    success: SemanticColor::rgb8(11, 143, 106), // #0B8F6A (fresh mint)
+    warning: SemanticColor::rgb8(204, 134, 0),  // #CC8600 (honey gold)
+    danger: SemanticColor::rgb8(224, 62, 102),  // #E03E66 (sakura rose)
 };
 
-/// Lively Capsule shape recipe: full pills for buttons, icon buttons, and tags;
-/// `Md` (`11px`) for fields, selects, segmented controls, and tabs.
+/// Dark Mode: neutral deep graphite workspace + luminous ice-sky `#74BCFF` + Mint/Gold/Sakura accents.
+pub(crate) const DARK_PALETTE: SemanticPalette = SemanticPalette {
+    background: SemanticColor::rgb8(20, 21, 25), // #141519
+    surface: SemanticColor::rgb8(30, 32, 38),    // #1E2026
+    raised: SemanticColor::rgb8(30, 32, 38),     // #1E2026
+    subtle: SemanticColor::rgb8(25, 27, 32),     // #191B20
+    header: SemanticColor::rgb8(24, 27, 33),     // #181B21
+    hover: SemanticColor::rgb8(42, 45, 53),      // #2A2D35
+    active: SemanticColor::rgb8(54, 58, 68),     // #363A44
+    selected: SemanticColor::rgb8(32, 54, 78),   // #20364E
+    selected_hover: SemanticColor::rgb8(40, 66, 95),
+    selected_pressed: SemanticColor::rgb8(26, 45, 66),
+    border: SemanticColor::rgb8(58, 63, 75),      // #3A3F4B
+    border_soft: SemanticColor::rgb8(41, 45, 54),  // #292D36
+    border_strong: SemanticColor::rgb8(85, 92, 107),
+    text: SemanticColor::rgb8(232, 236, 241),  // #E8ECF1
+    muted: SemanticColor::rgb8(167, 177, 190), // #A7B1BE
+    faint: SemanticColor::rgb8(126, 136, 151), // #7E8897
+    accent: SemanticColor::rgb8(116, 188, 255), // #74BCFF
+    accent_strong: SemanticColor::rgb8(152, 208, 255), // #98D0FF
+    accent_soft: SemanticColor::rgba8(ICE_SKY_DARK.0, ICE_SKY_DARK.1, ICE_SKY_DARK.2, 0.10),
+    accent_soft_hover: SemanticColor::rgba8(
+        ICE_SKY_DARK.0,
+        ICE_SKY_DARK.1,
+        ICE_SKY_DARK.2,
+        0.16,
+    ),
+    accent_soft_pressed: SemanticColor::rgba8(
+        ICE_SKY_DARK.0,
+        ICE_SKY_DARK.1,
+        ICE_SKY_DARK.2,
+        0.22,
+    ),
+    accent_on_soft: SemanticColor::rgb8(174, 218, 255), // #AEDAFF
+    accent_text: SemanticColor::rgb8(15, 29, 46),       // #0F1D2E
+    focus_surface: SemanticColor::rgba8(116, 188, 255, 0.80),
+    focus_border: SemanticColor::rgb8(116, 188, 255),
+    focus_text: SemanticColor::rgb8(15, 29, 46),
+    highlight: SemanticColor::rgb8(96, 198, 240),
+    highlight_hover: SemanticColor::rgb8(124, 210, 246),
+    highlight_pressed: SemanticColor::rgb8(72, 178, 224),
+    highlight_text: SemanticColor::rgb8(15, 29, 46),
+    success: SemanticColor::rgb8(82, 214, 174),  // #52D6AE (fresh mint)
+    warning: SemanticColor::rgb8(250, 200, 74),  // #FAC84A (honey gold)
+    danger: SemanticColor::rgb8(246, 126, 156),  // #F67E9C (sakura rose)
+};
+
+/// NanaDesign shape recipe: Halo tactile capsule touchpoints (`Full` for buttons, icon
+/// buttons, tags) paired with Fluent 2 refined container corners (`Md` 8px for fields,
+/// selects, segmented controls; `Sm` 6px for tabs, list/menu/radio/tree rows).
 pub(crate) const SHAPE: ShapeRecipe = ShapeRecipe {
     button: RadiusTier::Full,
     icon_button: RadiusTier::Full,
     tag: RadiusTier::Full,
     field: RadiusTier::Md,
     select: RadiusTier::Md,
+    list_item: RadiusTier::Sm,
     segmented: RadiusTier::Md,
-    tab: RadiusTier::Md,
-    ..ShapeRecipe::DEFAULT
+    menu_row: RadiusTier::Sm,
+    tab: RadiusTier::Sm,
+    radio_row: RadiusTier::Sm,
+    tree_row: RadiusTier::Sm,
 };
 
-/// Returns Anineko's azure blue palette for `mode`.
+/// Returns Anineko's NanaDesign palette for `mode`.
 #[must_use]
 pub(crate) const fn palette(mode: ThemeAppearance) -> SemanticPalette {
     match mode {
@@ -169,7 +194,53 @@ pub(crate) const fn paint_rgba(rgba: [f32; 4]) -> nana_ui::runtime::rich::PaintC
     nana_ui::runtime::rich::PaintColor::Srgb { rgba }
 }
 
-/// Anineko radius ladder and desktop control metrics (`md = 11px`, `lg = 15px`, `xl = 18px`).
+/// Returns a whisper-light mist-blue translucent tint for the unified L-frame chrome (titlebar +
+/// sidebar) so real Windows 11 Mica/Acrylic shines directly through; returns `None` in Solid mode.
+#[must_use]
+pub(crate) const fn chrome_backdrop_paint(
+    mode: ThemeAppearance,
+    material: WindowMaterialPreference,
+) -> Option<nana_ui::runtime::rich::PaintColor> {
+    let color = match (mode, material) {
+        (_, WindowMaterialPreference::Solid) => return None,
+        (ThemeAppearance::Dark, WindowMaterialPreference::Mica) => {
+            SemanticColor::rgba8(116, 188, 255, 0.04)
+        }
+        (ThemeAppearance::Dark, WindowMaterialPreference::Acrylic) => {
+            SemanticColor::rgba8(22, 30, 42, 0.24)
+        }
+        (ThemeAppearance::Light | ThemeAppearance::Custom, WindowMaterialPreference::Mica) => {
+            SemanticColor::rgba8(180, 218, 250, 0.08)
+        }
+        (ThemeAppearance::Light | ThemeAppearance::Custom, WindowMaterialPreference::Acrylic) => {
+            SemanticColor::rgba8(224, 240, 253, 0.28)
+        }
+    };
+    Some(paint_color(color))
+}
+
+/// Returns a high-luminance translucent glass layer for the primary workspace over Mica/Acrylic so
+/// content pages transition seamlessly from the translucent L-frame without hard color seams;
+/// returns `None` in Solid mode.
+#[must_use]
+pub(crate) const fn workspace_backdrop_paint(
+    mode: ThemeAppearance,
+    material: WindowMaterialPreference,
+) -> Option<nana_ui::runtime::rich::PaintColor> {
+    let color = match (mode, material) {
+        (_, WindowMaterialPreference::Solid) => return None,
+        (ThemeAppearance::Dark, WindowMaterialPreference::Mica | WindowMaterialPreference::Acrylic) => {
+            SemanticColor::rgba8(20, 22, 27, 0.84)
+        }
+        (
+            ThemeAppearance::Light | ThemeAppearance::Custom,
+            WindowMaterialPreference::Mica | WindowMaterialPreference::Acrylic,
+        ) => SemanticColor::rgba8(252, 253, 255, 0.82),
+    };
+    Some(paint_color(color))
+}
+
+/// Anineko `Superellipse(1.35)` radius ladder and desktop control metrics (`md = 11px`, `lg = 14px`).
 #[must_use]
 pub(crate) fn anineko_metrics() -> ThemeMetrics {
     let mut metrics = ThemeMetrics {
@@ -178,12 +249,13 @@ pub(crate) fn anineko_metrics() -> ThemeMetrics {
         large_control_padding_x: 18.0,
         field_padding_x: 12.0,
         icon_button_size: 30.0,
-        radius_xs: 4.0,
+        radius_xs: 3.0,
         radius_sm: 7.0,
         radius_md: DEFAULT_RADIUS_MD,
         radius_lg: DEFAULT_RADIUS_LG,
         radius_xl: 18.0,
         radius_xxl: 22.0,
+        corner_shape: CORNER_SHAPE,
         ..ThemeMetrics::default()
     };
     metrics.scrollbar.thickness = 10.0;
@@ -212,12 +284,18 @@ fn apply_elevation(definition: &mut ThemeDefinition) {
     definition.effects.overlay.spread_radius = os;
 }
 
-/// Two-step azure blue button ladder:
-/// - `Primary`: solid azure blue pill (`AccentText` on `Accent`).
-/// - `Subtle`: soft azure-tinted pill (`AccentOnSoft` on `Selected`).
-/// - `Selected`: deeper solid accent pill (`AccentText` on `AccentStrong`).
-fn apply_buttons(definition: &mut ThemeDefinition) {
+/// Restrained NanaDesign button ladder:
+/// - `Primary`: solid Halo accent pill (`AccentText` on `Accent`).
+/// - `Subtle`: calm neutral pill (`Text` on `Hover`/`Background` + `1px BorderSoft`).
+/// - `Selected`: soft Halo selection pill (`AccentOnSoft` on `Selected` + `1px BorderSoft`).
+fn apply_buttons(mode: ThemeAppearance, definition: &mut ThemeDefinition) {
     let mut recipe = definition.components.button;
+    let (subtle_bg, subtle_hover, subtle_pressed) = match mode {
+        ThemeAppearance::Dark => (Role::Hover, Role::Active, Role::Border),
+        ThemeAppearance::Light | ThemeAppearance::Custom => {
+            (Role::Background, Role::Hover, Role::Active)
+        }
+    };
     for (kind, foreground, background, border, hovered, pressed) in [
         (
             ButtonKind::Primary,
@@ -229,19 +307,19 @@ fn apply_buttons(definition: &mut ThemeDefinition) {
         ),
         (
             ButtonKind::Subtle,
-            Role::AccentOnSoft,
-            Role::Selected,
-            None,
-            Role::SelectedHover,
-            Role::SelectedPressed,
+            Role::Text,
+            subtle_bg,
+            Some(Role::BorderSoft),
+            subtle_hover,
+            subtle_pressed,
         ),
         (
             ButtonKind::Selected,
-            Role::AccentText,
-            Role::AccentStrong,
-            None,
-            Role::Accent,
             Role::AccentOnSoft,
+            Role::Selected,
+            Some(Role::BorderSoft),
+            Role::SelectedHover,
+            Role::SelectedPressed,
         ),
     ] {
         let mut variant = recipe.variant(kind);
@@ -255,6 +333,8 @@ fn apply_buttons(definition: &mut ThemeDefinition) {
     definition.components.button = recipe;
 }
 
+/// Halo's thin neutral scrollbar: crisp white/mist thumb over a faint neutral track without
+/// turning bright blue on hover.
 fn apply_scrollbar(mode: ThemeAppearance, definition: ThemeDefinition) -> ThemeDefinition {
     let built_in = definition
         .components
@@ -262,42 +342,57 @@ fn apply_scrollbar(mode: ThemeAppearance, definition: ThemeDefinition) -> ThemeD
         .unwrap_or(ScrollbarRecipe::DEFAULT);
     let recipe = match mode {
         ThemeAppearance::Dark => ScrollbarRecipe {
-            thumb: SemanticColorMix::alpha(Role::Muted, 0.55),
-            thumb_hot: SemanticColorMix::alpha(Role::Accent, 0.78),
-            thumb_active: SemanticColorMix::role(Role::Accent),
-            thumb_border: Some(SemanticColorMix::alpha(Role::Background, 0.40)),
-            thumb_border_hot: Some(SemanticColorMix::alpha(Role::Background, 0.50)),
-            track: Some(SemanticColorMix::alpha(Role::Text, 0.03)),
-            track_resident: Some(SemanticColorMix::alpha(Role::Text, 0.03)),
-            track_hot: Some(SemanticColorMix::alpha(Role::Text, 0.07)),
-            media_track: Some(SemanticColorMix::alpha(Role::Text, 0.05)),
-            media_track_hot: Some(SemanticColorMix::alpha(Role::Text, 0.10)),
-            track_border: Some(SemanticColorMix::alpha(Role::Background, 0.20)),
-            ..built_in
-        },
-        ThemeAppearance::Light | ThemeAppearance::Custom => ScrollbarRecipe {
-            thumb: SemanticColorMix::alpha(Role::Muted, 0.40),
-            thumb_hot: SemanticColorMix::alpha(Role::Accent, 0.72),
-            thumb_active: SemanticColorMix::role(Role::AccentStrong),
-            thumb_border: Some(SemanticColorMix::alpha(Role::Surface, 0.65)),
-            thumb_border_hot: Some(SemanticColorMix::alpha(Role::Surface, 0.80)),
+            thumb: SemanticColorMix::alpha(Role::Text, 0.78),
+            thumb_hot: SemanticColorMix::alpha(Role::Text, 0.92),
+            thumb_active: SemanticColorMix::role(Role::Text),
+            thumb_border: Some(SemanticColorMix::alpha(Role::Background, 0.42)),
+            thumb_border_hot: Some(SemanticColorMix::alpha(Role::Background, 0.55)),
             track: Some(SemanticColorMix::alpha(Role::Text, 0.04)),
             track_resident: Some(SemanticColorMix::alpha(Role::Text, 0.04)),
             track_hot: Some(SemanticColorMix::alpha(Role::Text, 0.08)),
+            media_track: Some(SemanticColorMix::alpha(Role::Text, 0.06)),
+            media_track_hot: Some(SemanticColorMix::alpha(Role::Text, 0.11)),
+            track_border: Some(SemanticColorMix::alpha(Role::Background, 0.28)),
+            ..built_in
+        },
+        ThemeAppearance::Light | ThemeAppearance::Custom => ScrollbarRecipe {
+            thumb: SemanticColorMix::role(Role::Surface),
+            thumb_hot: SemanticColorMix::role(Role::Surface),
+            thumb_active: SemanticColorMix::role(Role::Surface),
+            thumb_border: Some(SemanticColorMix::alpha(Role::Text, 0.78)),
+            thumb_border_hot: Some(SemanticColorMix::alpha(Role::Text, 0.86)),
+            track: Some(SemanticColorMix::alpha(Role::Text, 0.14)),
+            track_resident: Some(SemanticColorMix::alpha(Role::Text, 0.14)),
+            track_hot: Some(SemanticColorMix::alpha(Role::Text, 0.23)),
             media_track: Some(SemanticColorMix::alpha(Role::Surface, 0.07)),
             media_track_hot: Some(SemanticColorMix::alpha(Role::Surface, 0.13)),
-            track_border: Some(SemanticColorMix::alpha(Role::Text, 0.08)),
+            track_border: Some(SemanticColorMix::alpha(Role::Text, 0.16)),
             ..built_in
         },
     };
     definition.with_scrollbar(recipe)
 }
 
+fn apply_dialogs(definition: &mut ThemeDefinition) {
+    let built_in = definition.components.dialog.unwrap_or(DialogRecipe::DEFAULT);
+    definition.components.dialog = Some(DialogRecipe {
+        radius: RadiusTier::Xl,
+        motion: DialogMotion {
+            scrim: DialogTransition::new(150, Easing::EaseOutCubic),
+            card_fade: DialogTransition::new(170, Easing::EaseOutCubic),
+            card_move: DialogTransition::new(220, NANA_SETTLE),
+            enter_offset_y: -10.0,
+            enter_scale: 0.96,
+        },
+        ..built_in
+    });
+}
+
 fn apply_toasts(definition: &mut ThemeDefinition) {
     use nana_ui::icons_tabler::{ALERT_CIRCLE, ALERT_TRIANGLE, CIRCLE_CHECK, INFO_CIRCLE};
     let built_in = definition.components.toast.unwrap_or(ToastRecipe::DEFAULT);
     definition.components.toast = Some(ToastRecipe {
-        radius: RadiusTier::Lg,
+        radius: RadiusTier::Xl,
         background: Role::Surface,
         border: Some(Role::BorderSoft),
         elevation: Some(ElevationRole::Surface),
@@ -329,17 +424,29 @@ fn apply_toasts(definition: &mut ThemeDefinition) {
         },
         action_kind: ButtonKind::Subtle,
         control_radius: RadiusTier::Full,
+        motion: ToastMotion {
+            enter: DialogTransition::new(210, NANA_SETTLE),
+            exit: DialogTransition::new(150, Easing::EaseOutCubic),
+            enter_offset_y: 12.0,
+            enter_scale: 0.96,
+            change: DialogTransition::new(200, NANA_SETTLE),
+            change_scale: 0.985,
+            stack_move: DialogTransition::new(200, NANA_SNAPPY),
+            ..ToastMotion::DEFAULT
+        },
         stack_gap: space::MD,
         ..built_in
     });
 }
 
-/// Builds Anineko's complete clear azure blue [`ThemeDefinition`] for `mode`.
+/// Builds Anineko's complete NanaDesign [`ThemeDefinition`] for `mode`.
 #[must_use]
 pub(crate) fn anineko_definition(mode: ThemeAppearance) -> ThemeDefinition {
     let id = match mode {
-        ThemeAppearance::Dark => ThemeId::new("anineko.azure.dark"),
-        ThemeAppearance::Light | ThemeAppearance::Custom => ThemeId::new("anineko.azure.light"),
+        ThemeAppearance::Dark => ThemeId::new("anineko.nanadesign.dark"),
+        ThemeAppearance::Light | ThemeAppearance::Custom => {
+            ThemeId::new("anineko.nanadesign.light")
+        }
     };
     let mut def = apply_scrollbar(
         mode,
@@ -349,18 +456,21 @@ pub(crate) fn anineko_definition(mode: ThemeAppearance) -> ThemeDefinition {
             .with_metrics(anineko_metrics())
             .with_shape(SHAPE),
     );
+    def.motion.hover_color_ms = 120;
+    def.motion.emphasized_easing = NANA_SETTLE;
     apply_typography(&mut def);
     apply_elevation(&mut def);
-    apply_buttons(&mut def);
+    apply_buttons(mode, &mut def);
+    apply_dialogs(&mut def);
     apply_toasts(&mut def);
     def.effects.modal_scrim = match mode {
-        ThemeAppearance::Dark => SemanticColor::rgba8(0, 0, 0, 0.54),
-        ThemeAppearance::Light | ThemeAppearance::Custom => SemanticColor::rgba8(21, 36, 56, 0.28),
+        ThemeAppearance::Dark => SemanticColor::rgba8(0, 0, 0, 0.50),
+        ThemeAppearance::Light | ThemeAppearance::Custom => SemanticColor::rgba8(27, 47, 75, 0.30),
     };
     def.bump()
 }
 
-/// Compiles Anineko's clear azure blue [`CompiledTheme`] for `mode`.
+/// Compiles Anineko's NanaDesign [`CompiledTheme`] for `mode`.
 #[must_use]
 pub(crate) fn compile_anineko_theme(mode: ThemeAppearance) -> Arc<CompiledTheme> {
     anineko_definition(mode)
@@ -373,31 +483,52 @@ pub(crate) fn compile_anineko_theme(mode: ThemeAppearance) -> Arc<CompiledTheme>
 mod tests {
     use super::*;
 
+    fn luminance(color: SemanticColor) -> f32 {
+        fn ch(v: f32) -> f32 {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * ch(color.r) + 0.7152 * ch(color.g) + 0.0722 * ch(color.b)
+    }
+
+    fn contrast(a: SemanticColor, b: SemanticColor) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
     fn anineko_definitions_compile_cleanly_in_both_modes() {
         for mode in [ThemeAppearance::Light, ThemeAppearance::Dark] {
             let compiled = anineko_definition(mode)
                 .compile()
-                .expect("anineko azure theme compiles");
+                .expect("anineko nanadesign theme compiles");
             assert_eq!(compiled.recipes().shape(), SHAPE);
             assert_eq!(compiled.style_model().metrics.radius_md, DEFAULT_RADIUS_MD);
             assert_eq!(compiled.style_model().metrics.radius_lg, DEFAULT_RADIUS_LG);
+            assert_eq!(
+                compiled.style_model().metrics.corner_shape,
+                CORNER_SHAPE
+            );
         }
     }
 
     #[test]
-    fn palettes_match_anineko_azure_blue_identity() {
+    fn palettes_match_nanadesign_halo_wcag_and_popup_sniff() {
         let light = palette(ThemeAppearance::Light);
         let dark = palette(ThemeAppearance::Dark);
-        assert!(light.background.r > 0.9);
-        assert!(dark.background.r < 0.1);
-        // Light accent is clear azure blue (#2580F5): blue dominant over green and red.
-        assert!(light.accent.b > 0.9);
-        assert!(light.accent.b > light.accent.g);
-        assert!(light.accent.g > light.accent.r * 2.5);
-        // Dark accent is luminous sky blue (#5CA8FF): blue dominant over green and red.
-        assert!(dark.accent.b > 0.9);
-        assert!(dark.accent.b > dark.accent.g);
-        assert!(dark.accent.g > dark.accent.r * 1.5);
+        assert!(light.background.r > 0.5);
+        assert!(dark.background.r <= 0.5);
+
+        for p in [light, dark] {
+            assert!(contrast(p.text, p.background) >= 4.5);
+            assert!(contrast(p.text, p.surface) >= 4.5);
+            assert!(contrast(p.muted, p.surface) >= 4.5);
+            assert!(contrast(p.accent_text, p.accent) >= 4.5);
+            assert!(contrast(p.accent_on_soft, p.selected) >= 4.5);
+        }
     }
 }

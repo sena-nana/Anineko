@@ -31,7 +31,7 @@ fn main() -> Result<(), nana_ui::HostedRunError> {
 
     let settings = anineko_app::load_settings(&AppPaths::resolve()).unwrap_or_default();
     let window = WindowDescriptor::new("Anineko")
-        .surface(WindowSurfacePreference::NativeWindow)
+        .surface(WindowSurfacePreference::Auto)
         .initial_size(
             settings.window_width.max(1280.0),
             settings.window_height.max(820.0),
