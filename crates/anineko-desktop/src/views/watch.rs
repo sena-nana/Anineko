@@ -1,17 +1,12 @@
-//! Unified Animeko Watch Page (`Route::Watch(SubjectId)`) — Clear Azure Blue Capsule Identity.
+//! Pure Cinema Watch Page (`Route::Watch(SubjectId)`) — Seanime Obsidian Cinema Stage.
 //!
 //! Layout:
-//! - Left primary column (~68%, scrollable):
-//!   - Rounded `Lg` (`15px`) 16:9 cinema viewport (`HostTexture` + subtle title/buffer pill)
-//!   - Clean single-progress-bar rounded transport dock (`MediaTransportBar`)
-//!   - Clean rounded metadata card (real Bangumi poster, 5-state collection pills, playful
-//!     azure-blue/soft-azure action pills `批量缓存未看集` / `转永久保留` / `标记本集已看`, tags & synopsis)
-//! - Right column (`376px`):
-//!   - Clean, directly readable **full-pill text tabs** (`选集` | `数据源` — clearly labeled
-//!     with icon + text and active solid azure blue pill!)
-//!   - Clean rounded panel with a top-right capsule mode switcher (`列表` | `格子`) toggling
-//!     mutually exclusively between single-line episode rows (with watch/download status icons)
-//!     and the 5-state pill episode grid.
+//! - Full-workspace `#06080C` cinema canvas centering a crisp `16:9` `GpuTextureView` stage
+//!   (no permanent right sidebar or metadata card — work metadata lives in `Route::Detail`).
+//! - Hover/paused auto-revealing top HUD (`← 返回详情`, title, buffer telemetry, PiP / Fullscreen).
+//! - Bottom cinema transport bar (`MediaTransportBar`) with clickable floating popover menus:
+//!   `选集` (`Episodes`), `数据源` (`Sources`), `倍速` (`Speed`), `音轨/字幕` (`Tracks`),
+//!   and `增强` (`Enhancement`).
 
 use std::sync::Arc;
 
@@ -22,37 +17,37 @@ use anineko_app::{
     format_speed,
 };
 use anineko_core::{
-    Anime4kPreset, CollectionStatus, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol,
-    StorageIntent, SuperResolutionPreference,
+    Anime4kPreset, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol, StorageIntent,
+    SuperResolutionPreference,
 };
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, Signal, callout, empty_state, signal};
 use nana_ui::runtime::{
-    Activate, AlignSpec, AppContext, Button, ContentFit, ControlSize, Entity, FlexWrap,
+    Activate, AlignSpec, AppContext, Button, ControlSize, Entity, FlexWrap,
     FrameworkError, GpuTextureView, IconButton, JustifySpec, LengthSpec, ListItem,
     MediaTransportBar, MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement,
     MountedView, OverflowSpec, PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier,
     ScrollAxes, ScrollView, SemanticColorRole, StableNodeId, Stack, StatusTone, TextChanged,
-    TextInput, Thumbnail, WhiteSpaceSpec,
+    TextInput, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     ElevationRole, SemanticColorMix, SpacingRole, SpacingStep, TextWeight, TypeRole,
 };
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, capsule_tab_bar_fill, filter_pill,
-    full_pill_radii, status_dot, subtle_row, surface_card, warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, full_pill_radii, status_dot,
+    subtle_row, surface_card, warning_pill_badge,
 };
 use crate::design::{
-    ALERT_TRIANGLE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON,
-    CLOCK_ICON, CLOSE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON,
+    ADJUSTMENTS_ICON, ALERT_TRIANGLE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON,
+    CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON,
     FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, LAYOUT_GRID_ICON, LIST_ICON,
     PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAY_ICON, PLAYLIST_ICON, REFRESH_ICON,
-    SERVER_ICON, VSR_ICON, apply_cinema_canvas_style, apply_media_scrim_style, body_text,
-    hairline_divider, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
-    secondary_button, styled_text, transport_icons,
+    SERVER_ICON, SUBTITLES_ICON, VSR_ICON, apply_cinema_canvas_style,
+    apply_cinema_stage_border_style, apply_media_scrim_style, hairline_divider, muted_text,
+    on_media_text, primary_button, quiet_badge, secondary_button, styled_text, transport_icons,
 };
-use crate::textures::{PLAYER_FRAME_SLOT, poster_slot};
+use crate::textures::PLAYER_FRAME_SLOT;
 use crate::views::{UiMsg, send_action};
 
 /// Mounted playback widget handle enabling zero-remount in-place progress/state and overlay
@@ -159,22 +154,207 @@ fn build_normal_watch_view(
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
     stage_ref: Option<view::NodeRef>,
 ) -> view::AnyView {
-    let left_col = build_left_column(app, overlay_visible, bar_ref, stage_ref);
-    let right_panel = build_right_panel(app);
+    let pb = &app.playback;
+    let subject = app.active_watch_subject();
 
-    view::widget(
+    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
+    video_tex.corner_radius = 14.0;
+    {
+        let l = Arc::make_mut(&mut video_tex.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+    }
+
+    let title_str = if subject.display_title().trim().is_empty() {
+        "未选择番剧".to_owned()
+    } else {
+        format!(
+            "{} · {}",
+            subject.display_title(),
+            format_episode_heading(pb.episode_number, &pb.episode_title)
+        )
+    };
+    let status_str = match pb.state {
+        PlaybackState::Idle => "待机 · 未加载视频".to_owned(),
+        PlaybackState::Buffering => {
+            if app.has_pending_sources_queries() {
+                "正在检索最佳数据源…".to_owned()
+            } else {
+                "正在连接并缓冲…".to_owned()
+            }
+        }
+        _ if pb.download_id.is_none() && pb.buffer_speed_bps == 0 => "本地直播".to_owned(),
+        _ => format!(
+            "缓冲 +{}s (↓ {})",
+            pb.buffer_ahead_secs(),
+            format_speed(pb.buffer_speed_bps)
+        ),
+    };
+
+    let left_badge = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xl)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Fill)
-            .padding_step(SpacingStep::Page, SpacingStep::Lg)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Md, SpacingStep::Xs)
+            .radius(RadiusTier::Full)
             .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.min_height = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Center;
+                apply_media_scrim_style(l, 0.80, 0.12);
             }),
     )
-    .children((left_col, right_panel))
+    .children((
+        view::widget(on_media_text(
+            title_str,
+            TypeRole::Body,
+            TextWeight::Semibold,
+            Some(1),
+        )),
+        view::widget(on_media_text(
+            status_str,
+            TypeRole::Meta,
+            TextWeight::Regular,
+            Some(1),
+        )),
+    ));
+
+    let left_header = view::widget(Stack::row(8.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(1.0);
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
+    .children((left_badge,));
+
+    let top_header = view::widget(Stack::row(12.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_top = Some(LengthSpec::Px(14.0));
+        l.offset_left = Some(LengthSpec::Px(18.0));
+        l.offset_right = Some(LengthSpec::Px(18.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::Start;
+        l.z_index = Some(25);
+    }))
+    .children((left_header,))
+    .visible(overlay_visible);
+
+    let mut bar = MediaTransportBar::new()
+        .density(MediaTransportDensity::Stacked)
+        .placement(MediaTransportPlacement::Overlay)
+        .max_width(1040.0)
+        .icons(transport_icons())
+        .show_play(true)
+        .show_fullscreen(true);
+    bar.playing = pb.state == PlaybackState::Playing;
+    bar.fullscreen = false;
+    bar.position = pb.position_secs;
+    bar.duration = pb.duration_secs;
+    bar.volume = f64::from(pb.volume) * 100.0;
+    bar.muted = pb.muted;
+    bar.seekable = true;
+
+    let source_pill = quiet_badge(
+        &pb.source_label,
+        SemanticColorRole::Subtle,
+        SemanticColorRole::Muted,
+    );
+    let trailing_controls = build_transport_trailing_controls(app, false);
+
+    let mut transport = view::widget(bar)
+        .leading(source_pill)
+        .trailing(trailing_controls)
+        .visible(overlay_visible)
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+    if let Some(r) = bar_ref {
+        transport = transport.entity_ref(r);
+    }
+
+    let mut stage_children = vec![view::widget(video_tex).into_any()];
+    if let Some(_reason) = &app.player_unavailable_reason
+        && pb.state != PlaybackState::Idle
+    {
+        stage_children.push(stage_center_notice(
+            "未检测到 libmpv 解码引擎，请将 libmpv-2.dll 放入 %LOCALAPPDATA%\\Anineko\\runtime\\ 或设置 LIBMPV_PATH"
+                .to_owned(),
+        ));
+    } else if pb.state == PlaybackState::Buffering {
+        let buffering_msg = if app.has_pending_sources_queries() {
+            "正在自动检索最佳数据源并准备播放…"
+        } else {
+            "正在连接数据源并缓冲视频，请稍候…"
+        };
+        stage_children.push(stage_center_notice(buffering_msg.to_owned()));
+    } else if pb.state == PlaybackState::Idle {
+        let idle_msg = if app.has_pending_sources_queries() {
+            "正在自动检索最佳数据源并准备播放…"
+        } else {
+            "暂未找到可用播放源，点击底部控制栏「数据源」选择片源，或在「本地库」打开本地文件"
+        };
+        stage_children.push(stage_center_notice(idle_msg.to_owned()));
+    }
+    stage_children.push(top_header.into_any());
+    stage_children.push(transport.into_any());
+
+    if let Some(overlay_card) = build_watch_overlay_card(app) {
+        let wrapped = view::widget(Stack::column(0.0).with_layout(|l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_right = Some(LengthSpec::Px(24.0));
+            l.offset_bottom = Some(LengthSpec::Px(96.0));
+            l.width = Some(LengthSpec::Px(480.0));
+            l.z_index = Some(28);
+        }))
+        .children((overlay_card,))
+        .visible(overlay_visible);
+        stage_children.push(wrapped.into_any());
+    }
+    if let Some(skip_pill) = build_skip_op_ed_banner(app) {
+        stage_children.push(skip_pill);
+    }
+    if let Some(countdown_pill) = build_auto_next_countdown_banner(app) {
+        stage_children.push(countdown_pill);
+    }
+
+    let video_stage_stack = Stack::column(0.0)
+        .width(LengthSpec::Fill)
+        .radius(RadiusTier::Lg)
+        .elevation(ElevationRole::Surface)
+        .hittable()
+        .with_layout(|l| {
+            l.position = PositionSpec::Relative;
+            l.aspect_ratio = Some(16.0 / 9.0);
+            l.overflow_x = OverflowSpec::Hidden;
+            l.overflow_y = OverflowSpec::Hidden;
+            l.flex_shrink = Some(0.0);
+            l.pointer_events = Some(PointerEventsSpec::Auto);
+            apply_cinema_canvas_style(l);
+            apply_cinema_stage_border_style(l);
+        });
+    let mut video_stage = view::widget(video_stage_stack)
+        .on_cx::<PointerHoverChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+        })
+        .children(stage_children);
+    if let Some(r) = stage_ref {
+        video_stage = video_stage.node_ref(r);
+    }
+
+    view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.padding_left = Some(LengthSpec::Px(48.0));
+                l.padding_right = Some(LengthSpec::Px(48.0));
+                l.padding_top = Some(LengthSpec::Px(12.0));
+                l.padding_bottom = Some(LengthSpec::Px(12.0));
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::Center;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.min_height = Some(LengthSpec::Px(0.0));
+                apply_cinema_canvas_style(l);
+            }),
+    )
+    .children((video_stage,))
     .into_any()
 }
 
@@ -312,7 +492,7 @@ fn build_fullscreen_cinema_view(
             l.position = PositionSpec::Absolute;
             l.offset_right = Some(LengthSpec::Px(24.0));
             l.offset_bottom = Some(LengthSpec::Px(96.0));
-            l.width = Some(LengthSpec::Px(420.0));
+            l.width = Some(LengthSpec::Px(480.0));
             l.z_index = Some(28);
         }))
         .children((overlay_card,))
@@ -691,6 +871,40 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
     let enh = &app.playback.enhancement;
     let vsr_pref = app.settings.player.super_resolution;
     let hdr_pref = app.settings.player.hdr_mode;
+    let subject = app.active_watch_subject();
+
+    let ep_total = subject.episodes.len();
+    let ep_cur = app.playback.episode_number.round() as u32;
+    let ep_label = if ep_total > 0 && ep_cur > 0 {
+        format!("选集 {ep_cur}/{ep_total}")
+    } else {
+        "选集".to_owned()
+    };
+    let ep_pill = transport_status_pill(
+        ep_label,
+        PLAYLIST_ICON,
+        app.watch_overlay_panel == WatchOverlayPanel::Episodes,
+        false,
+        |cx| {
+            send_action(
+                cx,
+                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes),
+            )
+        },
+    );
+
+    let sources_pill = transport_status_pill(
+        "数据源".to_owned(),
+        SERVER_ICON,
+        app.watch_overlay_panel == WatchOverlayPanel::Sources,
+        false,
+        |cx| {
+            send_action(
+                cx,
+                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
+            )
+        },
+    );
 
     let speed_active = (app.playback.speed - 1.0).abs() >= 0.01
         || app.watch_overlay_panel == WatchOverlayPanel::Speed;
@@ -719,30 +933,35 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         "音轨/字幕".to_owned()
     };
     let tracks_active = app.watch_overlay_panel == WatchOverlayPanel::Tracks;
-    let tracks_pill = transport_status_pill(tracks_label, LIST_ICON, tracks_active, false, |cx| {
-        send_action(
-            cx,
-            AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Tracks),
-        )
-    });
+    let tracks_pill =
+        transport_status_pill(tracks_label, SUBTITLES_ICON, tracks_active, false, |cx| {
+            send_action(
+                cx,
+                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Tracks),
+            )
+        });
 
     let enh_warning = (vsr_pref == SuperResolutionPreference::NvidiaVsr
         && enh.fallback_reason.is_some())
         || (hdr_pref == HdrPreference::Passthrough && !enh.display_hdr_supported);
-    let enh_active = vsr_pref != SuperResolutionPreference::Off
-        || hdr_pref != HdrPreference::Off
-        || app.watch_overlay_panel == WatchOverlayPanel::Enhancement;
+    let enh_active = app.watch_overlay_panel == WatchOverlayPanel::Enhancement;
     let enh_label = if vsr_pref != SuperResolutionPreference::Off {
-        format!("增强 · {}", enh.vsr_effective_label)
+        format!("设置 · {}", enh.vsr_effective_label)
     } else {
-        "增强".to_owned()
+        "设置".to_owned()
     };
-    let enh_pill = transport_status_pill(enh_label, VSR_ICON, enh_active, enh_warning, |cx| {
-        send_action(
-            cx,
-            AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Enhancement),
-        )
-    });
+    let enh_pill = transport_status_pill(
+        enh_label,
+        ADJUSTMENTS_ICON,
+        enh_active,
+        enh_warning,
+        |cx| {
+            send_action(
+                cx,
+                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Enhancement),
+            )
+        },
+    );
 
     let pip_active = app.watch_viewport_mode == WatchViewportMode::Pip;
     let pip_btn = transport_icon_button(
@@ -768,7 +987,15 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         l.align_items = AlignSpec::Center;
         l.flex_shrink = Some(0.0);
     }))
-    .children((speed_pill, tracks_pill, enh_pill, pip_btn, page_fs_btn))
+    .children((
+        ep_pill,
+        sources_pill,
+        speed_pill,
+        tracks_pill,
+        enh_pill,
+        pip_btn,
+        page_fs_btn,
+    ))
     .into_any()
 }
 
@@ -870,6 +1097,34 @@ fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView> {
 
     let (title, body): (&str, view::AnyView) = match app.watch_overlay_panel {
         WatchOverlayPanel::None => return None,
+        WatchOverlayPanel::Episodes => {
+            let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("悬浮选集列表");
+            {
+                let l = Arc::make_mut(&mut scroll.style.layout);
+                l.width = Some(LengthSpec::Fill);
+                l.max_height = Some(LengthSpec::Px(340.0));
+            }
+            (
+                "选集切换",
+                view::widget(scroll)
+                    .children((build_episodes_tab(app),))
+                    .into_any(),
+            )
+        }
+        WatchOverlayPanel::Sources => {
+            let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("悬浮数据源列表");
+            {
+                let l = Arc::make_mut(&mut scroll.style.layout);
+                l.width = Some(LengthSpec::Fill);
+                l.max_height = Some(LengthSpec::Px(430.0));
+            }
+            (
+                "切换数据源",
+                view::widget(scroll)
+                    .children((build_sources_tab(app),))
+                    .into_any(),
+            )
+        }
         WatchOverlayPanel::Speed => {
             let mut pills = Vec::new();
             for &preset in &PLAYBACK_SPEED_PRESETS {
@@ -1139,214 +1394,12 @@ fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView> {
     overlay_card.style = overlay_card
         .style
         .padding_step(SpacingStep::Md, SpacingStep::Sm);
+    overlay_card.style.set_elevation(Some(ElevationRole::Overlay));
     Some(
         view::widget(overlay_card)
             .children((header, hairline_divider(), body))
             .into_any(),
     )
-}
-
-fn build_left_column(
-    app: &AninekoApp,
-    overlay_visible: Signal<bool>,
-    bar_ref: Option<view::EntityRef<MediaTransportBar>>,
-    stage_ref: Option<view::NodeRef>,
-) -> view::AnyView {
-    let pb = &app.playback;
-    let subject = app.active_watch_subject();
-    let subject_id = subject.id;
-
-    // 1. Rounded Lg (15px) 16:9 Cinema Video Viewport
-    let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
-    video_tex.corner_radius = 15.0;
-    {
-        let l = Arc::make_mut(&mut video_tex.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-    }
-
-    let title_display = if subject.display_title().trim().is_empty() {
-        "未选择番剧".to_owned()
-    } else {
-        format!(
-            "{} · {}",
-            subject.display_title(),
-            format_episode_heading(pb.episode_number, &pb.episode_title)
-        )
-    };
-    let status_display = match pb.state {
-        PlaybackState::Idle => "待机 · 未加载视频".to_owned(),
-        PlaybackState::Buffering => {
-            if app.has_pending_sources_queries() {
-                "正在自动检索数据源…".to_owned()
-            } else {
-                "正在连接数据源并缓冲…".to_owned()
-            }
-        }
-        _ if pb.download_id.is_none() && pb.buffer_speed_bps == 0 => "本地文件 · 已就绪".to_owned(),
-        _ => format!(
-            "缓冲 +{}s (↓ {})",
-            pb.buffer_ahead_secs(),
-            format_speed(pb.buffer_speed_bps)
-        ),
-    };
-
-    let playing_overlay_stack = Stack::row(0.0)
-        .gap_step(SpacingStep::Sm)
-        .padding_step(SpacingStep::Md, SpacingStep::Xxs)
-        .radius(RadiusTier::Full)
-        .with_layout(|l| {
-            l.position = PositionSpec::Absolute;
-            l.offset_top = Some(LengthSpec::Px(12.0));
-            l.offset_left = Some(LengthSpec::Px(14.0));
-            l.align_items = AlignSpec::Center;
-            l.pointer_events = Some(PointerEventsSpec::None);
-            apply_media_scrim_style(l, 0.80, 0.0);
-        });
-    let playing_overlay = view::widget(playing_overlay_stack).children((
-        view::widget(on_media_text(
-            title_display,
-            TypeRole::Meta,
-            TextWeight::Semibold,
-            Some(1),
-        )),
-        view::widget(on_media_text(
-            status_display,
-            TypeRole::Meta,
-            TextWeight::Regular,
-            Some(1),
-        )),
-    ));
-
-    let mut stage_children = vec![view::widget(video_tex).into_any()];
-    if let Some(_reason) = &app.player_unavailable_reason
-        && pb.state != PlaybackState::Idle
-    {
-        stage_children.push(stage_center_notice(
-            "未检测到 libmpv 解码引擎，请将 libmpv-2.dll 放入 %LOCALAPPDATA%\\Anineko\\runtime\\ 或设置 LIBMPV_PATH"
-                .to_owned(),
-        ));
-    } else if pb.state == PlaybackState::Buffering {
-        let buffering_msg = if app.has_pending_sources_queries() {
-            "正在自动检索最佳数据源并准备播放…"
-        } else {
-            "正在连接数据源并缓冲视频，请稍候…"
-        };
-        stage_children.push(stage_center_notice(buffering_msg.to_owned()));
-    } else if pb.state == PlaybackState::Idle {
-        let idle_msg = if app.has_pending_sources_queries() {
-            "正在自动检索最佳数据源并准备播放…"
-        } else {
-            "暂未找到可用播放源，请在右侧「数据源」重试或选择，或在「本地库」打开本地视频"
-        };
-        stage_children.push(stage_center_notice(idle_msg.to_owned()));
-    }
-    stage_children.push(playing_overlay.visible(overlay_visible).into_any());
-    if let Some(skip_pill) = build_skip_op_ed_banner(app) {
-        stage_children.push(skip_pill);
-    }
-    if let Some(countdown_pill) = build_auto_next_countdown_banner(app) {
-        stage_children.push(countdown_pill);
-    }
-
-    let video_stage_stack = Stack::column(0.0)
-        .width(LengthSpec::Fill)
-        .radius(RadiusTier::Lg)
-        .elevation(ElevationRole::Surface)
-        .hittable()
-        .with_layout(|l| {
-            l.position = PositionSpec::Relative;
-            l.aspect_ratio = Some(16.0 / 9.0);
-            l.overflow_x = OverflowSpec::Hidden;
-            l.overflow_y = OverflowSpec::Hidden;
-            l.flex_shrink = Some(0.0);
-            l.pointer_events = Some(PointerEventsSpec::Auto);
-            apply_cinema_canvas_style(l);
-        });
-    let mut video_stage = view::widget(video_stage_stack)
-    .on_cx::<PointerHoverChanged>(|_, ev, cx| {
-        send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
-    })
-    .children(stage_children);
-    if let Some(r) = stage_ref {
-        video_stage = video_stage.node_ref(r);
-    }
-
-    // 2. Clean Single-Track Transport Bar inside Rounded Surface Dock
-    let mut bar = MediaTransportBar::new()
-        .density(MediaTransportDensity::Stacked)
-        .placement(MediaTransportPlacement::Inline)
-        .icons(transport_icons())
-        .show_play(true)
-        .show_fullscreen(true);
-    bar.playing = pb.state == PlaybackState::Playing;
-    bar.position = pb.position_secs;
-    bar.duration = pb.duration_secs;
-    bar.volume = f64::from(pb.volume) * 100.0;
-    bar.muted = pb.muted;
-    bar.seekable = true;
-
-    let source_pill = quiet_badge(
-        &pb.source_label,
-        SemanticColorRole::Subtle,
-        SemanticColorRole::Muted,
-    );
-    let trailing_controls = build_transport_trailing_controls(app, false);
-
-    let mut transport = view::widget(bar)
-        .leading(source_pill)
-        .trailing(trailing_controls)
-        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
-    if let Some(r) = bar_ref {
-        transport = transport.entity_ref(r);
-    }
-
-    let mut transport_dock = surface_card(None);
-    transport_dock.style = transport_dock
-        .style
-        .padding_step(SpacingStep::Xs, SpacingStep::Xxs);
-    {
-        let l = Arc::make_mut(&mut transport_dock.style.layout);
-        l.flex_shrink = Some(0.0);
-        l.overflow_x = OverflowSpec::Hidden;
-        l.overflow_y = OverflowSpec::Hidden;
-    }
-    let transport_card = view::widget(transport_dock).children((transport,));
-
-    // 3. Clean Rounded Metadata Card below player
-    let metadata_card = build_below_player_info(app, subject_id);
-
-    let mut flow_children = vec![video_stage.into_any(), transport_card.into_any()];
-    if let Some(overlay_card) = build_watch_overlay_card(app) {
-        flow_children.push(overlay_card);
-    }
-    flow_children.push(metadata_card);
-
-    let flow = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.padding_bottom = Some(LengthSpec::Px(24.0));
-            }),
-    )
-    .children(flow_children);
-
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("播放与番剧信息");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.flex_grow = Some(1.0);
-        l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.height = Some(LengthSpec::Fill);
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }
-    view::widget(scroll).children((flow,)).into_any()
 }
 
 fn stage_center_notice(message: String) -> view::AnyView {
@@ -1376,316 +1429,6 @@ fn stage_center_notice(message: String) -> view::AnyView {
         l.pointer_events = Some(PointerEventsSpec::None);
     }))
     .children((badge,))
-    .into_any()
-}
-
-fn build_below_player_info(app: &AninekoApp, subject_id: u64) -> view::AnyView {
-    let Some(subject) = app.active_watch_subject_opt() else {
-        return view::widget(surface_card(None))
-            .children((empty_state("尚未选择播放番剧")
-                .message("前往「找番」或「本地库」选择番剧即可开始观看")
-                .icon(PLAY_ICON)
-                .action(
-                    view::widget(secondary_button("返回上一页", ControlSize::Small))
-                        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::GoBack)),
-                ),))
-            .into_any();
-    };
-    let unwatched = subject.unwatched_aired_count();
-
-    let linked_is_stream_cache = app
-        .playback
-        .download_id
-        .as_ref()
-        .and_then(|id| app.catalog.downloads.iter().find(|d| &d.id == id))
-        .is_some_and(|t| t.intent == StorageIntent::StreamCache);
-
-    let mut poster = Thumbnail::new(poster_slot(subject.id))
-        .fit(ContentFit::Cover)
-        .label(subject.display_title());
-    {
-        let l = Arc::make_mut(&mut poster.style.layout);
-        l.width = Some(LengthSpec::Px(96.0));
-        l.height = Some(LengthSpec::Px(142.0));
-        l.flex_shrink = Some(0.0);
-        poster.style.radius = Some(RadiusTier::Md);
-    }
-
-    let rank_part = subject
-        .rank
-        .map_or_else(String::new, |r| format!("Bangumi #{r} · "));
-    let studio_part = subject
-        .studio
-        .as_deref()
-        .map_or_else(String::new, |st| format!("{st} · "));
-    let date_part = if subject.air_date.is_empty() {
-        String::new()
-    } else {
-        format!("{} · ", subject.air_date)
-    };
-    let meta_details = format!(
-        "{rank_part}{studio_part}{date_part}进度 {}/{} 话",
-        subject.watched_episodes, subject.total_episodes
-    );
-    let meta_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Baseline;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .children((
-        view::widget(meta_text(
-            format!("★ {:.1}", subject.score),
-            SemanticColorRole::Warning,
-        )),
-        view::widget(muted_text(meta_details)),
-    ));
-
-    // 5-state Bangumi collection pill switcher
-    let current_collection = subject.collection;
-    let collection_pills = capsule_tab_bar(
-        [
-            CollectionStatus::Wish,
-            CollectionStatus::Watching,
-            CollectionStatus::Done,
-            CollectionStatus::OnHold,
-            CollectionStatus::Dropped,
-        ]
-        .into_iter()
-        .map(|status| CapsuleTabItem {
-            label: status.label_zh().to_owned(),
-            icon: None,
-            active: current_collection == Some(status),
-            on_select: Box::new(move |cx| {
-                send_action(cx, AppAction::SetSubjectCollection { subject_id, status });
-            }),
-        })
-        .collect(),
-    );
-
-    // Playful two-step azure blue action pills (`Primary` solid + `Subtle` soft azure)
-    let action_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingRole::Buttons)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .with(|row| {
-        if linked_is_stream_cache {
-            row.add(
-                view::widget(primary_button("转永久保留", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| {
-                        send_action(cx, AppAction::PromoteActiveStreamToPermanent);
-                    },
-                ),
-            );
-            row.add(
-                view::widget(
-                    secondary_button(format!("批量缓存未看集 ({unwatched})"), ControlSize::Small)
-                        .icon(DOWNLOAD_ICON),
-                )
-                .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
-                }),
-            );
-        } else {
-            row.add(
-                view::widget(
-                    primary_button(format!("批量缓存未看集 ({unwatched})"), ControlSize::Small)
-                        .icon(DOWNLOAD_ICON),
-                )
-                .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
-                }),
-            );
-        }
-        row.add(
-            view::widget(secondary_button("标记本集已看", ControlSize::Small).icon(CHECK_ICON))
-                .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::MarkCurrentEpisodeWatched);
-            }),
-        );
-        let already_rss = app.has_rss_rule_for_subject(subject_id);
-        let rss_btn = if already_rss {
-            secondary_button("已开启追新", ControlSize::Small).icon(CHECK_ICON)
-        } else {
-            secondary_button("自动追新", ControlSize::Small).icon(REFRESH_ICON)
-        };
-        row.add(view::widget(rss_btn).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::QuickFollowCurrentAnimeRss);
-        }));
-    });
-
-    let tags_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .with(|r| {
-        for tag in subject.tags.iter().take(7) {
-            r.add(quiet_badge(
-                tag,
-                SemanticColorRole::Subtle,
-                SemanticColorRole::Muted,
-            ));
-        }
-    });
-
-    let info_col = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Start;
-            }),
-    )
-    .children((
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Sm)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Baseline;
-                    l.flex_wrap = FlexWrap::Wrap;
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                }),
-        )
-        .children((
-            view::widget(styled_text(
-                subject.display_title(),
-                TypeRole::Heading,
-                TextWeight::Bold,
-                None,
-                Some(1),
-            )),
-            view::widget(muted_text(&subject.name)),
-        )),
-        meta_row,
-        collection_pills,
-        action_row,
-        tags_row,
-    ));
-
-    let header_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Lg)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Start;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((view::widget(poster), info_col));
-
-    let synopsis = if subject.summary.trim().is_empty() {
-        "暂无 Bangumi 剧情简介。".to_owned()
-    } else {
-        subject.summary.clone()
-    };
-
-    let mut info_card = surface_card(SpacingStep::Md);
-    info_card.style = info_card
-        .style
-        .padding_step(SpacingStep::Lg, SpacingStep::Lg);
-    view::widget(info_card)
-        .children((
-            header_row,
-            hairline_divider(),
-            view::widget(styled_text(
-                "作品简介",
-                TypeRole::Meta,
-                TextWeight::Semibold,
-                Some(SemanticColorRole::Muted),
-                Some(1),
-            )),
-            view::widget(body_text(synopsis)),
-        ))
-        .into_any()
-}
-
-/// Right side panel with directly readable **full-pill text tabs** (`选集` | `数据源`),
-/// clearly labeled with icon + text and active solid azure blue pill.
-fn build_right_panel(app: &AninekoApp) -> view::AnyView {
-    let tab_bar = capsule_tab_bar_fill(vec![
-        CapsuleTabItem {
-            label: "选集".into(),
-            icon: Some(PLAYLIST_ICON),
-            active: app.watch_side_tab == WatchSideTab::Episodes,
-            on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Episodes));
-            }),
-        },
-        CapsuleTabItem {
-            label: "数据源".into(),
-            icon: Some(SERVER_ICON),
-            active: app.watch_side_tab == WatchSideTab::Sources,
-            on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
-            }),
-        },
-    ]);
-
-    let body_content: view::AnyView = match app.watch_side_tab {
-        WatchSideTab::Episodes => build_episodes_tab(app),
-        WatchSideTab::Sources => build_sources_tab(app),
-    };
-
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("观看侧栏内容");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.flex_grow = Some(0.0);
-        l.flex_shrink = Some(1.0);
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }
-
-    let padded = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Md, SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((body_content,));
-
-    let mut side_card = surface_card(None).padding(0.0);
-    {
-        let l = Arc::make_mut(&mut side_card.style.layout);
-        l.flex_grow = Some(0.0);
-        l.flex_shrink = Some(1.0);
-        l.min_height = Some(LengthSpec::Px(0.0));
-        l.overflow_x = OverflowSpec::Hidden;
-        l.overflow_y = OverflowSpec::Hidden;
-    }
-    let side_panel =
-        view::widget(side_card).children((view::widget(scroll).children((padded,)),));
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Px(376.0))
-            .height(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.flex_shrink = Some(0.0);
-                l.align_items = AlignSpec::Stretch;
-                l.justify_content = JustifySpec::Start;
-                l.min_height = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((tab_bar, side_panel))
     .into_any()
 }
 
@@ -1764,7 +1507,7 @@ fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
 }
 
 /// Grid mode (`EpisodeDisplayMode::Grid`): compact 5-state legend + pill episode grid ONLY.
-fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> view::AnyView {
+pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
 
@@ -1822,7 +1565,7 @@ fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> view::AnyView 
 
 /// List mode (`EpisodeDisplayMode::List`): NanaUI [`ListItem`] episode rows with semantic
 /// leading status icons, single-line title, and compact trailing check-in/cache actions.
-fn build_episodes_list_view(app: &AninekoApp, subject_id: u64) -> view::AnyView {
+pub(crate) fn build_episodes_list_view(app: &AninekoApp, subject_id: u64) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
 
@@ -2108,7 +1851,7 @@ fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::A
         .into_any()
 }
 
-fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
+pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
     let pb = &app.playback;
     let subject_id = app.active_watch_subject().id;
     let ep_id = pb.episode_id;
@@ -2257,6 +2000,12 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
         fansub_pills.push(make_chip(fg, active, action));
     }
 
+    let mut primary_filters = proto_pills;
+    primary_filters.extend(res_pills);
+
+    let mut secondary_filters = sub_pills;
+    secondary_filters.extend(fansub_pills);
+
     let has_active_filter = app.watch_source_protocol_filter.is_some()
         || app.watch_source_resolution_filter.is_some()
         || app.watch_source_subtitle_filter.is_some()
@@ -2266,17 +2015,16 @@ fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
             .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.padding_bottom = Some(LengthSpec::Px(8.0));
+            }),
     )
     .with(|col| {
         col.add(header_row);
         col.add(search_row);
-        col.add(pill_rows(proto_pills));
-        col.add(pill_rows(res_pills));
-        col.add(pill_rows(sub_pills));
-        if !fansub_pills.is_empty() {
-            col.add(pill_rows(fansub_pills));
-        }
+        col.add(pill_rows(primary_filters));
+        col.add(pill_rows(secondary_filters));
         if has_active_filter {
             col.add(
                 view::widget(secondary_button("重置过滤", ControlSize::Small)).on_cx::<Activate>(

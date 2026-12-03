@@ -40,8 +40,8 @@ pub(crate) const DEFAULT_RADIUS_LG: f32 = 14.0;
 /// soft Nana-series surface corners.
 pub(crate) const CORNER_SHAPE: CornerShape = CornerShape::Superellipse(1.35);
 
-/// Subtle surface shadow geometry `(offset_y, blur_radius, spread_radius)`.
-pub(crate) const SURFACE_ELEVATION: (f32, f32, f32) = (4.0, 16.0, -6.0);
+/// Subtle flat surface shadow geometry `(offset_y, blur_radius, spread_radius)`.
+pub(crate) const SURFACE_ELEVATION: (f32, f32, f32) = (2.0, 10.0, -4.0);
 /// Overlay / dialog shadow geometry `(offset_y, blur_radius, spread_radius)`.
 pub(crate) const OVERLAY_ELEVATION: (f32, f32, f32) = (10.0, 28.0, -4.0);
 
@@ -56,26 +56,26 @@ const SKY_BLUE_LIGHT: (u8, u8, u8) = (9, 105, 198);
 /// Luminous ice-sky blue wash base for Dark Mode translucent accents.
 const ICE_SKY_DARK: (u8, u8, u8) = (116, 188, 255);
 
-/// Light Mode: calm neutral workspace + crisp `#FFFFFF` elevated cards + WCAG AA sky/mint/amber/rose.
+/// Light Mode: Editorial Zinc canvas + crisp `#FFFFFF` hairline-bordered cards + WCAG AA sky/emerald/amber/rose.
 pub(crate) const LIGHT_PALETTE: SemanticPalette = SemanticPalette {
-    background: SemanticColor::rgb8(241, 244, 248), // #F1F4F8
+    background: SemanticColor::rgb8(250, 250, 251), // #FAFAFB
     surface: SemanticColor::rgb8(255, 255, 255),    // #FFFFFF
     raised: SemanticColor::rgb8(255, 255, 255),     // #FFFFFF
-    subtle: SemanticColor::rgb8(234, 238, 244),     // #EAEEF4
-    header: SemanticColor::rgb8(236, 241, 247),     // #ECF1F7
-    hover: SemanticColor::rgb8(228, 234, 242),      // #E4EAF2
-    active: SemanticColor::rgb8(216, 224, 235),     // #D8E0EB
-    selected: SemanticColor::rgb8(218, 237, 255),   // #DAEDFF
-    selected_hover: SemanticColor::rgb8(198, 227, 255),
-    selected_pressed: SemanticColor::rgb8(176, 215, 252),
-    border: SemanticColor::rgb8(186, 196, 210),      // #BAC4D2
-    border_soft: SemanticColor::rgb8(214, 221, 231), // #D6DDE7
-    border_strong: SemanticColor::rgb8(138, 152, 171),
-    text: SemanticColor::rgb8(22, 31, 45),    // #161F2D
-    muted: SemanticColor::rgb8(84, 96, 113),  // #546071
-    faint: SemanticColor::rgb8(112, 124, 141), // #707C8D
-    accent: SemanticColor::rgb8(9, 105, 198), // #0969C6
-    accent_strong: SemanticColor::rgb8(6, 86, 168), // #0656A8
+    subtle: SemanticColor::rgb8(244, 244, 246),     // #F4F4F6
+    header: SemanticColor::rgb8(242, 242, 245),     // #F2F2F5
+    hover: SemanticColor::rgb8(236, 236, 240),      // #ECECF0
+    active: SemanticColor::rgb8(226, 226, 232),     // #E2E2E8
+    selected: SemanticColor::rgb8(230, 239, 250),   // #E6EFFA
+    selected_hover: SemanticColor::rgb8(215, 231, 250),
+    selected_pressed: SemanticColor::rgb8(199, 221, 247),
+    border: SemanticColor::rgb8(212, 212, 220),      // #D4D4DC
+    border_soft: SemanticColor::rgb8(228, 228, 234), // #E4E4EA
+    border_strong: SemanticColor::rgb8(158, 158, 170),
+    text: SemanticColor::rgb8(9, 9, 11),             // #09090B
+    muted: SemanticColor::rgb8(82, 82, 91),          // #52525B
+    faint: SemanticColor::rgb8(104, 104, 114),       // #686872
+    accent: SemanticColor::rgb8(9, 105, 198),        // #0969C6
+    accent_strong: SemanticColor::rgb8(6, 86, 168),  // #0656A8
     accent_soft: SemanticColor::rgba8(SKY_BLUE_LIGHT.0, SKY_BLUE_LIGHT.1, SKY_BLUE_LIGHT.2, 0.12),
     accent_soft_hover: SemanticColor::rgba8(
         SKY_BLUE_LIGHT.0,
@@ -94,34 +94,34 @@ pub(crate) const LIGHT_PALETTE: SemanticPalette = SemanticPalette {
     focus_surface: SemanticColor::rgba8(6, 86, 168, 0.94),
     focus_border: SemanticColor::rgb8(6, 86, 168),
     focus_text: SemanticColor::rgb8(255, 255, 255),
-    highlight: SemanticColor::rgb8(14, 134, 196),
-    highlight_hover: SemanticColor::rgb8(10, 116, 176),
-    highlight_pressed: SemanticColor::rgb8(8, 100, 156),
-    highlight_text: SemanticColor::rgb8(255, 255, 255),
-    success: SemanticColor::rgb8(8, 122, 87),  // #087A57 (fresh mint)
-    warning: SemanticColor::rgb8(152, 92, 0),  // #985C00 (honey amber)
-    danger: SemanticColor::rgb8(196, 36, 77),  // #C4244D (sakura rose)
+    highlight: SemanticColor::rgb8(24, 24, 27),       // #18181B (Seanime high-contrast pill)
+    highlight_hover: SemanticColor::rgb8(39, 39, 42), // #27272A
+    highlight_pressed: SemanticColor::rgb8(63, 63, 70),
+    highlight_text: SemanticColor::rgb8(250, 250, 250), // #FAFAFA
+    success: SemanticColor::rgb8(4, 120, 87),           // #047857
+    warning: SemanticColor::rgb8(154, 91, 0),           // #9A5B00
+    danger: SemanticColor::rgb8(200, 30, 58),           // #C81E3A
 };
 
-/// Dark Mode: deep graphite workspace + clearly stepped Surface/Raised + luminous `#74BCFF`.
+/// Dark Mode: Seanime Obsidian Cinema (`#09090B` canvas, `#111114` flat bordered cards, `#74BCFF` sky accent).
 pub(crate) const DARK_PALETTE: SemanticPalette = SemanticPalette {
-    background: SemanticColor::rgb8(17, 19, 24), // #111318
-    surface: SemanticColor::rgb8(29, 33, 41),    // #1D2129
-    raised: SemanticColor::rgb8(36, 41, 51),     // #242933
-    subtle: SemanticColor::rgb8(23, 26, 33),     // #171A21
-    header: SemanticColor::rgb8(20, 23, 29),     // #14171D
-    hover: SemanticColor::rgb8(43, 49, 60),      // #2B313C
-    active: SemanticColor::rgb8(55, 62, 76),     // #373E4C
-    selected: SemanticColor::rgb8(30, 56, 84),   // #1E3854
-    selected_hover: SemanticColor::rgb8(38, 69, 102),
-    selected_pressed: SemanticColor::rgb8(25, 47, 71),
-    border: SemanticColor::rgb8(66, 74, 89),      // #424A59
-    border_soft: SemanticColor::rgb8(46, 52, 64),  // #2E3440
-    border_strong: SemanticColor::rgb8(96, 107, 126),
-    text: SemanticColor::rgb8(237, 241, 247),  // #EDF1F7
-    muted: SemanticColor::rgb8(163, 174, 190), // #A3AEBE
-    faint: SemanticColor::rgb8(122, 134, 152), // #7A8698
-    accent: SemanticColor::rgb8(116, 188, 255), // #74BCFF
+    background: SemanticColor::rgb8(9, 9, 11),       // #09090B
+    surface: SemanticColor::rgb8(17, 17, 20),        // #111114
+    raised: SemanticColor::rgb8(24, 24, 28),         // #18181C
+    subtle: SemanticColor::rgb8(20, 20, 24),         // #141418
+    header: SemanticColor::rgb8(11, 11, 14),         // #0B0B0E
+    hover: SemanticColor::rgb8(31, 31, 37),          // #1F1F25
+    active: SemanticColor::rgb8(42, 42, 50),         // #2A2A32
+    selected: SemanticColor::rgb8(29, 39, 54),       // #1D2736
+    selected_hover: SemanticColor::rgb8(37, 50, 69), // #253245
+    selected_pressed: SemanticColor::rgb8(24, 33, 46),
+    border: SemanticColor::rgb8(46, 46, 54),         // #2E2E36
+    border_soft: SemanticColor::rgb8(32, 32, 38),    // #202026
+    border_strong: SemanticColor::rgb8(69, 69, 82),  // #454552
+    text: SemanticColor::rgb8(250, 250, 250),        // #FAFAFA
+    muted: SemanticColor::rgb8(161, 161, 170),       // #A1A1AA
+    faint: SemanticColor::rgb8(130, 130, 142),       // #82828E
+    accent: SemanticColor::rgb8(116, 188, 255),      // #74BCFF
     accent_strong: SemanticColor::rgb8(152, 208, 255), // #98D0FF
     accent_soft: SemanticColor::rgba8(ICE_SKY_DARK.0, ICE_SKY_DARK.1, ICE_SKY_DARK.2, 0.10),
     accent_soft_hover: SemanticColor::rgba8(
@@ -137,17 +137,17 @@ pub(crate) const DARK_PALETTE: SemanticPalette = SemanticPalette {
         0.22,
     ),
     accent_on_soft: SemanticColor::rgb8(184, 223, 255), // #B8DFFF
-    accent_text: SemanticColor::rgb8(12, 24, 39),       // #0C1827
+    accent_text: SemanticColor::rgb8(9, 9, 11),         // #09090B
     focus_surface: SemanticColor::rgba8(116, 188, 255, 0.85),
     focus_border: SemanticColor::rgb8(116, 188, 255),
-    focus_text: SemanticColor::rgb8(12, 24, 39),
-    highlight: SemanticColor::rgb8(96, 198, 240),
-    highlight_hover: SemanticColor::rgb8(124, 210, 246),
-    highlight_pressed: SemanticColor::rgb8(72, 178, 224),
-    highlight_text: SemanticColor::rgb8(12, 24, 39),
-    success: SemanticColor::rgb8(88, 224, 182),  // #58E0B6 (fresh mint)
-    warning: SemanticColor::rgb8(252, 206, 86),  // #FCCE56 (honey gold)
-    danger: SemanticColor::rgb8(252, 156, 180),  // #FC9CB4 (sakura rose)
+    focus_text: SemanticColor::rgb8(9, 9, 11),
+    highlight: SemanticColor::rgb8(250, 250, 250),      // #FAFAFA (Seanime high-contrast white pill)
+    highlight_hover: SemanticColor::rgb8(228, 228, 231), // #E4E4E7
+    highlight_pressed: SemanticColor::rgb8(212, 212, 216),
+    highlight_text: SemanticColor::rgb8(9, 9, 11),      // #09090B
+    success: SemanticColor::rgb8(52, 211, 153),         // #34D399
+    warning: SemanticColor::rgb8(251, 191, 36),         // #FBBF24
+    danger: SemanticColor::rgb8(251, 123, 123),         // #FB7B7B
 };
 
 /// NanaDesign shape recipe: capsule touchpoints (`Full` for buttons, icon buttons, tags,
@@ -193,8 +193,9 @@ pub(crate) const fn paint_rgba(rgba: [f32; 4]) -> nana_ui::runtime::rich::PaintC
     nana_ui::runtime::rich::PaintColor::Srgb { rgba }
 }
 
-/// Returns a whisper-light mist-blue translucent tint for the unified L-frame chrome (titlebar +
-/// sidebar) so real Windows 11 Mica/Acrylic shines directly through; returns `None` in Solid mode.
+/// Returns a whisper-light obsidian/zinc translucent tint for the unified L-frame chrome
+/// (titlebar + sidebar) so real Windows 11 Mica/Acrylic shines through without washing out
+/// obsidian contrast; returns `None` in Solid mode.
 #[must_use]
 pub(crate) const fn chrome_backdrop_paint(
     mode: ThemeAppearance,
@@ -203,16 +204,16 @@ pub(crate) const fn chrome_backdrop_paint(
     let color = match (mode, material) {
         (_, WindowMaterialPreference::Solid) => return None,
         (ThemeAppearance::Dark, WindowMaterialPreference::Mica) => {
-            SemanticColor::rgba8(116, 188, 255, 0.04)
+            SemanticColor::rgba8(9, 9, 14, 0.14)
         }
         (ThemeAppearance::Dark, WindowMaterialPreference::Acrylic) => {
-            SemanticColor::rgba8(22, 30, 42, 0.24)
+            SemanticColor::rgba8(12, 12, 16, 0.36)
         }
         (ThemeAppearance::Light | ThemeAppearance::Custom, WindowMaterialPreference::Mica) => {
-            SemanticColor::rgba8(180, 218, 250, 0.08)
+            SemanticColor::rgba8(244, 244, 248, 0.16)
         }
         (ThemeAppearance::Light | ThemeAppearance::Custom, WindowMaterialPreference::Acrylic) => {
-            SemanticColor::rgba8(224, 240, 253, 0.28)
+            SemanticColor::rgba8(248, 248, 250, 0.38)
         }
     };
     Some(paint_color(color))
@@ -262,26 +263,26 @@ fn apply_elevation(definition: &mut ThemeDefinition) {
     definition.effects.overlay.spread_radius = os;
 }
 
-/// Restrained NanaDesign button ladder:
-/// - `Primary`: solid Halo accent pill (`AccentText` on `Accent`).
-/// - `Subtle`: calm neutral pill (`Text` on `Hover`/`Background` + `1px BorderSoft`).
-/// - `Selected`: soft Halo selection pill (`AccentOnSoft` on `Selected` + `1px BorderSoft`).
+/// Restrained NanaDesign v2 button ladder:
+/// - `Primary`: Seanime high-contrast pill (`HighlightText` on `Highlight`).
+/// - `Subtle`: calm flat dark/zinc pill (`Text` on `Raised`/`Surface` + `1px BorderSoft`).
+/// - `Selected`: soft sky-blue selection pill (`AccentOnSoft` on `Selected` + `1px BorderSoft`).
 fn apply_buttons(mode: ThemeAppearance, definition: &mut ThemeDefinition) {
     let mut recipe = definition.components.button;
     let (subtle_bg, subtle_hover, subtle_pressed) = match mode {
-        ThemeAppearance::Dark => (Role::Hover, Role::Active, Role::Border),
+        ThemeAppearance::Dark => (Role::Raised, Role::Hover, Role::Active),
         ThemeAppearance::Light | ThemeAppearance::Custom => {
-            (Role::Background, Role::Hover, Role::Active)
+            (Role::Surface, Role::Hover, Role::Active)
         }
     };
     for (kind, foreground, background, border, hovered, pressed) in [
         (
             ButtonKind::Primary,
-            Role::AccentText,
-            Role::Accent,
+            Role::HighlightText,
+            Role::Highlight,
             None,
-            Role::AccentStrong,
-            Role::AccentOnSoft,
+            Role::HighlightHover,
+            Role::HighlightPressed,
         ),
         (
             ButtonKind::Subtle,
@@ -558,11 +559,15 @@ mod tests {
                 "{mode:?} faint on background < 3.5"
             );
 
-            // Accent & button label contrast >= 4.5:1
+            // Accent, Highlight & button label contrast >= 4.5:1
             assert!(contrast(p.accent, p.background) >= 4.5);
             assert!(contrast(p.accent, p.surface) >= 4.5);
             assert!(contrast(p.accent_text, p.accent) >= 4.5);
             assert!(contrast(p.accent_text, p.accent_strong) >= 4.5);
+            assert!(contrast(p.highlight, p.background) >= 4.5);
+            assert!(contrast(p.highlight, p.surface) >= 4.5);
+            assert!(contrast(p.highlight_text, p.highlight) >= 4.5);
+            assert!(contrast(p.highlight_text, p.highlight_hover) >= 4.5);
             assert!(contrast(p.accent_on_soft, p.selected) >= 4.5);
             assert!(contrast(p.accent_on_soft, p.selected_hover) >= 4.5);
             assert!(contrast(p.accent_on_soft, p.surface) >= 4.5);

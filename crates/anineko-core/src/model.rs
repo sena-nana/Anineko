@@ -1743,6 +1743,96 @@ pub fn default_streaming_sources() -> Vec<StreamingSourceConfig> {
     ]
 }
 
+/// Modular section kinds configurable on the Seanime-style Home Dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeSectionKind {
+    Hero,
+    ContinueWatching,
+    TrackingGrid,
+    TodaySchedule,
+    LocalLibraryQuick,
+}
+
+impl HomeSectionKind {
+    #[must_use]
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Hero,
+            Self::ContinueWatching,
+            Self::TrackingGrid,
+            Self::TodaySchedule,
+            Self::LocalLibraryQuick,
+        ]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Hero => "顶部聚光灯横幅",
+            Self::ContinueWatching => "继续观看",
+            Self::TrackingGrid => "我的追番墙",
+            Self::TodaySchedule => "今日放送预览",
+            Self::LocalLibraryQuick => "本地库快捷入口",
+        }
+    }
+
+    #[must_use]
+    pub const fn description_zh(self) -> &'static str {
+        match self {
+            Self::Hero => "展示正在观看的番剧沉浸式背景、简介与一键续播入口",
+            Self::ContinueWatching => "横向 16:9 分集续播卡片，记录最近观看进度",
+            Self::TrackingGrid => "按 Bangumi 5 态标签与观看历史浏览 6 列海报墙",
+            Self::TodaySchedule => "展示今日放送新番条带，并快速跳转 7 日完整周历",
+            Self::LocalLibraryQuick => "展示最近已缓存或本地添加的番剧卡片",
+        }
+    }
+}
+
+/// Persisted visibility and ordering entry for one Home Dashboard section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HomeSectionConfig {
+    pub kind: HomeSectionKind,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+impl HomeSectionConfig {
+    #[must_use]
+    pub const fn new(kind: HomeSectionKind, visible: bool) -> Self {
+        Self { kind, visible }
+    }
+}
+
+/// Default Seanime-style Home Dashboard section ordering and visibility.
+#[must_use]
+pub fn default_home_sections() -> Vec<HomeSectionConfig> {
+    vec![
+        HomeSectionConfig::new(HomeSectionKind::Hero, true),
+        HomeSectionConfig::new(HomeSectionKind::ContinueWatching, true),
+        HomeSectionConfig::new(HomeSectionKind::TrackingGrid, true),
+        HomeSectionConfig::new(HomeSectionKind::TodaySchedule, true),
+        HomeSectionConfig::new(HomeSectionKind::LocalLibraryQuick, false),
+    ]
+}
+
+/// Ensures every known [`HomeSectionKind`] exists once in `sections` (preserving order).
+#[must_use]
+pub fn normalize_home_sections(sections: Vec<HomeSectionConfig>) -> Vec<HomeSectionConfig> {
+    let mut out = Vec::with_capacity(HomeSectionKind::all().len());
+    for entry in sections {
+        if !out.iter().any(|existing: &HomeSectionConfig| existing.kind == entry.kind) {
+            out.push(entry);
+        }
+    }
+    for def in default_home_sections() {
+        if !out.iter().any(|existing| existing.kind == def.kind) {
+            out.push(def);
+        }
+    }
+    out
+}
+
 /// Top-level persisted application settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -1750,6 +1840,12 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub colorful_domains: bool,
     pub window_material: WindowMaterialPreference,
+    /// Whether the collapsible left navigation sidebar is expanded (`180px`) or collapsed (`60px` icon rail).
+    #[serde(default)]
+    pub sidebar_expanded: bool,
+    /// Ordered Home Dashboard modules and their visibility flags.
+    #[serde(default = "default_home_sections")]
+    pub home_sections: Vec<HomeSectionConfig>,
     pub window_width: f64,
     pub window_height: f64,
     pub preferred_fansub_groups: Vec<String>,
@@ -1783,6 +1879,8 @@ impl Default for AppSettings {
             theme: ThemePreference::System,
             colorful_domains: true,
             window_material: WindowMaterialPreference::Mica,
+            sidebar_expanded: false,
+            home_sections: default_home_sections(),
             window_width: 1280.0,
             window_height: 820.0,
             preferred_fansub_groups: vec![
@@ -2404,14 +2502,16 @@ mod tests {
         assert_eq!(parsed, settings);
 
         // Verify backwards compatibility when older settings.json omits `user_library_dirs`,
-        // `bangumi_last_sync_unix`, `bangumi_oauth_client_id`,
-        // and new player enhancement fields (`super_resolution`, `vsr_quality`, `hdr_mode`).
+        // `bangumi_last_sync_unix`, `bangumi_oauth_client_id`, `sidebar_expanded`,
+        // `home_sections`, and new player enhancement fields (`super_resolution`, `vsr_quality`, `hdr_mode`).
         let mut legacy_val: serde_json::Value =
             serde_json::from_str(&json).expect("parse json value");
         let root_obj = legacy_val.as_object_mut().expect("settings object");
         root_obj.remove("user_library_dirs");
         root_obj.remove("bangumi_last_sync_unix");
         root_obj.remove("bangumi_oauth_client_id");
+        root_obj.remove("sidebar_expanded");
+        root_obj.remove("home_sections");
         if let Some(player_obj) = root_obj.get_mut("player").and_then(|v| v.as_object_mut()) {
             player_obj.remove("super_resolution");
             player_obj.remove("vsr_quality");
@@ -2419,6 +2519,18 @@ mod tests {
         }
         let decoded_legacy: AppSettings =
             serde_json::from_value(legacy_val).expect("deserialize legacy settings");
+        assert!(!decoded_legacy.sidebar_expanded);
+        assert_eq!(decoded_legacy.home_sections, default_home_sections());
+        assert_eq!(
+            normalize_home_sections(vec![HomeSectionConfig::new(HomeSectionKind::TrackingGrid, false)]),
+            vec![
+                HomeSectionConfig::new(HomeSectionKind::TrackingGrid, false),
+                HomeSectionConfig::new(HomeSectionKind::Hero, true),
+                HomeSectionConfig::new(HomeSectionKind::ContinueWatching, true),
+                HomeSectionConfig::new(HomeSectionKind::TodaySchedule, true),
+                HomeSectionConfig::new(HomeSectionKind::LocalLibraryQuick, false),
+            ]
+        );
         assert!(decoded_legacy.user_library_dirs.is_empty());
         assert!(!decoded_legacy.bangumi.connected);
         assert_eq!(decoded_legacy.bangumi_last_sync_unix, None);

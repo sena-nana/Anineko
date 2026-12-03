@@ -16,6 +16,8 @@ use crate::cover_loader::CoverImageLoader;
 pub(crate) const PLACEHOLDER_POOL_SIZE: usize = 5;
 const PLACEHOLDER_WIDTH: u32 = 180;
 const PLACEHOLDER_HEIGHT: u32 = 270;
+const BACKDROP_WIDTH: u32 = 320;
+const BACKDROP_HEIGHT: u32 = 180;
 
 /// Maximum number of real Bangumi cover textures kept resident in GPU VRAM simultaneously.
 pub(crate) const MAX_RESIDENT_COVER_TEXTURES: usize = 240;
@@ -24,6 +26,12 @@ pub(crate) const MAX_RESIDENT_COVER_TEXTURES: usize = 240;
 #[must_use]
 pub(crate) fn poster_slot(subject_id: u64) -> String {
     format!("poster:{subject_id}")
+}
+
+/// Stable texture slot name for a locally synthesized 16:9 blurred atmospheric Hero backdrop.
+#[must_use]
+pub(crate) fn backdrop_slot(subject_id: u64) -> String {
+    format!("backdrop:{subject_id}")
 }
 
 /// Maps any `subject_id` deterministically onto one of the 5 shared placeholder slots.
@@ -131,6 +139,7 @@ pub(crate) struct TextureStore {
     registry: HostTextureRegistry,
     owned: HashMap<String, OwnedTexture>,
     placeholder_pool: Option<[HostTexture; PLACEHOLDER_POOL_SIZE]>,
+    backdrop_placeholder_pool: Option<[HostTexture; PLACEHOLDER_POOL_SIZE]>,
     registered_placeholders: HashSet<u64>,
     cover_lru: CoverVramLru,
     last_visible_ids: Vec<u64>,
@@ -155,6 +164,7 @@ impl TextureStore {
             registry: HostTextureRegistry::new(),
             owned: HashMap::new(),
             placeholder_pool: None,
+            backdrop_placeholder_pool: None,
             registered_placeholders: HashSet::new(),
             cover_lru: CoverVramLru::new(MAX_RESIDENT_COVER_TEXTURES),
             last_visible_ids: Vec::new(),
@@ -176,6 +186,7 @@ impl TextureStore {
     pub(crate) fn reset_for_device_loss(&mut self) {
         self.owned.clear();
         self.placeholder_pool = None;
+        self.backdrop_placeholder_pool = None;
         self.registered_placeholders.clear();
         self.cover_lru.clear();
         self.last_visible_ids.clear();
@@ -316,6 +327,35 @@ impl TextureStore {
         self.covers.cached_cover_path(subject_id, url)
     }
 
+    fn upload_cover_and_backdrop(
+        &mut self,
+        gpu: &GpuContext,
+        cover: &crate::cover_loader::DecodedCover,
+    ) {
+        self.upload_rgba(
+            gpu,
+            &poster_slot(cover.subject_id),
+            cover.width,
+            cover.height,
+            &cover.rgba,
+        );
+        let backdrop_rgba = render_atmospheric_backdrop(
+            &cover.rgba,
+            cover.width,
+            cover.height,
+            BACKDROP_WIDTH,
+            BACKDROP_HEIGHT,
+        );
+        self.upload_rgba(
+            gpu,
+            &backdrop_slot(cover.subject_id),
+            BACKDROP_WIDTH,
+            BACKDROP_HEIGHT,
+            &backdrop_rgba,
+        );
+        self.cover_lru.mark_resident(cover.subject_id);
+    }
+
     fn poll_cover_uploads_with_protected(
         &mut self,
         gpu: &GpuContext,
@@ -328,14 +368,7 @@ impl TextureStore {
         }
         self.ensure_placeholder_pool(gpu);
         for cover in ready {
-            self.upload_rgba(
-                gpu,
-                &poster_slot(cover.subject_id),
-                cover.width,
-                cover.height,
-                &cover.rgba,
-            );
-            self.cover_lru.mark_resident(cover.subject_id);
+            self.upload_cover_and_backdrop(gpu, &cover);
         }
         self.evict_cover_overflow(protected);
         count
@@ -345,6 +378,7 @@ impl TextureStore {
         let evicted = self.cover_lru.evict_overflow(protected);
         for sid in evicted {
             self.owned.remove(&poster_slot(sid));
+            self.owned.remove(&backdrop_slot(sid));
             self.bind_placeholder_for_subject(sid);
             self.covers.evict_subject(sid);
         }
@@ -377,14 +411,7 @@ impl TextureStore {
         let decoded = self.covers.wait_until_idle(timeout);
         let count = decoded.len();
         for cover in decoded {
-            self.upload_rgba(
-                gpu,
-                &poster_slot(cover.subject_id),
-                cover.width,
-                cover.height,
-                &cover.rgba,
-            );
-            self.cover_lru.mark_resident(cover.subject_id);
+            self.upload_cover_and_backdrop(gpu, &cover);
         }
         self.evict_cover_overflow(&protected);
         count
@@ -467,21 +494,41 @@ impl TextureStore {
     }
 
     fn ensure_placeholder_pool(&mut self, gpu: &GpuContext) {
-        if self.placeholder_pool.is_some() {
+        if self.placeholder_pool.is_some() && self.backdrop_placeholder_pool.is_some() {
             return;
         }
+        let mut poster_raws = Vec::with_capacity(PLACEHOLDER_POOL_SIZE);
         let pool: [HostTexture; PLACEHOLDER_POOL_SIZE] = std::array::from_fn(|idx| {
             let slot = format!("placeholder:{idx}");
             let (pw, ph, rgba) =
                 render_subtle_placeholder(PLACEHOLDER_WIDTH, PLACEHOLDER_HEIGHT, idx as u64);
             self.upload_rgba(gpu, &slot, pw, ph, &rgba);
+            poster_raws.push((pw, ph, rgba));
             self.owned
                 .get(&slot)
                 .expect("shared placeholder texture just uploaded")
                 .host
                 .clone()
         });
+        let bd_pool: [HostTexture; PLACEHOLDER_POOL_SIZE] = std::array::from_fn(|idx| {
+            let slot = format!("backdrop-placeholder:{idx}");
+            let (pw, ph, ref src) = poster_raws[idx];
+            let bd_rgba = render_atmospheric_backdrop(
+                src,
+                pw,
+                ph,
+                BACKDROP_WIDTH,
+                BACKDROP_HEIGHT,
+            );
+            self.upload_rgba(gpu, &slot, BACKDROP_WIDTH, BACKDROP_HEIGHT, &bd_rgba);
+            self.owned
+                .get(&slot)
+                .expect("shared backdrop placeholder texture just uploaded")
+                .host
+                .clone()
+        });
         self.placeholder_pool = Some(pool);
+        self.backdrop_placeholder_pool = Some(bd_pool);
     }
 
     fn bind_placeholder_for_subject(&mut self, subject_id: u64) {
@@ -494,6 +541,15 @@ impl TextureStore {
                 PLACEHOLDER_HEIGHT,
                 HostTextureAlphaMode::Opaque,
             );
+            if let Some(bd_pool) = &self.backdrop_placeholder_pool {
+                self.registry.register(
+                    backdrop_slot(subject_id),
+                    bd_pool[idx].clone(),
+                    BACKDROP_WIDTH,
+                    BACKDROP_HEIGHT,
+                    HostTextureAlphaMode::Opaque,
+                );
+            }
             self.registered_placeholders.insert(subject_id);
         }
     }
@@ -714,6 +770,146 @@ fn render_piece_map(width: u32, height: u32, pieces: &[PieceState]) -> (u32, u32
     (width, height, pixels)
 }
 
+/// Synthesizes a 16:9 cinema atmospheric blurred backdrop directly from an already-decoded
+/// Bangumi poster RGBA buffer:
+/// 1. Upper-biased 16:9 crop (around 35% from top so faces/skylines stay framed)
+/// 2. Bilinear downsample to `(dst_w, dst_h)` (`320×180`)
+/// 3. 2-pass separable box blur (radius `8`) for soft cinema bokeh
+/// 4. Cinema dimming (~48% luminance) + smooth obsidian (`#09090B`) bottom & left gradient fade.
+pub(crate) fn render_atmospheric_backdrop(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+    if src_w == 0 || src_h == 0 || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+        for px in out.as_chunks_mut::<4>().0 {
+            px[0] = 9;
+            px[1] = 9;
+            px[2] = 11;
+            px[3] = 255;
+        }
+        return out;
+    }
+
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    let target_aspect = (dw as f32) / (dh as f32);
+    let src_aspect = sw / sh;
+
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > target_aspect {
+        let cw = sh * target_aspect;
+        ((sw - cw) * 0.5, 0.0, cw, sh)
+    } else {
+        let ch = sw / target_aspect;
+        (0.0, (sh - ch) * 0.35, sw, ch)
+    };
+
+    let sample_src = |fx: f32, fy: f32| -> [f32; 3] {
+        let x = fx.clamp(0.0, sw - 1.0);
+        let y = fy.clamp(0.0, sh - 1.0);
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let x1 = (x0 + 1).min(src_w as usize - 1);
+        let y1 = (y0 + 1).min(src_h as usize - 1);
+        let tx = x - x0 as f32;
+        let ty = y - y0 as f32;
+        let idx = |px: usize, py: usize| -> usize { (py * src_w as usize + px) * 4 };
+        let c00 = &src_rgba[idx(x0, y0)..idx(x0, y0) + 3];
+        let c10 = &src_rgba[idx(x1, y0)..idx(x1, y0) + 3];
+        let c01 = &src_rgba[idx(x0, y1)..idx(x0, y1) + 3];
+        let c11 = &src_rgba[idx(x1, y1)..idx(x1, y1) + 3];
+        let mut rgb = [0.0f32; 3];
+        for ch in 0..3 {
+            let top = f32::from(c00[ch]) * (1.0 - tx) + f32::from(c10[ch]) * tx;
+            let bot = f32::from(c01[ch]) * (1.0 - tx) + f32::from(c11[ch]) * tx;
+            rgb[ch] = top * (1.0 - ty) + bot * ty;
+        }
+        rgb
+    };
+
+    let mut buf = vec![[0.0f32; 3]; dw * dh];
+    for y in 0..dh {
+        let v = (y as f32 + 0.5) / dh as f32;
+        let sy = crop_y + v * crop_h;
+        for x in 0..dw {
+            let u = (x as f32 + 0.5) / dw as f32;
+            let sx = crop_x + u * crop_w;
+            buf[y * dw + x] = sample_src(sx, sy);
+        }
+    }
+
+    // 2-pass separable box blur (radius = 5) preserving atmospheric focal silhouettes on right.
+    let radius: usize = 5;
+    let mut temp = vec![[0.0f32; 3]; dw * dh];
+    for _pass in 0..2 {
+        // Horizontal pass
+        for y in 0..dh {
+            let row_off = y * dw;
+            for x in 0..dw {
+                let x_start = x.saturating_sub(radius);
+                let x_end = (x + radius).min(dw - 1);
+                let count = (x_end - x_start + 1) as f32;
+                let mut acc = [0.0f32; 3];
+                for xx in x_start..=x_end {
+                    let c = buf[row_off + xx];
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+                temp[row_off + x] = [acc[0] / count, acc[1] / count, acc[2] / count];
+            }
+        }
+        // Vertical pass
+        for y in 0..dh {
+            let y_start = y.saturating_sub(radius);
+            let y_end = (y + radius).min(dh - 1);
+            let count = (y_end - y_start + 1) as f32;
+            for x in 0..dw {
+                let mut acc = [0.0f32; 3];
+                for yy in y_start..=y_end {
+                    let c = temp[yy * dw + x];
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+                buf[y * dw + x] = [acc[0] / count, acc[1] / count, acc[2] / count];
+            }
+        }
+    }
+
+    // Cinema dimming + bottom & left obsidian (#09090B) vignette fade.
+    let obsidian = [9.0f32, 9.0, 11.0];
+    for y in 0..dh {
+        let ny = y as f32 / (dh.saturating_sub(1).max(1)) as f32;
+        // Fade strongly toward the bottom edge into #09090B obsidian canvas
+        let bottom_fade = ((ny - 0.25) / 0.70).clamp(0.0, 1.0);
+        let bottom_fade = bottom_fade * bottom_fade;
+        for x in 0..dw {
+            let nx = x as f32 / (dw.saturating_sub(1).max(1)) as f32;
+            // Left gradient guarantees crisp Hero text contrast while keeping right half vivid
+            let left_fade = (1.0 - (nx / 0.56)).clamp(0.0, 1.0);
+            let left_fade = left_fade * left_fade * 0.76;
+            let fade = bottom_fade.max(left_fade).clamp(0.0, 0.98);
+
+            let c = buf[y * dw + x];
+            let dimmed = [c[0] * 0.68, c[1] * 0.68, c[2] * 0.68];
+            let blended = lerp3(dimmed, obsidian, fade);
+            let off = (y * dw + x) * 4;
+            out[off] = blended[0].round().clamp(0.0, 255.0) as u8;
+            out[off + 1] = blended[1].round().clamp(0.0, 255.0) as u8;
+            out[off + 2] = blended[2].round().clamp(0.0, 255.0) as u8;
+            out[off + 3] = 255;
+        }
+    }
+
+    out
+}
+
 fn premultiply_rgba_bytes(pixels: &mut [u8]) {
     for px in pixels.as_chunks_mut::<4>().0 {
         let a = u16::from(px[3]);
@@ -893,5 +1089,28 @@ mod tests {
                 200, 100, 50, 255, //
             ]
         );
+    }
+
+    #[test]
+    fn atmospheric_backdrop_synthesizes_16_by_9_opaque_dark_gradient() {
+        // 60x90 bright test poster
+        let mut src = vec![0u8; 60 * 90 * 4];
+        for px in src.as_chunks_mut::<4>().0 {
+            px[0] = 220;
+            px[1] = 180;
+            px[2] = 240;
+            px[3] = 255;
+        }
+        let bd = render_atmospheric_backdrop(&src, 60, 90, 160, 90);
+        assert_eq!(bd.len(), 160 * 90 * 4);
+        assert!(bd.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        // Upper-right focal pixel should retain dimmed color, while bottom-left fades to obsidian.
+        let top_right = ((10 * 160 + 145) * 4) as usize;
+        let bot_left = ((85 * 160 + 8) * 4) as usize;
+        let luma_tr = u16::from(bd[top_right]) + u16::from(bd[top_right + 1]) + u16::from(bd[top_right + 2]);
+        let luma_bl = u16::from(bd[bot_left]) + u16::from(bd[bot_left + 1]) + u16::from(bd[bot_left + 2]);
+        assert!(luma_tr > luma_bl * 3);
+        assert!(bd[bot_left] <= 20 && bd[bot_left + 1] <= 20 && bd[bot_left + 2] <= 22);
     }
 }

@@ -21,8 +21,9 @@ use crate::capsule::{
     warning_pill_badge,
 };
 use crate::design::{
-    FOLDER_OPEN_ICON, GPU_ICON, LINK_ICON, MOON_ICON, REFRESH_ICON, SERVER_ICON, SETTINGS_ICON,
-    SUN_ICON, VSR_ICON, muted_text, primary_button, quiet_badge, secondary_button, styled_text,
+    ADJUSTMENTS_ICON, FOLDER_OPEN_ICON, GPU_ICON, LINK_ICON, MOON_ICON, REFRESH_ICON, SERVER_ICON,
+    SETTINGS_ICON, SUN_ICON, VSR_ICON, muted_text, primary_button, quiet_badge, secondary_button,
+    styled_text,
 };
 use crate::views::{UiMsg, send_action};
 
@@ -137,13 +138,27 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         )
     };
 
+    let sidebar_sig = signal(app.settings.sidebar_expanded);
+    let sidebar_toggle = switch("")
+        .model(sidebar_sig)
+        .on_cx::<ToggleChanged>(|_, ev, cx| {
+            let target = ev.checked;
+            let _ = target;
+            send_action(cx, AppAction::ToggleSidebarExpanded);
+        });
+    let home_layout_btn =
+        view::widget(secondary_button("自定义布局", ControlSize::Small).icon(ADJUSTMENTS_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::OpenHomeLayoutDialog);
+            });
+
     let appearance_group = settings_group(
-        Some("外观主题与 Windows 原生材质".into()),
+        Some("外观主题与界面布局".into()),
         vec![
             group_row_on_line(
                 settings_row("色彩主题")
                     .hint(Some(Arc::from(
-                        "切换 Anineko NanaDesign（Fluent 2 × Halo）浅色 / 深色外观，所有控件与海报即时适配",
+                        "切换 Anineko NanaDesign（Obsidian × Halo）浅色 / 深色外观，所有控件与海报即时适配",
                     )))
                     .control(theme_pills),
             ),
@@ -153,6 +168,20 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         "支持 Windows 11 原生 Mica / Acrylic 壳层半透明材质，或切换纯色不透明以获得零透明开销呈现",
                     )))
                     .control(material_select),
+            ),
+            group_row_on_line(
+                settings_row("展开左侧导航栏")
+                    .hint(Some(Arc::from(
+                        "关闭时使用 Seanime 60px 极简图标栏，开启后常驻 180px 文字导航栏",
+                    )))
+                    .control(sidebar_toggle),
+            ),
+            group_row_on_line(
+                settings_row("首页仪表盘模块")
+                    .hint(Some(Arc::from(
+                        "自定义首页 Hero 轮播、继续观看、追番墙、今日放送与本地库模块的显隐和顺序",
+                    )))
+                    .control(home_layout_btn),
             ),
             bangumi_row,
         ],
@@ -815,6 +844,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
                 l.flex_wrap = FlexWrap::Wrap;
+                l.row_gap = Some(LengthSpec::Px(8.0));
             }),
     )
     .children((
@@ -1073,6 +1103,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .with_layout(|l| {
                 l.max_width = Some(LengthSpec::Px(880.0));
                 l.align_items = AlignSpec::Stretch;
+                l.padding_bottom = Some(LengthSpec::Px(32.0));
             }),
     )
     .children((

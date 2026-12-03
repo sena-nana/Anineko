@@ -1,87 +1,75 @@
-# NanaDesign 规范（Anineko Desktop）
+# NanaDesign v2 — Obsidian Cinema × Halo Capsule Visual Language
 
-NanaDesign 是 Anineko 面向年轻动漫用户的桌面设计语言：**严格基于 NanaUI 主题配方、组合规范（`look.md` / `composition.md` / `workspace.md`）与 Windows Fluent 2 系统材质构建，兼顾清晰的层次对比度与轻巧的胶囊触感**。
-
----
-
-## 1. 核心原则
-
-1. **克制底座，聚焦作品**：窗口背景、主工作区和通用列表保持低饱和中性底色；主工作区在所有窗口材质下始终采用 **100% 不透明 `SemanticColorRole::Background`**，彻底杜绝桌面壁纸透底破坏对比度，确保番剧海报与视频画面成为视觉主角。
-2. **标准组件与主题配方优先**：界面优先使用 NanaUI 官方组件与语义角色（`Card`、`SegmentedControl`、`Chip`、`SidebarFrame`/`SidebarRow`、`ListItem`、`EmptyState`、`callout`、`Toolbar`、`StatusBar`、`heading_row`、`group_row_on_line`），并通过 `ThemeDefinition` 与 `ShapeRecipe` 统一注入 Anineko 的圆角、配色与间距刻度，不在页面代码内散落裸色值与手动描边盒子。
-3. **内容层级不套娃（Flat-Inside-Card）**：顶层 `Card`（`CardKind::Surface`、`ElevationRole::Surface`）通过清晰的表面阶梯与阴影与底板拉开层次，卡片内部以 `Stack` + `SpacingStep`/`SpacingRole` 留白或单层 `Subtle` 行组织信息，禁止 Card 套 Card 或冗余内边框。
-4. **语言与排版**：Shell 初始化强制设置 `LanguageTag::new("zh-CN")`，保证 CJK 标点与中文度量规则一致；标题区采用官方 `heading_row`，严禁手工装饰性下划线。
+> Anineko Desktop visual design system & NanaUI token mapping, iterated referencing Seanime (`https://seanime.app`) while retaining NanaDesign continuous-curvature capsule geometry, Anineko restrained sky-blue identity (`#74BCFF` / `#98D0FF`), and Windows 11 native desktop transparency.
 
 ---
 
-## 2. 色彩系统与线性光对比度约束
+## 1. Core Principles
 
-主色调为**清澈晴空蓝**，辅以薄荷绿 / 蜂蜜金 / 樱花粉语义点缀色；表面阶梯按 `Background` → `Surface` → `Raised` 递进，`Subtle` 作为柔和内嵌行底色：
+1. **Obsidian Cinema Canvas & Flat Borders**
+   - Dark mode adopts Seanime's deep zinc obsidian scale (`#09090B` canvas, `#111114` flat card surface, `#18181C` raised controls) with crisp `1px` `BorderSoft` outlines (`#26262C`) instead of noisy drop shadows.
+   - Light mode adopts matching **Editorial Zinc Light** (`#FAFAFB` canvas, `#FFFFFF` elevated cards, `#F1F2F6` subtle rows, `#E3E5EA` crisp hairlines).
+   - High-contrast active selection pills follow Seanime: `#FAFAFA` pill + `#09090B` ink in Dark mode; `#18181B` pill + `#FAFAFA` ink in Light mode (`SemanticColorRole::Highlight` / `HighlightText`).
+2. **Restrained Brand Accent & Semantic Discipline**
+   - Retained Anineko sky-blue accent (`#74BCFF` in Dark, `#0969C6` in Light) reserved strictly for primary Play / Sync CTAs, buffering/progress indicators, today's schedule focus, and active playback state.
+   - WCAG AA (`>= 4.5:1` text/label on Surface, Subtle, Card, Selection, Header, and `>= 1.5x` hierarchy between Label & Detail) is verified by `theme::tests::palettes_satisfy_wcag_aa_and_nanaui_hierarchy_in_both_modes`.
+3. **Continuous Geometry & Protective Guardrails**
+   - `CurveStyle::Superellipse(1.35)` across cards, posters, thumbnails, and dialogs; `DEFAULT_RADIUS_LG = 14.0`; `RadiusTier::Full` capsules on buttons, segmented pills, filter tags, and badges.
+   - Poster hit guardrail (`poster_hit_button`): `hovered.background == None` and `hovered.background_mix == None`, surfacing only a crisp `Accent` rim border on hover/focus so cover art is never veiled by solid blue masks.
+   - Zero ad-hoc `paint_rgba` on non-media UI surfaces; all UI chrome uses `SemanticColorRole` tokens (`DesignScrim` / `apply_badge_dark_scrim_style` / `apply_hero_scrim_style` are scoped strictly to media overlays).
+4. **Windows 11 Material Chrome**
+   - Supports `WindowMaterialPreference::{Mica, Acrylic, Solid}` (default `Mica` on Windows 11 with transparent `Header` + `AppTitleBar(controls_capsule = false)`).
 
-| 语义角色 | Light Mode | Dark Mode | 用途 |
+---
+
+## 2. Token Palette Summary
+
+| Token Role | Obsidian Dark (`#09090B`) | Editorial Zinc Light (`#FAFAFB`) | Usage |
 | :--- | :--- | :--- | :--- |
-| `Background` | `#F1F4F8` | `#111318` | 主工作区（`primary_workspace`）100% 不透明中性底板 |
-| `Surface` | `#FFFFFF` | `#1D2129` | 顶层内容卡片（`Card`）、表单控件、浮层底面 |
-| `Raised` | `#FFFFFF` | `#242933` | 深色模式下卡片内部浮起面，亮色下与 `Surface` 同层 |
-| `Subtle` / `Header` | `#EAEEF4` / `#ECF1F7` | `#171A21` / `#14171D` | 次级内嵌行底色、标题栏/侧边栏固态回退底色 |
-| `Border` / `BorderSoft` | `#BAC4D2` / `#D6DDE7` | `#424A59` / `#2E3440` | 标准分隔线与高对比轮廓微调 |
-| `Text` / `Muted` / `Faint` | `#161F2D` / `#546071` / `#707C8D` | `#EDF1F7` / `#A3AEBE` / `#7A8698` | 正文、次要描述、辅助提示文字 |
-| `Accent` / `AccentStrong` | `#0969C6` / `#0656A8` | `#74BCFF` / `#98D0FF` | 主操作按钮、激活指示条、核心进度徽章 |
-| `AccentOnSoft` | `#074B91` | `#B8DFFF` | 选中态胶囊/分段条/导航标签上的高可读文字 |
-| `Selected` | `#DAEDFF` | `#1E3854` | 选中胶囊、激活列表项的轻柔冰蓝底色 |
-| `Success`（薄荷绿） | `#087A57` | `#58E0B6` | 缓存完成、健康度、同步成功 |
-| `Warning`（蜂蜜金） | `#985C00` | `#FCCE56` | 评分星标、警告、可更新提示 |
-| `Danger`（樱花粉红） | `#C4244D` | `#FC9CB4` | 危险确认与异常状态 |
-
-### 强制守护约束（`theme::tests` 线性光单测校验）
-
-- **WCAG AA 文本对比度**：在 NanaUI 的 **线性光混合规则** 下，`Text`、`Muted`、`Accent`、`AccentOnSoft`、`Success`、`Warning`、`Danger` 相对于 `Background`、`Surface`、`Subtle`、`Selected` 以及 `0.10` 透明语义微章背景（`SemanticColorMix::alpha(role, 0.10)`）均满足 **`>= 4.5:1`**；`Faint` 相对于 `Background` 与 `Surface` 满足 **`>= 3.5:1`**。
-- **NanaUI 官方文字层级比率**：结合 `OpacityTokens::for_appearance(mode).secondary_text`，列表与分组控件上的次要说明（`detail`）与主标题（`label`）在 `Surface`、`Hover`、`Selected` 上同时满足 **`detail >= 4.5:1`** 与 **`label >= detail * 1.5`**。
-- **WCAG 2.4.11 焦点指示**：`FocusSurface` 相对于 `Background` 对比度 **`>= 3.0:1`**，且 `FocusText` 相对于 `FocusSurface` **`>= 4.5:1`**。
-- **禁止页面内硬编码非媒体 `paint_rgba`**：非视频/海报覆盖层统一走语义角色或 `SemanticColorMix::alpha(...)`；海报评分胶囊与播放器 HUD 半透明黑纱集中收敛于 `design::{apply_media_scrim_style, apply_cinema_canvas_style, apply_media_emerald_badge_style}`，文本统一使用 `SemanticColorRole::OnMedia`。
+| `Background` | `#09090B` | `#FAFAFB` | Main workspace viewport canvas |
+| `Surface` | `#111114` | `#FFFFFF` | Cards, group containers, inputs |
+| `Subtle` | `#18181C` | `#F1F2F6` | Nested rows, secondary pills, KPI strips |
+| `BorderSoft` | `#26262C` | `#E3E5EA` | Default `1px` hairline card/separator stroke |
+| `Highlight` / `HighlightText` | `#FAFAFA` / `#09090B` | `#18181B` / `#FAFAFA` | Active capsule tabs, filter pills, Primary CTA |
+| `Selected` / `SelectedHover` | `#1D2736` / `#243144` | `#E6F0FD` / `#DCE9FC` | Selected table/list rows, connected account pill |
+| `Accent` / `AccentOnSoft` | `#74BCFF` / `#98D0FF` | `#0969C6` / `#0757A8` | Progress fills, focus rings, sky-blue emphasis |
+| `Danger` | `#E11D48` (crimson badge) | `#CF222E` | Unwatched count pill (`24`), destructive confirm |
 
 ---
 
-## 3. 曲率、ShapeRecipe 与空间刻度
+## 3. Window Chrome & Navigation (`shell.rs` + `capsule.rs`)
 
-通过 `ThemeDefinition` 注入软超椭圆 **`CornerShape::Superellipse(1.35)`** 与 `ShapeRecipe`（`crates/anineko-desktop/src/theme.rs`）：
-
-| 层级 | 像素值 | 应用范围 |
-| :--- | :--- | :--- |
-| `Xs` | `3px` | 迷你角标 |
-| `Sm` | `7px` | 列表小型缩略图、紧凑按钮、滚动条滑块 |
-| `Md` | `11px` | 侧边栏导航项、搜索框、输入框、选择器、`ListItem`（`SHAPE.list_item = Md`）、内嵌行 `subtle_row` |
-| `Lg` | `14px` | 番剧海报框、主工作区左上衔接圆角、`Card`（`surface_card`）、`16:9` 视频舞台 |
-| `Xl` | `18px` | 对话框（`Dialog`）、Toast 通知气泡 |
-| `Xxl` | `22px` | 大型浮层/展示面板 |
-| `Full` | 胶囊 / 正圆 | 按钮、图标按钮、筛选 `Chip`、分段控制（`SHAPE.segmented = Full`）、`Tab` 胶囊（`SHAPE.tab = Full`）、徽章、状态点 |
-
-- **间距刻度**：视图内外边距与组件间距优先使用 `SpacingStep`（`Xxs`/`Xs`/`Sm`/`Md`/`Lg`/`Xl`/`Page`）与 `SpacingRole`（`Attach`/`Group`/`GroupInPage`/`Buttons`），确保同组贴紧、组间拉开、多按钮工具条通过 `FlexWrap::Wrap` 在窄屏下自动换行不挤压。
+- **Top Titlebar (`42px`)**:
+  - Left: Brand emblem + `"Anineko"` wordmark on primary routes; `← 返回` capsule pill + anime title on `Route::Detail` and `Route::Watch`.
+  - Center: Streamlined `248px` search & command trigger pill (`搜索番剧或指令…  Ctrl+K`) opening `CommandPalette` (replacing the wide persistent text field).
+  - Right: Bangumi account status pill + Dark/Light toggle button + native OS window buttons.
+- **Collapsible Left Sidebar (`AppSettings::sidebar_expanded`)**:
+  - **Default Collapsed Rail (`60px`)**: Compact icon buttons with unread/active badges (watching/schedule badge, active downloads badge) and an expand toggle (`SIDEBAR_EXPAND_ICON`).
+  - **Expanded Mode (`180px`)**: Official NanaUI `SidebarFrame` + `SidebarSection` + `SidebarRow` across `首页` / `新番周历` / `发现找番` / `本地库` / `下载缓存` / `系统设置` plus a collapse toggle (`SIDEBAR_COLLAPSE_ICON`).
 
 ---
 
-## 4. 窗口材质与空间层次（Windows 11 DX12）
+## 4. Information Architecture & Page Surfaces
 
-- **Surface 首选**：`main.rs` 使用 `WindowSurfacePreference::Auto`，确保 NanaUI 在 Windows 11 上优先启用 DX12 DirectComposition 原生 Mica（支持切换 Acrylic / Solid）。
-- **L 形半透明 Chrome（`root_shell` titlebar + 180px 侧边栏）**：
-  - `Mica`：Light 为极浅天青薄纱（`rgba(180, 218, 250, 0.08)`），Dark 为微透冰蓝薄纱（`rgba(116, 188, 255, 0.04)`），由系统桌面 Mica 决定底色质感。
-  - `Acrylic`：轻度冰雾半透明玻璃（Light `rgba(224, 240, 253, 0.28)` / Dark `rgba(22, 30, 42, 0.24)`）。
-  - `Solid`：退回不透明 `Header` 底色。
-- **主工作区（`primary_workspace`）**：
-  - 始终保持 **`100%` 不透明 `SemanticColorRole::Background`**；常规窗口下保留左上 `Lg` (`14px`) 圆角与顶/左 `1px BorderSoft` 细线；全屏/画中画时去掉圆角与边框。
-
----
-
-## 5. 官方组件映射与页面规范
-
-- **导航栏（`capsule.rs`）**：使用 `SidebarFrame` + `SidebarRow` + `SidebarRowIcon`（`180px` 宽，底部细线 + `设置`），通过 `SidebarRowState::Active` / `Idle` 表达当前路由，取消非激活导航项悬停缩放抖动。
-- **分段栏与筛选标签**：`capsule_tab_bar` / `capsule_tab_bar_fill` 与 `episode_mode_switcher` 均由 NanaUI `SegmentedControl` + `SegmentedOption` 驱动；筛选条 `filter_pill` 由可高亮、可关闭的 `Chip`（支持 `ChipDismissed`）实现并自动换行。
-- **消息横幅与空状态**：仅关键运行报错与上下文内联异常（如 Watch 源加载告警、Cache 引擎状态错误）使用 `callout(icon, StatusTone, ...)`；登录后本地追番记录合并确认改用模态 `Dialog`，不占用主页面顶部空间；所有页面空数据状态统一使用 `empty_state(...)`（支持图标、描述与动作按钮，可在追番空态附带次级「登录 Bangumi」按钮）。
-- **播放与列表**：追番/发现/本地库采用 `surface_card`；主列表页（「我的追番」「找番」「本地库」）顶栏筛选条下方**直接呈现主内容网格/列表**，禁止在顶栏下常驻整排登录引导横幅或重复的「继续观看」次级货架（断点续播统一收口于「观看历史」Tab 与追番条目本身，登录入口复用右上角标题栏与空态页）；缓存页顶/底栏采用 `Toolbar` + `StatusBar`，Inspector 内部信息扁平直接铺在卡片面；设置页每个 `settings_group` 内子项包裹于 `group_row_on_line(...)`，路径摘要启用 `.hint_is_path(true)`，多按钮导入行采用 `.stacked(true)` + `FlexWrap::Wrap`；观看页分集列表采用 `ListItem`（`.selected(active)` + 语义图标 + 尾部打卡/缓存图标）。
-
----
-
-## 6. 微物理动效与视觉红线（Guardrails）
-
-- **`NANA_SETTLE`**：`Easing::CubicBezier([0.22, 1.3, 0.36, 1.0])`（仅用于海报悬停 `1.03×` GPU 抬升与 Dialog / Toast 入场回弹；侧边栏与筛选胶囊不再做缩放抖动）。
-1. **严禁海报封面蓝色悬浮遮罩**：`poster_hit_button` 与 `poster_title_hit_button` 的 `hovered.background_mix` 必须保持 `None`（由 `shell.rs` 单测强制校验），悬停反馈仅允许 `1.5px` 亮边描边与 GPU `1.03×` 微放大。
-2. **海报角标防遮挡与视频比例锁定**：评分与集数角标设置 `PointerEventsSpec::None`；观看页播放器舞台锁定 `16:9` + `ContentFit::Contain` 并支持无重载（zero-remount）原位更新播放状态与进度。
+1. **Modular Home Dashboard (`Route::Tracking`) + `HomeLayoutDialog`**:
+   - Driven by ordered `AppSettings::home_sections` (`HomeSectionConfig { kind, visible }`) configurable via `首页布局` (`HomeLayoutDialog` with ↑/↓ reordering, visibility switches, and `恢复默认`):
+     - `Hero`: Top spotlight carousel with blurred atmospheric backdrop (`backdrop:{id}`), synopsis, episode progress, Watch/Detail CTAs, Bangumi sync & layout triggers.
+     - `ContinueWatching`: 4-column `16:9` blurred resume cards (`第 N 话 · 进度条`) launching straight into `Route::Watch`.
+     - `TrackingGrid`: Bangumi 5-state pill bar (`想看/在看/看过/搁置/抛弃`), `观看历史` drawer toggle, `海报名墙 / 列表` switcher, and 6-column poster grid.
+     - `TodaySchedule`: Horizontal 6-column preview strip of today's broadcast anime with `"完整周历 →"` shortcut.
+     - `LocalLibraryQuick`: Optional 6-column quick grid of cached/local matched anime.
+2. **6-Column Poster Wall & Local Atmospheric Backdrops (`views/mod.rs` + `textures.rs`)**:
+   - `POSTER_GRID_COLS = 6`, `POSTER_GAP_X = 14.0`, `POSTER_GAP_Y = 18.0`, `POSTER_FRAME_HEIGHT = 256.0`.
+   - Understated dark scrim corner badges (`rgba(9, 9, 11, 0.78)` + subtle white hairline): bottom-left episode progress (`6/12` / `24 话`), bottom-right `★ score`; tracking crimson pill for unwatched catch-up.
+   - Clicking any poster opens `Route::Detail(subject_id)`.
+   - Zero-external-network local `backdrop:{subject_id}` (`320×180`) synthesized in `textures.rs` from decoded Bangumi covers (upper-biased 16:9 crop + 2-pass blur + obsidian edge vignette) under dual VRAM LRU budgeting.
+3. **Standalone Detail Page (`Route::Detail(SubjectId)`)**:
+   - Atmospheric `backdrop:{id}` Hero Header (`280px`), `152×220` overlapping cover, score/rank/metadata pills, primary `"继续观看 / 立即播放"`, Bangumi 5-state collection pills, batch cache / +1 签到 / 转入永久库 / RSS 追更 CTAs, synopsis & clickable genre tags card, plus `选集` (`卡片`/`列表`/`格子`) and `数据源` tabs.
+4. **Pure Cinema Stage (`Route::Watch(SubjectId)`)**:
+   - Maximized 16:9 stage only (zero permanent bottom metadata or side drawer; `GoBack` returns `Watch -> Detail -> Origin`).
+   - Top floating pill displays title, episode, speed & resolution badges; bottom floating transport capsule embeds progress scrubber, play/pause/step, volume, viewport mode (`正常/影院/置顶小窗/全屏`), and floating overlay popovers (`WatchOverlayPanel`: `选集` / `数据源` / `倍速` / `音轨·字幕` / `设置`) pinned cleanly above the control bar.
+5. **7-Column Weekly Calendar (`Route::Schedule`)**:
+   - Promoted to a top-level sidebar route below Home; `Mon`–`Sun` 7-column grid highlighting `今日` with sky-blue accent border, `"全部放送 / 仅看在追"` filter pill, and compact poster cards opening `Route::Detail`.
+6. **Streamlined Discover (`Route::Discover`) & Local Library KPIs (`Route::Library`)**:
+   - `Discover` streamlined to 3 tabs (`精选推荐` with Spotlight Hero + 6-col curated shelves, `按季度`, `分类索引`) plus a `"放送日历 →"` button.
+   - `Library` adds a 6-column KPI summary strip (`本地动画总数 / 总集数 / 文件大小 / 分辨率统计 / 已关联 Bangumi / 监控目录`), 6-column poster grid, understated `已缓存` dark scrim badge, and click-to-Detail navigation for Bangumi-matched groups.

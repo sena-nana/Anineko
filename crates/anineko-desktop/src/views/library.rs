@@ -31,18 +31,21 @@ use crate::capsule::{
     surface_card,
 };
 use crate::design::{
-    FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON, VIDEO_ICON,
-    apply_media_emerald_badge_style, apply_media_scrim_style, meta_text, muted_text, on_media_text,
-    primary_button, quiet_badge, secondary_button, styled_text,
+    FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
+    VIDEO_ICON, apply_badge_dark_scrim_style, apply_media_emerald_badge_style,
+    apply_media_scrim_style, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
+    secondary_button, styled_text,
 };
 use crate::textures::poster_slot;
 use crate::views::{
-    poster_art_frame, poster_hit_button, poster_rows, poster_title_hit_button, send_action,
+    POSTER_GAP_X, POSTER_GAP_Y, POSTER_GRID_COLS, poster_art_frame, poster_hit_button, poster_rows,
+    poster_title_hit_button, send_action,
 };
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let top_bar = build_top_bar(app);
     let user_dirs_strip = build_user_dirs_strip(app);
+    let kpi_strip = build_kpi_strip(app);
 
     let groups = app.filtered_local_library_groups();
     let files = app.filtered_local_media_items();
@@ -53,7 +56,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         match app.library_view_mode {
             LocalLibraryViewMode::PosterGrid => {
                 let tiles = groups.iter().map(local_poster_tile).collect();
-                poster_rows(tiles, 5, 18.0, 22.0)
+                poster_rows(tiles, POSTER_GRID_COLS, POSTER_GAP_X, POSTER_GAP_Y)
             }
             LocalLibraryViewMode::FileList => build_file_list(&files),
         }
@@ -61,14 +64,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 
     let body = view::widget(
         Stack::column(0.0)
+            .gap_step(SpacingStep::Lg)
             .padding_step(SpacingStep::Page, SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));
+                l.padding_bottom = Some(LengthSpec::Px(28.0));
             }),
     )
-    .children((content,));
+    .children((kpi_strip, content));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("本地库列表");
     {
@@ -221,6 +226,48 @@ fn build_user_dirs_strip(app: &AninekoApp) -> Option<view::AnyView> {
     Some(strip)
 }
 
+fn build_kpi_strip(app: &AninekoApp) -> view::AnyView {
+    let kpi = app.library_kpi_summary();
+    let cells = [
+        (format_bytes(kpi.total_bytes), "总占用空间"),
+        (format!("{} 个", kpi.file_count), "视频文件"),
+        (format!("{} 部", kpi.anime_count), "番剧条目"),
+        (format!("{} 部", kpi.cached_count), "缓存 / 归档"),
+        (format!("{} 部", kpi.user_added_count), "本地目录添加"),
+        (format!("{} 个", kpi.watched_dirs_count), "监听目录"),
+    ];
+
+    view::widget(Stack::row(10.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Stretch;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_shrink = Some(0.0);
+    }))
+    .with(|row| {
+        for (value, label) in cells {
+            let mut card = surface_card(SpacingStep::Xxs);
+            card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Sm);
+            {
+                let l = Arc::make_mut(&mut card.style.layout);
+                l.flex_grow = Some(1.0);
+                l.flex_basis = Some(LengthSpec::Px(0.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Start;
+            }
+            row.add(view::widget(card).children((
+                view::widget(styled_text(
+                    value,
+                    TypeRole::Heading,
+                    TextWeight::Bold,
+                    None,
+                    Some(1),
+                )),
+                view::widget(muted_text(label)),
+            )));
+        }
+    })
+    .into_any()
+}
+
 fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     let first_ep = group.episodes.first();
     let play_subject_id = group.subject_id;
@@ -294,27 +341,21 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         .into_any()
     };
 
-    // Top-right origin badge: soft azure for 已缓存, dark emerald scrim + OnMedia for 本地添加
+    // Top-right origin badge: understated dark scrim for 已缓存, dark emerald scrim for 本地添加
     let origin_badge = match group.origin {
         LocalLibraryOrigin::Cached => {
-            let mut label = styled_text(
-                "已缓存",
-                TypeRole::Meta,
-                TextWeight::Bold,
-                Some(SemanticColorRole::AccentOnSoft),
-                Some(1),
-            );
+            let mut label = on_media_text("已缓存", TypeRole::Meta, TextWeight::Semibold, Some(1));
             Arc::make_mut(&mut label.style.layout).white_space = WhiteSpaceSpec::Nowrap;
             view::widget(
                 Stack::row(0.0)
                     .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
                     .radius(RadiusTier::Full)
-                    .surface(SemanticColorRole::Selected)
                     .with_layout(|l| {
                         l.position = PositionSpec::Absolute;
                         l.offset_top = Some(LengthSpec::Px(8.0));
                         l.offset_right = Some(LengthSpec::Px(8.0));
                         l.pointer_events = Some(PointerEventsSpec::None);
+                        apply_badge_dark_scrim_style(l);
                     }),
             )
             .children((view::widget(label),))
@@ -370,21 +411,51 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         box_el.add(origin_badge);
         box_el.add(bottom_pill);
         box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
-            send_action(
-                cx,
-                AppAction::PlayLocalFile {
-                    subject_id: play_subject_id,
-                    title: play_title_art.clone(),
-                    episode_number: play_ep_num,
-                    path: play_path_art.clone(),
-                },
-            );
+            if let Some(sid) = play_subject_id {
+                send_action(cx, AppAction::OpenAnimeDetail(sid));
+            } else {
+                send_action(
+                    cx,
+                    AppAction::PlayLocalFile {
+                        subject_id: None,
+                        title: play_title_art.clone(),
+                        episode_number: play_ep_num,
+                        path: play_path_art.clone(),
+                    },
+                );
+            }
         }));
     });
 
     let title_hit = poster_title_hit_button();
 
-    let sub_line = format!("{} · 点击本地播放", group.origin.label_zh());
+    let mut tech_parts = Vec::new();
+    if let Some(ep) = first_ep {
+        if let Some(res) = ep
+            .resolution
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tech_parts.push(res.to_owned());
+        }
+        if let Some(codec) = ep.codec.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tech_parts.push(codec.to_owned());
+        }
+        if let Some(fg) = ep
+            .fansub_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tech_parts.push(fg.to_owned());
+        }
+    }
+    let sub_line = if !tech_parts.is_empty() {
+        tech_parts.join(" · ")
+    } else {
+        compact_display_path(&group.directory, 22)
+    };
     let mut title_text = styled_text(
         &group.title,
         TypeRole::Body,
@@ -406,15 +477,19 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     }))
     .children((
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
-            send_action(
-                cx,
-                AppAction::PlayLocalFile {
-                    subject_id: play_subject_id,
-                    title: play_title.clone(),
-                    episode_number: play_ep_num,
-                    path: play_path.clone(),
-                },
-            );
+            if let Some(sid) = play_subject_id {
+                send_action(cx, AppAction::OpenAnimeDetail(sid));
+            } else {
+                send_action(
+                    cx,
+                    AppAction::PlayLocalFile {
+                        subject_id: None,
+                        title: play_title.clone(),
+                        episode_number: play_ep_num,
+                        path: play_path.clone(),
+                    },
+                );
+            }
         }),
         view::widget(title_text),
         view::widget(sub_text),

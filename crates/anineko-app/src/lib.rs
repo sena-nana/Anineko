@@ -24,7 +24,7 @@ use anineko_core::{
     SpeedLimitMode, StorageError, StorageIntent, StreamingSourceConfig, SubjectImages,
     SubjectSourceMemory, SuperResolutionPreference, ThemePreference, WatchHistoryEntry,
     WindowMaterialPreference, default_streaming_sources, format_jellyfin_episode_path,
-    parse_anime_title,
+    normalize_home_sections, parse_anime_title,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot, available_disk_space_bytes};
 use anineko_media::{MediaChapter, MediaPlaybackHeaders, MediaTrack};
@@ -39,9 +39,9 @@ use anineko_tracker::{
 use serde::{Deserialize, Serialize};
 
 pub use anineko_core::{
-    HdrPreference as CoreHdrPreference, LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup,
-    LocalLibraryOrigin, LocalLibraryViewMode, LocalMediaItem,
-    SuperResolutionPreference as CoreSuperResolutionPreference,
+    HdrPreference as CoreHdrPreference, HomeSectionConfig, HomeSectionKind, LocalEpisodeFile,
+    LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin, LocalLibraryViewMode,
+    LocalMediaItem, SuperResolutionPreference as CoreSuperResolutionPreference,
 };
 pub use anineko_media::{PlaybackState, TrackKind, VideoBackendKind, VideoFrameSlot};
 pub use anineko_tracker::{
@@ -67,20 +67,24 @@ pub const PLAYBACK_SPEED_PRESETS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 /// Strongly-typed Bangumi subject identifier.
 pub type SubjectId = u64;
 
-/// Top-level application routes matching the authentic Animeko 4-entry desktop layout.
+/// Top-level application routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
-    /// Default landing screen: 我的追番 (Bangumi 5-state collections + poster grid / flat rows).
+    /// Default landing screen: Seanime-style Home Dashboard & 我的追番.
     #[default]
     Tracking,
-    /// 找番 (Daily Schedule + Bangumi Hot + Search/Index poster grid).
+    /// Standalone 7-column weekly broadcast calendar (放送日历).
+    Schedule,
+    /// 找番 (Featured Spotlight + Seasonal + Index poster wall).
     Discover,
-    /// Unified Watch page merging Video Player + Episodes + Sources + Metadata/Synopsis.
+    /// Standalone Seanime-style anime detail page (Hero backdrop, metadata, episodes, sources).
+    Detail(SubjectId),
+    /// Pure cinema video player stage with floating overlay menus.
     Watch(SubjectId),
     /// 缓存 (Pro PC Download Manager, Piece Map, Speed Chart & Local NTFS Hardlink Library).
     Cache,
-    /// 本地库 (Cached Anime + User-Added Local Folders & Direct Local Video Playback).
+    /// 本地库 (KPI strip + Cached Anime + User-Added Local Folders & Direct Local Video Playback).
     Library,
     /// 设置 (Appearance, Windows material, Bangumi account, download engine, and player settings).
     Settings,
@@ -141,8 +145,8 @@ pub enum DiscoverTab {
 
 impl DiscoverTab {
     #[must_use]
-    pub const fn all() -> [Self; 4] {
-        [Self::Featured, Self::Seasonal, Self::Schedule, Self::Index]
+    pub const fn all() -> [Self; 3] {
+        [Self::Featured, Self::Seasonal, Self::Index]
     }
 
     #[must_use]
@@ -450,6 +454,30 @@ impl EpisodeDisplayMode {
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
+            Self::List => "列表",
+            Self::Grid => "格子",
+        }
+    }
+}
+
+/// Display mode for the episode section on the standalone Detail page (`Route::Detail`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailEpisodeMode {
+    /// Seanime-style 3-column compact episode cards.
+    #[default]
+    Cards,
+    /// Single-line episode list rows.
+    List,
+    /// Compact 5-state pill grid.
+    Grid,
+}
+
+impl DetailEpisodeMode {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Cards => "卡片",
             Self::List => "列表",
             Self::Grid => "格子",
         }
@@ -958,9 +986,36 @@ pub struct PlaybackSession {
 pub enum WatchOverlayPanel {
     #[default]
     None,
+    Episodes,
+    Sources,
     Speed,
     Tracks,
     Enhancement,
+}
+
+/// Resumable episode entry surfaced in the Home Dashboard's `继续观看` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinueWatchingItem {
+    pub subject_id: SubjectId,
+    pub title: String,
+    pub episode_id: u64,
+    pub episode_number: f32,
+    pub episode_title: String,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub progress_ratio: f32,
+    pub source_label: String,
+}
+
+/// 6-column KPI summary displayed at the top of `本地库`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LibraryKpiSummary {
+    pub total_bytes: u64,
+    pub file_count: usize,
+    pub anime_count: usize,
+    pub cached_count: usize,
+    pub user_added_count: usize,
+    pub watched_dirs_count: usize,
 }
 
 /// Summary of unauthenticated local tracking progress available to merge after Bangumi login.
@@ -1050,9 +1105,22 @@ pub enum DeleteConfirmTarget {
 /// All user and system actions dispatched through [`AninekoApp::dispatch`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppAction {
-    // Navigation
+    // Navigation & Seanime Layout Shell
     Navigate(Route),
     GoBack,
+    OpenAnimeDetail(SubjectId),
+    ToggleSidebarExpanded,
+    OpenHomeLayoutDialog,
+    CloseHomeLayoutDialog,
+    ToggleHomeSection(HomeSectionKind),
+    MoveHomeSection {
+        kind: HomeSectionKind,
+        delta: i32,
+    },
+    ResetHomeSections,
+    SetHeroCarouselIndex(usize),
+    SetDiscoverHeroIndex(usize),
+    SetScheduleWatchingOnly(bool),
 
     // 找番 (Discover: Featured / Seasonal / Schedule / Index)
     SetDiscoverTab(DiscoverTab),
@@ -1125,6 +1193,7 @@ pub enum AppAction {
     PlayPreviousEpisode,
     SelectWatchSideTab(WatchSideTab),
     SetEpisodeDisplayMode(EpisodeDisplayMode),
+    SetDetailEpisodeMode(DetailEpisodeMode),
     SetWatchViewportMode(WatchViewportMode),
     TogglePageFullscreen,
     ToggleMonitorFullscreen,
@@ -1347,6 +1416,10 @@ impl TickChanges {
             Route::Watch(_) => {
                 self.playback_structural || self.sources_changed || self.bangumi_changed
             }
+            Route::Detail(_) => {
+                self.bangumi_changed || self.sources_changed || self.downloads_changed
+            }
+            Route::Schedule => self.bangumi_changed || self.discover_changed,
             Route::Cache => self.downloads_changed,
             Route::Discover => self.discover_changed || self.bangumi_changed,
             Route::Tracking => self.bangumi_changed,
@@ -1389,6 +1462,12 @@ struct RecommendationCache {
 pub struct AninekoApp {
     pub route: Route,
     pub previous_route: Route,
+    pub detail_return_route: Route,
+    pub detail_subject_id: SubjectId,
+    pub hero_carousel_index: usize,
+    pub discover_hero_index: usize,
+    pub home_layout_dialog_open: bool,
+    pub schedule_watching_only: bool,
     pub settings: AppSettings,
     pub paths: AppPaths,
     pub catalog: DemoCatalog,
@@ -1449,6 +1528,7 @@ pub struct AninekoApp {
     pub player_unavailable_reason: Option<String>,
     pub watch_side_tab: WatchSideTab,
     pub episode_display_mode: EpisodeDisplayMode,
+    pub detail_episode_mode: DetailEpisodeMode,
     pub watch_viewport_mode: WatchViewportMode,
     pub watch_stage_hovered: bool,
     pub watch_overlay_panel: WatchOverlayPanel,
@@ -1717,9 +1797,16 @@ impl AninekoApp {
         let dht_nodes = if is_live { 0 } else { 342 };
 
         let subject_index = build_subject_index(&catalog.subjects);
+        let default_detail_id = catalog.subjects.first().map_or(0, |s| s.id);
         let mut app = Self {
             route: Route::Tracking,
             previous_route: Route::Tracking,
+            detail_return_route: Route::Tracking,
+            detail_subject_id: default_detail_id,
+            hero_carousel_index: 0,
+            discover_hero_index: 0,
+            home_layout_dialog_open: false,
+            schedule_watching_only: false,
             settings,
             paths,
             catalog,
@@ -1770,6 +1857,7 @@ impl AninekoApp {
             player_unavailable_reason,
             watch_side_tab: WatchSideTab::Episodes,
             episode_display_mode: EpisodeDisplayMode::List,
+            detail_episode_mode: DetailEpisodeMode::Cards,
             watch_viewport_mode: WatchViewportMode::Normal,
             watch_stage_hovered: false,
             watch_overlay_panel: WatchOverlayPanel::None,
@@ -1845,6 +1933,8 @@ impl AninekoApp {
         let mut app = Self::new_inner(paths.clone(), services, false);
         if paths.settings_file().exists() {
             app.settings = load_settings(&paths)?;
+            app.settings.home_sections =
+                normalize_home_sections(std::mem::take(&mut app.settings.home_sections));
             let mut migrated = false;
             if app
                 .settings
@@ -3039,35 +3129,119 @@ impl AninekoApp {
         let was_on_watch = matches!(self.route, Route::Watch(_));
         match action {
             AppAction::Navigate(route) => {
-                if !matches!(self.route, Route::Watch(_)) && matches!(route, Route::Watch(_)) {
-                    self.previous_route = self.route;
-                }
-                self.route = route;
-                if let Route::Watch(subject_id) = route {
-                    if self.playback.subject_id != subject_id
-                        || (self.services.is_live_runtime()
-                            && self.playback.state == PlaybackState::Idle)
-                    {
-                        self.activate_watch_subject(subject_id, None, None, false);
+                match route {
+                    Route::Detail(subject_id) => {
+                        self.open_anime_detail(subject_id);
                     }
-                    if self.settings.bangumi.connected || self.services.is_live_runtime() {
-                        let _ = self.services.request_refresh_subject_detail(subject_id);
+                    Route::Watch(subject_id) => {
+                        if !matches!(self.route, Route::Watch(_)) {
+                            self.previous_route = self.route;
+                        }
+                        self.route = Route::Watch(subject_id);
+                        if self.playback.subject_id != subject_id
+                            || (self.services.is_live_runtime()
+                                && self.playback.state == PlaybackState::Idle)
+                        {
+                            self.activate_watch_subject(subject_id, None, None, false);
+                        }
+                        if self.settings.bangumi.connected || self.services.is_live_runtime() {
+                            let _ = self.services.request_refresh_subject_detail(subject_id);
+                        }
+                        if self.services.is_live_runtime() {
+                            let ep = self.playback.episode_number;
+                            let _ = self.request_episode_sources(
+                                subject_id,
+                                (ep > 0.0).then_some(ep),
+                            );
+                        }
                     }
-                    if self.services.is_live_runtime() {
-                        let ep = self.playback.episode_number;
-                        let _ = self.request_episode_sources(subject_id, (ep > 0.0).then_some(ep));
+                    other => {
+                        self.route = other;
                     }
                 }
             }
+            AppAction::OpenAnimeDetail(subject_id) => {
+                self.open_anime_detail(subject_id);
+            }
             AppAction::GoBack => {
-                let target = match self.previous_route {
-                    Route::Watch(_) => Route::Tracking,
-                    other => other,
+                let target = match self.route {
+                    Route::Watch(_) => match self.previous_route {
+                        Route::Watch(_) => Route::Tracking,
+                        other => other,
+                    },
+                    Route::Detail(_) => match self.detail_return_route {
+                        Route::Detail(_) | Route::Watch(_) => Route::Tracking,
+                        other => other,
+                    },
+                    _ => match self.previous_route {
+                        Route::Watch(_) | Route::Detail(_) => Route::Tracking,
+                        other => other,
+                    },
                 };
                 self.route = target;
             }
+            AppAction::ToggleSidebarExpanded => {
+                self.settings.sidebar_expanded = !self.settings.sidebar_expanded;
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::OpenHomeLayoutDialog => {
+                self.settings.home_sections =
+                    normalize_home_sections(std::mem::take(&mut self.settings.home_sections));
+                self.home_layout_dialog_open = true;
+            }
+            AppAction::CloseHomeLayoutDialog => {
+                self.home_layout_dialog_open = false;
+            }
+            AppAction::ToggleHomeSection(kind) => {
+                self.settings.home_sections =
+                    normalize_home_sections(std::mem::take(&mut self.settings.home_sections));
+                if let Some(sec) = self
+                    .settings
+                    .home_sections
+                    .iter_mut()
+                    .find(|s| s.kind == kind)
+                {
+                    sec.visible = !sec.visible;
+                    let _ = save_settings(&self.paths, &self.settings);
+                }
+            }
+            AppAction::MoveHomeSection { kind, delta } => {
+                self.settings.home_sections =
+                    normalize_home_sections(std::mem::take(&mut self.settings.home_sections));
+                if let Some(idx) = self
+                    .settings
+                    .home_sections
+                    .iter()
+                    .position(|s| s.kind == kind)
+                {
+                    let len = self.settings.home_sections.len();
+                    let next_idx = (idx as isize + delta as isize)
+                        .clamp(0, len.saturating_sub(1) as isize) as usize;
+                    if next_idx != idx {
+                        self.settings.home_sections.swap(idx, next_idx);
+                        let _ = save_settings(&self.paths, &self.settings);
+                    }
+                }
+            }
+            AppAction::ResetHomeSections => {
+                self.settings.home_sections = anineko_core::default_home_sections();
+                let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::SetHeroCarouselIndex(idx) => {
+                self.hero_carousel_index = idx;
+            }
+            AppAction::SetDiscoverHeroIndex(idx) => {
+                self.discover_hero_index = idx;
+            }
+            AppAction::SetScheduleWatchingOnly(only) => {
+                self.schedule_watching_only = only;
+            }
             AppAction::SetDiscoverTab(tab) => {
-                self.discover_tab = tab;
+                if tab == DiscoverTab::Schedule {
+                    self.route = Route::Schedule;
+                } else {
+                    self.discover_tab = tab;
+                }
                 match tab {
                     DiscoverTab::Seasonal => {
                         if self.discover_season_year == DiscoverSeasonYear::All {
@@ -3565,6 +3739,9 @@ impl AninekoApp {
             }
             AppAction::SetEpisodeDisplayMode(mode) => {
                 self.episode_display_mode = mode;
+            }
+            AppAction::SetDetailEpisodeMode(mode) => {
+                self.detail_episode_mode = mode;
             }
             AppAction::SetWatchViewportMode(mode) => {
                 self.set_watch_viewport_mode(mode);
@@ -5645,12 +5822,38 @@ impl AninekoApp {
             .collect()
     }
 
-    /// Active Watch page subject (`None` when the catalog is empty or the ID is missing).
+    /// Opens the standalone Seanime-style Anime Detail page without auto-starting playback.
+    pub fn open_anime_detail(&mut self, subject_id: SubjectId) {
+        if !matches!(self.route, Route::Detail(_) | Route::Watch(_)) {
+            self.detail_return_route = self.route;
+            self.previous_route = self.route;
+        }
+        self.detail_subject_id = subject_id;
+        self.route = Route::Detail(subject_id);
+        if self.settings.bangumi.connected || self.services.is_live_runtime() {
+            let _ = self.services.request_refresh_subject_detail(subject_id);
+        }
+        if self.services.is_live_runtime() && self.sources_subject_id != Some(subject_id) {
+            let target_ep = self.subject(subject_id).and_then(|s| {
+                s.episodes
+                    .iter()
+                    .find(|ep| {
+                        ep.status != EpisodeStatus::Watched && ep.status != EpisodeStatus::Unaired
+                    })
+                    .or_else(|| s.episodes.first())
+                    .map(|ep| ep.number)
+            });
+            let _ = self.request_episode_sources(subject_id, target_ep);
+        }
+    }
+
+    /// Active Watch or Detail page subject (`None` when catalog is empty or ID missing).
     #[must_use]
     pub fn active_watch_subject_opt(&self) -> Option<&BangumiSubject> {
         let id = match self.route {
-            Route::Watch(id) => id,
-            _ => self.playback.subject_id,
+            Route::Watch(id) | Route::Detail(id) => id,
+            _ if self.playback.subject_id > 0 => self.playback.subject_id,
+            _ => self.detail_subject_id,
         };
         if id > 0
             && let Some(sub) = self.subject(id)
@@ -5658,6 +5861,173 @@ impl AninekoApp {
             return Some(sub);
         }
         self.catalog.subjects.first()
+    }
+
+    /// Active subject for `Route::Detail(_)` or `Route::Watch(_)`.
+    #[must_use]
+    pub fn active_detail_subject(&self) -> &BangumiSubject {
+        self.active_watch_subject()
+    }
+
+    /// Ordered Hero subjects for the Home Dashboard carousel (active watching -> recent history -> trending).
+    #[must_use]
+    pub fn home_hero_subjects(&self) -> Vec<&BangumiSubject> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in &self.watch_history {
+            if let Some(sid) = entry.subject_id
+                && seen.insert(sid)
+                && let Some(sub) = self.subject(sid)
+            {
+                out.push(sub);
+            }
+        }
+        for sub in self.subjects_in_collection(CollectionStatus::Watching) {
+            if seen.insert(sub.id) {
+                out.push(sub);
+            }
+        }
+        for sub in self.trending_subjects() {
+            if out.len() >= 5 {
+                break;
+            }
+            if seen.insert(sub.id) {
+                out.push(sub);
+            }
+        }
+        for sub in &self.catalog.subjects {
+            if out.len() >= 5 {
+                break;
+            }
+            if seen.insert(sub.id) {
+                out.push(sub);
+            }
+        }
+        out.truncate(5);
+        out
+    }
+
+    /// Resumable 16:9 items for the Home Dashboard `继续观看` shelf.
+    #[must_use]
+    pub fn continue_watching_items(&self) -> Vec<ContinueWatchingItem> {
+        let mut items = Vec::new();
+        let mut seen_subjects = HashSet::new();
+        for entry in &self.watch_history {
+            if let Some(sid) = entry.subject_id
+                && !seen_subjects.insert(sid)
+            {
+                continue;
+            }
+            let ratio = if entry.duration_secs > 0.0 {
+                (entry.position_secs / entry.duration_secs).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            items.push(ContinueWatchingItem {
+                subject_id: entry.subject_id.unwrap_or(0),
+                title: entry.title.clone(),
+                episode_id: entry.episode_id.unwrap_or(0),
+                episode_number: entry.episode_number,
+                episode_title: entry.episode_title.clone(),
+                position_secs: entry.position_secs,
+                duration_secs: entry.duration_secs,
+                progress_ratio: ratio,
+                source_label: entry.source_label.clone(),
+            });
+            if items.len() >= 8 {
+                return items;
+            }
+        }
+
+        for sub in self.subjects_in_collection(CollectionStatus::Watching) {
+            if !seen_subjects.insert(sub.id) {
+                continue;
+            }
+            let target_ep = sub
+                .episodes
+                .iter()
+                .find(|ep| {
+                    matches!(
+                        ep.status,
+                        EpisodeStatus::Cached | EpisodeStatus::Downloading | EpisodeStatus::Unwatched
+                    )
+                })
+                .or_else(|| sub.episodes.first());
+            let (ep_id, ep_num, ep_title, pos, dur) = match target_ep {
+                Some(ep) => (
+                    ep.id,
+                    ep.number,
+                    ep.display_title().to_owned(),
+                    ep.resume_position_secs
+                        .or_else(|| self.local_tracking.get_resume(sub.id, ep.id))
+                        .unwrap_or(0.0),
+                    f64::from(ep.duration_secs.unwrap_or(1440)),
+                ),
+                None => (
+                    sub.id.saturating_mul(1000).saturating_add(1),
+                    (sub.watched_episodes.saturating_add(1)) as f32,
+                    format!("第 {} 话", sub.watched_episodes.saturating_add(1)),
+                    0.0,
+                    1440.0,
+                ),
+            };
+            let ratio = if dur > 0.0 {
+                (pos / dur).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            items.push(ContinueWatchingItem {
+                subject_id: sub.id,
+                title: sub.display_title().to_owned(),
+                episode_id: ep_id,
+                episode_number: ep_num,
+                episode_title: ep_title,
+                position_secs: pos,
+                duration_secs: dur,
+                progress_ratio: ratio,
+                source_label: sub.studio.clone().unwrap_or_else(|| "追番进度".into()),
+            });
+            if items.len() >= 8 {
+                break;
+            }
+        }
+        items
+    }
+
+    /// Current local weekday mapped onto [`AirDay`] (UTC+8 fallback via std `SystemTime`).
+    #[must_use]
+    pub fn today_air_day() -> AirDay {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let local_days = (secs + 8 * 3600) / 86_400;
+        let iso = ((local_days + 3) % 7) as u8 + 1;
+        AirDay::from_iso_weekday(iso).unwrap_or(AirDay::Monday)
+    }
+
+    /// Number of anime airing today across the loaded schedule.
+    #[must_use]
+    pub fn today_schedule_count(&self) -> usize {
+        self.schedule_for_day(Self::today_air_day()).len()
+    }
+
+    /// 6-column KPI summary for `本地库` (`Route::Library`).
+    #[must_use]
+    pub fn library_kpi_summary(&self) -> LibraryKpiSummary {
+        let total_bytes = self.local_library_total_bytes(LocalLibraryFilter::All);
+        let file_count = self.local_media_items.len();
+        let anime_count = self.local_library_group_count(LocalLibraryFilter::All);
+        let cached_count = self.local_library_group_count(LocalLibraryFilter::Cached);
+        let user_added_count = self.local_library_group_count(LocalLibraryFilter::UserAdded);
+        let watched_dirs_count = self.settings.user_library_dirs.len();
+        LibraryKpiSummary {
+            total_bytes,
+            file_count,
+            anime_count,
+            cached_count,
+            user_added_count,
+            watched_dirs_count,
+        }
     }
 
     /// Active Watch page subject (falls back to a static empty sentinel if catalog is empty).
@@ -6002,7 +6372,7 @@ impl AninekoApp {
     pub fn search_commands(&self, query: &str) -> Vec<CommandEntry> {
         let mut all = Vec::new();
 
-        // 1. Anime subjects -> opens unified Watch page directly!
+        // 1. Anime subjects -> opens Seanime Detail page
         for subject in &self.catalog.subjects {
             all.push(CommandEntry {
                 id: format!("subject:{}", subject.id),
@@ -6011,30 +6381,30 @@ impl AninekoApp {
                     "{} · ★ {:.1} · {}/{} 话",
                     subject.name, subject.score, subject.watched_episodes, subject.total_episodes
                 ),
-                category: "观看番剧",
+                category: "番剧详情",
                 shortcut: None,
                 kind: CommandKind::Anime,
             });
         }
 
-        // 2. 4-entry Animeko routes
+        // 2. Top-level routes
         let routes = [
             (
                 "route:tracking",
-                "前往 我的追番",
-                "Bangumi 五态收藏、海报网格与追番条",
+                "前往 首页 / 我的追番",
+                "Hero 聚光灯、继续观看与 Bangumi 五态海报墙",
                 Some("Alt+1"),
+            ),
+            (
+                "route:schedule",
+                "前往 放送日历",
+                "7 列周一至周日新番放送网格时间表",
+                Some("Alt+2"),
             ),
             (
                 "route:discover",
                 "前往 找番",
-                "每日放送、Bangumi 热门与番剧检索",
-                Some("Alt+2"),
-            ),
-            (
-                "route:cache",
-                "前往 缓存",
-                "纯 Rust librqbit 下载管理、Piece Map 与本地媒体库",
+                "精选推荐聚光灯、按季度与分类索引",
                 Some("Alt+3"),
             ),
             (
@@ -6042,6 +6412,12 @@ impl AninekoApp {
                 "前往 本地库",
                 "已缓存番剧与用户添加本地目录，一键本地播放",
                 Some("Alt+4"),
+            ),
+            (
+                "route:cache",
+                "前往 缓存",
+                "纯 Rust librqbit 下载管理、Piece Map 与本地媒体库",
+                Some("Alt+5"),
             ),
             (
                 "route:settings",
@@ -7430,11 +7806,12 @@ impl AninekoApp {
         if let Some(id_str) = cmd_id.strip_prefix("subject:")
             && let Ok(subject_id) = id_str.parse::<SubjectId>()
         {
-            self.dispatch(AppAction::Navigate(Route::Watch(subject_id)));
+            self.dispatch(AppAction::OpenAnimeDetail(subject_id));
             return;
         }
         match cmd_id {
             "route:tracking" => self.dispatch(AppAction::Navigate(Route::Tracking)),
+            "route:schedule" => self.dispatch(AppAction::Navigate(Route::Schedule)),
             "route:discover" => self.dispatch(AppAction::Navigate(Route::Discover)),
             "route:cache" => self.dispatch(AppAction::Navigate(Route::Cache)),
             "route:library" => self.dispatch(AppAction::Navigate(Route::Library)),
@@ -9387,7 +9764,7 @@ mod tests {
         assert!(action_hits.iter().any(|c| c.id == "action:pause_all"));
 
         app.dispatch(AppAction::ExecuteCommand("subject:400602".into()));
-        assert_eq!(app.route, Route::Watch(400_602));
+        assert_eq!(app.route, Route::Detail(400_602));
     }
 
     #[test]
@@ -12418,6 +12795,83 @@ mod tests {
             reloaded.settings.player.anime4k_preset,
             Anime4kPreset::ModeAA
         );
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn seanime_detail_watch_schedule_and_home_sections_work() {
+        let paths = temp_app_paths("seanime-ia");
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
+        let mut app = AninekoApp::new(paths.clone(), Arc::new(NoopServiceHooks));
+
+        // 1. Origin -> Detail(sid) -> Watch(sid) -> GoBack -> Detail(sid) -> GoBack -> Origin
+        app.dispatch(AppAction::Navigate(Route::Schedule));
+        assert_eq!(app.route, Route::Schedule);
+
+        app.dispatch(AppAction::OpenAnimeDetail(400_602));
+        assert_eq!(app.route, Route::Detail(400_602));
+        assert_eq!(app.active_detail_subject().id, 400_602);
+        assert_eq!(app.detail_return_route, Route::Schedule);
+
+        app.dispatch(AppAction::PlayEpisode {
+            subject_id: 400_602,
+            episode_id: None,
+            source_id: None,
+        });
+        assert_eq!(app.route, Route::Watch(400_602));
+        assert_eq!(app.previous_route, Route::Detail(400_602));
+
+        app.dispatch(AppAction::GoBack);
+        assert_eq!(app.route, Route::Detail(400_602));
+
+        app.dispatch(AppAction::GoBack);
+        assert_eq!(app.route, Route::Schedule);
+
+        // 2. DiscoverTab::Schedule routes directly to Route::Schedule
+        app.dispatch(AppAction::Navigate(Route::Discover));
+        assert_eq!(DiscoverTab::all().len(), 3);
+        app.dispatch(AppAction::SetDiscoverTab(DiscoverTab::Schedule));
+        assert_eq!(app.route, Route::Schedule);
+
+        // 3. Home sections toggle & reorder & reset
+        assert_eq!(app.settings.home_sections[0].kind, HomeSectionKind::Hero);
+        app.dispatch(AppAction::MoveHomeSection {
+            kind: HomeSectionKind::ContinueWatching,
+            delta: -1,
+        });
+        assert_eq!(
+            app.settings.home_sections[0].kind,
+            HomeSectionKind::ContinueWatching
+        );
+        app.dispatch(AppAction::ToggleHomeSection(HomeSectionKind::Hero));
+        let hero_cfg = app
+            .settings
+            .home_sections
+            .iter()
+            .find(|s| s.kind == HomeSectionKind::Hero)
+            .unwrap();
+        assert!(!hero_cfg.visible);
+        app.dispatch(AppAction::ResetHomeSections);
+        assert_eq!(app.settings.home_sections[0].kind, HomeSectionKind::Hero);
+        assert!(app.settings.home_sections[0].visible);
+
+        // 4. Sidebar collapse toggle & WatchOverlayPanel Episodes/Sources
+        assert!(!app.settings.sidebar_expanded);
+        app.dispatch(AppAction::ToggleSidebarExpanded);
+        assert!(app.settings.sidebar_expanded);
+
+        app.dispatch(AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes));
+        assert_eq!(app.watch_overlay_panel, WatchOverlayPanel::Episodes);
+        app.dispatch(AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources));
+        assert_eq!(app.watch_overlay_panel, WatchOverlayPanel::Sources);
+        app.dispatch(AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources));
+        assert_eq!(app.watch_overlay_panel, WatchOverlayPanel::None);
+
+        // 5. Library KPI summary & Home helpers
+        let kpi = app.library_kpi_summary();
+        assert_eq!(kpi.anime_count, app.local_library_group_count(LocalLibraryFilter::All));
+        assert!(!app.home_hero_subjects().is_empty());
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

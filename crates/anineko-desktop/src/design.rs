@@ -8,7 +8,7 @@ use nana_ui::runtime::view::{self, IntoView, heading_row};
 use nana_ui::runtime::{
     AlignSpec, Button, ControlSize, Divider, LayoutStyle, LengthSpec, MediaTransportIcons,
     NodeStyle, PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, StatusBadge,
-    StatusTone, Text, WhiteSpaceSpec, WordBreakSpec,
+    StatusTone, Text, ViewContext, WhiteSpaceSpec, WordBreakSpec,
 };
 use nana_ui::theme::{
     SemanticColorMix, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
@@ -18,21 +18,27 @@ pub(crate) const HAIRLINE: f32 = nana_ui::theme::HAIRLINE;
 
 // Tabler icons (tree-shaken by linker; only referenced icons enter the binary).
 pub(crate) use nana_ui::icons_tabler::{
-    ALERT_CIRCLE as ALERT_CIRCLE_ICON, ALERT_TRIANGLE as ALERT_TRIANGLE_ICON,
-    ARCHIVE as ARCHIVE_ICON, ARROW_LEFT as BACK_ICON, ARROWS_MAXIMIZE as FULLSCREEN_ICON,
+    ADJUSTMENTS_HORIZONTAL as ADJUSTMENTS_ICON, ALERT_CIRCLE as ALERT_CIRCLE_ICON,
+    ALERT_TRIANGLE as ALERT_TRIANGLE_ICON, ARCHIVE as ARCHIVE_ICON, ARROW_DOWN as ARROW_DOWN_ICON,
+    ARROW_LEFT as BACK_ICON, ARROW_UP as ARROW_UP_ICON, ARROWS_MAXIMIZE as FULLSCREEN_ICON,
     ARROWS_MINIMIZE as FULLSCREEN_EXIT_ICON, ASPECT_RATIO as PAGE_FULLSCREEN_ICON,
     BOLT as VSR_ICON, CALENDAR as CALENDAR_ICON, CHART_LINE as CHART_LINE_ICON,
-    CHECK as CHECK_ICON, CIRCLE as CIRCLE_ICON, CIRCLE_ARROW_DOWN as CIRCLE_ARROW_DOWN_ICON,
+    CHECK as CHECK_ICON, CHEVRON_LEFT as CHEVRON_LEFT_ICON, CHEVRON_RIGHT as CHEVRON_RIGHT_ICON,
+    CIRCLE as CIRCLE_ICON, CIRCLE_ARROW_DOWN as CIRCLE_ARROW_DOWN_ICON,
     CIRCLE_CHECK as CIRCLE_CHECK_ICON, CLOCK as CLOCK_ICON, CLOUD_DOWNLOAD as CLOUD_DOWNLOAD_ICON,
     COMPASS as DISCOVER_ICON, CPU as GPU_ICON, DOWNLOAD as DOWNLOAD_ICON, FILES as FILES_ICON,
-    FILTER as FILTER_ICON, FOLDER_OPEN as FOLDER_OPEN_ICON, HDR as HDR_ICON,
-    INFO_CIRCLE as INFO_CIRCLE_ICON, LAYOUT_GRID as LAYOUT_GRID_ICON, LINK as LINK_ICON,
-    LIST as LIST_ICON, MOON as MOON_ICON, PICTURE_IN_PICTURE as PIP_ICON,
+    FILTER as FILTER_ICON,
+    FOLDER_OPEN as FOLDER_OPEN_ICON, HDR as HDR_ICON, HOME as HOME_ICON,
+    INFO_CIRCLE as INFO_CIRCLE_ICON, LAYOUT_GRID as LAYOUT_GRID_ICON,
+    LAYOUT_SIDEBAR_LEFT_COLLAPSE as SIDEBAR_COLLAPSE_ICON,
+    LAYOUT_SIDEBAR_LEFT_EXPAND as SIDEBAR_EXPAND_ICON, LINK as LINK_ICON, LIST as LIST_ICON,
+    MOON as MOON_ICON, PICTURE_IN_PICTURE as PIP_ICON,
     PICTURE_IN_PICTURE_OFF as PIP_EXIT_ICON, PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON,
-    PLAYLIST as PLAYLIST_ICON, PLUS as PLUS_ICON, REFRESH as REFRESH_ICON, SEARCH as SEARCH_ICON,
-    SERVER as SERVER_ICON, SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, SUN as SUN_ICON,
-    TRASH as TRASH_ICON, USERS as USERS_ICON, VIDEO as VIDEO_ICON, VOLUME as VOLUME_ICON,
-    VOLUME_OFF as VOLUME_OFF_ICON, X as CLOSE_ICON,
+    PLAYLIST as PLAYLIST_ICON, PLUS as PLUS_ICON,
+    REFRESH as REFRESH_ICON, SEARCH as SEARCH_ICON, SERVER as SERVER_ICON,
+    SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, STAR as STAR_ICON,
+    SUBTITLES as SUBTITLES_ICON, SUN as SUN_ICON, TRASH as TRASH_ICON, USERS as USERS_ICON,
+    VIDEO as VIDEO_ICON, VOLUME as VOLUME_ICON, VOLUME_OFF as VOLUME_OFF_ICON, X as CLOSE_ICON,
 };
 
 /// Editorial text builder with proper shrinkable `min_width = 0` and clean word wrapping.
@@ -207,16 +213,63 @@ pub(crate) fn apply_media_emerald_badge_style(l: &mut LayoutStyle) {
     l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.16]));
 }
 
+/// Low-interference Seanime dark translucent badge scrim (`rgba(9,9,11,0.78)` + subtle white hairline).
+pub(crate) fn apply_badge_dark_scrim_style(l: &mut LayoutStyle) {
+    l.paint_colors.background = Some(crate::theme::paint_rgba([0.035, 0.035, 0.043, 0.80]));
+    l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
+        nana_ui::theme::BorderWidth::Hairline,
+    )));
+    l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.12]));
+}
+
+/// Subtle dark translucent hairline border (`rgba(255,255,255,0.08)`) for the black cinema stage,
+/// avoiding a harsh white outline in Light mode.
+pub(crate) fn apply_cinema_stage_border_style(l: &mut LayoutStyle) {
+    l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
+        nana_ui::theme::BorderWidth::Hairline,
+    )));
+    l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.08]));
+}
+
+/// Layered dark scrim over Hero atmospheric backdrops (`0.34` alpha) for crisp white copy
+/// while letting anime artwork breathe on the right half.
+pub(crate) fn apply_hero_scrim_style(l: &mut LayoutStyle) {
+    l.paint_colors.background = Some(crate::theme::paint_rgba([0.035, 0.035, 0.045, 0.34]));
+}
+
+/// Seanime crimson notification badge (`#DC2626`) for download counts / alerts.
+pub(crate) fn apply_crimson_badge_style(l: &mut LayoutStyle) {
+    l.paint_colors.background = Some(crate::theme::paint_rgba([0.863, 0.149, 0.149, 0.96]));
+    l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
+        nana_ui::theme::BorderWidth::Hairline,
+    )));
+    l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.18]));
+}
+
 /// Minimalist ghost pill action button.
 pub(crate) fn ghost_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into()).kind(ButtonKind::Ghost).size(size)
 }
 
-/// Primary Halo pill CTA button (`AccentText` on `Accent`).
+/// High-contrast Seanime primary pill CTA button (`HighlightText` on `Highlight`).
 pub(crate) fn primary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Primary)
         .size(size)
+}
+
+/// Anineko sky-blue brand CTA pill button (`AccentText` on `Accent`).
+#[allow(dead_code)]
+pub(crate) fn accent_button(label: impl Into<String>, size: ControlSize) -> Button {
+    let mut btn = Button::new(label.into())
+        .kind(ButtonKind::Primary)
+        .size(size)
+        .colors_from_style();
+    btn.style.foreground = Some(SemanticColorRole::AccentText);
+    btn.style.background = Some(SemanticColorRole::Accent);
+    btn.style.interaction.hovered.background = Some(SemanticColorRole::AccentStrong);
+    btn.style.interaction.pressed.background = Some(SemanticColorRole::AccentOnSoft);
+    btn
 }
 
 /// Restrained neutral pill button (`Text` on `Hover`/`Background` + `1px BorderSoft`).
@@ -224,6 +277,61 @@ pub(crate) fn secondary_button(label: impl Into<String>, size: ControlSize) -> B
     Button::new(label.into())
         .kind(ButtonKind::Subtle)
         .size(size)
+}
+
+/// Fixed-contrast primary CTA for dark Hero/media banners in both Dark & Light modes
+/// (`#09090B` ink on `#FAFAFA` pill, never inverting when Light mode is active).
+pub(crate) fn media_primary_button(label: impl Into<String>, size: ControlSize) -> Button {
+    let mut btn = Button::new(label.into())
+        .kind(ButtonKind::Primary)
+        .size(size)
+        .colors_from_style();
+    btn.style.radius = Some(RadiusTier::Full);
+    btn.style.foreground = None;
+    btn.style.background = Some(SemanticColorRole::OnMedia);
+    btn.style.interaction.hovered.background_mix =
+        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.88));
+    btn.style.interaction.pressed.background_mix =
+        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.78));
+    let l = Arc::make_mut(&mut btn.style.layout);
+    l.paint_colors.color = Some(crate::theme::paint_rgba([0.035, 0.035, 0.043, 1.0]));
+    l.flex_shrink = Some(0.0);
+    btn
+}
+
+/// Fixed-contrast secondary glass pill for dark Hero/media banners in both Dark & Light modes
+/// (`#FAFAFA` ink over translucent dark glass scrim).
+pub(crate) fn media_secondary_button(label: impl Into<String>, size: ControlSize) -> Button {
+    let mut btn = Button::new(label.into())
+        .kind(ButtonKind::Ghost)
+        .size(size)
+        .colors_from_style();
+    btn.style.radius = Some(RadiusTier::Full);
+    btn.style.foreground = Some(SemanticColorRole::OnMedia);
+    btn.style.interaction.hovered.background_mix =
+        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.16));
+    btn.style.interaction.pressed.background_mix =
+        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.24));
+    let l = Arc::make_mut(&mut btn.style.layout);
+    apply_media_scrim_style(l, 0.64, 0.18);
+    l.flex_shrink = Some(0.0);
+    btn
+}
+
+/// Theme-invariant pill selector for dark Hero/media headers (`media_primary_button` when selected).
+pub(crate) fn media_filter_pill(
+    label: impl Into<String>,
+    selected: bool,
+    on_click: impl Fn(&mut ViewContext<'_, Button>) + Send + 'static,
+) -> view::AnyView {
+    let btn = if selected {
+        media_primary_button(label, ControlSize::Small)
+    } else {
+        media_secondary_button(label, ControlSize::Small)
+    };
+    view::widget(btn)
+        .on_cx::<nana_ui::runtime::Activate>(move |_, _, cx| on_click(cx))
+        .into_any()
 }
 
 /// Builds a full-bleed `Absolute` overlay [`Button`] hit target opted into

@@ -23,9 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_app::{
-    AninekoApp, AppAction, DiscoverTab, DownloadFilter, EpisodeDisplayMode, LiveRuntimeConfig,
-    LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem, NoopServiceHooks, Route,
-    TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode, rich_demo_catalog,
+    AninekoApp, AppAction, DiscoverQuarter, DiscoverSeasonYear, DiscoverTab, DownloadFilter,
+    EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem,
+    NoopServiceHooks, Route, TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode,
+    rich_demo_catalog,
 };
 use anineko_core::{
     AppPaths, AppSettings, CollectionStatus, RssRuleAction, RssRuleKind, RssSubscriptionRule,
@@ -78,6 +79,8 @@ struct CaptureScenario {
     watch_playing: bool,
     watch_hovered: bool,
     open_bangumi_dialog: bool,
+    open_home_layout_dialog: bool,
+    sidebar_expanded: bool,
     logical_size: Size,
     scale_factor: f32,
     theme_pref: ThemePreference,
@@ -235,6 +238,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             watch_playing: false,
             watch_hovered: false,
             open_bangumi_dialog: false,
+            open_home_layout_dialog: false,
+            sidebar_expanded: false,
             logical_size: default_size,
             scale_factor: 1.0,
             theme_pref,
@@ -293,7 +298,37 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 ThemePreference::Dark,
             )
         },
-        // 3. Discover views (Featured / Seasonal / Schedule / Index)
+        CaptureScenario {
+            sidebar_expanded: true,
+            ..make(
+                "sidebar-expanded-dark.png",
+                FixtureStage::Populated,
+                Route::Tracking,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            open_home_layout_dialog: true,
+            ..make(
+                "home-layout-dialog-dark.png",
+                FixtureStage::Populated,
+                Route::Tracking,
+                ThemePreference::Dark,
+            )
+        },
+        // 3. Weekly Schedule & Discover views (Featured Spotlight / Seasonal / Index)
+        make(
+            "schedule-dark.png",
+            FixtureStage::Populated,
+            Route::Schedule,
+            ThemePreference::Dark,
+        ),
+        make(
+            "schedule-light.png",
+            FixtureStage::Populated,
+            Route::Schedule,
+            ThemePreference::Light,
+        ),
         CaptureScenario {
             discover_tab: Some(DiscoverTab::Featured),
             ..make(
@@ -322,15 +357,6 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
-            discover_tab: Some(DiscoverTab::Schedule),
-            ..make(
-                "discover-schedule-dark.png",
-                FixtureStage::Populated,
-                Route::Discover,
-                ThemePreference::Dark,
-            )
-        },
-        CaptureScenario {
             discover_tab: Some(DiscoverTab::Index),
             ..make(
                 "discover-index-dark.png",
@@ -339,6 +365,19 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 ThemePreference::Dark,
             )
         },
+        // 3b. Standalone Anime Detail views (Dark / Light)
+        make(
+            "detail-dark.png",
+            FixtureStage::Populated,
+            Route::Detail(watch_subject_id),
+            ThemePreference::Dark,
+        ),
+        make(
+            "detail-light.png",
+            FixtureStage::Populated,
+            Route::Detail(watch_subject_id),
+            ThemePreference::Light,
+        ),
         // 4. Watch views (Playing simulated video frame, hover delta, Grid, Sources, Overlay, PiP)
         CaptureScenario {
             episode_mode: Some(EpisodeDisplayMode::List),
@@ -394,11 +433,23 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         },
         CaptureScenario {
             viewport_mode: Some(WatchViewportMode::Normal),
-            watch_side_tab: Some(WatchSideTab::Sources),
+            watch_overlay: Some(WatchOverlayPanel::Sources),
             watch_playing: true,
-            watch_hovered: false,
+            watch_hovered: true,
             ..make(
                 "watch-sources-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            viewport_mode: Some(WatchViewportMode::Normal),
+            watch_overlay: Some(WatchOverlayPanel::Episodes),
+            watch_playing: true,
+            watch_hovered: true,
+            ..make(
+                "watch-overlay-episodes-dark.png",
                 FixtureStage::Populated,
                 Route::Watch(watch_subject_id),
                 ThemePreference::Dark,
@@ -526,6 +577,26 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         },
     ];
 
+    let mut saved_collections: Option<Vec<(u64, Option<CollectionStatus>, u32)>> = None;
+    let mut saved_history: Option<Vec<WatchHistoryEntry>> = None;
+    if !use_live_profile {
+        saved_collections = Some(
+            shell
+                .app
+                .catalog
+                .subjects
+                .iter()
+                .map(|s| (s.id, s.collection, s.watched_episodes))
+                .collect(),
+        );
+        saved_history = Some(shell.app.watch_history.clone());
+        for s in &mut shell.app.catalog.subjects {
+            s.collection = None;
+            s.watched_episodes = 0;
+        }
+        shell.app.watch_history.clear();
+    }
+
     let mut seeded_populated = false;
     let mut clock = Duration::ZERO;
     let mut watch_unhovered_pixels: Option<(Size<u32>, Vec<u8>)> = None;
@@ -536,6 +607,17 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     for scenario in scenarios {
         if scenario.stage == FixtureStage::Populated && !seeded_populated {
             if !use_live_profile {
+                if let Some(cols) = saved_collections.take() {
+                    for (sid, col, ep) in cols {
+                        if let Some(s) = shell.app.catalog.subjects.iter_mut().find(|x| x.id == sid) {
+                            s.collection = col;
+                            s.watched_episodes = ep;
+                        }
+                    }
+                }
+                if let Some(hist) = saved_history.take() {
+                    shell.app.watch_history = hist;
+                }
                 seed_populated_fixtures(&mut shell, watch_subject_id);
             }
             publish_simulated_playback_frame(&mut shell);
@@ -545,9 +627,26 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         if shell.app.bangumi_dialog_open && !scenario.open_bangumi_dialog {
             shell.apply_action(AppAction::CloseBangumiAccountDialog)?;
         }
+        if shell.app.home_layout_dialog_open && !scenario.open_home_layout_dialog {
+            shell.apply_action(AppAction::CloseHomeLayoutDialog)?;
+        }
+        if shell.app.settings.sidebar_expanded != scenario.sidebar_expanded {
+            shell.apply_action(AppAction::ToggleSidebarExpanded)?;
+        }
         shell.apply_action(AppAction::SetTheme(scenario.theme_pref))?;
         if let Some(tab) = scenario.discover_tab {
             shell.apply_action(AppAction::SetDiscoverTab(tab))?;
+            if tab == DiscoverTab::Seasonal
+                && shell
+                    .app
+                    .seasonal_subjects(shell.app.discover_season_year, shell.app.discover_quarter)
+                    .is_empty()
+            {
+                shell.apply_action(AppAction::SelectFeaturedSeason {
+                    year: DiscoverSeasonYear::Y2024,
+                    quarter: DiscoverQuarter::All,
+                })?;
+            }
         }
         if let Some(mode) = scenario.tracking_view_mode {
             shell.apply_action(AppAction::SetTrackingViewMode(mode))?;
@@ -592,6 +691,23 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             publish_simulated_playback_frame(&mut shell);
         }
         if let Some(panel) = scenario.watch_overlay {
+            if panel == WatchOverlayPanel::Sources {
+                let active_sid = shell.app.active_watch_subject().id;
+                let active_ep = shell.app.playback.episode_number;
+                if shell
+                    .app
+                    .sources_for_episode(active_sid, Some(active_ep))
+                    .is_empty()
+                {
+                    let mut demo_sources = rich_demo_catalog().sources;
+                    for src in &mut demo_sources {
+                        src.episode = Some(active_ep);
+                    }
+                    shell.app.catalog.sources = demo_sources;
+                    shell.app.sources_subject_id = Some(active_sid);
+                    shell.app.sources_episode = Some(active_ep);
+                }
+            }
             if shell.app.watch_overlay_panel != panel {
                 shell.apply_action(AppAction::ToggleWatchOverlayPanel(panel))?;
             }
@@ -601,6 +717,9 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         shell.apply_action(AppAction::SetWatchStageHovered(scenario.watch_hovered))?;
         if scenario.open_bangumi_dialog {
             shell.apply_action(AppAction::OpenBangumiAccountDialog)?;
+        }
+        if scenario.open_home_layout_dialog {
+            shell.apply_action(AppAction::OpenHomeLayoutDialog)?;
         }
         shell.install_theme()?;
         shell.sync_textures(&gpu.gpu);

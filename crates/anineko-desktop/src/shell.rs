@@ -21,12 +21,13 @@ use std::time::{Duration, Instant};
 use anineko_app::{
     AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, DeleteConfirmTarget,
     DiscoverTab, LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState, Route,
-    SourceDialogTab, ToastSeverity, WatchViewportMode, compact_display_path,
+    SourceDialogTab, ToastSeverity, WatchOverlayPanel, WatchViewportMode, compact_display_path,
     fetch_bangumi_hydration,
 };
 use anineko_core::{
-    AppPaths, BangumiSubject, CollectionStatus, RssRuleAction, RssRuleKind, StorageIntent,
-    StreamingSourceConfig, StreamingSourceKind, ThemePreference, WindowMaterialPreference,
+    AirDay, AppPaths, BangumiSubject, CollectionStatus, HomeSectionKind, RssRuleAction, RssRuleKind,
+    StorageIntent, StreamingSourceConfig, StreamingSourceKind, ThemePreference,
+    WindowMaterialPreference,
 };
 use nana_ui::runtime::view::{self, IntoView, Signal, callout, signal, switch, text_input};
 use nana_ui::runtime::{
@@ -35,7 +36,7 @@ use nana_ui::runtime::{
     IconGlyph, JustifySpec, LanguageTag, LayoutBox, LengthSpec, MountedView, NodeStyle,
     OverflowSpec, OverlayHost, PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec,
     RadiusTier, RuntimeDocument, SemanticColorRole, StableNodeId, Stack, StatusTone, TextChanged,
-    TextInput, TextSubmitted, Thumbnail, Toast, ToastDismissed, ToastStack, ToastTone, View,
+    TextSubmitted, Thumbnail, Toast, ToastDismissed, ToastStack, ToastTone, ToggleChanged, View,
     WhiteSpaceSpec,
 };
 use nana_ui::theme::{
@@ -53,14 +54,15 @@ use nana_ui_platform::{
 };
 
 use crate::capsule::{
-    CapsuleTabItem, NavSidebarSnapshot, SIDEBAR_WIDTH, accent_pill_badge, build_nav_sidebar,
-    capsule_tab_bar_fill, emerald_pill_badge, full_pill_radii, status_dot,
+    CapsuleTabItem, NavSidebarSnapshot, accent_pill_badge, build_nav_sidebar,
+    capsule_tab_bar_fill, emerald_pill_badge, full_pill_radii, sidebar_width_for, status_dot,
+    subtle_row,
 };
 use crate::design::{
-    ALERT_CIRCLE_ICON, BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, INFO_CIRCLE_ICON, LINK_ICON,
-    MOON_ICON, REFRESH_ICON, SEARCH_ICON, SUN_ICON, VIDEO_ICON, body_text, ghost_button,
-    meta_text, muted_text, overlay_hit_button, primary_button, quiet_badge, secondary_button,
-    styled_text,
+    ALERT_CIRCLE_ICON, ARROW_DOWN_ICON, ARROW_UP_ICON, BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE,
+    INFO_CIRCLE_ICON, LINK_ICON, MOON_ICON, REFRESH_ICON, SEARCH_ICON, SUN_ICON, VIDEO_ICON,
+    body_text, ghost_button, meta_text, muted_text, overlay_hit_button, primary_button,
+    quiet_badge, secondary_button, styled_text,
 };
 use crate::smtc::{SmtcController, SmtcSnapshot, build_smtc_snapshot, should_push_smtc_update};
 use crate::textures::{APP_BRAND_SLOT, TextureStore};
@@ -168,6 +170,7 @@ pub(crate) struct AninekoShell {
     chrome_visible: Signal<bool>,
     root_shell: Entity<Stack>,
     primary_workspace: Entity<Stack>,
+    sidebar_slot: Entity<Stack>,
     title_leading_host: StableNodeId,
     title_trailing_host: StableNodeId,
     sidebar_host: StableNodeId,
@@ -227,6 +230,11 @@ pub(crate) struct AninekoShell {
     merge_dialog_footer_host: StableNodeId,
     mounted_merge_body: Option<MountedView>,
     mounted_merge_footer: Option<MountedView>,
+    home_layout_dialog: Entity<Dialog>,
+    home_layout_dialog_body_host: StableNodeId,
+    home_layout_dialog_footer_host: StableNodeId,
+    mounted_home_layout_body: Option<MountedView>,
+    mounted_home_layout_footer: Option<MountedView>,
     toast_stack: Entity<ToastStack>,
     last_toast_id: u64,
     file_dialog_req_id: u64,
@@ -308,6 +316,7 @@ impl AninekoShell {
                         (source_body_host, source_footer_host),
                         (rss_body_host, rss_footer_host),
                         (merge_body_host, merge_footer_host),
+                        (home_layout_body_host, home_layout_footer_host),
                     ),
                 ),
                 (
@@ -322,8 +331,8 @@ impl AninekoShell {
                         rss_dialog_entity,
                     ),
                     (
-                        (merge_dialog_entity, toast_entity),
-                        (root_shell_entity, primary_workspace_entity),
+                        (merge_dialog_entity, home_layout_dialog_entity, toast_entity),
+                        (root_shell_entity, primary_workspace_entity, sidebar_slot_entity),
                     ),
                 ),
             ),
@@ -342,6 +351,8 @@ impl AninekoShell {
             let rss_footer_ref = view::node_ref();
             let merge_body_ref = view::node_ref();
             let merge_footer_ref = view::node_ref();
+            let home_layout_body_ref = view::node_ref();
+            let home_layout_footer_ref = view::node_ref();
             let overlay_ref = view::entity_ref::<OverlayHost>();
             let palette_ref = view::entity_ref::<CommandPalette>();
             let dialog_ref = view::entity_ref::<Dialog>();
@@ -351,9 +362,11 @@ impl AninekoShell {
             let source_dialog_ref = view::entity_ref::<Dialog>();
             let rss_dialog_ref = view::entity_ref::<Dialog>();
             let merge_dialog_ref = view::entity_ref::<Dialog>();
+            let home_layout_dialog_ref = view::entity_ref::<Dialog>();
             let toast_ref = view::entity_ref::<ToastStack>();
             let root_shell_ref = view::entity_ref::<Stack>();
             let primary_workspace_ref = view::entity_ref::<Stack>();
+            let sidebar_slot_ref = view::entity_ref::<Stack>();
 
             let leading_slot = view::widget(Stack::row(0.0).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -367,57 +380,56 @@ impl AninekoShell {
             }))
             .node_ref(trailing_ref);
 
-            // Clean full-pill search input integrated into the top title bar
-            let search_sig = signal(String::new());
-            let mut search_field = TextInput::new("")
-                .placeholder("搜索 Bangumi 番剧… Enter / Ctrl+K")
-                .size(ControlSize::Small);
-            search_field.style.radius = Some(RadiusTier::Full);
-            search_field.style.background = Some(SemanticColorRole::Surface);
-            search_field.style.border = Some(SemanticColorRole::BorderSoft);
-            search_field.style.control_padding_x = None;
+            // Streamlined Seanime-style search trigger pill (opens Ctrl+K CommandPalette)
+            let mut search_icon = IconGlyph::new(SEARCH_ICON).size(14.0).style(NodeStyle {
+                foreground: Some(SemanticColorRole::Muted),
+                ..NodeStyle::default()
+            });
+            Arc::make_mut(&mut search_icon.style.layout).pointer_events = Some(PointerEventsSpec::None);
+            let mut search_label = meta_text("搜索番剧或指令…", SemanticColorRole::Muted);
             {
-                let l = Arc::make_mut(&mut search_field.style.layout);
-                l.width = Some(LengthSpec::Fill);
-                l.height = Some(LengthSpec::Px(SEARCH_PILL_HEIGHT));
-                l.min_height = Some(LengthSpec::Px(SEARCH_PILL_HEIGHT));
-                l.padding_left = Some(LengthSpec::Px(34.0));
-                l.padding_right = Some(LengthSpec::Px(14.0));
-                l.border_width = Some(1.0);
-            }
-            let search_icon = view::widget(Stack::row(0.0).with_layout(|l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_left = Some(LengthSpec::Px(12.0));
-                l.offset_top = Some(LengthSpec::Px(8.0));
+                let l = Arc::make_mut(&mut search_label.style.layout);
+                l.white_space = WhiteSpaceSpec::Nowrap;
+                l.flex_grow = Some(1.0);
                 l.pointer_events = Some(PointerEventsSpec::None);
-                l.align_items = AlignSpec::Center;
-            }))
-            .children((view::widget(IconGlyph::new(SEARCH_ICON).size(15.0).style(
-                NodeStyle {
-                    foreground: Some(SemanticColorRole::Muted),
-                    ..NodeStyle::default()
-                },
-            )),));
+            }
+            let shortcut_badge = view::widget(
+                Stack::row(0.0).with_layout(|l| {
+                    l.pointer_events = Some(PointerEventsSpec::None);
+                    l.align_items = AlignSpec::Center;
+                }),
+            )
+            .children((quiet_badge(
+                "Ctrl+K",
+                SemanticColorRole::Subtle,
+                SemanticColorRole::Muted,
+            ),));
+            let search_hit = overlay_hit_button(Some(RadiusTier::Full), |s| {
+                s.interaction.hovered.background = Some(SemanticColorRole::Hover);
+                s.interaction.pressed.background = Some(SemanticColorRole::Active);
+            });
 
             let title_center = view::widget(
-                Stack::row(0.0)
-                    .width(LengthSpec::Px(380.0))
+                Stack::row(8.0)
+                    .width(LengthSpec::Px(248.0))
                     .height(LengthSpec::Px(SEARCH_PILL_HEIGHT))
+                    .radius(RadiusTier::Full)
+                    .surface(SemanticColorRole::Surface)
+                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
                     .with_layout(|l| {
                         l.position = PositionSpec::Relative;
+                        l.padding_left = Some(LengthSpec::Px(12.0));
+                        l.padding_right = Some(LengthSpec::Px(8.0));
                         l.align_items = AlignSpec::Center;
                     }),
             )
             .children((
-                view::widget(search_field)
-                    .model(search_sig)
-                    .on_cx::<TextSubmitted>(|_, ev, cx| {
-                        let q = ev.value.trim().to_owned();
-                        if !q.is_empty() {
-                            send_action(cx, AppAction::SearchBangumi(q));
-                        }
-                    }),
-                search_icon,
+                view::widget(search_hit).on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::ToggleCommandPalette);
+                }),
+                view::widget(search_icon),
+                view::widget(search_label),
+                shortcut_badge,
             ));
 
             // Clean integrated AppTitleBar with native window buttons (NO controls_capsule!)
@@ -426,13 +438,13 @@ impl AninekoShell {
                     .transparent(true)
                     .controls_capsule(false)
                     .edge_inset(SpacingStep::Md)
-                    .center_width(396.0),
+                    .center_width(264.0),
             )
             .leading(leading_slot)
             .center(title_center)
             .trailing(trailing_slot);
 
-            // Seamless transparent titlebar over the unified pale-blue translucent L-frame
+            // Seamless transparent titlebar over the unified Obsidian / Zinc shell
             let top_header_bar = view::widget(
                 Stack::row(0.0)
                     .width(LengthSpec::Fill)
@@ -446,18 +458,20 @@ impl AninekoShell {
             .visible(chrome_visible_sig)
             .children((title_bar,));
 
-            // Left 180px navigation sidebar host
+            // Collapsible left navigation sidebar host (60px icon rail / 180px labeled sidebar)
+            let initial_sidebar_width = sidebar_width_for(app.settings.sidebar_expanded);
             let sidebar_slot = view::widget(
                 Stack::column(0.0)
-                    .width(LengthSpec::Px(SIDEBAR_WIDTH))
+                    .width(LengthSpec::Px(initial_sidebar_width))
                     .height(LengthSpec::Fill)
-                    .with_layout(|l| {
-                        l.min_width = Some(LengthSpec::Px(SIDEBAR_WIDTH));
+                    .with_layout(move |l| {
+                        l.min_width = Some(LengthSpec::Px(initial_sidebar_width));
                         l.flex_shrink = Some(0.0);
                         l.align_items = AlignSpec::Stretch;
                     }),
             )
             .visible(chrome_visible_sig)
+            .entity_ref(sidebar_slot_ref)
             .node_ref(sidebar_ref);
 
             // Right primary page workspace: 100% opaque `Background` in all modes so content
@@ -630,6 +644,29 @@ impl AninekoShell {
                         }
                     });
 
+            let home_layout_body_slot = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            )
+            .node_ref(home_layout_body_ref);
+            let home_layout_footer_slot = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .node_ref(home_layout_footer_ref);
+            let home_layout_dialog_view =
+                view::widget(Dialog::new("自定义首页模块").size(DialogSize::Medium))
+                    .entity_ref(home_layout_dialog_ref)
+                    .body(home_layout_body_slot)
+                    .footer(home_layout_footer_slot)
+                    .on_cx::<DialogToggled>(|_, ev, cx| {
+                        if !ev.open {
+                            send_action(cx, AppAction::CloseHomeLayoutDialog);
+                        }
+                    });
+
             let mut overlay_host = OverlayHost::new();
             {
                 let l = Arc::make_mut(&mut overlay_host.style.layout);
@@ -647,6 +684,7 @@ impl AninekoShell {
                     source_dialog_view.into_any(),
                     rss_dialog_view.into_any(),
                     merge_dialog_view.into_any(),
+                    home_layout_dialog_view.into_any(),
                 ]);
 
             // Toast stack
@@ -692,6 +730,7 @@ impl AninekoShell {
                             (source_body_ref, source_footer_ref),
                             (rss_body_ref, rss_footer_ref),
                             (merge_body_ref, merge_footer_ref),
+                            (home_layout_body_ref, home_layout_footer_ref),
                         ),
                     ),
                     (
@@ -706,8 +745,8 @@ impl AninekoShell {
                             rss_dialog_ref,
                         ),
                         (
-                            (merge_dialog_ref, toast_ref),
-                            (root_shell_ref, primary_workspace_ref),
+                            (merge_dialog_ref, home_layout_dialog_ref, toast_ref),
+                            (root_shell_ref, primary_workspace_ref, sidebar_slot_ref),
                         ),
                     ),
                 ),
@@ -722,6 +761,7 @@ impl AninekoShell {
             chrome_visible: chrome_visible_sig,
             root_shell: root_shell_entity,
             primary_workspace: primary_workspace_entity,
+            sidebar_slot: sidebar_slot_entity,
             title_leading_host: leading_host,
             title_trailing_host: trailing_host,
             sidebar_host,
@@ -781,6 +821,11 @@ impl AninekoShell {
             merge_dialog_footer_host: merge_footer_host,
             mounted_merge_body: None,
             mounted_merge_footer: None,
+            home_layout_dialog: home_layout_dialog_entity,
+            home_layout_dialog_body_host: home_layout_body_host,
+            home_layout_dialog_footer_host: home_layout_footer_host,
+            mounted_home_layout_body: None,
+            mounted_home_layout_footer: None,
             toast_stack: toast_entity,
             last_toast_id: 0,
             file_dialog_req_id: 0,
@@ -822,6 +867,7 @@ impl AninekoShell {
         shell.remount_delete_dialog()?;
         shell.remount_source_dialog()?;
         shell.remount_merge_dialog()?;
+        shell.remount_home_layout_dialog()?;
         if shell.app.pending_local_bangumi_merge.is_some() {
             shell.sync_overlay(shell.merge_dialog, true)?;
         }
@@ -919,6 +965,8 @@ impl AninekoShell {
         let prev_source_dialog = self.app.source_dialog_open;
         let prev_rss_dialog = self.app.rss_rule_dialog_open;
         let prev_merge_dialog = self.app.pending_local_bangumi_merge.is_some();
+        let prev_home_layout_dialog = self.app.home_layout_dialog_open;
+        let prev_sidebar_expanded = self.app.settings.sidebar_expanded;
         let prev_proxy = self.app.settings.proxy.clone();
         let prev_auto_next = self.app.playback.auto_next_countdown_secs;
 
@@ -1003,8 +1051,18 @@ impl AninekoShell {
                 | AppAction::SetSourceDialogTab(_)
                 | AppAction::OpenRssRuleDialog(_)
                 | AppAction::CloseRssRuleDialog
+                | AppAction::OpenHomeLayoutDialog
+                | AppAction::CloseHomeLayoutDialog
                 | AppAction::DismissLocalBangumiMerge
                 | AppAction::DismissToast(_)
+        );
+        let needs_home_layout_dialog_remount = matches!(
+            action,
+            AppAction::OpenHomeLayoutDialog
+                | AppAction::CloseHomeLayoutDialog
+                | AppAction::ToggleHomeSection(_)
+                | AppAction::MoveHomeSection { .. }
+                | AppAction::ResetHomeSections
         );
         let needs_source_dialog_remount = matches!(
             action,
@@ -1101,6 +1159,17 @@ impl AninekoShell {
             self.install_theme()?;
         }
 
+        if self.app.settings.sidebar_expanded != prev_sidebar_expanded {
+            let w = sidebar_width_for(self.app.settings.sidebar_expanded);
+            self.document
+                .context_mut()
+                .update_component(self.sidebar_slot, |slot, _| {
+                    *slot = slot.clone().width(LengthSpec::Px(w)).with_layout(|l| {
+                        l.min_width = Some(LengthSpec::Px(w));
+                    });
+                })?;
+        }
+
         if needs_page_remount {
             self.remount_chrome()?;
             self.remount_active_page()?;
@@ -1173,6 +1242,13 @@ impl AninekoShell {
             self.sync_overlay(self.merge_dialog, merge_dialog_open)?;
         }
 
+        if needs_home_layout_dialog_remount {
+            self.remount_home_layout_dialog()?;
+        }
+        if self.app.home_layout_dialog_open != prev_home_layout_dialog {
+            self.sync_overlay(self.home_layout_dialog, self.app.home_layout_dialog_open)?;
+        }
+
         self.drain_pending_external_urls();
         self.drain_pending_system_notifications();
         self.sync_toasts()?;
@@ -1204,6 +1280,11 @@ impl AninekoShell {
     /// Computes whether the Watch stage overlay (top badge / controls) should currently be visible.
     #[must_use]
     pub(crate) fn watch_overlay_visible(&self) -> bool {
+        if matches!(self.app.route, Route::Watch(_))
+            && self.app.watch_overlay_panel != WatchOverlayPanel::None
+        {
+            return true;
+        }
         if self.app.is_special_watch_viewport() {
             self.app.playback.state != PlaybackState::Playing
                 || self.watch_control_pointer_down
@@ -1355,7 +1436,8 @@ impl AninekoShell {
             || self.app.bangumi_dialog_open
             || self.app.delete_confirm_target.is_some()
             || self.app.source_dialog_open
-            || self.app.rss_rule_dialog_open;
+            || self.app.rss_rule_dialog_open
+            || self.app.home_layout_dialog_open;
 
         if matches!(self.app.route, Route::Watch(_))
             && !modal_open
@@ -1542,6 +1624,16 @@ impl AninekoShell {
                     self.apply_action(AppAction::CloseRssRuleDialog)?;
                     return Ok(self.redraw_with_viewport_sync());
                 }
+                if self.app.home_layout_dialog_open {
+                    self.apply_action(AppAction::CloseHomeLayoutDialog)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
+                if matches!(self.app.route, Route::Watch(_))
+                    && self.app.watch_overlay_panel != WatchOverlayPanel::None
+                {
+                    self.apply_action(AppAction::CloseWatchOverlayPanel)?;
+                    return Ok(self.redraw_with_viewport_sync());
+                }
                 if self.app.is_special_watch_viewport() {
                     self.apply_action(AppAction::ExitSpecialViewportMode)?;
                     return Ok(self.redraw_with_viewport_sync());
@@ -1716,7 +1808,10 @@ impl AninekoShell {
         let sidebar_snap = NavSidebarSnapshot {
             route: self.app.route,
             previous_route: self.app.previous_route,
+            detail_return_route: self.app.detail_return_route,
             active_dl_count: self.app.active_download_count(),
+            today_schedule_count: self.app.today_schedule_count(),
+            expanded: self.app.settings.sidebar_expanded,
             appearance,
         };
 
@@ -1907,6 +2002,23 @@ impl AninekoShell {
         self.mounted_merge_body = Some(cx.mount_view(self.merge_dialog_body_host, || body_view)?);
         self.mounted_merge_footer =
             Some(cx.mount_view(self.merge_dialog_footer_host, || footer_view)?);
+        Ok(())
+    }
+
+    fn remount_home_layout_dialog(&mut self) -> Result<(), FrameworkError> {
+        let body_view = build_home_layout_dialog_body(&self.app);
+        let footer_view = build_home_layout_dialog_footer();
+        let cx = self.document.context_mut();
+        if let Some(prev) = self.mounted_home_layout_body.take() {
+            prev.unmount(cx)?;
+        }
+        if let Some(prev) = self.mounted_home_layout_footer.take() {
+            prev.unmount(cx)?;
+        }
+        self.mounted_home_layout_body =
+            Some(cx.mount_view(self.home_layout_dialog_body_host, || body_view)?);
+        self.mounted_home_layout_footer =
+            Some(cx.mount_view(self.home_layout_dialog_footer_host, || footer_view)?);
         Ok(())
     }
 
@@ -2824,14 +2936,23 @@ fn apply_workspace_frame_style(stack: Stack, framed: bool) -> Stack {
 
 /// Top-left integrated title bar slot:
 /// - Default: Anineko azure blue emblem + crisp wordmark
-/// - Watch view: soft azure pill `← 返回` + active anime title
+/// - Detail / Watch views: capsule pill `← 返回` + active anime title
 fn build_top_leading(app: &AninekoApp) -> view::AnyView {
-    if matches!(app.route, Route::Watch(_)) {
-        let title = app
-            .active_watch_subject_opt()
+    if matches!(app.route, Route::Watch(_) | Route::Detail(_)) {
+        let subject = if matches!(app.route, Route::Watch(_)) {
+            app.active_watch_subject_opt()
+        } else {
+            Some(app.active_detail_subject())
+        };
+        let fallback = if matches!(app.route, Route::Watch(_)) {
+            "观看"
+        } else {
+            "作品详情"
+        };
+        let title = subject
             .map(|s| s.display_title().to_owned())
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "观看".to_owned());
+            .unwrap_or_else(|| fallback.to_owned());
         let mut back_btn = secondary_button("返回", ControlSize::Small).icon(BACK_ICON);
         back_btn.style.radius = Some(RadiusTier::Full);
         {
@@ -4234,6 +4355,110 @@ fn build_rss_dialog_footer(
     .into_any()
 }
 
+fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
+    let total = app.settings.home_sections.len();
+    let mut rows: Vec<view::AnyView> = Vec::with_capacity(total + 1);
+    rows.push(
+        view::widget(muted_text(
+            "调整首页各内容板块的上下顺序与显示开关，变更会立即保存并同步刷新首页视图。",
+        ))
+        .into_any(),
+    );
+
+    for (idx, section) in app.settings.home_sections.iter().enumerate() {
+        let kind = section.kind;
+        let label = view::widget(styled_text(
+            kind.label_zh(),
+            TypeRole::Body,
+            TextWeight::Semibold,
+            None,
+            Some(1),
+        ));
+        let desc = view::widget(muted_text(kind.description_zh()));
+        let text_col = view::widget(
+            Stack::column(2.0).with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Stretch;
+            }),
+        )
+        .children((label, desc));
+
+        let mut up_btn = IconButton::new(ARROW_UP_ICON, "上移模块")
+            .kind(ButtonKind::Subtle)
+            .size(ControlSize::Small);
+        up_btn.disabled = idx == 0;
+        let up_view = view::widget(up_btn).on_cx::<Activate>(move |_, _, cx| {
+            send_action(
+                cx,
+                AppAction::MoveHomeSection {
+                    kind,
+                    delta: -1,
+                },
+            );
+        });
+
+        let mut down_btn = IconButton::new(ARROW_DOWN_ICON, "下移模块")
+            .kind(ButtonKind::Subtle)
+            .size(ControlSize::Small);
+        down_btn.disabled = idx + 1 >= total;
+        let down_view = view::widget(down_btn).on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, AppAction::MoveHomeSection { kind, delta: 1 });
+        });
+
+        let visible_sig = signal(section.visible);
+        let toggle = switch("").model(visible_sig).on_cx::<ToggleChanged>(move |_, _, cx| {
+            send_action(cx, AppAction::ToggleHomeSection(kind));
+        });
+
+        let controls = view::widget(
+            Stack::row(6.0).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+        )
+        .children((up_view, down_view, toggle));
+
+        rows.push(
+            view::widget(
+                subtle_row(SpacingStep::Md, SpacingStep::Md, SpacingStep::Sm).with_layout(|l| {
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.align_items = AlignSpec::Center;
+                }),
+            )
+            .children((text_col, controls))
+            .into_any(),
+        );
+    }
+
+    view::widget(
+        Stack::column(8.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children(rows)
+    .into_any()
+}
+
+fn build_home_layout_dialog_footer() -> view::AnyView {
+    let reset_btn = view::widget(secondary_button("恢复默认", ControlSize::Small)).on_cx::<Activate>(
+        |_, _, cx| {
+            send_action(cx, AppAction::ResetHomeSections);
+        },
+    );
+    let done_btn = view::widget(primary_button("完成", ControlSize::Small)).on_cx::<Activate>(
+        |_, _, cx| {
+            send_action(cx, AppAction::CloseHomeLayoutDialog);
+        },
+    );
+    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.align_items = AlignSpec::Center;
+    }))
+    .children((reset_btn, done_btn))
+    .into_any()
+}
+
 /// Opens a directory in the OS file manager, or reveals a specific file when `raw_path` is a file.
 fn open_local_path_in_explorer(raw_path: &str) -> Result<(), String> {
     let trimmed = raw_path.trim().trim_matches('"').trim();
@@ -4376,48 +4601,106 @@ fn collect_visible_subjects(app: &AninekoApp) -> Vec<&BangumiSubject> {
 
     match app.route {
         Route::Tracking => {
-            if !app.settings.bangumi.connected {
-                Vec::new()
-            } else {
-                app.subjects_in_collection(app.selected_collection_tab)
+            let mut seen = HashSet::new();
+            let mut out = Vec::with_capacity(32);
+            for sec in &app.settings.home_sections {
+                if !sec.visible {
+                    continue;
+                }
+                match sec.kind {
+                    HomeSectionKind::Hero => {
+                        extend_unique(&mut seen, &mut out, app.home_hero_subjects(), 5);
+                    }
+                    HomeSectionKind::ContinueWatching => {
+                        let cw: Vec<&BangumiSubject> = app
+                            .continue_watching_items()
+                            .into_iter()
+                            .filter_map(|item| app.subject(item.subject_id))
+                            .collect();
+                        extend_unique(&mut seen, &mut out, cw, 8);
+                    }
+                    HomeSectionKind::TrackingGrid => {
+                        if app.settings.bangumi.connected {
+                            extend_unique(
+                                &mut seen,
+                                &mut out,
+                                app.subjects_in_collection(app.selected_collection_tab),
+                                36,
+                            );
+                        }
+                    }
+                    HomeSectionKind::TodaySchedule => {
+                        let today: Vec<&BangumiSubject> = app
+                            .schedule_for_day(AninekoApp::today_air_day())
+                            .iter()
+                            .filter_map(|entry| app.subject(entry.subject_id))
+                            .collect();
+                        extend_unique(&mut seen, &mut out, today, 12);
+                    }
+                    HomeSectionKind::LocalLibraryQuick => {
+                        let local: Vec<&BangumiSubject> = app
+                            .filtered_local_library_groups()
+                            .into_iter()
+                            .filter_map(|g| g.subject_id.and_then(|sid| app.subject(sid)))
+                            .collect();
+                        extend_unique(&mut seen, &mut out, local, 12);
+                    }
+                }
             }
+            out
+        }
+        Route::Schedule => {
+            let mut seen = HashSet::new();
+            let mut out = Vec::with_capacity(48);
+            for day in AirDay::all() {
+                let day_items: Vec<&BangumiSubject> = app
+                    .schedule_for_day(day)
+                    .iter()
+                    .filter_map(|entry| app.subject(entry.subject_id))
+                    .filter(|sub| {
+                        !app.schedule_watching_only
+                            || sub.collection == Some(CollectionStatus::Watching)
+                    })
+                    .collect();
+                extend_unique(&mut seen, &mut out, day_items, 24);
+            }
+            out
         }
         Route::Discover => match app.discover_tab {
             DiscoverTab::Featured => {
                 let mut seen = HashSet::new();
-                let mut out = Vec::with_capacity(20);
+                let mut out = Vec::with_capacity(28);
 
                 let mut seasonal =
                     app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
                 if seasonal.is_empty() {
                     seasonal = app.trending_subjects();
                 }
-                extend_unique(&mut seen, &mut out, seasonal, 5);
+                extend_unique(&mut seen, &mut out, app.trending_subjects(), 6);
+                extend_unique(&mut seen, &mut out, seasonal, 6);
 
                 let (_, _, recs) = app.same_type_recommendations_detailed();
-                extend_unique(&mut seen, &mut out, recs, 5);
+                extend_unique(&mut seen, &mut out, recs, 6);
 
                 let mut genre_items = app.featured_genre_subjects();
                 if genre_items.is_empty() {
                     genre_items = app.trending_subjects();
                 }
-                extend_unique(&mut seen, &mut out, genre_items, 5);
+                extend_unique(&mut seen, &mut out, genre_items, 6);
 
-                extend_unique(&mut seen, &mut out, app.top_ranked_subjects(), 5);
+                extend_unique(&mut seen, &mut out, app.top_ranked_subjects(), 6);
                 out
             }
             DiscoverTab::Seasonal => app
                 .seasonal_subjects(app.discover_season_year, app.discover_quarter)
                 .into_iter()
-                .take(25)
+                .take(30)
                 .collect(),
-            DiscoverTab::Schedule => app
-                .schedule_for_day(app.discover_day)
-                .iter()
-                .filter_map(|entry| app.subject(entry.subject_id))
-                .collect(),
-            DiscoverTab::Index => app.filtered_index_subjects().into_iter().take(25).collect(),
+            DiscoverTab::Index | DiscoverTab::Schedule => {
+                app.filtered_index_subjects().into_iter().take(30).collect()
+            }
         },
+        Route::Detail(_) => vec![app.active_detail_subject()],
         Route::Watch(_) => app.active_watch_subject_opt().into_iter().collect(),
         Route::Library => {
             let mut seen = HashSet::new();
@@ -4656,10 +4939,19 @@ mod tests {
         let mut app = AninekoApp::default();
         app.settings.bangumi.connected = false;
         app.route = Route::Tracking;
+        // When only TrackingGrid is enabled while disconnected, no posters are pulled.
+        app.settings.home_sections = vec![anineko_core::HomeSectionConfig::new(
+            HomeSectionKind::TrackingGrid,
+            true,
+        )];
         assert!(
             collect_visible_subjects(&app).is_empty(),
-            "unauthenticated Tracking onboarding renders 0 posters"
+            "unauthenticated TrackingGrid renders 0 posters"
         );
+
+        // Even with all home sections enabled, Tracking stays viewport-scoped.
+        app.settings.home_sections = anineko_core::default_home_sections();
+        assert!(collect_visible_subjects(&app).len() <= 24);
 
         app.route = Route::Cache;
         assert!(collect_visible_subjects(&app).is_empty());
@@ -4668,6 +4960,11 @@ mod tests {
         assert!(collect_visible_subjects(&app).is_empty());
 
         let first_sid = app.catalog.subjects[0].id;
+        app.dispatch(AppAction::OpenAnimeDetail(first_sid));
+        let detail_vis = collect_visible_subjects(&app);
+        assert_eq!(detail_vis.len(), 1);
+        assert_eq!(detail_vis[0].id, first_sid);
+
         app.dispatch(AppAction::Navigate(Route::Watch(first_sid)));
         let watch_vis = collect_visible_subjects(&app);
         assert_eq!(watch_vis.len(), 1);
@@ -4676,13 +4973,15 @@ mod tests {
         app.dispatch(AppAction::Navigate(Route::Discover));
         app.discover_tab = DiscoverTab::Featured;
         let feat_vis = collect_visible_subjects(&app);
-        assert!(feat_vis.len() <= 20);
+        assert!(feat_vis.len() <= 30);
     }
 
     #[test]
     fn overlay_hit_buttons_do_not_cover_covers_or_active_sidebar_with_opaque_hover() {
         let mut app = AninekoApp::default();
         app.settings.bangumi.connected = true;
+        // Expand sidebar first to verify official NanaUI SidebarRow nodes in labeled mode.
+        app.settings.sidebar_expanded = true;
         let mut shell = AninekoShell::mount(app).expect("mount shell");
 
         let is_button_kind = |kind: &nana_ui::runtime::NodeKind| matches!(kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "button");
@@ -4782,11 +5081,39 @@ mod tests {
             .expect("navigate to discover");
         check_posters(&shell, "Discover");
 
-        // 3. Episode rows in Watch view use NanaUI `ListItem` (`list-item` elements).
+        // 3. Episode rows in Detail list view and Watch Episodes overlay use NanaUI `ListItem`.
         let first_sid = shell.app.catalog.subjects[0].id;
+        shell
+            .apply_action(AppAction::OpenAnimeDetail(first_sid))
+            .expect("open anime detail");
+        shell
+            .apply_action(AppAction::SetDetailEpisodeMode(
+                anineko_app::DetailEpisodeMode::List,
+            ))
+            .expect("switch detail episode mode to list");
+        let detail_list_items = {
+            let world = shell.document.context().world();
+            world
+                .extract_document(shell.document.document())
+                .into_iter()
+                .filter(|node| {
+                    matches!(&*node.kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "list-item")
+                })
+                .count()
+        };
+        assert!(
+            detail_list_items > 0,
+            "Detail list view: expected NanaUI ListItem episode rows"
+        );
+
         shell
             .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
             .expect("navigate to watch");
+        shell
+            .apply_action(AppAction::ToggleWatchOverlayPanel(
+                WatchOverlayPanel::Episodes,
+            ))
+            .expect("open Watch Episodes overlay");
         let world = shell.document.context().world();
         let nodes = world.extract_document(shell.document.document());
         let episode_list_items = nodes
@@ -4797,7 +5124,7 @@ mod tests {
             .count();
         assert!(
             episode_list_items > 0,
-            "Watch: expected NanaUI ListItem episode rows"
+            "Watch Episodes overlay: expected NanaUI ListItem episode rows"
         );
     }
 
@@ -5645,5 +5972,129 @@ mod tests {
             shell.page_remount_count, before_remounts,
             "dismissing merge dialog must not remount the active tracking page"
         );
+    }
+
+    #[test]
+    fn toggle_sidebar_expanded_resizes_sidebar_slot_between_rail_and_full() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        assert!(!shell.app.settings.sidebar_expanded);
+        let initial_w = shell
+            .document
+            .context()
+            .read(shell.sidebar_slot, |s| s.node_style().layout.width)
+            .expect("read collapsed sidebar width");
+        assert_eq!(
+            initial_w,
+            Some(LengthSpec::Px(crate::capsule::SIDEBAR_COLLAPSED_WIDTH))
+        );
+
+        shell
+            .apply_action(AppAction::ToggleSidebarExpanded)
+            .expect("expand sidebar");
+        assert!(shell.app.settings.sidebar_expanded);
+        let expanded_w = shell
+            .document
+            .context()
+            .read(shell.sidebar_slot, |s| s.node_style().layout.width)
+            .expect("read expanded sidebar width");
+        assert_eq!(
+            expanded_w,
+            Some(LengthSpec::Px(crate::capsule::SIDEBAR_EXPANDED_WIDTH))
+        );
+
+        shell
+            .apply_action(AppAction::ToggleSidebarExpanded)
+            .expect("collapse sidebar again");
+        assert!(!shell.app.settings.sidebar_expanded);
+        let collapsed_w = shell
+            .document
+            .context()
+            .read(shell.sidebar_slot, |s| s.node_style().layout.width)
+            .expect("read collapsed sidebar width again");
+        assert_eq!(
+            collapsed_w,
+            Some(LengthSpec::Px(crate::capsule::SIDEBAR_COLLAPSED_WIDTH))
+        );
+    }
+
+    #[test]
+    fn home_layout_dialog_opens_toggles_and_dismisses_on_escape_without_page_remount() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        let before_remounts = shell.page_remount_count;
+
+        shell
+            .apply_action(AppAction::OpenHomeLayoutDialog)
+            .expect("open home layout dialog");
+        assert!(shell.app.home_layout_dialog_open);
+        assert!(
+            shell
+                .document
+                .context()
+                .read(shell.home_layout_dialog, |d| d.open)
+                .expect("read dialog open"),
+        );
+        assert_eq!(
+            shell.page_remount_count, before_remounts,
+            "opening home layout dialog must not remount active page"
+        );
+
+        shell
+            .apply_action(AppAction::ToggleHomeSection(HomeSectionKind::LocalLibraryQuick))
+            .expect("toggle local library section");
+        assert!(
+            shell
+                .app
+                .settings
+                .home_sections
+                .iter()
+                .find(|s| s.kind == HomeSectionKind::LocalLibraryQuick)
+                .is_some_and(|s| s.visible)
+        );
+
+        shell
+            .apply_action(AppAction::CloseHomeLayoutDialog)
+            .expect("close home layout dialog");
+        assert!(!shell.app.home_layout_dialog_open);
+        assert!(
+            !shell
+                .document
+                .context()
+                .read(shell.home_layout_dialog, |d| d.open)
+                .expect("read dialog closed"),
+        );
+    }
+
+    #[test]
+    fn watch_overlay_panel_episodes_and_sources_keep_stage_overlay_visible() {
+        let mut app = AninekoApp::default();
+        let sid = app.catalog.subjects[0].id;
+        app.dispatch(AppAction::Navigate(Route::Watch(sid)));
+        app.playback.state = PlaybackState::Playing;
+        app.watch_stage_hovered = false;
+        let mut shell = AninekoShell::mount(app).expect("mount shell on watch");
+
+        assert!(!shell.watch_overlay_visible());
+
+        shell
+            .apply_action(AppAction::ToggleWatchOverlayPanel(
+                WatchOverlayPanel::Episodes,
+            ))
+            .expect("open episodes popover");
+        assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::Episodes);
+        assert!(shell.watch_overlay_visible());
+
+        shell
+            .apply_action(AppAction::ToggleWatchOverlayPanel(
+                WatchOverlayPanel::Sources,
+            ))
+            .expect("switch to sources popover");
+        assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::Sources);
+        assert!(shell.watch_overlay_visible());
+
+        shell
+            .apply_action(AppAction::CloseWatchOverlayPanel)
+            .expect("close watch overlay panel");
+        assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::None);
+        assert!(!shell.watch_overlay_visible());
     }
 }

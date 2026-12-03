@@ -1,30 +1,34 @@
-//! View 2: 找番 (Streaming Discover Hub: 精选推荐 / 按季度 / 每日放送 / 分类索引).
+//! View 2: 找番 (Streaming Discover Hub: 精选推荐 / 按季度 / 分类索引).
 //!
-//! Clear-azure-blue capsule identity with real Bangumi seasonal, genre, same-type recommendation,
-//! and top-ranked 5-column 2:3 poster walls (`RadiusTier::Lg` 15px corners).
+//! Seanime-inspired Spotlight Hero Banner + 6-column 2:3 dense Bangumi poster walls.
 
 use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, DISCOVER_GENRES, DiscoverQuarter, DiscoverSeasonYear, DiscoverSort,
-    DiscoverTab,
+    DiscoverTab, Route,
 };
-use anineko_core::{AirDay, BangumiSubject};
+use anineko_core::BangumiSubject;
+use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, heading_row};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, FlexWrap, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, StatusBadge, StatusTone, WhiteSpaceSpec,
+    Activate, AlignSpec, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec, RadiusTier,
+    ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusBadge, StatusTone, WhiteSpaceSpec,
 };
 use nana_ui::theme::SpacingStep;
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, full_pill_radii, surface_card,
 };
 use crate::design::{
-    CALENDAR_ICON, CLOCK_ICON, DISCOVER_ICON, FILTER_ICON, SPARKLES_ICON, ghost_button, muted_text,
-    section_title,
+    CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, DISCOVER_ICON, FILTER_ICON, PLAY_ICON,
+    SPARKLES_ICON, apply_badge_dark_scrim_style, ghost_button, media_primary_button,
+    media_secondary_button, muted_text, secondary_button, section_title,
 };
-use crate::views::{filter_row_label, poster_rows, poster_tile, send_action};
+use crate::views::{
+    POSTER_GAP_X, POSTER_GAP_Y, POSTER_GRID_COLS, filter_row_label, hero_banner_card, poster_rows,
+    poster_tile, send_action,
+};
 
 const QUICK_FEATURED_SEASONS: [(DiscoverSeasonYear, DiscoverQuarter, &str); 4] = [
     (DiscoverSeasonYear::Y2026, DiscoverQuarter::Autumn, "2026秋"),
@@ -34,7 +38,6 @@ const QUICK_FEATURED_SEASONS: [(DiscoverSeasonYear, DiscoverQuarter, &str); 4] =
 ];
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    // Left azure blue capsule sub-tabs: 精选推荐 | 按季度 | 每日放送 | 分类索引
     let sub_tabs = capsule_tab_bar(
         DiscoverTab::all()
             .into_iter()
@@ -42,7 +45,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 let icon = match t {
                     DiscoverTab::Featured => SPARKLES_ICON,
                     DiscoverTab::Seasonal => CALENDAR_ICON,
-                    DiscoverTab::Schedule => CLOCK_ICON,
+                    DiscoverTab::Schedule => CALENDAR_ICON,
                     DiscoverTab::Index => FILTER_ICON,
                 };
                 CapsuleTabItem {
@@ -78,6 +81,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     Arc::make_mut(&mut status_badge.style.layout).flex_shrink = Some(0.0);
     let source_pill = view::widget(status_badge);
 
+    let schedule_btn =
+        view::widget(secondary_button("放送日历 →", ControlSize::Small).icon(CALENDAR_ICON))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Schedule)));
+
+    let right_group = view::widget(Stack::row(8.0).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((schedule_btn, source_pill));
+
     let top_bar = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Lg)
@@ -89,12 +102,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((sub_tabs, source_pill));
+    .children((sub_tabs, right_group));
 
     let page_content: view::AnyView = match app.discover_tab {
         DiscoverTab::Featured => build_featured_view(app),
         DiscoverTab::Seasonal => build_seasonal_view(app),
-        DiscoverTab::Schedule => build_schedule_view(app),
+        DiscoverTab::Schedule => return crate::views::schedule::view(app),
         DiscoverTab::Index => build_index_view(app),
     };
 
@@ -139,6 +152,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 // ============================================================================
 
 fn build_featured_view(app: &AninekoApp) -> view::AnyView {
+    let spotlight = build_discover_spotlight_hero(app);
     let shelf_seasonal = build_featured_seasonal_shelf(app);
     let shelf_same_type = build_featured_same_type_shelf(app);
     let shelf_genre = build_featured_genre_shelf(app);
@@ -152,13 +166,103 @@ fn build_featured_view(app: &AninekoApp) -> view::AnyView {
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((
-        shelf_seasonal,
-        shelf_same_type,
-        shelf_genre,
-        shelf_top_ranked,
-    ))
+    .with(|col| {
+        if let Some(hero) = spotlight {
+            col.add(hero);
+        }
+        col.add(shelf_seasonal);
+        col.add(shelf_same_type);
+        col.add(shelf_genre);
+        col.add(shelf_top_ranked);
+    })
     .into_any()
+}
+
+fn build_discover_spotlight_hero(app: &AninekoApp) -> Option<view::AnyView> {
+    let mut pool = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+    if pool.is_empty() {
+        pool = app.trending_subjects();
+    }
+    if pool.is_empty() {
+        return None;
+    }
+    let len = pool.len().min(5);
+    let idx = app.discover_hero_index % len;
+    let subject = pool[idx];
+    let subject_id = subject.id;
+
+    let detail_cta = view::widget(media_primary_button("查看作品详情", ControlSize::Medium))
+        .on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+        });
+    let play_cta =
+        view::widget(media_secondary_button("立即播放", ControlSize::Medium).icon(PLAY_ICON))
+            .on_cx::<Activate>(move |_, _, cx| {
+                send_action(
+                    cx,
+                    AppAction::PlayEpisode {
+                        subject_id,
+                        episode_id: None,
+                        source_id: None,
+                    },
+                );
+            });
+
+    let footer = (len > 1).then(|| {
+        let prev_idx = (idx + len - 1) % len;
+        let next_idx = (idx + 1) % len;
+        let nav_btn = |icon: nana_ui::Icon, tip: &'static str, target_idx: usize| -> view::AnyView {
+            let mut btn = IconButton::new(icon, tip)
+                .kind(ButtonKind::Ghost)
+                .size(ControlSize::Small)
+                .icon_size(14.0)
+                .with_tooltip(tip)
+                .colors_from_style();
+            btn.style.radius = Some(RadiusTier::Full);
+            btn.style.foreground = Some(SemanticColorRole::OnMedia);
+            {
+                let l = Arc::make_mut(&mut btn.style.layout);
+                l.width = Some(LengthSpec::Px(28.0));
+                l.height = Some(LengthSpec::Px(28.0));
+                l.paint.border_radii = Some(full_pill_radii());
+                apply_badge_dark_scrim_style(l);
+            }
+            view::widget(btn)
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(cx, AppAction::SetDiscoverHeroIndex(target_idx));
+                })
+                .into_any()
+        };
+        let dots = super::hero_carousel_dots(len, idx, AppAction::SetDiscoverHeroIndex);
+        view::widget(
+            Stack::row(8.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.align_items = AlignSpec::Center;
+                }),
+        )
+        .children((
+            dots,
+            view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
+                .children((
+                    nav_btn(CHEVRON_LEFT_ICON, "上一部", prev_idx),
+                    nav_btn(CHEVRON_RIGHT_ICON, "下一部", next_idx),
+                )),
+        ))
+        .into_any()
+    });
+
+    let rank_meta = subject.rank.map(|r| format!("Bangumi #{r}"));
+    Some(hero_banner_card(
+        subject,
+        "精选聚光灯",
+        rank_meta,
+        228.0,
+        vec![detail_cta.into_any(), play_cta.into_any()],
+        None,
+        footer,
+    ))
 }
 
 /// Shelf 1: 「当季新番」 with quick inline 2026 season pills + `按季度浏览 →`.
@@ -206,7 +310,7 @@ fn build_featured_seasonal_shelf(app: &AninekoApp) -> view::AnyView {
 
     let tiles: Vec<view::AnyView> = seasonal
         .into_iter()
-        .take(5)
+        .take(6)
         .map(|s| poster_tile(s, Some(format_seasonal_subtitle(s)), false))
         .collect();
 
@@ -252,7 +356,7 @@ fn build_featured_same_type_shelf(app: &AninekoApp) -> view::AnyView {
 
     let tiles: Vec<view::AnyView> = recommendations
         .into_iter()
-        .take(5)
+        .take(6)
         .map(|s| {
             let shared = app.shared_tags_with_watching(s);
             let sub = if !shared.is_empty() {
@@ -306,7 +410,7 @@ fn build_featured_genre_shelf(app: &AninekoApp) -> view::AnyView {
     }
     let tiles: Vec<view::AnyView> = genre_items
         .into_iter()
-        .take(5)
+        .take(6)
         .map(|s| poster_tile(s, Some(format_genre_subtitle(s)), false))
         .collect();
 
@@ -337,7 +441,7 @@ fn build_featured_top_ranked_shelf(app: &AninekoApp) -> view::AnyView {
     let tiles: Vec<view::AnyView> = app
         .top_ranked_subjects()
         .into_iter()
-        .take(5)
+        .take(6)
         .map(|s| poster_tile(s, Some(format_rank_subtitle(s)), false))
         .collect();
 
@@ -447,7 +551,7 @@ fn build_seasonal_view(app: &AninekoApp) -> view::AnyView {
 
     let tiles: Vec<view::AnyView> = results
         .into_iter()
-        .take(25)
+        .take(30)
         .map(|s| poster_tile(s, Some(format_seasonal_subtitle(s)), false))
         .collect();
 
@@ -470,60 +574,7 @@ fn build_seasonal_view(app: &AninekoApp) -> view::AnyView {
 }
 
 // ============================================================================
-// Tab 3: 每日放送 (Mon–Sun Broadcast Schedule)
-// ============================================================================
-
-fn build_schedule_view(app: &AninekoApp) -> view::AnyView {
-    let day_pills = capsule_tab_bar(
-        AirDay::all()
-            .into_iter()
-            .map(|day| {
-                let count = app.schedule_for_day(day).len();
-                let label = if count > 0 {
-                    format!("{} ({count})", day.label_zh())
-                } else {
-                    day.label_zh().to_owned()
-                };
-                CapsuleTabItem {
-                    label,
-                    icon: None,
-                    active: app.discover_day == day,
-                    on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SelectScheduleDay(day));
-                    }),
-                }
-            })
-            .collect(),
-    );
-
-    let schedule_entries = app.schedule_for_day(app.discover_day);
-    let tiles: Vec<view::AnyView> = schedule_entries
-        .iter()
-        .filter_map(|entry| {
-            let subject = app.subject(entry.subject_id)?;
-            let sub = if subject.total_episodes > 0 {
-                format!("{} · 全 {} 话", entry.air_time, subject.total_episodes)
-            } else {
-                format!("{} · 更新中", entry.air_time)
-            };
-            Some(poster_tile(subject, Some(sub), false))
-        })
-        .collect();
-
-    view::widget(
-        Stack::column(16.0)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Start;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((day_pills, tiles_or_empty(tiles, "当日暂无放送记录")))
-    .into_any()
-}
-
-// ============================================================================
-// Tab 4: 分类索引 (Multi-Faceted Streaming Index Filter Panel + 5-Column Grid)
+// Tab 3: 分类索引 (Multi-Faceted Streaming Index Filter Panel + 6-Column Grid)
 // ============================================================================
 
 fn build_index_view(app: &AninekoApp) -> view::AnyView {
@@ -645,7 +696,7 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
 
     let tiles: Vec<view::AnyView> = results
         .into_iter()
-        .take(25)
+        .take(30)
         .map(|s| {
             let sub = if app.discover_sort == DiscoverSort::Rank {
                 format_rank_subtitle(s)
@@ -724,7 +775,7 @@ fn tiles_or_empty(tiles: Vec<view::AnyView>, empty_label: &str) -> view::AnyView
             .icon(DISCOVER_ICON)
             .into_any()
     } else {
-        poster_rows(tiles, 5, 18.0, 22.0)
+        poster_rows(tiles, POSTER_GRID_COLS, POSTER_GAP_X, POSTER_GAP_Y)
     }
 }
 
