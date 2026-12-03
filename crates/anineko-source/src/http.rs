@@ -185,6 +185,25 @@ pub fn resolve_relative_url(base: &str, raw: &str) -> Option<String> {
     None
 }
 
+/// Normalizes an outbound HTTP URL so non-ASCII characters, quotes, and JSON brackets in the
+/// query string (`[`, `]`, `{`, `}`) are percent-encoded into a valid `http::Uri`.
+#[must_use]
+pub fn normalize_request_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let parsed_str = Url::parse(trimmed)
+        .map(String::from)
+        .unwrap_or_else(|_| trimmed.to_owned());
+    let Some((base_and_path, query_and_frag)) = parsed_str.split_once('?') else {
+        return parsed_str;
+    };
+    let encoded_query = query_and_frag
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+        .replace('{', "%7B")
+        .replace('}', "%7D");
+    format!("{base_and_path}?{encoded_query}")
+}
+
 /// Performs an HTTP GET returning UTF-8 text with optional custom headers.
 pub fn http_get_text(
     agent: &ureq::Agent,
@@ -193,8 +212,9 @@ pub fn http_get_text(
     referer: Option<&str>,
     extra_headers: &[(String, String)],
 ) -> Result<String, SourceError> {
+    let normalized_url = normalize_request_url(url);
     let mut req = agent
-        .get(url)
+        .get(&normalized_url)
         .header("User-Agent", user_agent)
         .header("Accept", "*/*");
     if let Some(ref_url) = referer
@@ -210,10 +230,10 @@ pub fn http_get_text(
     }
     let mut resp = req
         .call()
-        .map_err(|err| SourceError::Network(format!("{url}: {err}")))?;
+        .map_err(|err| SourceError::Network(format!("{normalized_url}: {err}")))?;
     resp.body_mut()
         .read_to_string()
-        .map_err(|err| SourceError::Network(format!("{url}: {err}")))
+        .map_err(|err| SourceError::Network(format!("{normalized_url}: {err}")))
 }
 
 /// Performs an HTTP POST with a JSON or text body returning UTF-8 text.
@@ -225,8 +245,9 @@ pub fn http_post_text(
     body: &str,
     extra_headers: &[(String, String)],
 ) -> Result<String, SourceError> {
+    let normalized_url = normalize_request_url(url);
     let mut req = agent
-        .post(url)
+        .post(&normalized_url)
         .header("User-Agent", user_agent)
         .header("Accept", "application/json, */*")
         .header("Content-Type", content_type);
@@ -238,10 +259,10 @@ pub fn http_post_text(
     }
     let mut resp = req
         .send(body)
-        .map_err(|err| SourceError::Network(format!("{url}: {err}")))?;
+        .map_err(|err| SourceError::Network(format!("{normalized_url}: {err}")))?;
     resp.body_mut()
         .read_to_string()
-        .map_err(|err| SourceError::Network(format!("{url}: {err}")))
+        .map_err(|err| SourceError::Network(format!("{normalized_url}: {err}")))
 }
 
 /// Extracts a concise title-matching check: returns `true` when `haystack` loosely matches

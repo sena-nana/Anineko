@@ -1243,3 +1243,221 @@ fn all_bt_magnet_sites_and_animeko_factory_ids_work_over_loopback_http() {
 
     drop(handle);
 }
+
+#[test]
+fn parses_animeko_media_source_saves_instances_and_nested_rss_config() {
+    let raw = r#"{
+        "instances": [
+            {
+                "instanceId": "builtin-mikan-id",
+                "mediaSourceId": "mikan",
+                "isEnabled": true,
+                "config": {}
+            },
+            {
+                "instanceId": "inst-rss-1",
+                "mediaSourceId": "rss-src-1",
+                "factoryId": "rss",
+                "isEnabled": false,
+                "config": {
+                    "serializedArguments": {
+                        "name": "MockGardenRss",
+                        "searchConfig": {
+                            "searchUrl": "https://mock.local/feed.xml?filter=[{\"type\":\"动画\",\"search\":[\"{keyword}\"]}]"
+                        }
+                    },
+                    "subscriptionId": "sub-bt"
+                }
+            },
+            {
+                "instanceId": "inst-ws-1",
+                "mediaSourceId": "ws-src-1",
+                "factoryId": "web-selector",
+                "isEnabled": true,
+                "config": {
+                    "serializedArguments": {
+                        "name": "MockWebSelector",
+                        "tier": 1,
+                        "searchConfig": {
+                            "searchUrl": "https://example.invalid/search?wd={keyword}"
+                        }
+                    },
+                    "subscriptionId": "sub-css"
+                }
+            }
+        ]
+    }"#;
+
+    let parsed =
+        anineko_source::parse_animeko_sources_json(raw, Some("https://mock.local/sub.json"))
+            .expect("parse mediaSourceSaves instances");
+    assert_eq!(parsed.len(), 2);
+
+    assert_eq!(parsed[0].id, "rss-src-1");
+    assert_eq!(parsed[0].name, "MockGardenRss");
+    assert!(!parsed[0].enabled);
+    assert_eq!(
+        parsed[0].subscription_url.as_deref(),
+        Some("https://mock.local/sub.json")
+    );
+    assert!(matches!(
+        &parsed[0].kind,
+        anineko_core::StreamingSourceKind::GenericRss { feed_url }
+            if feed_url.contains("filter=[{\"type\":\"动画\"")
+    ));
+
+    assert_eq!(parsed[1].id, "ws-src-1");
+    assert_eq!(parsed[1].name, "MockWebSelector");
+    assert!(parsed[1].enabled);
+    assert_eq!(parsed[1].tier, 1);
+    assert!(matches!(
+        &parsed[1].kind,
+        anineko_core::StreamingSourceKind::AnimekoWebSelector { .. }
+    ));
+}
+
+#[test]
+fn web_selector_supports_ep_and_ch_named_groups_cookies_and_video_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+
+    let (tx_req, rx_req) = std::sync::mpsc::channel::<String>();
+    let handle = thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let _ = tx_req.send(req.clone());
+
+            let body = if path.starts_with("/search") {
+                r#"<html><body>
+                    <div class="card"><a href="/detail/1" title="Frieren">Frieren</a></div>
+                </body></html>"#
+                    .to_owned()
+            } else if path.starts_with("/detail/1") {
+                r#"<html><body>
+                    <div class="tabs"><span class="tab">LineA1</span></div>
+                    <div class="ep-list">
+                        <a href="/play/1-4">第 4 话</a>
+                        <a href="/play/1-5">5</a>
+                    </div>
+                </body></html>"#
+                    .to_owned()
+            } else if path.starts_with("/play/1-5") {
+                r#"<html><body>
+                    <script>var player_aaaa={"url":"https:\/\/mock.local\/ep05.m3u8"};</script>
+                </body></html>"#
+                    .to_owned()
+            } else {
+                "not found".to_owned()
+            };
+
+            let status = if body == "not found" {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let args = serde_json::json!({
+        "name": "NamedGroupMock",
+        "tier": 1,
+        "searchConfig": {
+            "searchUrl": format!("{base}/search?wd={{keyword}}"),
+            "subjectFormatId": "a",
+            "selectorSubjectFormatA": {
+                "selectLists": ".card a",
+                "preferShorterName": true
+            },
+            "channelFormatId": "index-grouped",
+            "selectorChannelFormatFlattened": {
+                "selectChannelNames": ".tabs .tab",
+                "matchChannelName": "^(?<ch>.+?)(\\d+)?$",
+                "selectEpisodeLists": ".ep-list",
+                "selectEpisodesFromList": "a",
+                "matchEpisodeSortFromName": "(第\\s*(?<ep>.+)\\s*[话集])|(\\d+)"
+            },
+            "defaultResolution": "1080P",
+            "defaultSubtitleLanguage": "CHS",
+            "matchVideo": {
+                "cookies": "quality=1080",
+                "addHeadersToVideo": {
+                    "referer": "https://cdn.example.invalid/",
+                    "userAgent": "MockAgent/2.0"
+                }
+            }
+        }
+    });
+
+    let provider = anineko_source::AnimekoWebSelectorProvider::new(
+        "ws-named",
+        "NamedGroupMock",
+        1,
+        vec![],
+        args,
+    );
+    let items = provider
+        .search(&SourceQuery::new("Frieren").with_episode(5.0))
+        .expect("search named group web selector");
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.episode, Some(5.0));
+    assert_eq!(item.fansub_group.as_deref(), Some("LineA"));
+    assert_eq!(item.uri, "https://mock.local/ep05.m3u8");
+    assert_eq!(
+        item.referer.as_deref(),
+        Some("https://cdn.example.invalid/")
+    );
+    assert_eq!(item.user_agent.as_deref(), Some("MockAgent/2.0"));
+
+    let mut reqs = Vec::new();
+    while let Ok(r) = rx_req.try_recv() {
+        reqs.push(r);
+    }
+    assert_eq!(reqs.len(), 3);
+    for r in &reqs {
+        let lower = r.to_ascii_lowercase();
+        assert!(
+            lower.contains("cookie: quality=1080"),
+            "missing cookie in {r}"
+        );
+        assert!(
+            lower.contains("user-agent: mockagent/2.0"),
+            "missing UA in {r}"
+        );
+    }
+
+    drop(handle);
+}
+
+#[test]
+fn normalize_request_url_encodes_json_brackets_and_non_ascii_query() {
+    let raw = r#"https://example.invalid/feed.xml?filter=[{"type":"动画","search":["芙莉莲"]}]"#;
+    let normalized = anineko_source::http::normalize_request_url(raw);
+    assert!(!normalized.contains('['));
+    assert!(!normalized.contains(']'));
+    assert!(!normalized.contains('{'));
+    assert!(!normalized.contains('}'));
+    assert!(!normalized.contains('"'));
+    assert!(normalized.contains("%5B"));
+    assert!(normalized.contains("%5D"));
+    assert!(normalized.contains("%7B"));
+    assert!(normalized.contains("%7D"));
+    assert!(normalized.contains("%22"));
+    assert!(
+        normalized.parse::<ureq::http::Uri>().is_ok(),
+        "normalized URL must be a valid http::Uri: {normalized}"
+    );
+}

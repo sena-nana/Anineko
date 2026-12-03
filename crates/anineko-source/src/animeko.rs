@@ -51,13 +51,12 @@ pub fn parse_animeko_sources_json(
     let mut out = Vec::new();
     match &val {
         Value::Object(map) => {
-            if let Some(arr) = map.get("mediaSources").and_then(Value::as_array) {
-                for (idx, item) in arr.iter().enumerate() {
-                    if let Some(cfg) = parse_single_entry(item, idx, subscription_url) {
-                        out.push(cfg);
-                    }
-                }
-            } else if let Some(arr) = map.get("sources").and_then(Value::as_array) {
+            if let Some(arr) = map
+                .get("mediaSources")
+                .or_else(|| map.get("sources"))
+                .or_else(|| map.get("instances"))
+                .and_then(Value::as_array)
+            {
                 for (idx, item) in arr.iter().enumerate() {
                     if let Some(cfg) = parse_single_entry(item, idx, subscription_url) {
                         out.push(cfg);
@@ -140,6 +139,7 @@ fn parse_single_entry(
 
     let arguments = obj
         .get("arguments")
+        .or_else(|| obj.get("config").and_then(|c| c.get("serializedArguments")))
         .cloned()
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let args_obj = arguments.as_object();
@@ -156,6 +156,7 @@ fn parse_single_entry(
     let id = obj
         .get("id")
         .or_else(|| obj.get("mediaSourceId"))
+        .or_else(|| obj.get("instanceId"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -168,7 +169,11 @@ fn parse_single_entry(
             )
         });
 
-    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let enabled = obj
+        .get("enabled")
+        .or_else(|| obj.get("isEnabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let tier = args_obj
         .and_then(|a| a.get("tier"))
@@ -199,6 +204,11 @@ fn parse_single_entry(
                         .or_else(|| a.get("searchUrl"))
                         .or_else(|| a.get("url"))
                         .or_else(|| a.get("sourceUrl"))
+                        .or_else(|| {
+                            a.get("searchConfig")
+                                .and_then(Value::as_object)
+                                .and_then(|sc| sc.get("searchUrl").or_else(|| sc.get("feedUrl")))
+                        })
                 })
                 .and_then(Value::as_str)
                 .unwrap_or("")
@@ -530,12 +540,43 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
             .filter(|s| !s.is_empty());
         let base_for_resolve = base_override.unwrap_or(&search_url);
 
+        let match_video = search_cfg.get("matchVideo").and_then(Value::as_object);
+        let add_headers_to_video = match_video
+            .and_then(|mv| mv.get("addHeadersToVideo"))
+            .and_then(Value::as_object);
+
         let ua = search_cfg
             .get("userAgent")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                add_headers_to_video
+                    .and_then(|h| h.get("userAgent"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or(DEFAULT_SOURCE_USER_AGENT);
 
-        let search_body = http_get_text(&self.agent, &search_url, ua, None, &[])?;
+        let mut extra_headers = Vec::new();
+        if let Some(cookies) = match_video
+            .and_then(|mv| mv.get("cookies"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            extra_headers.push(("Cookie".to_owned(), cookies.to_owned()));
+        }
+
+        let custom_video_referer = add_headers_to_video
+            .and_then(|h| h.get("referer"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let search_body = http_get_text(&self.agent, &search_url, ua, None, &extra_headers)?;
         let mut subject_links =
             extract_web_selector_subjects(search_cfg, auto_match, &search_body, base_for_resolve);
 
@@ -572,7 +613,13 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
         }
 
         let (subject_title, subject_url) = subject_links.into_iter().next().unwrap();
-        let detail_html = http_get_text(&self.agent, &subject_url, ua, Some(&search_url), &[])?;
+        let detail_html = http_get_text(
+            &self.agent,
+            &subject_url,
+            ua,
+            Some(&search_url),
+            &extra_headers,
+        )?;
         let detail_doc = HtmlDoc::parse(&detail_html);
 
         let channel_tiers = parse_channel_tiers(&self.arguments);
@@ -598,11 +645,16 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
             .take(MAX_EPISODE_PLAY_FETCHES)
             .enumerate()
         {
-            let ep_html =
-                match http_get_text(&self.agent, &ep_cand.url, ua, Some(&subject_url), &[]) {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
+            let ep_html = match http_get_text(
+                &self.agent,
+                &ep_cand.url,
+                ua,
+                Some(&subject_url),
+                &extra_headers,
+            ) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
             let stream_urls = extract_playable_urls_from_html(&ep_html, &ep_cand.url);
             let Some(stream_url) = stream_urls.into_iter().next() else {
                 continue;
@@ -653,7 +705,7 @@ impl MediaSourceProvider for AnimekoWebSelectorProvider {
                 published_at: None,
                 quality_score: 0,
                 score_reasons: Vec::new(),
-                referer: Some(ep_cand.url),
+                referer: Some(custom_video_referer.clone().unwrap_or(ep_cand.url)),
                 user_agent: Some(ua.to_owned()),
                 http_headers: Vec::new(),
                 tier: Some(effective_tier),
@@ -798,7 +850,7 @@ fn extract_web_selector_episodes(
             .and_then(Value::as_str)
             .unwrap_or("");
         let ep_regex =
-            compile_episode_sort_regex(nc.get("matchEpisodeSortFromName").and_then(Value::as_str));
+            compile_named_regex(nc.get("matchEpisodeSortFromName").and_then(Value::as_str));
         let ep_els = doc.select(sel_eps);
         let link_els = if sel_links.trim().is_empty() {
             Vec::new()
@@ -839,10 +891,7 @@ fn extract_web_selector_episodes(
             .get("selectChannelNames")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let match_ch = flat
-            .get("matchChannelName")
-            .and_then(Value::as_str)
-            .and_then(|p| Regex::new(p).ok());
+        let match_ch = compile_named_regex(flat.get("matchChannelName").and_then(Value::as_str));
         let sel_ep_lists = flat
             .get("selectEpisodeLists")
             .and_then(Value::as_str)
@@ -855,9 +904,8 @@ fn extract_web_selector_episodes(
             .get("selectEpisodeLinksFromList")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let ep_regex = compile_episode_sort_regex(
-            flat.get("matchEpisodeSortFromName").and_then(Value::as_str),
-        );
+        let ep_regex =
+            compile_named_regex(flat.get("matchEpisodeSortFromName").and_then(Value::as_str));
 
         let channel_names: Vec<String> = if sel_ch_names.trim().is_empty() {
             Vec::new()
@@ -868,7 +916,10 @@ fn extract_web_selector_episodes(
                     let raw = el.text();
                     if let Some(re) = &match_ch
                         && let Some(caps) = re.captures(&raw)
-                        && let Some(m) = caps.get(1).or_else(|| caps.get(0))
+                        && let Some(m) = caps
+                            .name("ch")
+                            .or_else(|| caps.get(1))
+                            .or_else(|| caps.get(0))
                     {
                         return m.as_str().trim().to_owned();
                     }
@@ -921,12 +972,12 @@ fn extract_web_selector_episodes(
     out
 }
 
-fn compile_episode_sort_regex(pattern: Option<&str>) -> Option<Regex> {
+fn compile_named_regex(pattern: Option<&str>) -> Option<Regex> {
     let raw = pattern?.trim();
     if raw.is_empty() {
         return None;
     }
-    // Convert JS/Kotlin `(?<sort>...)` named group into standard Rust `(?P<sort>...)` if needed
+    // Convert JS/Kotlin `(?<name>...)` named group into standard Rust `(?P<name>...)` if needed
     let normalized = raw.replace("(?<", "(?P<");
     Regex::new(&normalized).ok()
 }
@@ -935,7 +986,8 @@ pub(crate) fn extract_episode_number(label: &str, custom_regex: Option<&Regex>) 
     if let Some(re) = custom_regex
         && let Some(caps) = re.captures(label)
         && let Some(m) = caps
-            .name("sort")
+            .name("ep")
+            .or_else(|| caps.name("sort"))
             .or_else(|| caps.get(1))
             .or_else(|| caps.get(0))
         && let Ok(num) = m.as_str().trim().parse::<f32>()
