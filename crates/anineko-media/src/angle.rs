@@ -6,6 +6,7 @@
 //! - Zero CPU pixel readback when ANGLE (`libEGL.dll` + `libGLESv2.dll` / `av_libglesv2.dll`)
 //!   is present alongside the executable, in `%LOCALAPPDATA%\Anineko\runtime`, or `ANGLE_LIBRARY_DIR`.
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11CreateDevice,
@@ -25,6 +26,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, PCSTR, PCWSTR};
 
 type Egl = *mut c_void;
@@ -270,6 +272,7 @@ struct AngleTarget {
     key: (isize, u32, u32),
     surface: Egl,
     _texture: ID3D11Texture2D,
+    last_fence_value: Cell<u64>,
 }
 
 /// Thread-confined ANGLE D3D11 + EGL context for zero-copy DX12 shared-surface rendering.
@@ -283,7 +286,9 @@ pub struct AngleContext {
     context: Egl,
     dummy: Egl,
     targets: Vec<AngleTarget>,
+    active_target_key: Cell<Option<(isize, u32, u32)>>,
     fence: Option<ID3D11Fence>,
+    last_signaled_value: Cell<u64>,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -355,7 +360,9 @@ impl AngleContext {
             context: std::ptr::null_mut(),
             dummy: std::ptr::null_mut(),
             targets: Vec::with_capacity(nana_gpu::NATIVE_IMPORT_SLOTS),
+            active_target_key: Cell::new(None),
             fence: None,
+            last_signaled_value: Cell::new(0),
             _thread: PhantomData,
         };
 
@@ -468,6 +475,7 @@ impl AngleContext {
         }
         let key = (texture_handle, width, height);
         if let Some(target) = self.targets.iter().find(|target| target.key == key) {
+            self.active_target_key.set(Some(key));
             return self.set_current(target.surface);
         }
         self.set_current(self.dummy)?;
@@ -501,13 +509,16 @@ impl AngleContext {
             }
             if self.targets.len() == nana_gpu::NATIVE_IMPORT_SLOTS {
                 let retired = self.targets.remove(0);
+                self.wait_fence_cpu(retired.last_fence_value.get());
                 (self.api.destroy_surface)(self.display, retired.surface);
             }
             self.targets.push(AngleTarget {
                 key,
                 surface,
                 _texture: texture,
+                last_fence_value: Cell::new(0),
             });
+            self.active_target_key.set(Some(key));
         }
         Ok(())
     }
@@ -545,6 +556,14 @@ impl AngleContext {
                 .map_err(|e| format!("ANGLE GPU signal: {e}"))?;
             self.immediate.Flush();
         }
+        if value > self.last_signaled_value.get() {
+            self.last_signaled_value.set(value);
+        }
+        if let Some(active_key) = self.active_target_key.get()
+            && let Some(target) = self.targets.iter().find(|t| t.key == active_key)
+        {
+            target.last_fence_value.set(value);
+        }
         Ok(())
     }
 
@@ -554,12 +573,41 @@ impl AngleContext {
 
     pub fn clear_targets(&mut self) -> Result<(), String> {
         self.make_current()?;
+        let max_fence = self
+            .targets
+            .iter()
+            .map(|t| t.last_fence_value.get())
+            .max()
+            .unwrap_or(0)
+            .max(self.last_signaled_value.get());
+        self.wait_fence_cpu(max_fence);
+        self.active_target_key.set(None);
         unsafe {
             for target in self.targets.drain(..) {
                 (self.api.destroy_surface)(self.display, target.surface);
             }
         }
         Ok(())
+    }
+
+    fn wait_fence_cpu(&self, value: u64) {
+        if value == 0 {
+            return;
+        }
+        let Some(fence) = self.fence.as_ref() else {
+            return;
+        };
+        unsafe {
+            if fence.GetCompletedValue() >= value {
+                return;
+            }
+            if let Ok(event) = CreateEventW(None, true, false, PCWSTR::null()) {
+                if fence.SetEventOnCompletion(value, event).is_ok() {
+                    let _ = WaitForSingleObject(event, 1_000);
+                }
+                let _ = CloseHandle(event);
+            }
+        }
     }
 
     fn set_current(&self, surface: Egl) -> Result<(), String> {
@@ -589,6 +637,14 @@ pub unsafe extern "C" fn get_proc_address_callback(
 
 impl Drop for AngleContext {
     fn drop(&mut self) {
+        let max_fence = self
+            .targets
+            .iter()
+            .map(|t| t.last_fence_value.get())
+            .max()
+            .unwrap_or(0)
+            .max(self.last_signaled_value.get());
+        self.wait_fence_cpu(max_fence);
         unsafe {
             if !self.display.is_null() {
                 (self.api.make_current)(

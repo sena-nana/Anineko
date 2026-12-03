@@ -436,17 +436,23 @@ impl TextureStore {
             let mut uploaded = false;
             if frame.width > 0 && frame.height > 0 {
                 let row_bytes = (frame.width as usize).saturating_mul(4);
-                let tight_len = row_bytes.saturating_mul(frame.height as usize);
-                if frame.stride() == Some(row_bytes)
+                let height = frame.height as usize;
+                if let Some(stride) = frame.stride()
+                    && stride >= row_bytes
+                    && stride.is_multiple_of(4)
+                    && let Ok(stride_u32) = u32::try_from(stride)
+                    && let Some(strided_len) = stride.checked_mul(height)
                     && let Some(pixels) = frame.rgba_pixels()
-                    && pixels.len() >= tight_len
+                    && pixels.len() >= strided_len
                 {
-                    self.upload_rgba(
+                    self.upload_rgba_strided(
                         gpu,
                         PLAYER_FRAME_SLOT,
                         frame.width,
                         frame.height,
-                        &pixels[..tight_len],
+                        stride_u32,
+                        &pixels[..strided_len],
+                        HostTextureAlphaMode::Opaque,
                     );
                     uploaded = true;
                 } else if let Some(rgba) = frame.to_tightly_packed_rgba() {
@@ -505,6 +511,20 @@ impl TextureStore {
         rgba: &[u8],
         alpha_mode: HostTextureAlphaMode,
     ) {
+        self.upload_rgba_strided(gpu, slot, width, height, width * 4, rgba, alpha_mode);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_rgba_strided(
+        &mut self,
+        gpu: &GpuContext,
+        slot: &str,
+        width: u32,
+        height: u32,
+        stride: u32,
+        rgba: &[u8],
+        alpha_mode: HostTextureAlphaMode,
+    ) {
         let frame = self.cover_lru.current_frame();
 
         // Fast path: reuse existing wgpu::Texture in-place when dimensions match
@@ -523,7 +543,7 @@ impl TextureStore {
                 rgba,
                 nana_gpu::wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(width * 4),
+                    bytes_per_row: Some(stride),
                     rows_per_image: Some(height),
                 },
                 nana_gpu::wgpu::Extent3d {
@@ -565,7 +585,7 @@ impl TextureStore {
             rgba,
             nana_gpu::wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
+                bytes_per_row: Some(stride),
                 rows_per_image: Some(height),
             },
             nana_gpu::wgpu::Extent3d {

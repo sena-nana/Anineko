@@ -6,11 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-visual-capture = ["dep:nana-ui-devtools"]
+visual-capture = ["dep:nana-ui-devtools", "dep:anineko-media"]
 
 [dependencies]
 anineko-app.workspace = true
 anineko-core.workspace = true
+anineko-media = { workspace = true, optional = true }
 directories.workspace = true
 image.workspace = true
 nana-gpu.workspace = true

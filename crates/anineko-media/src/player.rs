@@ -218,7 +218,7 @@ impl MediaPlayer {
     pub(crate) fn from_probe_result_with_slot(
         config: MediaPlayerConfig,
         probe: LibmpvProbeStatus,
-        angle_available: bool,
+        _angle_available: bool,
         frame_slot: Arc<VideoFrameSlot>,
     ) -> Self {
         let display_capabilities = config
@@ -227,15 +227,11 @@ impl MediaPlayer {
             .unwrap_or_else(probe_display_capabilities);
         match probe {
             LibmpvProbeStatus::Available(info) => {
-                let target_mode = if config.prefer_dx12_zero_copy && angle_available {
-                    RenderPipelineMode::Dx12AngleZeroCopy
-                } else {
-                    RenderPipelineMode::CpuRgbaFallback
-                };
+                // `MediaPlayer::from_probe_result_with_slot` opens `MpvSession::try_new_software`,
+                // so report `CpuRgbaFallback` honestly until a dedicated DX12/ANGLE zero-copy
+                // session (`try_new_opengl`) is actually attached.
+                let actual_mode = RenderPipelineMode::CpuRgbaFallback;
 
-                // Open a live software render session by default so `MediaPlayer` stays Send
-                // and immediately capable of rendering RGBA frames; callers on a dedicated
-                // Windows DX12/ANGLE thread can upgrade via `angle::AngleContext` + `MpvSession::try_new_opengl`.
                 let session_opts = MpvSessionOptions {
                     audio_output: config.audio_output.clone(),
                     render_pacing: false,
@@ -247,7 +243,7 @@ impl MediaPlayer {
                         let vol = config.default_volume.clamp(0.0, 1.0);
                         let _ = session.set_volume_percent(f64::from(vol) * 100.0);
                         let backend_state = PlayerBackendState::Ready {
-                            render_mode: target_mode,
+                            render_mode: actual_mode,
                             libmpv_version: Some(info.version_string()),
                         };
                         let enhancement_status = session.enhancement_status().clone();
@@ -255,8 +251,8 @@ impl MediaPlayer {
                             state: PlaybackState::Idle,
                             volume: vol,
                             speed: 1.0,
-                            backend: target_mode.to_video_backend_kind(),
-                            render_mode: target_mode,
+                            backend: actual_mode.to_video_backend_kind(),
+                            render_mode: actual_mode,
                             backend_state: backend_state.clone(),
                             display_capabilities: display_capabilities.clone(),
                             enhancement_status,
@@ -266,7 +262,7 @@ impl MediaPlayer {
                             config,
                             backend: BackendImpl::LiveSoftware(Box::new(session)),
                             backend_state,
-                            render_mode: target_mode,
+                            render_mode: actual_mode,
                             display_capabilities,
                             frame_slot,
                             snapshot,
@@ -946,14 +942,15 @@ impl MediaPlayer {
             BackendImpl::Unavailable(_) => None,
             BackendImpl::LiveSoftware(session) => {
                 let slot = &self.frame_slot;
-                let (pixels, stride, pts) =
+                let (pixels, offset, stride, pts) =
                     session.render_software_rgba_with_buffer(width, height, |needed| {
                         slot.take_reusable_buffer(needed)
                     })?;
-                let generation = self.frame_slot.publish_rgba(
+                let generation = self.frame_slot.publish_rgba_with_offset(
                     width,
                     height,
                     stride,
+                    offset,
                     pts,
                     pixels,
                     RenderPipelineMode::CpuRgbaFallback,

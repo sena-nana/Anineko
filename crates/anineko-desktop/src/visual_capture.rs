@@ -1,40 +1,88 @@
-//! Opt-in headless visual capture host (`--features visual-capture -- --visual-capture <dir>`).
+//! Opt-in headless visual capture & offscreen regression suite
+//! (`--features visual-capture -- --visual-capture <dir>`).
 //!
-//! Hydrates live Bangumi online calendar, seasonal, genre, top-ranked & trending data and
-//! preloads real Bangumi cover artwork (with a bounded timeout and graceful offline fallback),
-//! applies Anineko's Clear Azure Blue `ThemeDefinition` in both Dark & Light modes, then renders
-//! crisp 1440×900 desktop PNGs through `nana-ui-devtools` `OffscreenSnapshots`:
-//! - `tracking-dark.png` (honest unauthenticated onboarding state when no token is saved)
-//! - `tracking-light.png`
-//! - `bangumi-login-dark.png` (Bangumi Account Login modal dialog: Personal Access Token + OAuth2)
-//! - `discover-dark.png` (streaming `精选推荐` curated shelves)
-//! - `discover-light.png` (streaming `精选推荐` light theme)
-//! - `discover-season-dark.png` (`按季度` Year × Quarter filter strip + 5-column poster grid)
-//! - `watch-dark.png` (single-line List mode with status icons + top-right switcher)
-//! - `watch-grid-dark.png` (5-state pill Grid mode + top-right switcher)
-//! - `watch-page-fullscreen-dark.png` (full-bleed Page Fullscreen cinema stage + overlay transport)
-//! - `watch-pip-dark.png` (480×270 floating Picture-in-Picture mini-player)
-//! - `cache-dark.png`
-//! - `library-dark.png`
-//! - `library-light.png`
-//! - `settings-dark.png` (DX12 player pipeline with NVIDIA RTX VSR & Auto HDR controls)
+//! Design & isolation guarantees:
+//! - Uses an isolated temporary `AppPaths::from_root(...)` workspace by default so host
+//!   `%LOCALAPPDATA%\Anineko` credentials, download queues, and folders never leak into captures
+//!   (pass `--use-live-profile` to inspect live host state, or `--offline` to skip Bingumi HTTP).
+//! - Exports PNGs via `OffscreenSnapshots::paint_layers_scaled_image(...).into_png_srgb()` +
+//!   `write_png_with_metadata` (linear-premultiplied sRGB -> straight-alpha sRGB PNG contract).
+//! - Covers empty onboarding + populated Tracking, Discover (Featured/Seasonal/Schedule/Index),
+//!   Watch (Playing frame via `SimulatedFrameGenerator`, unhovered vs hovered overlay, Grid, Sources,
+//!   Speed overlay card, PageFullscreen, PiP edge-progress vs hovered), Cache + RSS, Library +
+//!   dismissible directory chips, Settings Dark/Light/HiDPI 1.5x/Narrow 1024x720, and Bangumi
+//!   login modals.
+//! - Runs automated Accessibility tree invariants, layout geometry assertions (Toolbar <= 64px,
+//!   StatusBar <= 44px, 16:9 stage ratio, finite bounds), non-degenerate pixel checks, and
+//!   real `pixel_diff` hover state checks on every run.
 
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_app::{
-    AninekoApp, AppAction, DiscoverTab, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks,
-    NoopServiceHooks, Route, WatchViewportMode,
+    AninekoApp, AppAction, DiscoverTab, DownloadFilter, EpisodeDisplayMode, LiveRuntimeConfig,
+    LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem, NoopServiceHooks, Route,
+    TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode, rich_demo_catalog,
 };
-use anineko_core::{AppPaths, AppSettings, ThemePreference};
+use anineko_core::{
+    AppPaths, AppSettings, CollectionStatus, RssRuleAction, RssRuleKind, RssSubscriptionRule,
+    ThemePreference, WatchHistoryEntry,
+};
+use anineko_media::{RenderPipelineMode, SimulatedFrameGenerator};
 use nana_ui::NanaTextShaper;
-use nana_ui::runtime::LayoutViewport;
-use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, write_png};
+use nana_ui::runtime::{LayoutViewport, NodeKind};
+use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, write_png_with_metadata};
 
 use crate::shell::AninekoShell;
 use crate::theme::{DARK_PALETTE, LIGHT_PALETTE, rgba};
+
+struct TempWorkspaceGuard {
+    root: Option<PathBuf>,
+}
+
+impl TempWorkspaceGuard {
+    fn new(root: PathBuf) -> Self {
+        Self { root: Some(root) }
+    }
+}
+
+impl Drop for TempWorkspaceGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.root.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixtureStage {
+    UnauthenticatedEmpty,
+    Populated,
+}
+
+#[derive(Clone)]
+struct CaptureScenario {
+    filename: &'static str,
+    stage: FixtureStage,
+    route: Route,
+    discover_tab: Option<DiscoverTab>,
+    tracking_view_mode: Option<TrackingViewMode>,
+    download_filter: Option<DownloadFilter>,
+    watch_side_tab: Option<WatchSideTab>,
+    watch_overlay: Option<WatchOverlayPanel>,
+    episode_mode: Option<EpisodeDisplayMode>,
+    viewport_mode: Option<WatchViewportMode>,
+    watch_playing: bool,
+    watch_hovered: bool,
+    open_bangumi_dialog: bool,
+    logical_size: Size,
+    scale_factor: f32,
+    theme_pref: ThemePreference,
+    clear: [f32; 4],
+}
 
 pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,52 +91,80 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("visual-captures"));
     let copy_dir = option_value(&args, "--copy-to").map(PathBuf::from);
+    let use_live_profile = has_flag(&args, "--use-live-profile");
+    let offline = has_flag(&args, "--offline");
 
     std::fs::create_dir_all(&out_dir)?;
     if let Some(dir) = &copy_dir {
         std::fs::create_dir_all(dir)?;
     }
 
+    let (paths, _temp_guard) = if use_live_profile {
+        (AppPaths::resolve(), TempWorkspaceGuard { root: None })
+    } else {
+        let temp_root = std::env::temp_dir().join(format!(
+            "anineko-visual-capture-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let paths = AppPaths::from_root(temp_root.clone());
+        paths.ensure_dirs()?;
+        (paths, TempWorkspaceGuard::new(temp_root))
+    };
+
     let default_size = Size {
         width: 1440,
         height: 900,
+    };
+    let narrow_size = Size {
+        width: 1024,
+        height: 720,
     };
     let pip_size = Size {
         width: 480,
         height: 270,
     };
+
     let mut shaper = NanaTextShaper::default();
     let mut gpu = OffscreenSnapshots::new()?;
 
-    // Start lightweight live Bangumi tracker hooks (no librqbit DHT sockets in headless capture)
-    // so `--visual-capture` renders REAL Bangumi online subjects and REAL Japanese anime posters.
-    let paths = AppPaths::resolve();
     let settings = AppSettings::default();
-    let live_cfg = LiveRuntimeConfig {
-        paths: paths.clone(),
-        settings,
-        offline_mode: false,
-        enable_librqbit: false,
-        force_simulated_player: true,
-        allow_simulated_player_fallback: true,
+    let live_hooks = if offline {
+        None
+    } else {
+        LiveServiceHooks::start(LiveRuntimeConfig {
+            paths: paths.clone(),
+            settings,
+            offline_mode: false,
+            enable_librqbit: false,
+            force_simulated_player: true,
+            allow_simulated_player_fallback: true,
+        })
+        .ok()
     };
-    let live_hooks = LiveServiceHooks::start(live_cfg).ok();
     let services: Arc<dyn anineko_app::AppServiceHooks> = match &live_hooks {
         Some(live) => live.clone(),
         None => Arc::new(NoopServiceHooks),
     };
 
     let mut app = AninekoApp::new(paths, services);
-    let hydrated = app.hydrate_from_live_bangumi();
-    println!(
-        "Bangumi live hydration: {} ({} subjects in catalog)",
-        if hydrated {
-            "ONLINE"
-        } else {
-            "OFFLINE FALLBACK"
-        },
-        app.catalog.subjects.len()
-    );
+    if !offline {
+        let hydrated = app.hydrate_from_live_bangumi();
+        println!(
+            "Bangumi live hydration: {} ({} subjects in catalog)",
+            if hydrated {
+                "ONLINE"
+            } else {
+                "OFFLINE FALLBACK"
+            },
+            app.catalog.subjects.len()
+        );
+    } else {
+        println!(
+            "Bangumi offline capture mode ({} demo subjects)",
+            app.catalog.subjects.len()
+        );
+    }
 
     let watch_subject_id = app
         .subject(400_602)
@@ -97,8 +173,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         .unwrap_or(400_602);
 
     let mut shell = AninekoShell::mount(app)?;
-    // Prioritize loading real Bangumi cover artwork for all visible Tracking, Discover Featured
-    // shelves, Seasonal grid, and Local Library subjects (bounded 15s).
+
+    // Gather subjects whose Bangumi covers should be preloaded onto the offscreen GPU.
     let mut cover_targets: Vec<_> = Vec::new();
     let mut push_unique = |sub: &anineko_core::BangumiSubject| {
         if !cover_targets
@@ -108,7 +184,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             cover_targets.push(sub.clone());
         }
     };
-    for sub in shell.app.catalog.subjects.iter().take(15) {
+    for sub in shell.app.catalog.subjects.iter().take(18) {
         push_unique(sub);
     }
     for sub in shell
@@ -128,13 +204,6 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     for sub in shell.app.top_ranked_subjects().into_iter().take(8) {
         push_unique(sub);
     }
-    for item in &shell.app.local_media_items {
-        if let Some(sid) = item.subject_id
-            && let Some(sub) = shell.app.subject(sid)
-        {
-            push_unique(sub);
-        }
-    }
     let loaded_covers = shell.textures.preload_covers_blocking(
         &gpu.gpu,
         &cover_targets,
@@ -148,216 +217,331 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let dark_clear = rgba(DARK_PALETTE.header);
     let light_clear = rgba(LIGHT_PALETTE.header);
 
-    struct CaptureScenario {
-        filename: &'static str,
-        route: Route,
-        discover_tab: Option<DiscoverTab>,
-        episode_mode: Option<EpisodeDisplayMode>,
-        viewport_mode: Option<WatchViewportMode>,
-        watch_hovered: bool,
-        open_bangumi_dialog: bool,
-        size: Size,
-        theme_pref: ThemePreference,
-        clear: [f32; 4],
-    }
+    let make = |filename: &'static str,
+                stage: FixtureStage,
+                route: Route,
+                theme_pref: ThemePreference| {
+        CaptureScenario {
+            filename,
+            stage,
+            route,
+            discover_tab: None,
+            tracking_view_mode: None,
+            download_filter: None,
+            watch_side_tab: None,
+            watch_overlay: None,
+            episode_mode: None,
+            viewport_mode: None,
+            watch_playing: false,
+            watch_hovered: false,
+            open_bangumi_dialog: false,
+            logical_size: default_size,
+            scale_factor: 1.0,
+            theme_pref,
+            clear: match theme_pref {
+                ThemePreference::Dark => dark_clear,
+                _ => light_clear,
+            },
+        }
+    };
 
-    let scenarios = [
+    let scenarios = vec![
+        // 1. Unauthenticated onboarding empty state + login dialogs
+        make(
+            "tracking-empty-dark.png",
+            FixtureStage::UnauthenticatedEmpty,
+            Route::Tracking,
+            ThemePreference::Dark,
+        ),
         CaptureScenario {
-            filename: "tracking-dark.png",
-            route: Route::Tracking,
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
-        },
-        CaptureScenario {
-            filename: "tracking-light.png",
-            route: Route::Tracking,
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Light,
-            clear: light_clear,
-        },
-        CaptureScenario {
-            filename: "bangumi-login-dark.png",
-            route: Route::Tracking,
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
             open_bangumi_dialog: true,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            ..make(
+                "bangumi-login-dark.png",
+                FixtureStage::UnauthenticatedEmpty,
+                Route::Tracking,
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "watch-dark.png",
-            route: Route::Watch(watch_subject_id),
-            discover_tab: None,
+            open_bangumi_dialog: true,
+            ..make(
+                "bangumi-login-light.png",
+                FixtureStage::UnauthenticatedEmpty,
+                Route::Tracking,
+                ThemePreference::Light,
+            )
+        },
+        // 2. Populated Tracking views (poster grid + TrackingRows + Dark/Light)
+        make(
+            "tracking-dark.png",
+            FixtureStage::Populated,
+            Route::Tracking,
+            ThemePreference::Dark,
+        ),
+        make(
+            "tracking-light.png",
+            FixtureStage::Populated,
+            Route::Tracking,
+            ThemePreference::Light,
+        ),
+        CaptureScenario {
+            tracking_view_mode: Some(TrackingViewMode::TrackingRows),
+            ..make(
+                "tracking-rows-dark.png",
+                FixtureStage::Populated,
+                Route::Tracking,
+                ThemePreference::Dark,
+            )
+        },
+        // 3. Discover views (Featured / Seasonal / Schedule / Index)
+        CaptureScenario {
+            discover_tab: Some(DiscoverTab::Featured),
+            ..make(
+                "discover-dark.png",
+                FixtureStage::Populated,
+                Route::Discover,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            discover_tab: Some(DiscoverTab::Featured),
+            ..make(
+                "discover-light.png",
+                FixtureStage::Populated,
+                Route::Discover,
+                ThemePreference::Light,
+            )
+        },
+        CaptureScenario {
+            discover_tab: Some(DiscoverTab::Seasonal),
+            ..make(
+                "discover-season-dark.png",
+                FixtureStage::Populated,
+                Route::Discover,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            discover_tab: Some(DiscoverTab::Schedule),
+            ..make(
+                "discover-schedule-dark.png",
+                FixtureStage::Populated,
+                Route::Discover,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            discover_tab: Some(DiscoverTab::Index),
+            ..make(
+                "discover-index-dark.png",
+                FixtureStage::Populated,
+                Route::Discover,
+                ThemePreference::Dark,
+            )
+        },
+        // 4. Watch views (Playing simulated video frame, hover delta, Grid, Sources, Overlay, PiP)
+        CaptureScenario {
             episode_mode: Some(EpisodeDisplayMode::List),
             viewport_mode: Some(WatchViewportMode::Normal),
+            watch_side_tab: Some(WatchSideTab::Episodes),
+            watch_playing: true,
             watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            ..make(
+                "watch-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "watch-hover-dark.png",
-            route: Route::Watch(watch_subject_id),
-            discover_tab: None,
             episode_mode: Some(EpisodeDisplayMode::List),
             viewport_mode: Some(WatchViewportMode::Normal),
-            watch_hovered: true,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            watch_side_tab: Some(WatchSideTab::Episodes),
+            watch_playing: true,
+            watch_hovered: false,
+            ..make(
+                "watch-light.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Light,
+            )
         },
         CaptureScenario {
-            filename: "watch-grid-dark.png",
-            route: Route::Watch(watch_subject_id),
-            discover_tab: None,
+            episode_mode: Some(EpisodeDisplayMode::List),
+            viewport_mode: Some(WatchViewportMode::Normal),
+            watch_side_tab: Some(WatchSideTab::Episodes),
+            watch_playing: true,
+            watch_hovered: true,
+            ..make(
+                "watch-hover-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
             episode_mode: Some(EpisodeDisplayMode::Grid),
             viewport_mode: Some(WatchViewportMode::Normal),
+            watch_side_tab: Some(WatchSideTab::Episodes),
+            watch_playing: true,
             watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            ..make(
+                "watch-grid-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "watch-page-fullscreen-dark.png",
-            route: Route::Watch(watch_subject_id),
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: Some(WatchViewportMode::PageFullscreen),
+            viewport_mode: Some(WatchViewportMode::Normal),
+            watch_side_tab: Some(WatchSideTab::Sources),
+            watch_playing: true,
             watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            ..make(
+                "watch-sources-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "watch-pip-dark.png",
-            route: Route::Watch(watch_subject_id),
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: Some(WatchViewportMode::Pip),
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: pip_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
-        },
-        CaptureScenario {
-            filename: "watch-pip-hover-dark.png",
-            route: Route::Watch(watch_subject_id),
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: Some(WatchViewportMode::Pip),
+            viewport_mode: Some(WatchViewportMode::Normal),
+            watch_side_tab: Some(WatchSideTab::Episodes),
+            watch_overlay: Some(WatchOverlayPanel::Speed),
+            watch_playing: true,
             watch_hovered: true,
-            open_bangumi_dialog: false,
-            size: pip_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            ..make(
+                "watch-overlay-speed-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "discover-dark.png",
-            route: Route::Discover,
-            discover_tab: Some(DiscoverTab::Featured),
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            viewport_mode: Some(WatchViewportMode::PageFullscreen),
+            watch_playing: true,
+            watch_hovered: true,
+            ..make(
+                "watch-page-fullscreen-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "discover-light.png",
-            route: Route::Discover,
-            discover_tab: Some(DiscoverTab::Featured),
-            episode_mode: None,
-            viewport_mode: None,
+            viewport_mode: Some(WatchViewportMode::Pip),
+            watch_playing: true,
             watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Light,
-            clear: light_clear,
+            logical_size: pip_size,
+            ..make(
+                "watch-pip-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "discover-season-dark.png",
-            route: Route::Discover,
-            discover_tab: Some(DiscoverTab::Seasonal),
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            viewport_mode: Some(WatchViewportMode::Pip),
+            watch_playing: true,
+            watch_hovered: true,
+            logical_size: pip_size,
+            ..make(
+                "watch-pip-hover-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        // 5. Cache (Active tasks + Inspector + RSS tab)
+        CaptureScenario {
+            download_filter: Some(DownloadFilter::All),
+            ..make(
+                "cache-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "cache-dark.png",
-            route: Route::Cache,
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            download_filter: Some(DownloadFilter::All),
+            ..make(
+                "cache-light.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Light,
+            )
         },
         CaptureScenario {
-            filename: "library-dark.png",
-            route: Route::Library,
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            download_filter: Some(DownloadFilter::RssSubscriptions),
+            ..make(
+                "cache-rss-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
+            )
+        },
+        // 6. Populated Local Library (poster wall + dismissible dir chips)
+        make(
+            "library-dark.png",
+            FixtureStage::Populated,
+            Route::Library,
+            ThemePreference::Dark,
+        ),
+        make(
+            "library-light.png",
+            FixtureStage::Populated,
+            Route::Library,
+            ThemePreference::Light,
+        ),
+        // 7. Settings (Dark, Light, HiDPI 1.5x, Narrow 1024x720)
+        make(
+            "settings-dark.png",
+            FixtureStage::Populated,
+            Route::Settings,
+            ThemePreference::Dark,
+        ),
+        make(
+            "settings-light.png",
+            FixtureStage::Populated,
+            Route::Settings,
+            ThemePreference::Light,
+        ),
+        CaptureScenario {
+            scale_factor: 1.5,
+            ..make(
+                "settings-hidpi-150-dark.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Dark,
+            )
         },
         CaptureScenario {
-            filename: "library-light.png",
-            route: Route::Library,
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Light,
-            clear: light_clear,
-        },
-        CaptureScenario {
-            filename: "settings-dark.png",
-            route: Route::Settings,
-            discover_tab: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            size: default_size,
-            theme_pref: ThemePreference::Dark,
-            clear: dark_clear,
+            logical_size: narrow_size,
+            ..make(
+                "settings-narrow-light.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Light,
+            )
         },
     ];
 
+    let mut seeded_populated = false;
     let mut clock = Duration::ZERO;
+    let mut watch_unhovered_pixels: Option<(Size<u32>, Vec<u8>)> = None;
+    let mut watch_hovered_pixels: Option<(Size<u32>, Vec<u8>)> = None;
+    let mut pip_unhovered_pixels: Option<(Size<u32>, Vec<u8>)> = None;
+    let mut pip_hovered_pixels: Option<(Size<u32>, Vec<u8>)> = None;
+
     for scenario in scenarios {
+        if scenario.stage == FixtureStage::Populated && !seeded_populated {
+            if !use_live_profile {
+                seed_populated_fixtures(&mut shell, watch_subject_id);
+            }
+            publish_simulated_playback_frame(&mut shell);
+            seeded_populated = true;
+        }
+
         if shell.app.bangumi_dialog_open && !scenario.open_bangumi_dialog {
             shell.apply_action(AppAction::CloseBangumiAccountDialog)?;
         }
@@ -365,12 +549,54 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         if let Some(tab) = scenario.discover_tab {
             shell.apply_action(AppAction::SetDiscoverTab(tab))?;
         }
+        if let Some(mode) = scenario.tracking_view_mode {
+            shell.apply_action(AppAction::SetTrackingViewMode(mode))?;
+        }
+        if let Some(filter) = scenario.download_filter {
+            shell.apply_action(AppAction::SetDownloadFilter(filter))?;
+        }
         if let Some(mode) = scenario.episode_mode {
             shell.apply_action(AppAction::SetEpisodeDisplayMode(mode))?;
         }
         shell.apply_action(AppAction::Navigate(scenario.route))?;
+        if let Some(side_tab) = scenario.watch_side_tab {
+            shell.apply_action(AppAction::SelectWatchSideTab(side_tab))?;
+            if side_tab == WatchSideTab::Sources {
+                let active_sid = shell.app.active_watch_subject().id;
+                let active_ep = shell.app.playback.episode_number;
+                if shell
+                    .app
+                    .sources_for_episode(active_sid, Some(active_ep))
+                    .is_empty()
+                {
+                    let mut demo_sources = rich_demo_catalog().sources;
+                    for src in &mut demo_sources {
+                        src.episode = Some(active_ep);
+                    }
+                    shell.app.catalog.sources = demo_sources;
+                    shell.app.sources_subject_id = Some(active_sid);
+                    shell.app.sources_episode = Some(active_ep);
+                }
+            }
+        }
         if let Some(vp_mode) = scenario.viewport_mode {
             shell.apply_action(AppAction::SetWatchViewportMode(vp_mode))?;
+        }
+        if scenario.watch_playing {
+            shell.app.playback.duration_secs = 1440.0;
+            shell.app.playback.position_secs = 342.0;
+            shell.app.playback.buffered_until_secs = 520.0;
+            shell.app.playback.source_label = "LoliHouse · 1080p HEVC · 直连秒播".into();
+            shell.apply_action(AppAction::SetPlaybackPlaying(true))?;
+            shell.apply_action(AppAction::SeekPlayback(342.0))?;
+            publish_simulated_playback_frame(&mut shell);
+        }
+        if let Some(panel) = scenario.watch_overlay {
+            if shell.app.watch_overlay_panel != panel {
+                shell.apply_action(AppAction::ToggleWatchOverlayPanel(panel))?;
+            }
+        } else if shell.app.watch_overlay_panel != WatchOverlayPanel::None {
+            shell.apply_action(AppAction::CloseWatchOverlayPanel)?;
         }
         shell.apply_action(AppAction::SetWatchStageHovered(scenario.watch_hovered))?;
         if scenario.open_bangumi_dialog {
@@ -379,8 +605,10 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         shell.install_theme()?;
         shell.sync_textures(&gpu.gpu);
 
-        let scenario_viewport =
-            LayoutViewport::new(scenario.size.width as f32, scenario.size.height as f32);
+        let scenario_viewport = LayoutViewport::new(
+            scenario.logical_size.width as f32,
+            scenario.logical_size.height as f32,
+        );
         for _ in 0..3 {
             shell.document.flush(scenario_viewport, &mut shaper)?;
             clock += Duration::from_secs(1);
@@ -388,21 +616,69 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         }
         shell.document.flush(scenario_viewport, &mut shaper)?;
 
-        let pixels = gpu.paint_layers_scaled(
+        assert_scenario_invariants(&shell, &scenario)?;
+
+        let physical_size = Size {
+            width: ((scenario.logical_size.width as f32) * scenario.scale_factor).round() as u32,
+            height: ((scenario.logical_size.height as f32) * scenario.scale_factor).round() as u32,
+        };
+        let snapshot = gpu.paint_layers_scaled_image(
             &[(shell.document.scene(), true)],
-            scenario.size,
-            1.0,
+            physical_size,
+            scenario.scale_factor,
             scenario.clear,
             Some(&textures),
             None,
         )?;
+        let png_image = snapshot.into_png_srgb()?;
+        assert_non_degenerate_pixels(scenario.filename, png_image.pixels())?;
+
+        match scenario.filename {
+            "watch-dark.png" => {
+                watch_unhovered_pixels = Some((physical_size, png_image.pixels().to_vec()));
+            }
+            "watch-hover-dark.png" => {
+                watch_hovered_pixels = Some((physical_size, png_image.pixels().to_vec()));
+            }
+            "watch-pip-dark.png" => {
+                pip_unhovered_pixels = Some((physical_size, png_image.pixels().to_vec()));
+            }
+            "watch-pip-hover-dark.png" => {
+                pip_hovered_pixels = Some((physical_size, png_image.pixels().to_vec()));
+            }
+            _ => {}
+        }
+
         let target_path = out_dir.join(scenario.filename);
-        write_png(&target_path, scenario.size, &pixels)?;
-        println!("Rendered {}", target_path.display());
+        write_png_with_metadata(&target_path, &png_image)?;
+        println!(
+            "Rendered {} ({}x{}, scale {:.2}x)",
+            target_path.display(),
+            physical_size.width,
+            physical_size.height,
+            scenario.scale_factor
+        );
 
         if let Some(dir) = &copy_dir {
             copy_snapshot(&target_path, &dir.join(scenario.filename))?;
         }
+    }
+
+    if let (Some((s1, a)), Some((s2, b))) = (watch_unhovered_pixels, watch_hovered_pixels) {
+        assert_eq!(s1, s2);
+        let changed = count_changed_pixels(&a, &b);
+        if changed == 0 {
+            return Err("watch-dark vs watch-hover-dark rendered identical pixels; overlay visibility broken".into());
+        }
+        println!("Verified Watch hover overlay diff: {changed} changed pixels");
+    }
+    if let (Some((s1, a)), Some((s2, b))) = (pip_unhovered_pixels, pip_hovered_pixels) {
+        assert_eq!(s1, s2);
+        let changed = count_changed_pixels(&a, &b);
+        if changed == 0 {
+            return Err("watch-pip-dark vs watch-pip-hover-dark rendered identical pixels; PiP hover/edge-progress broken".into());
+        }
+        println!("Verified PiP hover/edge-progress diff: {changed} changed pixels");
     }
 
     if let Some(live) = live_hooks {
@@ -410,6 +686,292 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+/// Seeds deterministic populated fixtures (never touching host `%LOCALAPPDATA%` when isolated).
+fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
+    let demo = rich_demo_catalog();
+    let app = &mut shell.app;
+
+    // 1. Ensure Tracking has Watching items (preferring hydrated online subjects so covers match).
+    let mut watching_count = 0usize;
+    for sub in &mut app.catalog.subjects {
+        if sub.collection == Some(CollectionStatus::Watching) {
+            watching_count += 1;
+        }
+    }
+    if watching_count < 5 {
+        for (idx, sub) in app.catalog.subjects.iter_mut().enumerate() {
+            if sub.collection.is_none() {
+                sub.collection = Some(CollectionStatus::Watching);
+                sub.watched_episodes = ((idx as u32) % 8).saturating_add(1).min(sub.total_episodes.max(1));
+                watching_count += 1;
+                if watching_count >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+    if app.watch_history.is_empty() {
+        for (idx, sub) in app.catalog.subjects.iter().take(3).enumerate() {
+            app.watch_history.push(WatchHistoryEntry {
+                id: format!("fixture-hist-{idx}"),
+                subject_id: Some(sub.id),
+                title: sub.display_title().to_owned(),
+                poster_url: sub.cover_url().to_owned(),
+                episode_id: sub.episodes.first().map(|e| e.id),
+                episode_number: (idx as f32) + 1.0,
+                episode_title: format!("第 {} 话", idx + 1),
+                position_secs: 425.0,
+                duration_secs: 1440.0,
+                source_label: "LoliHouse · 1080p".into(),
+                local_path: None,
+                last_watched_unix: 1_735_000_000 - (idx as u64) * 3600,
+            });
+        }
+    }
+
+    // 2. Populate Cache download tasks + 1 RSS auto-follow rule.
+    if app.catalog.downloads.is_empty() {
+        app.catalog.downloads = demo.downloads;
+        app.selected_download_id = app.catalog.downloads.first().map(|d| d.id.clone());
+    }
+    if app.rss_store.rules.is_empty() {
+        app.rss_store.rules.push(RssSubscriptionRule {
+            id: "fixture-rss-frieren".into(),
+            name: "葬送的芙莉莲 · LoliHouse 1080p".into(),
+            enabled: true,
+            kind: RssRuleKind::SingleAnime {
+                subject_id: watch_subject_id,
+                title: "葬送的芙莉莲".into(),
+                min_episode: 1.0,
+            },
+            rss_url: Some("https://mikanani.me/RSS/Bangumi?bangumiId=3141".into()),
+            include_regex: r"(?i)LoliHouse.*1080p".into(),
+            exclude_regex: r"(?i)HEVC-Mini|720p".into(),
+            preferred_fansub: Some("LoliHouse".into()),
+            preferred_resolution: Some("1080p".into()),
+            action: RssRuleAction::AutoDownload,
+            created_at_unix: 1_735_000_000,
+            last_checked_unix: Some(1_735_000_600),
+        });
+    }
+
+    // 3. Populate Watch sources for the active watch subject.
+    if app.catalog.sources.is_empty() {
+        let mut demo_sources = demo.sources;
+        for src in &mut demo_sources {
+            src.episode = Some(1.0);
+        }
+        app.catalog.sources = demo_sources;
+    }
+    app.sources_subject_id = Some(watch_subject_id);
+    app.sources_episode = Some(1.0);
+
+    // 4. Populate Local Library with dismissible directory chips + 2 poster groups.
+    if app.settings.user_library_dirs.is_empty() {
+        app.settings.user_library_dirs = vec![
+            r"D:\Anime\Season2026".into(),
+            r"E:\Media\Archive\BDMV".into(),
+        ];
+    }
+    if app.local_media_items.is_empty() {
+        let second_sub = app.catalog.subjects.get(1).cloned();
+        let primary_sub = app
+            .subject(watch_subject_id)
+            .cloned()
+            .or_else(|| app.catalog.subjects.first().cloned());
+        if let Some(sub) = primary_sub {
+            app.local_media_items.push(LocalMediaItem {
+                id: "fixture-lib-1".into(),
+                subject_id: Some(sub.id),
+                title: sub.display_title().to_owned(),
+                origin: LocalLibraryOrigin::Cached,
+                path: r"D:\Anime\Cache\Frieren\01.mkv".into(),
+                directory: r"D:\Anime\Cache\Frieren".into(),
+                episode_number: 1.0,
+                resolution: Some("1080p".into()),
+                codec: Some("HEVC".into()),
+                fansub_group: Some("LoliHouse".into()),
+                size_bytes: 640 * 1024 * 1024,
+            });
+        }
+        if let Some(sub) = second_sub {
+            app.local_media_items.push(LocalMediaItem {
+                id: "fixture-lib-2".into(),
+                subject_id: Some(sub.id),
+                title: sub.display_title().to_owned(),
+                origin: LocalLibraryOrigin::UserAdded,
+                path: r"D:\Anime\Season2026\Sub\01.mkv".into(),
+                directory: r"D:\Anime\Season2026".into(),
+                episode_number: 1.0,
+                resolution: Some("2160p".into()),
+                codec: Some("AV1".into()),
+                fansub_group: Some("Nekomoe kissaten".into()),
+                size_bytes: 1_450 * 1024 * 1024,
+            });
+        }
+    }
+}
+
+/// Publishes a live simulated 16:9 RGBA frame into the app's `VideoFrameSlot` so headless
+/// Watch & PiP captures render real video content through `sync_video_frame` -> `GpuTextureView`.
+fn publish_simulated_playback_frame(shell: &mut AninekoShell) {
+    let Some(slot) = shell.app.video_frame_slot() else {
+        return;
+    };
+    let (w, h) = (960u32, 540u32);
+    let needed = (w as usize) * (h as usize) * 4;
+    let mut pixels = slot.take_reusable_buffer(needed);
+    let frame_gen = SimulatedFrameGenerator::from_source("frieren-ep01.mkv");
+    frame_gen.generate_rgba_into(w, h, 342.0, &mut pixels);
+    slot.publish_rgba(
+        w,
+        h,
+        (w as usize) * 4,
+        342.0,
+        pixels,
+        RenderPipelineMode::SimulatedPreview,
+    );
+}
+
+fn assert_scenario_invariants(
+    shell: &AninekoShell,
+    scenario: &CaptureScenario,
+) -> Result<(), Box<dyn Error>> {
+    let doc_id = shell.document.document();
+    let world = shell.document.context().world();
+    let a11y_nodes = world.project_accessibility_in_viewport(doc_id);
+    if a11y_nodes.is_empty() {
+        return Err(format!("{}: accessibility tree is empty", scenario.filename).into());
+    }
+    let mut by_id = BTreeMap::new();
+    let mut roots = 0usize;
+    for node in &a11y_nodes {
+        let id = node.id.get();
+        if by_id.insert(id, node).is_some() {
+            return Err(format!("{}: duplicate a11y node id {id}", scenario.filename).into());
+        }
+        if node.parent.is_none() {
+            roots += 1;
+        }
+    }
+    if roots != 1 {
+        return Err(format!(
+            "{}: expected 1 a11y root, found {roots}",
+            scenario.filename
+        )
+        .into());
+    }
+    for node in &a11y_nodes {
+        if let Some(pid) = node.parent {
+            let parent = by_id.get(&pid.get()).ok_or_else(|| {
+                format!(
+                    "{}: a11y node {} references missing parent {}",
+                    scenario.filename,
+                    node.id.get(),
+                    pid.get()
+                )
+            })?;
+            if !parent.children.contains(&node.id) {
+                return Err(format!(
+                    "{}: a11y parent {} missing child {}",
+                    scenario.filename,
+                    pid.get(),
+                    node.id.get()
+                )
+                .into());
+            }
+        }
+    }
+
+    let nodes = world.extract_document(doc_id);
+    for node in &nodes {
+        let Some(lb) = world.layout_box(node.id) else {
+            continue;
+        };
+        if !lb.width.is_finite()
+            || !lb.height.is_finite()
+            || lb.width < -0.5
+            || lb.height < -0.5
+        {
+            return Err(format!(
+                "{}: invalid layout bounds on node {:?}: {lb:?}",
+                scenario.filename, node.kind
+            )
+            .into());
+        }
+        if matches!(scenario.route, Route::Cache)
+            && let NodeKind::Element { tag } = &*node.kind
+        {
+            if tag == "toolbar" && lb.height > 64.0 {
+                return Err(format!(
+                    "{}: Toolbar stretched vertically ({:.1}px > 64px)",
+                    scenario.filename, lb.height
+                )
+                .into());
+            }
+            if tag == "status-bar" && lb.height > 44.0 {
+                return Err(format!(
+                    "{}: StatusBar stretched vertically ({:.1}px > 44px)",
+                    scenario.filename, lb.height
+                )
+                .into());
+            }
+        }
+    }
+
+    if matches!(scenario.route, Route::Watch(_))
+        && scenario.viewport_mode == Some(WatchViewportMode::Normal)
+        && let Some(stage_node) = shell.watch_stage_node()
+        && let Some(stage) = world.layout_box(stage_node)
+    {
+        if stage.width <= 200.0 || stage.height <= 100.0 {
+            return Err(format!(
+                "{}: watch stage collapsed: {stage:?}",
+                scenario.filename
+            )
+            .into());
+        }
+        let ratio = stage.width / stage.height;
+        if (ratio - (16.0 / 9.0)).abs() >= 0.02 {
+            return Err(format!(
+                "{}: watch stage aspect ratio {:.4} deviated from 16:9",
+                scenario.filename, ratio
+            )
+            .into());
+        }
+    }
+
+    Ok(())
+}
+
+fn count_changed_pixels(a: &[u8], b: &[u8]) -> usize {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(pa, pb)| pa != pb)
+        .count()
+}
+
+fn assert_non_degenerate_pixels(filename: &str, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
+    let mut colors = HashSet::new();
+    for px in pixels.as_chunks::<4>().0.iter().step_by(97) {
+        colors.insert((px[0], px[1], px[2]));
+        if colors.len() > 8 {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "{filename}: rendered output appears blank/uniform (only {} unique sampled colors)",
+        colors.len()
+    )
+    .into())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
 }
 
 fn option_value(args: &[String], flag: &str) -> Option<String> {

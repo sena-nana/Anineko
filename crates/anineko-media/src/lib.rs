@@ -921,4 +921,70 @@ mod tests {
         assert_eq!(player.tick_and_render(0.5, 0, 0), None);
         assert_eq!(slot.generation(), 7);
     }
+
+    #[test]
+    fn frame_slot_handles_nonzero_offset_and_padded_stride_without_extra_copy() {
+        let slot = VideoFrameSlot::new();
+        // Leading alignment offset = 16 bytes, width = 2 (8B/row), padded stride = 16 bytes, height = 2.
+        let mut backing = vec![0xAAu8; 16 + 32];
+        backing[16..24].copy_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
+        backing[32..40].copy_from_slice(&[70, 80, 90, 255, 100, 110, 120, 255]);
+        let backing_ptr = backing.as_ptr();
+
+        let frame_gen = slot.publish_rgba_with_offset(
+            2,
+            2,
+            16,
+            16,
+            1.5,
+            backing,
+            RenderPipelineMode::CpuRgbaFallback,
+        );
+        assert_eq!(frame_gen, 1);
+        let mut seen = 0;
+        let frame = slot.take_if_newer(&mut seen).expect("frame present");
+        let pixels = frame.rgba_pixels().expect("rgba slice starts at offset");
+        assert_eq!(pixels.len(), 32);
+        assert_eq!(&pixels[0..8], &[10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(&pixels[16..24], &[70, 80, 90, 255, 100, 110, 120, 255]);
+        let packed = frame.to_tightly_packed_rgba().expect("tightly packed");
+        assert_eq!(
+            packed,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
+            ]
+        );
+
+        slot.clear();
+        assert!(slot.recycle_frame(frame));
+        let recycled = slot.take_reusable_buffer(48);
+        assert_eq!(recycled.as_ptr(), backing_ptr);
+    }
+
+    #[test]
+    fn simulated_player_uses_honest_render_mode_and_enhancement_plan() {
+        let cfg = MediaPlayerConfig {
+            prefer_dx12_zero_copy: true,
+            display_capabilities_override: Some(caps_nvidia_hdr(false)),
+            ..MediaPlayerConfig::default()
+        };
+        let mut player = MediaPlayer::with_simulated_preview(cfg);
+        assert_eq!(player.render_mode(), RenderPipelineMode::SimulatedPreview);
+        let mut snap = player.poll_snapshot();
+        assert_eq!(snap.render_mode, RenderPipelineMode::SimulatedPreview);
+        assert_eq!(
+            snap.enhancement_status.active_hdr_mode,
+            HdrMode::SdrToneMap
+        );
+        let updated = player.set_enhancement_config(VideoEnhancementConfig {
+            super_resolution: SuperResolutionMode::NvidiaVsr,
+            vsr_quality: 2,
+            hdr_mode: HdrMode::Passthrough,
+        });
+        assert_eq!(updated.active_hdr_mode, HdrMode::SdrToneMap);
+        let promoted = player.set_display_capabilities(caps_nvidia_hdr(true));
+        assert_eq!(promoted.active_hdr_mode, HdrMode::Passthrough);
+        snap = player.poll_snapshot();
+        assert_eq!(snap.render_mode, RenderPipelineMode::SimulatedPreview);
+    }
 }

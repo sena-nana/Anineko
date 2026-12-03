@@ -24,11 +24,11 @@ use nana_ui::runtime::{
     PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier, SemanticColorRole, Stack,
     Thumbnail, Toast, ViewContext, WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, SemanticColorMix, TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, SemanticColorMix, SpacingStep, TextWeight, TypeRole};
 
-use crate::design::{muted_text, overlay_hit_button, styled_text};
+use crate::design::{apply_media_scrim_style, muted_text, overlay_hit_button, styled_text};
 use crate::textures::poster_slot;
-use crate::theme::{NANA_SETTLE, paint_rgba};
+use crate::theme::NANA_SETTLE;
 
 /// Program message dispatched from NanaUI view handlers to [`crate::shell::AninekoShell`].
 #[derive(Debug, Clone)]
@@ -188,29 +188,21 @@ pub(crate) fn poster_tile(
                 format!("★ {:.1}", subject.score),
                 TypeRole::Meta,
                 TextWeight::Bold,
-                None,
+                Some(SemanticColorRole::OnMedia),
                 Some(1),
             );
-            {
-                let l = Arc::make_mut(&mut score_text.style.layout);
-                l.white_space = WhiteSpaceSpec::Nowrap;
-                l.paint_colors.color = Some(paint_rgba([0.98, 0.78, 0.29, 1.0]));
-            }
-            let score_pill =
-                view::widget(Stack::row(0.0).radius(RadiusTier::Full).with_layout(|l| {
+            Arc::make_mut(&mut score_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+            let score_stack = Stack::row(0.0)
+                .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+                .radius(RadiusTier::Full)
+                .with_layout(|l| {
                     l.position = PositionSpec::Absolute;
                     l.offset_top = Some(LengthSpec::Px(8.0));
                     l.offset_right = Some(LengthSpec::Px(8.0));
-                    l.padding_left = Some(LengthSpec::Px(8.0));
-                    l.padding_right = Some(LengthSpec::Px(8.0));
-                    l.padding_top = Some(LengthSpec::Px(2.0));
-                    l.padding_bottom = Some(LengthSpec::Px(2.0));
-                    l.border_width = Some(1.0);
                     l.pointer_events = Some(PointerEventsSpec::None);
-                    l.paint_colors.background = Some(paint_rgba([0.05, 0.07, 0.10, 0.78]));
-                    l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.16]));
-                }))
-                .children((view::widget(score_text),));
+                    apply_media_scrim_style(l, 0.80, 0.16);
+                });
+            let score_pill = view::widget(score_stack).children((view::widget(score_text),));
             box_el.add(score_pill);
         }
         if show_tracking_badge && unwatched > 0 {
@@ -224,19 +216,14 @@ pub(crate) fn poster_tile(
             Arc::make_mut(&mut badge_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
             let badge = view::widget(
                 Stack::row(0.0)
+                    .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
                     .radius(RadiusTier::Full)
                     .surface(SemanticColorRole::Accent)
                     .with_layout(|l| {
                         l.position = PositionSpec::Absolute;
                         l.offset_bottom = Some(LengthSpec::Px(8.0));
                         l.offset_left = Some(LengthSpec::Px(8.0));
-                        l.padding_left = Some(LengthSpec::Px(9.0));
-                        l.padding_right = Some(LengthSpec::Px(9.0));
-                        l.padding_top = Some(LengthSpec::Px(2.0));
-                        l.padding_bottom = Some(LengthSpec::Px(2.0));
-                        l.border_width = Some(1.0);
                         l.pointer_events = Some(PointerEventsSpec::None);
-                        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.18]));
                     }),
             )
             .children((view::widget(badge_text),));
@@ -259,14 +246,17 @@ pub(crate) fn poster_tile(
     let mut sub_text = muted_text(sub_line);
     Arc::make_mut(&mut sub_text.style.layout).pointer_events = Some(PointerEventsSpec::None);
 
-    let meta_block = view::widget(Stack::column(2.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.position = PositionSpec::Relative;
-        l.align_items = AlignSpec::Stretch;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.padding_left = Some(LengthSpec::Px(2.0));
-        l.padding_right = Some(LengthSpec::Px(2.0));
-        l.padding_top = Some(LengthSpec::Px(2.0));
-    }))
+    let meta_block = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.position = PositionSpec::Relative;
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
     .children((
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::Navigate(Route::Watch(subject_id)));
@@ -275,12 +265,16 @@ pub(crate) fn poster_tile(
         view::widget(sub_text),
     ));
 
-    view::widget(Stack::column(7.0).with_layout(|l| {
-        l.flex_grow = Some(1.0);
-        l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.align_items = AlignSpec::Stretch;
-    }))
+    view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.flex_basis = Some(LengthSpec::Px(0.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Stretch;
+            }),
+    )
     .children((art_box, meta_block))
     .into_any()
 }

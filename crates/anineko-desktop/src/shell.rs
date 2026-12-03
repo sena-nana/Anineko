@@ -1,17 +1,17 @@
-//! Production NanaUI Clear Azure Blue Desktop Shell for Anineko.
+//! Production NanaUI NanaDesign Desktop Shell for Anineko.
 //!
 //! Architecture:
-//! - Full Anineko Clear Azure Blue `ThemeDefinition` installed via `RuntimeProgram::theme` +
-//!   `set_theme_tokens` in both Light (`#F7F9FC` canvas, `#FFFFFF` surfaces, `#2580F5` clear azure blue)
-//!   and Dark (`#12151B` graphite-slate canvas, `#1F2530` surfaces, `#5CA8FF` luminous sky blue).
+//! - Full Anineko NanaDesign `ThemeDefinition` installed via `RuntimeProgram::theme` +
+//!   `set_theme_tokens` in both Light (`#F1F4F8` canvas, `#FFFFFF` elevated surfaces, `#0969C6`
+//!   clear sky blue) and Dark (`#111318` graphite-slate canvas, `#1D2129` surfaces, `#74BCFF`
+//!   luminous sky blue), with `zh-CN` default language shaping for Noto Sans SC.
 //! - Clean integrated top `AppTitleBar` (`controls_capsule(false)` for native window controls):
-//!   - Left: Anineko mark + wordmark (in Watch: soft azure pill `← 返回` + anime title).
+//!   - Left: Anineko mark + wordmark (in Watch: `← 返回` pill + anime title).
 //!   - Center: Clean full-pill search input (`搜索 Bangumi 番剧… Enter / Ctrl+K`).
 //!   - Right: Clickable Bangumi account pill (`● 登录 Bangumi` / `● Bangumi · <昵称>`) + round theme toggle + native buttons.
-//! - Clean `180px` left navigation sidebar (`Subtle` surface + `1px` right hairline) with icon +
-//!   readable label for `我的追番`, `找番`, `缓存` (plus numeric pill badge), and footer `设置`,
-//!   using a lively full-pill solid azure blue active capsule.
-//! - Full-window `OverlayHost` (`CommandPalette` + New Download / Add Library / Bangumi Account `Dialog`s) and `ToastStack`.
+//! - Clean `180px` left navigation sidebar built with NanaUI `SidebarFrame` + `SidebarRow` over
+//!   transparent Mica/Acrylic chrome, paired with an opaque `Background` primary workspace.
+//! - Full-window `OverlayHost` (`CommandPalette` + `Dialog`s) and `ToastStack`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -28,16 +28,19 @@ use anineko_core::{
     AppPaths, BangumiSubject, CollectionStatus, RssRuleAction, RssRuleKind, StorageIntent,
     StreamingSourceConfig, StreamingSourceKind, ThemePreference, WindowMaterialPreference,
 };
-use nana_ui::runtime::view::{self, IntoView, Signal, signal, switch, text_input};
+use nana_ui::runtime::view::{self, IntoView, Signal, callout, signal, switch, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
     ContentFit, ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton,
-    IconGlyph, JustifySpec, LayoutBox, LengthSpec, MountedView, NodeStyle, OverflowSpec,
-    OverlayHost, PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec, RadiusTier,
-    RuntimeDocument, SemanticColorRole, StableNodeId, Stack, TextChanged, TextInput,
-    TextSubmitted, Thumbnail, Toast, ToastDismissed, ToastStack, ToastTone, View, WhiteSpaceSpec,
+    IconGlyph, JustifySpec, LanguageTag, LayoutBox, LengthSpec, MountedView, NodeStyle,
+    OverflowSpec, OverlayHost, PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec,
+    RadiusTier, RuntimeDocument, SemanticColorRole, StableNodeId, Stack, StatusTone, TextChanged,
+    TextInput, TextSubmitted, Thumbnail, Toast, ToastDismissed, ToastStack, ToastTone, View,
+    WhiteSpaceSpec,
 };
-use nana_ui::theme::{BorderWidth, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
+use nana_ui::theme::{
+    BorderWidth, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
+};
 use nana_ui::{
     ButtonKind, CompiledTheme, DialogSize, FileDialogKind, FileDialogRequest, FileFilter,
     GpuBackendPolicy, GpuContext, HostTextureRegistry, MaterialEffect, RoutedInput, RuntimeProgram,
@@ -54,13 +57,14 @@ use crate::capsule::{
     capsule_tab_bar_fill, emerald_pill_badge, full_pill_radii, status_dot,
 };
 use crate::design::{
-    BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON, MOON_ICON, REFRESH_ICON, SEARCH_ICON,
-    SUN_ICON, VIDEO_ICON, body_text, ghost_button, meta_text, muted_text, overlay_hit_button,
-    primary_button, quiet_badge, secondary_button, styled_text,
+    ALERT_CIRCLE_ICON, BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE, INFO_CIRCLE_ICON, LINK_ICON,
+    MOON_ICON, REFRESH_ICON, SEARCH_ICON, SUN_ICON, VIDEO_ICON, body_text, ghost_button,
+    meta_text, muted_text, overlay_hit_button, primary_button, quiet_badge, secondary_button,
+    styled_text,
 };
 use crate::smtc::{SmtcController, SmtcSnapshot, build_smtc_snapshot, should_push_smtc_update};
 use crate::textures::{APP_BRAND_SLOT, TextureStore};
-use crate::theme::{self, compile_anineko_theme, paint_rgba};
+use crate::theme::{self, compile_anineko_theme};
 use crate::views::watch::WatchPlaybackHandle;
 use crate::views::{self, UiMsg, send_action};
 
@@ -218,6 +222,11 @@ pub(crate) struct AninekoShell {
     rss_fansub_sig: Signal<String>,
     rss_res_sig: Signal<String>,
     rss_autodl_sig: Signal<bool>,
+    merge_dialog: Entity<Dialog>,
+    merge_dialog_body_host: StableNodeId,
+    merge_dialog_footer_host: StableNodeId,
+    mounted_merge_body: Option<MountedView>,
+    mounted_merge_footer: Option<MountedView>,
     toast_stack: Entity<ToastStack>,
     last_toast_id: u64,
     file_dialog_req_id: u64,
@@ -251,6 +260,9 @@ impl AninekoShell {
         let mut document = RuntimeDocument::new(doc_id);
         let appearance = resolve_theme(app.settings.theme);
         let compiled_theme = compile_anineko_theme(appearance);
+        document
+            .context_mut()
+            .set_default_language(LanguageTag::new("zh-CN"));
         document
             .context_mut()
             .set_theme_tokens(Arc::clone(&compiled_theme))?;
@@ -292,7 +304,11 @@ impl AninekoShell {
                         delete_body_host,
                         delete_footer_host,
                     ),
-                    ((source_body_host, source_footer_host), (rss_body_host, rss_footer_host)),
+                    (
+                        (source_body_host, source_footer_host),
+                        (rss_body_host, rss_footer_host),
+                        (merge_body_host, merge_footer_host),
+                    ),
                 ),
                 (
                     (
@@ -306,7 +322,7 @@ impl AninekoShell {
                         rss_dialog_entity,
                     ),
                     (
-                        toast_entity,
+                        (merge_dialog_entity, toast_entity),
                         (root_shell_entity, primary_workspace_entity),
                     ),
                 ),
@@ -324,6 +340,8 @@ impl AninekoShell {
             let source_footer_ref = view::node_ref();
             let rss_body_ref = view::node_ref();
             let rss_footer_ref = view::node_ref();
+            let merge_body_ref = view::node_ref();
+            let merge_footer_ref = view::node_ref();
             let overlay_ref = view::entity_ref::<OverlayHost>();
             let palette_ref = view::entity_ref::<CommandPalette>();
             let dialog_ref = view::entity_ref::<Dialog>();
@@ -332,6 +350,7 @@ impl AninekoShell {
             let delete_dialog_ref = view::entity_ref::<Dialog>();
             let source_dialog_ref = view::entity_ref::<Dialog>();
             let rss_dialog_ref = view::entity_ref::<Dialog>();
+            let merge_dialog_ref = view::entity_ref::<Dialog>();
             let toast_ref = view::entity_ref::<ToastStack>();
             let root_shell_ref = view::entity_ref::<Stack>();
             let primary_workspace_ref = view::entity_ref::<Stack>();
@@ -441,8 +460,9 @@ impl AninekoShell {
             .visible(chrome_visible_sig)
             .node_ref(sidebar_ref);
 
-            // Right primary page workspace (luminous translucent glass over Mica/Acrylic in normal
-            // window mode with a Fluent top-left corner; opaque Background in fullscreen/PiP).
+            // Right primary page workspace: 100% opaque `Background` in all modes so content
+            // contrast & surface hierarchy never wash out over desktop wallpaper, paired with a
+            // Fluent top-left corner and hairline separator when framed.
             let framed_workspace = !app.is_special_watch_viewport();
             let primary_body_stack = apply_workspace_frame_style(
                 Stack::column(0.0)
@@ -455,8 +475,6 @@ impl AninekoShell {
                         l.align_items = AlignSpec::Stretch;
                     }),
                 framed_workspace,
-                appearance,
-                app.settings.window_material,
             );
             let primary_body = view::widget(primary_body_stack)
                 .entity_ref(primary_workspace_ref)
@@ -589,6 +607,29 @@ impl AninekoShell {
                         }
                     });
 
+            let merge_body_slot = view::widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
+            )
+            .node_ref(merge_body_ref);
+            let merge_footer_slot = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .node_ref(merge_footer_ref);
+            let merge_dialog_view =
+                view::widget(Dialog::new("合并本地追番记录").size(DialogSize::Medium))
+                    .entity_ref(merge_dialog_ref)
+                    .body(merge_body_slot)
+                    .footer(merge_footer_slot)
+                    .on_cx::<DialogToggled>(|_, ev, cx| {
+                        if !ev.open {
+                            send_action(cx, AppAction::DismissLocalBangumiMerge);
+                        }
+                    });
+
             let mut overlay_host = OverlayHost::new();
             {
                 let l = Arc::make_mut(&mut overlay_host.style.layout);
@@ -597,15 +638,16 @@ impl AninekoShell {
             }
             let overlay_view = view::widget(overlay_host)
                 .entity_ref(overlay_ref)
-                .children((
-                    palette_view,
-                    new_dl_view,
-                    add_lib_view,
-                    bangumi_dialog_view,
-                    delete_dialog_view,
-                    source_dialog_view,
-                    rss_dialog_view,
-                ));
+                .children(vec![
+                    palette_view.into_any(),
+                    new_dl_view.into_any(),
+                    add_lib_view.into_any(),
+                    bangumi_dialog_view.into_any(),
+                    delete_dialog_view.into_any(),
+                    source_dialog_view.into_any(),
+                    rss_dialog_view.into_any(),
+                    merge_dialog_view.into_any(),
+                ]);
 
             // Toast stack
             let mut toast_corner = ToastStack::new().max_visible(3).label("Anineko 通知");
@@ -649,6 +691,7 @@ impl AninekoShell {
                         (
                             (source_body_ref, source_footer_ref),
                             (rss_body_ref, rss_footer_ref),
+                            (merge_body_ref, merge_footer_ref),
                         ),
                     ),
                     (
@@ -662,7 +705,10 @@ impl AninekoShell {
                             source_dialog_ref,
                             rss_dialog_ref,
                         ),
-                        (toast_ref, (root_shell_ref, primary_workspace_ref)),
+                        (
+                            (merge_dialog_ref, toast_ref),
+                            (root_shell_ref, primary_workspace_ref),
+                        ),
                     ),
                 ),
             )
@@ -730,6 +776,11 @@ impl AninekoShell {
             rss_fansub_sig,
             rss_res_sig,
             rss_autodl_sig,
+            merge_dialog: merge_dialog_entity,
+            merge_dialog_body_host: merge_body_host,
+            merge_dialog_footer_host: merge_footer_host,
+            mounted_merge_body: None,
+            mounted_merge_footer: None,
             toast_stack: toast_entity,
             last_toast_id: 0,
             file_dialog_req_id: 0,
@@ -770,6 +821,10 @@ impl AninekoShell {
         shell.remount_bangumi_dialog()?;
         shell.remount_delete_dialog()?;
         shell.remount_source_dialog()?;
+        shell.remount_merge_dialog()?;
+        if shell.app.pending_local_bangumi_merge.is_some() {
+            shell.sync_overlay(shell.merge_dialog, true)?;
+        }
         shell.place_toast_stack();
         Ok(shell)
     }
@@ -827,7 +882,6 @@ impl AninekoShell {
         let chrome_paint =
             theme::chrome_backdrop_paint(appearance, self.app.settings.window_material);
         let framed_workspace = !self.app.is_special_watch_viewport();
-        let material = self.app.settings.window_material;
         self.document
             .context_mut()
             .update_component(self.root_shell, |root, _| {
@@ -844,12 +898,7 @@ impl AninekoShell {
         self.document
             .context_mut()
             .update_component(self.primary_workspace, |ws, _| {
-                *ws = apply_workspace_frame_style(
-                    ws.clone(),
-                    framed_workspace,
-                    appearance,
-                    material,
-                );
+                *ws = apply_workspace_frame_style(ws.clone(), framed_workspace);
             })?;
         Ok(())
     }
@@ -869,6 +918,7 @@ impl AninekoShell {
         let prev_delete_dialog = self.app.delete_confirm_target.is_some();
         let prev_source_dialog = self.app.source_dialog_open;
         let prev_rss_dialog = self.app.rss_rule_dialog_open;
+        let prev_merge_dialog = self.app.pending_local_bangumi_merge.is_some();
         let prev_proxy = self.app.settings.proxy.clone();
         let prev_auto_next = self.app.playback.auto_next_countdown_secs;
 
@@ -953,6 +1003,7 @@ impl AninekoShell {
                 | AppAction::SetSourceDialogTab(_)
                 | AppAction::OpenRssRuleDialog(_)
                 | AppAction::CloseRssRuleDialog
+                | AppAction::DismissLocalBangumiMerge
                 | AppAction::DismissToast(_)
         );
         let needs_source_dialog_remount = matches!(
@@ -1014,13 +1065,11 @@ impl AninekoShell {
             }
         }
         let special_viewport = self.app.is_special_watch_viewport();
-        let appearance = resolve_theme(self.app.settings.theme);
-        let material = self.app.settings.window_material;
         self.chrome_visible.set(!special_viewport);
         self.document
             .context_mut()
             .update_component(self.primary_workspace, |ws, _| {
-                *ws = apply_workspace_frame_style(ws.clone(), !special_viewport, appearance, material);
+                *ws = apply_workspace_frame_style(ws.clone(), !special_viewport);
             })?;
 
         let state_crossed_notice_boundary = (prev_playback_state != self.app.playback.state)
@@ -1116,6 +1165,14 @@ impl AninekoShell {
             self.sync_overlay(self.rss_dialog, self.app.rss_rule_dialog_open)?;
         }
 
+        let merge_dialog_open = self.app.pending_local_bangumi_merge.is_some();
+        if merge_dialog_open != prev_merge_dialog {
+            if merge_dialog_open {
+                self.remount_merge_dialog()?;
+            }
+            self.sync_overlay(self.merge_dialog, merge_dialog_open)?;
+        }
+
         self.drain_pending_external_urls();
         self.drain_pending_system_notifications();
         self.sync_toasts()?;
@@ -1154,6 +1211,12 @@ impl AninekoShell {
         } else {
             self.app.should_show_watch_overlay()
         }
+    }
+
+    #[cfg(feature = "visual-capture")]
+    #[must_use]
+    pub(crate) fn watch_stage_node(&self) -> Option<StableNodeId> {
+        self.watch_playback_handle.map(|h| h.stage_node)
     }
 
     fn reset_watch_overlay_interaction(&mut self) {
@@ -1831,6 +1894,22 @@ impl AninekoShell {
         Ok(())
     }
 
+    fn remount_merge_dialog(&mut self) -> Result<(), FrameworkError> {
+        let body_view = build_merge_dialog_body(&self.app);
+        let footer_view = build_merge_dialog_footer();
+        let cx = self.document.context_mut();
+        if let Some(prev) = self.mounted_merge_body.take() {
+            prev.unmount(cx)?;
+        }
+        if let Some(prev) = self.mounted_merge_footer.take() {
+            prev.unmount(cx)?;
+        }
+        self.mounted_merge_body = Some(cx.mount_view(self.merge_dialog_body_host, || body_view)?);
+        self.mounted_merge_footer =
+            Some(cx.mount_view(self.merge_dialog_footer_host, || footer_view)?);
+        Ok(())
+    }
+
     fn drain_pending_system_notifications(&mut self) {
         let pending = self.app.take_pending_system_notifications();
         if !self.live_polling {
@@ -2266,6 +2345,7 @@ impl AninekoShell {
         //    ticks update in-place with ZERO page/chrome remounts.
         let prev_bangumi_dialog = self.app.bangumi_dialog_open;
         let prev_bangumi_snap = BangumiDialogSnapshot::capture(&self.app);
+        let prev_merge_dialog = self.app.pending_local_bangumi_merge.is_some();
         let changes = self.app.tick_live_services_detailed();
         if changes.any() {
             let bangumi_dialog_changed =
@@ -2286,6 +2366,15 @@ impl AninekoShell {
             }
             if bangumi_dialog_toggled {
                 let _ = self.sync_overlay(self.bangumi_dialog, self.app.bangumi_dialog_open);
+                needs_redraw = true;
+            }
+
+            let merge_dialog_open = self.app.pending_local_bangumi_merge.is_some();
+            if merge_dialog_open != prev_merge_dialog {
+                if merge_dialog_open {
+                    let _ = self.remount_merge_dialog();
+                }
+                let _ = self.sync_overlay(self.merge_dialog, merge_dialog_open);
                 needs_redraw = true;
             }
 
@@ -2690,24 +2779,14 @@ impl RuntimeProgram for AninekoShell {
     }
 }
 
-fn apply_workspace_frame_style(
-    stack: Stack,
-    framed: bool,
-    appearance: ThemeAppearance,
-    material: WindowMaterialPreference,
-) -> Stack {
+fn apply_workspace_frame_style(stack: Stack, framed: bool) -> Stack {
     if framed {
         let mut style = stack
             .node_style()
             .corner_radii([Some(RadiusTier::Lg), None, None, None])
             .border(SemanticColorRole::BorderSoft, HAIRLINE);
-        if let Some(bg) = theme::workspace_backdrop_paint(appearance, material) {
-            style.background = None;
-            Arc::make_mut(&mut style.layout).paint_colors.background = Some(bg);
-        } else {
-            style.background = Some(SemanticColorRole::Background);
-            Arc::make_mut(&mut style.layout).paint_colors.background = None;
-        }
+        style.background = Some(SemanticColorRole::Background);
+        Arc::make_mut(&mut style.layout).paint_colors.background = None;
         stack
             .style(style)
             .with_layout(|l| {
@@ -3164,29 +3243,31 @@ fn build_bangumi_dialog_body(
         });
 
         let account_card = view::widget(
-            Stack::column(10.0)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Md)
+                .padding_step(SpacingStep::Lg, SpacingStep::Lg)
                 .width(LengthSpec::Fill)
                 .surface(SemanticColorRole::Subtle)
-                .border(SemanticColorRole::BorderSoft, 1.0)
                 .radius(RadiusTier::Md)
                 .with_layout(|l| {
                     l.align_items = AlignSpec::Stretch;
-                    l.padding_left = Some(LengthSpec::Px(16.0));
-                    l.padding_right = Some(LengthSpec::Px(16.0));
-                    l.padding_top = Some(LengthSpec::Px(14.0));
-                    l.padding_bottom = Some(LengthSpec::Px(14.0));
                 }),
         )
         .children((
             identity_row,
-            view::widget(Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center))
-                .children((emerald_pill_badge("凭据已加密保存于 Windows 凭据管理器"),)),
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .children((emerald_pill_badge("凭据已加密保存于 Windows 凭据管理器"),)),
             counts_row,
             view::widget(muted_text(sync_time_str)),
         ));
 
         return view::widget(
-            Stack::column(12.0)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Lg)
                 .width(LengthSpec::Fill)
                 .with_layout(|l| l.align_items = AlignSpec::Stretch),
         )
@@ -3196,38 +3277,40 @@ fn build_bangumi_dialog_body(
 
     if app.bangumi_session_checking {
         let checking_card = view::widget(
-            Stack::column(8.0)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Sm)
+                .padding_step(SpacingStep::Lg, SpacingStep::Lg)
                 .width(LengthSpec::Fill)
                 .surface(SemanticColorRole::Subtle)
-                .border(SemanticColorRole::BorderSoft, 1.0)
                 .radius(RadiusTier::Md)
                 .with_layout(|l| {
                     l.align_items = AlignSpec::Stretch;
-                    l.padding_left = Some(LengthSpec::Px(16.0));
-                    l.padding_right = Some(LengthSpec::Px(16.0));
-                    l.padding_top = Some(LengthSpec::Px(14.0));
-                    l.padding_bottom = Some(LengthSpec::Px(14.0));
                 }),
         )
         .children((
-            view::widget(Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center))
-                .children((
-                    status_dot(SemanticColorRole::Accent),
-                    view::widget(styled_text(
-                        "正在验证 Bangumi 账号凭据…",
-                        TypeRole::Section,
-                        TextWeight::Semibold,
-                        None,
-                        Some(1),
-                    )),
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .children((
+                status_dot(SemanticColorRole::Accent),
+                view::widget(styled_text(
+                    "正在验证 Bangumi 账号凭据…",
+                    TypeRole::Section,
+                    TextWeight::Semibold,
+                    None,
+                    Some(1),
                 )),
+            )),
             view::widget(muted_text(
                 "正在检查 Windows 凭据管理器中的已保存令牌并同步追番进度，请稍候。",
             )),
         ));
 
         return view::widget(
-            Stack::column(12.0)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Lg)
                 .width(LengthSpec::Fill)
                 .with_layout(|l| l.align_items = AlignSpec::Stretch),
         )
@@ -3262,44 +3345,20 @@ fn build_bangumi_dialog_body(
     ]);
 
     let error_banner = app.bangumi_auth_error.as_ref().map(|err| {
-        view::widget(
-            Stack::row(8.0)
-                .width(LengthSpec::Fill)
-                .radius(RadiusTier::Md)
-                .border(SemanticColorRole::Danger, 1.0)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.padding_left = Some(LengthSpec::Px(12.0));
-                    l.padding_right = Some(LengthSpec::Px(12.0));
-                    l.padding_top = Some(LengthSpec::Px(9.0));
-                    l.padding_bottom = Some(LengthSpec::Px(9.0));
-                    l.paint_colors.background = Some(paint_rgba([0.90, 0.28, 0.43, 0.14]));
-                }),
-        )
-        .children((view::widget(styled_text(
-            err.as_str(),
-            TypeRole::Meta,
-            TextWeight::Medium,
-            Some(SemanticColorRole::Danger),
-            Some(3),
-        )),))
-        .into_any()
+        callout(ALERT_CIRCLE_ICON, StatusTone::Danger, err.clone()).into_any()
     });
 
     match app.bangumi_auth_method {
         BangumiAuthMethod::AccessToken => {
             let guide_box = view::widget(
-                Stack::column(6.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .padding_step(SpacingStep::Lg, SpacingStep::Md)
                     .width(LengthSpec::Fill)
                     .surface(SemanticColorRole::Subtle)
-                    .border(SemanticColorRole::BorderSoft, 1.0)
                     .radius(RadiusTier::Md)
                     .with_layout(|l| {
                         l.align_items = AlignSpec::Stretch;
-                        l.padding_left = Some(LengthSpec::Px(14.0));
-                        l.padding_right = Some(LengthSpec::Px(14.0));
-                        l.padding_top = Some(LengthSpec::Px(12.0));
-                        l.padding_bottom = Some(LengthSpec::Px(12.0));
                     }),
             )
             .children((
@@ -3309,10 +3368,14 @@ fn build_bangumi_dialog_body(
                 view::widget(body_text(
                     "2. 将生成的令牌粘贴到下方，校验通过后仅加密保存于 Windows 凭据管理器。",
                 )),
-                view::widget(Stack::row(8.0).with_layout(|l| {
-                    l.padding_top = Some(LengthSpec::Px(4.0));
-                    l.align_items = AlignSpec::Center;
-                }))
+                view::widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingRole::Buttons)
+                        .with_layout(|l| {
+                            l.padding_top = Some(LengthSpec::Px(4.0));
+                            l.align_items = AlignSpec::Center;
+                        }),
+                )
                 .children((view::widget(
                     secondary_button("打开 Bangumi 令牌页面", ControlSize::Small).icon(LINK_ICON),
                 )
@@ -3335,7 +3398,8 @@ fn build_bangumi_dialog_body(
                 });
 
             view::widget(
-                Stack::column(12.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Lg)
                     .width(LengthSpec::Fill)
                     .with_layout(|l| l.align_items = AlignSpec::Stretch),
             )
@@ -3354,17 +3418,14 @@ fn build_bangumi_dialog_body(
         }
         BangumiAuthMethod::OAuth2 => {
             let note_box = view::widget(
-                Stack::column(4.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .padding_step(SpacingStep::Lg, SpacingStep::Md)
                     .width(LengthSpec::Fill)
                     .surface(SemanticColorRole::Subtle)
-                    .border(SemanticColorRole::BorderSoft, 1.0)
                     .radius(RadiusTier::Md)
                     .with_layout(|l| {
                         l.align_items = AlignSpec::Stretch;
-                        l.padding_left = Some(LengthSpec::Px(14.0));
-                        l.padding_right = Some(LengthSpec::Px(14.0));
-                        l.padding_top = Some(LengthSpec::Px(10.0));
-                        l.padding_bottom = Some(LengthSpec::Px(10.0));
                     }),
             )
             .children((
@@ -3398,31 +3459,17 @@ fn build_bangumi_dialog_body(
                 });
 
             let waiting_banner = app.bangumi_oauth_waiting.then(|| {
-                view::widget(
-                    Stack::row(8.0)
-                        .width(LengthSpec::Fill)
-                        .surface(SemanticColorRole::Selected)
-                        .radius(RadiusTier::Md)
-                        .with_layout(|l| {
-                            l.align_items = AlignSpec::Center;
-                            l.padding_left = Some(LengthSpec::Px(12.0));
-                            l.padding_right = Some(LengthSpec::Px(12.0));
-                            l.padding_top = Some(LengthSpec::Px(9.0));
-                            l.padding_bottom = Some(LengthSpec::Px(9.0));
-                        }),
+                callout(
+                    INFO_CIRCLE_ICON,
+                    StatusTone::Info,
+                    "等待浏览器回调中… 请在已打开的 Bangumi 页面点击允许授权",
                 )
-                .children((
-                    status_dot(SemanticColorRole::Accent),
-                    view::widget(meta_text(
-                        "等待浏览器回调中… 请在已打开的 Bangumi 页面点击允许授权",
-                        SemanticColorRole::AccentOnSoft,
-                    )),
-                ))
                 .into_any()
             });
 
             view::widget(
-                Stack::column(10.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
                     .width(LengthSpec::Fill)
                     .with_layout(|l| l.align_items = AlignSpec::Stretch),
             )
@@ -3599,17 +3646,14 @@ fn build_delete_dialog_body(app: &AninekoApp, delete_files_sig: Signal<bool>) ->
     };
 
     let info_card = view::widget(
-        Stack::column(6.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(SpacingStep::Md, SpacingStep::Md)
             .width(LengthSpec::Fill)
             .surface(SemanticColorRole::Subtle)
-            .border(SemanticColorRole::BorderSoft, 1.0)
             .radius(RadiusTier::Md)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
-                l.padding_left = Some(LengthSpec::Px(12.0));
-                l.padding_right = Some(LengthSpec::Px(12.0));
-                l.padding_top = Some(LengthSpec::Px(10.0));
-                l.padding_bottom = Some(LengthSpec::Px(10.0));
             }),
     )
     .children((
@@ -3675,6 +3719,60 @@ fn build_delete_dialog_footer(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
+fn build_merge_dialog_body(app: &AninekoApp) -> view::AnyView {
+    let Some(summary) = &app.pending_local_bangumi_merge else {
+        return view::widget(Stack::column(0.0)).into_any();
+    };
+    let info_card = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(SpacingStep::Md, SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .surface(SemanticColorRole::Subtle)
+            .radius(RadiusTier::Md)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((
+        view::widget(styled_text(
+            format!(
+                "检测到未同步的本地追番记录：{} 部收藏与 {} 话已看进度。",
+                summary.collection_count, summary.watched_episode_count
+            ),
+            TypeRole::Body,
+            TextWeight::Semibold,
+            None,
+            Some(2),
+        )),
+        view::widget(muted_text(
+            "合并后将把本地收藏状态与已看集数同步至当前 Bangumi 账号，不会覆盖已有云端进度。",
+        )),
+    ));
+
+    view::widget(
+        Stack::column(12.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    )
+    .children((info_card,))
+    .into_any()
+}
+
+fn build_merge_dialog_footer() -> view::AnyView {
+    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::End;
+        l.align_items = AlignSpec::Center;
+    }))
+    .children((
+        view::widget(secondary_button("暂不", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::DismissLocalBangumiMerge);
+        }),
+        view::widget(primary_button("立即合并", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::ConfirmMergeLocalToBangumi);
+        }),
+    ))
+    .into_any()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_source_dialog_body(
     app: &AninekoApp,
@@ -3705,17 +3803,14 @@ fn build_source_dialog_body(
     match app.source_dialog_tab {
         SourceDialogTab::AnimekoSubscription => {
             let guide = view::widget(
-                Stack::column(4.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .padding_step(SpacingStep::Md, SpacingStep::Md)
                     .width(LengthSpec::Fill)
                     .surface(SemanticColorRole::Subtle)
-                    .border(SemanticColorRole::BorderSoft, 1.0)
                     .radius(RadiusTier::Md)
                     .with_layout(|l| {
                         l.align_items = AlignSpec::Stretch;
-                        l.padding_left = Some(LengthSpec::Px(12.0));
-                        l.padding_right = Some(LengthSpec::Px(12.0));
-                        l.padding_top = Some(LengthSpec::Px(10.0));
-                        l.padding_bottom = Some(LengthSpec::Px(10.0));
                     }),
             )
             .children((
@@ -4592,56 +4687,31 @@ mod tests {
 
         let is_button_kind = |kind: &nana_ui::runtime::NodeKind| matches!(kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "button");
 
-        // 1. Sidebar active & inactive overlay hit buttons:
-        //    Active nav_row has background == Selected; its child hit_btn must NOT paint an opaque hover fill.
+        // 1. Sidebar uses official NanaUI SidebarRow (no overlay hit button covering active rows).
         {
             let world = shell.document.context().world();
             let nodes = world.extract_document(shell.document.document());
-            let mut active_sidebar_hits = 0usize;
-            let mut inactive_sidebar_hits = 0usize;
+            let mut sidebar_rows = 0usize;
             for node in &nodes {
-                if !is_button_kind(&node.kind) {
-                    continue;
-                }
-                let Some(style) = world.node_style(node.id) else {
-                    continue;
-                };
-                if style.layout.position != PositionSpec::Absolute
-                    || style.radius != Some(RadiusTier::Md)
+                if matches!(&*node.kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "sidebar-row")
                 {
-                    continue;
-                }
-                let Some(parent_id) = node.parent else {
-                    continue;
-                };
-                let Some(parent_style) = world.node_style(parent_id) else {
-                    continue;
-                };
-                if parent_style.layout.height != Some(LengthSpec::Px(36.0)) {
-                    continue;
-                }
-                if matches!(
-                    parent_style.background,
-                    Some(SemanticColorRole::Selected | SemanticColorRole::Surface)
-                ) {
-                    active_sidebar_hits += 1;
-                    assert!(
-                        style.interaction.hovered.background.is_none(),
-                        "active sidebar hit_btn must not paint opaque hover background"
-                    );
-                    assert!(style.interaction.hovered.background_mix.is_none());
-                    assert!(style.interaction.pressed.background.is_none());
-                    assert!(style.interaction.focused.background.is_none());
-                } else {
-                    inactive_sidebar_hits += 1;
-                    assert_eq!(
-                        style.interaction.hovered.background,
-                        Some(SemanticColorRole::Hover)
-                    );
+                    sidebar_rows += 1;
+                } else if is_button_kind(&node.kind)
+                    && let Some(style) = world.node_style(node.id)
+                    && style.layout.position == PositionSpec::Absolute
+                    && let Some(pid) = node.parent
+                    && matches!(
+                        world.node(pid).map(|n| n.kind),
+                        Some(nana_ui::runtime::NodeKind::Element { tag }) if tag == "sidebar-row"
+                    )
+                {
+                    panic!("SidebarRow must not mount an absolute overlay hit button");
                 }
             }
-            assert_eq!(active_sidebar_hits, 1);
-            assert!(inactive_sidebar_hits >= 3);
+            assert!(
+                sidebar_rows >= 5,
+                "expected 5 SidebarRow nodes in left navigation, got {sidebar_rows}"
+            );
         }
 
         // 2. Poster cover & title hit buttons (Tracking when populated, and Discover).
@@ -4712,29 +4782,23 @@ mod tests {
             .expect("navigate to discover");
         check_posters(&shell, "Discover");
 
-        // 3. Episode row hit buttons in Watch view.
+        // 3. Episode rows in Watch view use NanaUI `ListItem` (`list-item` elements).
         let first_sid = shell.app.catalog.subjects[0].id;
         shell
             .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
             .expect("navigate to watch");
         let world = shell.document.context().world();
         let nodes = world.extract_document(shell.document.document());
-        let mut episode_hits = 0usize;
-        for node in &nodes {
-            if !is_button_kind(&node.kind) {
-                continue;
-            }
-            let Some(style) = world.node_style(node.id) else {
-                continue;
-            };
-            if style.layout.position == PositionSpec::Absolute && style.radius.is_none() {
-                episode_hits += 1;
-                assert!(style.interaction.hovered.background.is_none());
-                assert!(style.interaction.pressed.background.is_none());
-                assert!(style.interaction.focused.background.is_none());
-            }
-        }
-        assert!(episode_hits > 0, "Watch: expected episode row hit_btn");
+        let episode_list_items = nodes
+            .iter()
+            .filter(|node| {
+                matches!(&*node.kind, nana_ui::runtime::NodeKind::Element { tag } if tag == "list-item")
+            })
+            .count();
+        assert!(
+            episode_list_items > 0,
+            "Watch: expected NanaUI ListItem episode rows"
+        );
     }
 
     #[test]
@@ -4827,10 +4891,14 @@ mod tests {
             "top-right pill should assume logged-in sync during startup check: {texts:?}"
         );
         assert!(
+            !texts.iter().any(|t| t == "前往找番发现新番 →"),
+            "must NOT show empty state before startup session check settles"
+        );
+        assert!(
             !texts
                 .iter()
                 .any(|t| t == "登录 Bangumi 账号，开启真实追番同步"),
-            "must NOT show unauthenticated onboarding during startup check"
+            "permanent top banner must never be mounted"
         );
         assert!(
             !texts.iter().any(|t| t == "登录 Bangumi"),
@@ -4874,14 +4942,28 @@ mod tests {
 
         let after_texts = collect_texts(&shell);
         assert!(
-            after_texts
-                .iter()
-                .any(|t| t == "登录 Bangumi 账号，开启真实追番同步"),
-            "unauthenticated onboarding should appear only after SessionMissing"
+            !after_texts.iter().any(|t| t == "正在同步 Bangumi 追番列表…"),
+            "startup placeholder should disappear after SessionMissing"
         );
         assert!(
+            !after_texts
+                .iter()
+                .any(|t| t == "登录 Bangumi 账号，开启真实追番同步"),
+            "permanent top banner must stay removed after SessionMissing"
+        );
+        if shell
+            .app
+            .subjects_in_collection(shell.app.selected_collection_tab)
+            .is_empty()
+        {
+            assert!(
+                after_texts.iter().any(|t| t == "前往找番发现新番 →"),
+                "empty state action should appear once SessionMissing ends startup check: {after_texts:?}"
+            );
+        }
+        assert!(
             after_texts.iter().any(|t| t == "登录 Bangumi"),
-            "disconnected top pill should appear after SessionMissing"
+            "disconnected pill and empty-state login button should appear after SessionMissing"
         );
     }
 
@@ -5518,5 +5600,50 @@ mod tests {
                 "stage center must hit stage_node at {w}x{h}"
             );
         }
+    }
+
+    #[test]
+    fn local_bangumi_merge_prompt_opens_modal_dialog_and_dismisses_cleanly() {
+        let mut app = AninekoApp::default();
+        app.pending_local_bangumi_merge = Some(anineko_app::LocalBangumiMergeSummary {
+            collection_count: 3,
+            watched_episode_count: 14,
+        });
+        let mut shell = AninekoShell::mount(app).expect("mount shell with pending merge");
+        assert!(
+            shell
+                .document
+                .context()
+                .read(shell.merge_dialog, |d| d.open)
+                .expect("read merge dialog"),
+            "pending_local_bangumi_merge should open the modal merge dialog on mount"
+        );
+        assert_eq!(
+            shell
+                .document
+                .context()
+                .world()
+                .overlay_host(shell.overlay_host.stable_id())
+                .and_then(|state| state.active),
+            Some(shell.merge_dialog.stable_id())
+        );
+
+        let before_remounts = shell.page_remount_count;
+        shell
+            .apply_action(AppAction::DismissLocalBangumiMerge)
+            .expect("dismiss merge dialog");
+        assert!(shell.app.pending_local_bangumi_merge.is_none());
+        assert!(
+            !shell
+                .document
+                .context()
+                .read(shell.merge_dialog, |d| d.open)
+                .expect("read merge dialog"),
+            "dismissing merge prompt must close the modal merge dialog"
+        );
+        assert_eq!(
+            shell.page_remount_count, before_remounts,
+            "dismissing merge dialog must not remount the active tracking page"
+        );
     }
 }

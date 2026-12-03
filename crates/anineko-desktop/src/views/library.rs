@@ -18,35 +18,31 @@ use anineko_app::{
     AninekoApp, AppAction, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
     LocalLibraryViewMode, LocalMediaItem, compact_display_path, format_bytes, format_ep,
 };
-use nana_ui::runtime::view::{self, IntoView};
+use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ContentFit, ControlSize, IconButton, IconGlyph, JustifySpec, LengthSpec,
-    NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
+    Activate, AlignSpec, Chip, ChipDismissed, ContentFit, ControlSize, FlexWrap, IconGlyph,
+    JustifySpec, LengthSpec, NodeStyle, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes,
+    ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
 };
-use nana_ui::theme::{TextWeight, TypeRole};
-use nana_ui::{ButtonKind, ThemeAppearance};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, full_pill_radii,
-    icon_medallion, subtle_row, surface_panel,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, subtle_row,
+    surface_card,
 };
 use crate::design::{
-    CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
-    VIDEO_ICON, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
-    secondary_button, styled_text,
+    FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON, VIDEO_ICON,
+    apply_media_emerald_badge_style, apply_media_scrim_style, meta_text, muted_text, on_media_text,
+    primary_button, quiet_badge, secondary_button, styled_text,
 };
-use crate::shell::resolve_theme;
 use crate::textures::poster_slot;
-use crate::theme::paint_rgba;
 use crate::views::{
     poster_art_frame, poster_hit_button, poster_rows, poster_title_hit_button, send_action,
 };
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    let is_dark = resolve_theme(app.settings.theme) == ThemeAppearance::Dark;
     let top_bar = build_top_bar(app);
-    let user_dirs_strip = build_user_dirs_strip(app, is_dark);
+    let user_dirs_strip = build_user_dirs_strip(app);
 
     let groups = app.filtered_local_library_groups();
     let files = app.filtered_local_media_items();
@@ -56,24 +52,22 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     } else {
         match app.library_view_mode {
             LocalLibraryViewMode::PosterGrid => {
-                let tiles = groups
-                    .iter()
-                    .map(|group| local_poster_tile(group, is_dark))
-                    .collect();
+                let tiles = groups.iter().map(local_poster_tile).collect();
                 poster_rows(tiles, 5, 18.0, 22.0)
             }
             LocalLibraryViewMode::FileList => build_file_list(&files),
         }
     };
 
-    let body = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Stretch;
-        l.padding_left = Some(LengthSpec::Px(24.0));
-        l.padding_right = Some(LengthSpec::Px(24.0));
-        l.padding_top = Some(LengthSpec::Px(10.0));
-        l.padding_bottom = Some(LengthSpec::Px(28.0));
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
+    let body = view::widget(
+        Stack::column(0.0)
+            .padding_step(SpacingStep::Page, SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
     .children((content,));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("本地库列表");
@@ -125,28 +119,10 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
     );
 
     let mut add_btn = primary_button("添加本地目录", ControlSize::Small).icon(PLUS_ICON);
-    add_btn.style.radius = Some(RadiusTier::Full);
-    {
-        let l = Arc::make_mut(&mut add_btn.style.layout);
-        l.height = Some(LengthSpec::Px(34.0));
-        l.min_height = Some(LengthSpec::Px(34.0));
-        l.padding_left = Some(LengthSpec::Px(13.0));
-        l.padding_right = Some(LengthSpec::Px(14.0));
-        l.flex_shrink = Some(0.0);
-        l.white_space = WhiteSpaceSpec::Nowrap;
-    }
+    Arc::make_mut(&mut add_btn.style.layout).flex_shrink = Some(0.0);
 
     let mut rescan_btn = secondary_button("重新扫描", ControlSize::Small).icon(REFRESH_ICON);
-    rescan_btn.style.radius = Some(RadiusTier::Full);
-    {
-        let l = Arc::make_mut(&mut rescan_btn.style.layout);
-        l.height = Some(LengthSpec::Px(34.0));
-        l.min_height = Some(LengthSpec::Px(34.0));
-        l.padding_left = Some(LengthSpec::Px(12.0));
-        l.padding_right = Some(LengthSpec::Px(13.0));
-        l.flex_shrink = Some(0.0);
-        l.white_space = WhiteSpaceSpec::Nowrap;
-    }
+    Arc::make_mut(&mut rescan_btn.style.layout).flex_shrink = Some(0.0);
 
     let mode_capsule = capsule_tab_bar(vec![
         CapsuleTabItem {
@@ -173,10 +149,14 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
         },
     ]);
 
-    let right_controls = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let right_controls = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingRole::Cluster)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((
         view::widget(add_btn).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, AppAction::OpenAddLibraryDialog);
@@ -187,22 +167,14 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
         mode_capsule,
     ));
 
-    let top_bar_padding_bottom = if app.settings.user_library_dirs.is_empty() {
-        12.0
-    } else {
-        10.0
-    };
-
     view::widget(
-        Stack::row(12.0)
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .padding_step(SpacingStep::Page, SpacingStep::Md)
             .width(LengthSpec::Fill)
-            .with_layout(move |l| {
+            .with_layout(|l| {
                 l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(24.0));
-                l.padding_right = Some(LengthSpec::Px(24.0));
-                l.padding_top = Some(LengthSpec::Px(16.0));
-                l.padding_bottom = Some(LengthSpec::Px(top_bar_padding_bottom));
                 l.flex_shrink = Some(0.0);
             }),
     )
@@ -210,92 +182,46 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
-fn build_user_dirs_strip(app: &AninekoApp, is_dark: bool) -> Option<view::AnyView> {
+fn build_user_dirs_strip(app: &AninekoApp) -> Option<view::AnyView> {
     if app.settings.user_library_dirs.is_empty() {
         return None;
     }
 
-    let strip =
-        view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.padding_left = Some(LengthSpec::Px(24.0));
-            l.padding_right = Some(LengthSpec::Px(24.0));
-            l.padding_bottom = Some(LengthSpec::Px(12.0));
-            l.min_width = Some(LengthSpec::Px(0.0));
-            l.flex_shrink = Some(0.0);
-            l.overflow_x = OverflowSpec::Hidden;
-        }))
-        .with(|row| {
-            for dir in &app.settings.user_library_dirs {
-                let dir_for_remove = dir.clone();
-                let display = compact_display_path(dir, 30);
-
-                let icon = view::widget(IconGlyph::new(FOLDER_OPEN_ICON).size(14.0).style(
-                    NodeStyle {
-                        foreground: Some(SemanticColorRole::Success),
-                        ..NodeStyle::default()
-                    },
-                ));
-                let mut text = styled_text(
-                    display,
-                    TypeRole::Meta,
-                    TextWeight::Medium,
-                    Some(SemanticColorRole::Text),
-                    Some(1),
-                );
-                Arc::make_mut(&mut text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-
-                let mut remove_btn = IconButton::new(CLOSE_ICON, "移除本地目录")
-                    .kind(ButtonKind::Ghost)
-                    .size(ControlSize::Small)
-                    .with_tooltip("仅从本地库索引移除（不删除磁盘文件）");
-                remove_btn.icon_size = Some(12.0);
-                remove_btn.style.radius = Some(RadiusTier::Full);
-                remove_btn.style.foreground = Some(SemanticColorRole::Muted);
-                {
-                    let l = Arc::make_mut(&mut remove_btn.style.layout);
-                    l.width = Some(LengthSpec::Px(20.0));
-                    l.min_width = Some(LengthSpec::Px(20.0));
-                    l.height = Some(LengthSpec::Px(20.0));
-                    l.min_height = Some(LengthSpec::Px(20.0));
-                    l.paint.border_radii = Some(full_pill_radii());
-                }
-
-                let pill_bg = if is_dark {
-                    paint_rgba([0.06, 0.72, 0.50, 0.14])
-                } else {
-                    paint_rgba([0.06, 0.72, 0.50, 0.12])
-                };
-
-                let dir_pill = view::widget(
-                    Stack::row(6.0)
-                        .radius(RadiusTier::Full)
-                        .border(SemanticColorRole::BorderSoft, 1.0)
-                        .with_layout(move |l| {
-                            l.height = Some(LengthSpec::Px(28.0));
-                            l.padding_left = Some(LengthSpec::Px(10.0));
-                            l.padding_right = Some(LengthSpec::Px(5.0));
-                            l.align_items = AlignSpec::Center;
-                            l.flex_shrink = Some(0.0);
-                            l.paint_colors.background = Some(pill_bg);
-                        }),
+    let strip = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Page, SpacingStep::Xs)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .with(|row| {
+        for dir in &app.settings.user_library_dirs {
+            let dir_for_remove = dir.clone();
+            let display = compact_display_path(dir, 30);
+            row.add(
+                view::widget(
+                    Chip::new(display)
+                        .dismissible(true)
+                        .close_label("移除本地目录")
+                        .size(ControlSize::Small),
                 )
-                .children((
-                    icon,
-                    view::widget(text),
-                    view::widget(remove_btn).on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, AppAction::RemoveUserLibraryPath(dir_for_remove.clone()));
-                    }),
-                ));
-                row.add(dir_pill);
-            }
-        })
-        .into_any();
+                .on_cx::<ChipDismissed>(move |_, _, cx| {
+                    send_action(cx, AppAction::RemoveUserLibraryPath(dir_for_remove.clone()));
+                }),
+            );
+        }
+    })
+    .into_any();
 
     Some(strip)
 }
 
-fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView {
+fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     let first_ep = group.episodes.first();
     let play_subject_id = group.subject_id;
     let play_title = group.title.clone();
@@ -368,7 +294,7 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
         .into_any()
     };
 
-    // Top-right origin badge: soft azure for 已缓存, soft emerald for 本地添加
+    // Top-right origin badge: soft azure for 已缓存, dark emerald scrim + OnMedia for 本地添加
     let origin_badge = match group.origin {
         LocalLibraryOrigin::Cached => {
             let mut label = styled_text(
@@ -381,57 +307,32 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
             Arc::make_mut(&mut label.style.layout).white_space = WhiteSpaceSpec::Nowrap;
             view::widget(
                 Stack::row(0.0)
+                    .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
                     .radius(RadiusTier::Full)
                     .surface(SemanticColorRole::Selected)
                     .with_layout(|l| {
                         l.position = PositionSpec::Absolute;
                         l.offset_top = Some(LengthSpec::Px(8.0));
                         l.offset_right = Some(LengthSpec::Px(8.0));
-                        l.padding_left = Some(LengthSpec::Px(9.0));
-                        l.padding_right = Some(LengthSpec::Px(9.0));
-                        l.padding_top = Some(LengthSpec::Px(2.0));
-                        l.padding_bottom = Some(LengthSpec::Px(2.0));
                         l.pointer_events = Some(PointerEventsSpec::None);
                     }),
             )
             .children((view::widget(label),))
         }
         LocalLibraryOrigin::UserAdded => {
-            let bg = if is_dark {
-                paint_rgba([0.07, 0.24, 0.19, 0.94])
-            } else {
-                paint_rgba([0.82, 0.98, 0.90, 0.96])
-            };
-            let fg = if is_dark {
-                paint_rgba([0.43, 0.91, 0.72, 1.0])
-            } else {
-                paint_rgba([0.02, 0.37, 0.27, 1.0])
-            };
-            let mut label =
-                styled_text("本地添加", TypeRole::Meta, TextWeight::Bold, None, Some(1));
-            {
-                let l = Arc::make_mut(&mut label.style.layout);
-                l.white_space = WhiteSpaceSpec::Nowrap;
-                l.paint_colors.color = Some(fg);
-            }
-            view::widget(
-                Stack::row(0.0)
-                    .radius(RadiusTier::Full)
-                    .with_layout(move |l| {
-                        l.position = PositionSpec::Absolute;
-                        l.offset_top = Some(LengthSpec::Px(8.0));
-                        l.offset_right = Some(LengthSpec::Px(8.0));
-                        l.padding_left = Some(LengthSpec::Px(9.0));
-                        l.padding_right = Some(LengthSpec::Px(9.0));
-                        l.padding_top = Some(LengthSpec::Px(2.0));
-                        l.padding_bottom = Some(LengthSpec::Px(2.0));
-                        l.border_width = Some(1.0);
-                        l.pointer_events = Some(PointerEventsSpec::None);
-                        l.paint_colors.background = Some(bg);
-                        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.16]));
-                    }),
-            )
-            .children((view::widget(label),))
+            let mut label = on_media_text("本地添加", TypeRole::Meta, TextWeight::Bold, Some(1));
+            Arc::make_mut(&mut label.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+            let badge = Stack::row(0.0)
+                .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+                .radius(RadiusTier::Full)
+                .with_layout(|l| {
+                    l.position = PositionSpec::Absolute;
+                    l.offset_top = Some(LengthSpec::Px(8.0));
+                    l.offset_right = Some(LengthSpec::Px(8.0));
+                    l.pointer_events = Some(PointerEventsSpec::None);
+                    apply_media_emerald_badge_style(l);
+                });
+            view::widget(badge).children((view::widget(label),))
         }
     };
 
@@ -447,20 +348,17 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
         Some(1),
     );
     Arc::make_mut(&mut bottom_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-    let bottom_pill = view::widget(Stack::row(0.0).radius(RadiusTier::Full).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_bottom = Some(LengthSpec::Px(8.0));
-        l.offset_left = Some(LengthSpec::Px(8.0));
-        l.padding_left = Some(LengthSpec::Px(9.0));
-        l.padding_right = Some(LengthSpec::Px(9.0));
-        l.padding_top = Some(LengthSpec::Px(2.0));
-        l.padding_bottom = Some(LengthSpec::Px(2.0));
-        l.border_width = Some(1.0);
-        l.pointer_events = Some(PointerEventsSpec::None);
-        l.paint_colors.background = Some(paint_rgba([0.05, 0.07, 0.10, 0.78]));
-        l.paint_colors.border = Some(paint_rgba([1.0, 1.0, 1.0, 0.16]));
-    }))
-    .children((view::widget(bottom_text),));
+    let bottom_stack = Stack::row(0.0)
+        .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+        .radius(RadiusTier::Full)
+        .with_layout(|l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_bottom = Some(LengthSpec::Px(8.0));
+            l.offset_left = Some(LengthSpec::Px(8.0));
+            l.pointer_events = Some(PointerEventsSpec::None);
+            apply_media_scrim_style(l, 0.80, 0.16);
+        });
+    let bottom_pill = view::widget(bottom_stack).children((view::widget(bottom_text),));
 
     let poster_hit = poster_hit_button();
 
@@ -533,107 +431,115 @@ fn local_poster_tile(group: &LocalLibraryGroup, is_dark: bool) -> view::AnyView 
 }
 
 fn build_file_list(files: &[&LocalMediaItem]) -> view::AnyView {
-    view::widget(surface_panel(6.0).with_layout(|l| {
-        l.padding_left = Some(LengthSpec::Px(12.0));
-        l.padding_right = Some(LengthSpec::Px(12.0));
-        l.padding_top = Some(LengthSpec::Px(12.0));
-        l.padding_bottom = Some(LengthSpec::Px(12.0));
-    }))
-    .with(|list| {
-        for item in files {
-            let sid = item.subject_id;
-            let title = item.title.clone();
-            let ep_num = item.episode_number;
-            let path = item.path.clone();
+    view::widget(surface_card(SpacingStep::Sm))
+        .with(|list| {
+            for item in files {
+                let sid = item.subject_id;
+                let title = item.title.clone();
+                let ep_num = item.episode_number;
+                let path = item.path.clone();
 
-            let origin_pill = match item.origin {
-                LocalLibraryOrigin::Cached => accent_pill_badge("已缓存", false),
-                LocalLibraryOrigin::UserAdded => emerald_pill_badge("本地添加"),
-            };
+                let origin_pill = match item.origin {
+                    LocalLibraryOrigin::Cached => accent_pill_badge("已缓存", false),
+                    LocalLibraryOrigin::UserAdded => emerald_pill_badge("本地添加"),
+                };
 
-            let ep_tag = quiet_badge(
-                format!("第 {} 话", format_ep(item.episode_number)),
-                SemanticColorRole::Surface,
-                SemanticColorRole::Text,
-            );
+                let ep_tag = quiet_badge(
+                    format!("第 {} 话", format_ep(item.episode_number)),
+                    SemanticColorRole::Surface,
+                    SemanticColorRole::Text,
+                );
 
-            let tags_row = view::widget(Stack::row(6.0).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }))
-            .with(|tags| {
-                if let Some(res) = &item.resolution {
-                    tags.add(quiet_badge(
-                        res,
-                        SemanticColorRole::Surface,
-                        SemanticColorRole::Muted,
-                    ));
-                }
-                if let Some(codec) = &item.codec {
-                    tags.add(quiet_badge(
-                        codec,
-                        SemanticColorRole::Surface,
-                        SemanticColorRole::Muted,
-                    ));
-                }
-                if let Some(group) = &item.fansub_group {
-                    tags.add(quiet_badge(
-                        group,
-                        SemanticColorRole::Surface,
-                        SemanticColorRole::Muted,
-                    ));
-                }
-            });
+                let tags_row = view::widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                            l.flex_shrink = Some(0.0);
+                        }),
+                )
+                .with(|tags| {
+                    if let Some(res) = &item.resolution {
+                        tags.add(quiet_badge(
+                            res,
+                            SemanticColorRole::Surface,
+                            SemanticColorRole::Muted,
+                        ));
+                    }
+                    if let Some(codec) = &item.codec {
+                        tags.add(quiet_badge(
+                            codec,
+                            SemanticColorRole::Surface,
+                            SemanticColorRole::Muted,
+                        ));
+                    }
+                    if let Some(group) = &item.fansub_group {
+                        tags.add(quiet_badge(
+                            group,
+                            SemanticColorRole::Surface,
+                            SemanticColorRole::Muted,
+                        ));
+                    }
+                });
 
-            let mut title_text = styled_text(
-                &item.title,
-                TypeRole::Body,
-                TextWeight::Semibold,
-                None,
-                Some(1),
-            );
-            Arc::make_mut(&mut title_text.style.layout).flex_shrink = Some(1.0);
+                let mut title_text = styled_text(
+                    &item.title,
+                    TypeRole::Body,
+                    TextWeight::Semibold,
+                    None,
+                    Some(1),
+                );
+                Arc::make_mut(&mut title_text.style.layout).flex_shrink = Some(1.0);
 
-            let mut size_text = meta_text(format_bytes(item.size_bytes), SemanticColorRole::Muted);
-            Arc::make_mut(&mut size_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+                let mut size_text =
+                    meta_text(format_bytes(item.size_bytes), SemanticColorRole::Muted);
+                Arc::make_mut(&mut size_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-            let mut path_text = muted_text(compact_display_path(&item.path, 38));
-            Arc::make_mut(&mut path_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+                let mut path_text = muted_text(compact_display_path(&item.path, 38));
+                Arc::make_mut(&mut path_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-            let left_block = view::widget(Stack::row(10.0).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_grow = Some(1.0);
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }))
-            .children((origin_pill, view::widget(title_text), ep_tag, tags_row));
+                let left_block = view::widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Md)
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                            l.flex_grow = Some(1.0);
+                            l.min_width = Some(LengthSpec::Px(0.0));
+                        }),
+                )
+                .children((origin_pill, view::widget(title_text), ep_tag, tags_row));
 
-            let right_block = view::widget(Stack::row(12.0).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }))
-            .children((
-                view::widget(size_text),
-                view::widget(path_text),
-                view::widget(primary_button("播放", ControlSize::Small).icon(PLAY_ICON))
-                    .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(
-                            cx,
-                            AppAction::PlayLocalFile {
-                                subject_id: sid,
-                                title: title.clone(),
-                                episode_number: ep_num,
-                                path: path.clone(),
-                            },
-                        );
-                    }),
-            ));
+                let right_block = view::widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Md)
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                            l.flex_shrink = Some(0.0);
+                        }),
+                )
+                .children((
+                    view::widget(size_text),
+                    view::widget(path_text),
+                    view::widget(primary_button("播放", ControlSize::Small).icon(PLAY_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(
+                                cx,
+                                AppAction::PlayLocalFile {
+                                    subject_id: sid,
+                                    title: title.clone(),
+                                    episode_number: ep_num,
+                                    path: path.clone(),
+                                },
+                            );
+                        }),
+                ));
 
-            let row =
-                view::widget(subtle_row(14.0, 14.0, 10.0)).children((left_block, right_block));
-            list.add(row);
-        }
-    })
-    .into_any()
+                let row = view::widget(subtle_row(SpacingStep::Lg, SpacingStep::Md, SpacingStep::Sm))
+                    .children((left_block, right_block));
+                list.add(row);
+            }
+        })
+        .into_any()
 }
 
 fn build_empty_state(app: &AninekoApp) -> view::AnyView {
@@ -650,15 +556,19 @@ fn build_empty_state(app: &AninekoApp) -> view::AnyView {
         LocalLibraryFilter::All => "你可以缓存番剧或直接添加本地动画文件夹",
     };
 
-    let buttons = view::widget(Stack::row(10.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-    }))
+    let buttons = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingRole::Buttons)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+            }),
+    )
     .with(|row| {
         row.add(
             view::widget(primary_button("添加本地目录", ControlSize::Small).icon(PLUS_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenAddLibraryDialog);
-            }),
+                    send_action(cx, AppAction::OpenAddLibraryDialog);
+                }),
         );
         if app.library_filter != LocalLibraryFilter::All {
             row.add(
@@ -671,29 +581,9 @@ fn build_empty_state(app: &AninekoApp) -> view::AnyView {
         }
     });
 
-    view::widget(surface_panel(12.0).with_layout(|l| {
-        l.padding_top = Some(LengthSpec::Px(56.0));
-        l.padding_bottom = Some(LengthSpec::Px(56.0));
-        l.padding_left = Some(LengthSpec::Px(24.0));
-        l.padding_right = Some(LengthSpec::Px(24.0));
-        l.align_items = AlignSpec::Center;
-    }))
-    .children((
-        icon_medallion(
-            FOLDER_OPEN_ICON,
-            SemanticColorRole::Selected,
-            SemanticColorRole::AccentOnSoft,
-            48.0,
-        ),
-        view::widget(styled_text(
-            heading,
-            TypeRole::Section,
-            TextWeight::Semibold,
-            None,
-            Some(1),
-        )),
-        view::widget(muted_text(subtitle)),
-        buttons,
-    ))
-    .into_any()
+    empty_state(heading)
+        .message(subtitle)
+        .icon(FOLDER_OPEN_ICON)
+        .action(buttons)
+        .into_any()
 }

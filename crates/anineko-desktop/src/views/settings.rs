@@ -8,13 +8,13 @@ use anineko_core::{
     ThemePreference, WindowMaterialPreference, resolve_system_proxy_url,
 };
 use nana_ui::runtime::view::{
-    self, IntoView, group_row, select, settings_group, settings_row, signal, switch,
+    self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, LengthSpec, ScrollAxes, ScrollView, SelectChanged,
+    Activate, AlignSpec, ControlSize, FlexWrap, LengthSpec, ScrollAxes, ScrollView, SelectChanged,
     SelectOption, SemanticColorRole, Stack, TextChanged, TextInput, ToggleChanged,
 };
-use nana_ui::theme::{TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
     CapsuleTabItem, accent_icon_glyph, accent_pill_badge, capsule_tab_bar, emerald_pill_badge,
@@ -91,28 +91,32 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         } else {
             "立即同步"
         };
-        let controls = view::widget(Stack::row(8.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
+        let controls = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }),
+        )
         .children((
             view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::SyncBangumiCollections);
-            }),
+                    send_action(cx, AppAction::SyncBangumiCollections);
+                }),
             view::widget(secondary_button("账号管理", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| {
                     send_action(cx, AppAction::OpenBangumiAccountDialog);
                 },
             ),
         ));
-        group_row(
+        group_row_on_line(
             settings_row("Bangumi 账号同步")
                 .hint(Some(Arc::from(hint_text)))
                 .control(controls),
         )
     } else if app.bangumi_session_checking {
-        group_row(
+        group_row_on_line(
             settings_row("Bangumi 账号同步")
                 .hint(Some(Arc::from(
                     "正在检查 Windows 凭据管理器中的已保存令牌并同步追番状态…",
@@ -124,7 +128,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AppAction::OpenBangumiAccountDialog);
             });
-        group_row(
+        group_row_on_line(
             settings_row("Bangumi 账号同步")
                 .hint(Some(Arc::from(
                     "未登录 · 支持 Personal Access Token 或 OAuth2，凭据保存在 Windows 凭据管理器",
@@ -136,14 +140,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let appearance_group = settings_group(
         Some("外观主题与 Windows 原生材质".into()),
         vec![
-            group_row(
+            group_row_on_line(
                 settings_row("色彩主题")
                     .hint(Some(Arc::from(
                         "切换 Anineko NanaDesign（Fluent 2 × Halo）浅色 / 深色外观，所有控件与海报即时适配",
                     )))
                     .control(theme_pills),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("窗口背景材质")
                     .hint(Some(Arc::from(
                         "支持 Windows 11 原生 Mica / Acrylic 壳层半透明材质，或切换纯色不透明以获得零透明开销呈现",
@@ -152,8 +156,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             ),
             bangumi_row,
         ],
-    )
-    .inset();
+    );
 
     // 2. Pure-Rust Download Engine & Dual-Zone Storage Group
     let hardlink_sig = signal(app.settings.download.auto_hardlink_on_complete);
@@ -225,24 +228,26 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let download_group = settings_group(
         Some("纯 Rust 下载引擎 (librqbit) 与双域存储".into()),
         vec![
-            group_row(
+            group_row_on_line(
                 settings_row("永久媒体库根目录")
                     .hint(Some(Arc::from(perm_dir)))
+                    .hint_is_path(true)
                     .control(perm_controls),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("边下边播临时流缓存目录")
                     .hint(Some(Arc::from(cache_dir)))
+                    .hint_is_path(true)
                     .control(cache_controls),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("临时流缓存配额 (LRU)")
                     .hint(Some(Arc::from(
                         "超出配额时按 LRU 自动淘汰未保护的临时流缓存，不影响永久媒体库；更改目录立即生效并自动保存（已有任务保留原路径）",
                     )))
                     .control(quota_select),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("重置默认存储位置")
                     .hint(Some(Arc::from(format!(
                         "恢复至应用默认目录：{}",
@@ -250,7 +255,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     ))))
                     .control(reset_dirs_btn),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("下载完成自动创建 NTFS 硬链接")
                     .hint(Some(Arc::from(
                         "同卷调用 CreateHardLinkW 归档，原始做种文件零移动、零双倍占用",
@@ -259,7 +264,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         |_, ev, cx| send_action(cx, AppAction::SetAutoHardlink(ev.checked)),
                     )),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("启用 DHT 与 UPnP 节点发现")
                     .hint(Some(Arc::from(
                         "纯 Rust librqbit 分布式节点网络，提升冷门番剧连接速度",
@@ -273,8 +278,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     ),
             ),
         ],
-    )
-    .inset();
+    );
 
     // 3. DX12 Player & Video Enhancement Group (VSR + Auto HDR)
     let dx12_sig = signal(app.settings.player.prefer_dx12_zero_copy);
@@ -495,7 +499,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let player_group = settings_group(
         Some("Windows DX12 播放器管线 (libmpv · RTX VSR · Auto HDR)".into()),
         vec![
-            group_row(
+            group_row_on_line(
                 settings_row("DX12 / ANGLE 零拷贝视频呈现")
                     .hint(Some(Arc::from(
                         "将 libmpv 渲染帧直通 HostTexture，不支持时自动回退 CPU 上传",
@@ -508,14 +512,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                             }),
                     ),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("默认播放倍速")
                     .hint(Some(Arc::from(
                         "新开剧集时自动应用默认倍速（播放页支持 0.5x–2.0x 与快捷键即时切换）",
                     )))
                     .control(speed_pills),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("播完自动连播下一话")
                     .hint(Some(Arc::from(
                         "单集结束时弹出 5 秒倒计时悬浮条，支持取消或立即播放下一话",
@@ -524,7 +528,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         |_, ev, cx| send_action(cx, AppAction::SetAutoPlayNext(ev.checked)),
                     )),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("达到阈值自动点格子（标为已看）")
                     .hint(Some(Arc::from(
                         "播放进度达到设定百分比时自动标记本话为已看（同步云端或本地进度）",
@@ -533,31 +537,31 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         |_, ev, cx| send_action(cx, AppAction::SetAutoMarkWatched(ev.checked)),
                     )),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("自动点格子进度阈值")
                     .hint(Some(Arc::from("推荐 85%：避开片尾曲与下集预告干扰")))
                     .control(threshold_pills),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("硬件与显示器能力检测")
                     .hint(Some(Arc::from(capability_hint)))
                     .control(capability_badges),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("超分辨率（NVIDIA RTX VSR / Anime4K / 高质量缩放）")
                     .hint(Some(Arc::from(
                         "支持 NVIDIA RTX D3D11 VSR、Anime4K GLSL 着色器与高质量缩放，不兼容时自动安全回退",
                     )))
                     .control(vsr_pills),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("Anime4K 着色器预设")
                     .hint(Some(Arc::from(
                         "仅在超分辨率选择「Anime4K GLSL」时注入 libmpv GLSL 着色器管线",
                     )))
                     .control(anime4k_preset_pills),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("自动跳过 OP / ED")
                     .hint(Some(Arc::from(
                         "优先使用 MKV 章节与 AniSkip 社区时间轴，检测到 OP/ED 区间后自动跳转（快捷键 K 手动跳过）",
@@ -566,21 +570,21 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         |_, ev, cx| send_action(cx, AppAction::SetAutoSkipOpEd(ev.checked)),
                     )),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("无章节/数据时固定跳过时长")
                     .hint(Some(Arc::from(
                         "当剧集缺少章节与 AniSkip 数据时按固定秒数提供「跳过片头」能力",
                     )))
                     .control(fixed_skip_pills),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("VSR 锐化等级 (1–4)")
                     .hint(Some(Arc::from(
                         "L1 柔和 · L2 均衡（推荐）· L3 清晰 · L4 极致，实时同步至 libmpv 管线",
                     )))
                     .control(vsr_level_pills),
             ),
-            group_row(
+            group_row_on_line(
                 settings_row("自动 HDR / 色调映射")
                     .hint(Some(Arc::from(
                         "自动检测显示 HDR 能力，支持直通或 BT.2446a 色调映射",
@@ -588,8 +592,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     .control(hdr_pills),
             ),
         ],
-    )
-    .inset();
+    );
 
     // Network Proxy Settings Group
     let proxy = &app.settings.proxy;
@@ -648,7 +651,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         )
     };
 
-    let mut proxy_rows = vec![group_row(
+    let mut proxy_rows = vec![group_row_on_line(
         settings_row("全局网络代理模式")
             .hint(Some(Arc::from(match proxy.mode {
                 ProxyMode::Direct => {
@@ -665,7 +668,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     if proxy.mode == ProxyMode::System {
         let sys_label =
             resolve_system_proxy_url().unwrap_or_else(|| "当前系统未启用 HTTP 代理".into());
-        proxy_rows.push(group_row(
+        proxy_rows.push(group_row_on_line(
             settings_row("检测到的 Windows 系统代理")
                 .hint(Some(Arc::from("修改系统设置后可重新点击「系统代理」刷新")))
                 .control(quiet_badge(
@@ -695,7 +698,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }),
             },
         ]);
-        proxy_rows.push(group_row(settings_row("代理协议").control(proto_pills)));
+        proxy_rows.push(group_row_on_line(settings_row("代理协议").control(proto_pills)));
 
         let host_sig = signal(proxy.host.clone());
         let port_sig = signal(proxy.port.to_string());
@@ -717,12 +720,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .on_cx::<TextChanged>(|_, ev, cx| {
             send_action(cx, AppAction::SetProxyPort(ev.value.as_str().to_owned()));
         });
-        let host_port_controls = view::widget(Stack::row(8.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.width = Some(LengthSpec::Px(260.0));
-        }))
+        let host_port_controls = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.width = Some(LengthSpec::Px(260.0));
+                }),
+        )
         .children((host_input, port_input));
-        proxy_rows.push(group_row(
+        proxy_rows.push(group_row_on_line(
             settings_row("代理服务器地址与端口")
                 .hint(Some(Arc::from("例如 127.0.0.1 与 7890")))
                 .control(host_port_controls),
@@ -754,17 +761,21 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 AppAction::SetProxyPassword(ev.value.as_str().to_owned()),
             );
         });
-        let auth_controls = view::widget(Stack::row(8.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.width = Some(LengthSpec::Px(260.0));
-        }))
+        let auth_controls = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.width = Some(LengthSpec::Px(260.0));
+                }),
+        )
         .children((user_input, pass_input));
-        proxy_rows.push(group_row(
+        proxy_rows.push(group_row_on_line(
             settings_row("代理认证（可选）").control(auth_controls),
         ));
     }
 
-    proxy_rows.push(group_row(
+    proxy_rows.push(group_row_on_line(
         settings_row("BT 下载引擎走 SOCKS5 代理")
             .hint(Some(Arc::from(
                 "仅当配置为 SOCKS5 代理时向 librqbit 传递出站代理（本地流网关始终直连）",
@@ -777,34 +788,43 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     }),
             ),
     ));
-    proxy_rows.push(group_row(
+    proxy_rows.push(group_row_on_line(
         settings_row("代理连通性探测")
             .hint(Some(Arc::from(
                 "向 Bangumi API 发起轻量探测以验证当前代理设置是否畅通",
             )))
             .control(
-                view::widget(Stack::row(8.0).with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                }))
+                view::widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingRole::Cluster)
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                        }),
+                )
                 .children((test_status, test_btn)),
             ),
     ));
 
-    let proxy_group = settings_group(Some("网络代理与连接探测".into()), proxy_rows).inset();
+    let proxy_group = settings_group(Some("网络代理与连接探测".into()), proxy_rows);
 
     // 4. Streaming & Animeko-Compatible Data Sources Group
-    let source_toolbar = view::widget(Stack::row(6.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let source_toolbar = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingRole::Buttons)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
+    )
     .children((
         view::widget(primary_button("导入 Animeko 订阅", ControlSize::Small).icon(LINK_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-            send_action(
-                cx,
-                AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
-            );
-        }),
+                send_action(
+                    cx,
+                    AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                );
+            }),
         view::widget(secondary_button("导入规则 JSON", ControlSize::Small)).on_cx::<Activate>(
             |_, _, cx| {
                 send_action(cx, AppAction::OpenSourceDialog(SourceDialogTab::RuleJson));
@@ -812,15 +832,15 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ),
         view::widget(secondary_button("本地 .json", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-            cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
-        }),
+                cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
+            }),
         view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-            send_action(
-                cx,
-                AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
-            );
-        }),
+                send_action(
+                    cx,
+                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+                );
+            }),
         view::widget(secondary_button("刷新订阅", ControlSize::Small).icon(REFRESH_ICON))
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AppAction::RefreshAllSourceSubscriptions);
@@ -866,21 +886,22 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     }),));
 
     let mut source_rows = vec![
-        group_row(
+        group_row_on_line(
             settings_row("导入与添加数据源")
                 .hint(Some(Arc::from(
                     "兼容 Animeko 订阅（web-selector / json-api / rss）、Kazumi 规则、Jellyfin/Emby/WebDAV/Alist、HTTP API 与 Mikan/DMHY",
                 )))
+                .stacked(true)
                 .control(source_toolbar),
         ),
-        group_row(
+        group_row_on_line(
             settings_row("首选字幕组（逗号分隔）")
                 .hint(Some(Arc::from(
                     "命中首选字幕组的数据源会在选集评分排序时获得优先加分",
                 )))
                 .control(pref_fansub_input),
         ),
-        group_row(
+        group_row_on_line(
             settings_row("首选字幕语言（逗号分隔）")
                 .hint(Some(Arc::from(
                     "例如 CHS / CHT / JP，影响默认自动选源与排名权重",
@@ -906,10 +927,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             accent_pill_badge("待同步", false)
         };
 
-        let controls = view::widget(Stack::row(6.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
+        let controls = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingRole::Cluster)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }),
+        )
         .children((
             status_badge,
             view::widget(secondary_button("刷新", ControlSize::Small)).on_cx::<Activate>(
@@ -941,7 +966,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }),
         ));
 
-        source_rows.push(group_row(
+        source_rows.push(group_row_on_line(
             settings_row(format!("订阅 · {}", sub.name))
                 .hint(Some(Arc::from(sub.url.as_str())))
                 .control(controls),
@@ -964,10 +989,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             format!("本地/自定义配置 · ID: {}", src.id)
         };
 
-        let controls = view::widget(Stack::row(6.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
+        let controls = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingRole::Cluster)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }),
+        )
         .children((
             kind_badge,
             tier_badge,
@@ -989,7 +1018,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }),
         ));
 
-        source_rows.push(group_row(
+        source_rows.push(group_row_on_line(
             settings_row(src.name.clone())
                 .hint(Some(Arc::from(hint_text)))
                 .control(controls),
@@ -999,13 +1028,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let sources_group = settings_group(
         Some("流媒体数据源管理（Animeko 协议 · Kazumi · 自建库 · RSS）".into()),
         source_rows,
-    )
-    .inset();
+    );
 
-    let save_bar = view::widget(Stack::row(12.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.padding_top = Some(LengthSpec::Px(4.0));
-    }))
+    let save_bar = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.padding_top = Some(LengthSpec::Px(4.0));
+            }),
+    )
     .children((
         view::widget(primary_button("原子保存设置到磁盘", ControlSize::Medium))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::SaveSettings)),
@@ -1015,9 +1047,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ))),
     ));
 
-    let header = view::widget(Stack::row(10.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-    }))
+    let header = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+            }),
+    )
     .children((
         accent_icon_glyph(SETTINGS_ICON, 22.0),
         view::widget(styled_text(
@@ -1030,15 +1066,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     ));
 
     let rail = view::widget(
-        Stack::column(18.0)
+        Stack::column(0.0)
+            .gap_step(SpacingRole::GroupInPage)
+            .padding_step(SpacingStep::Page, SpacingStep::Xl)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.max_width = Some(LengthSpec::Px(880.0));
                 l.align_items = AlignSpec::Stretch;
-                l.padding_left = Some(LengthSpec::Px(24.0));
-                l.padding_right = Some(LengthSpec::Px(24.0));
-                l.padding_top = Some(LengthSpec::Px(18.0));
-                l.padding_bottom = Some(LengthSpec::Px(40.0));
             }),
     )
     .children((

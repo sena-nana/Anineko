@@ -10,19 +10,19 @@ use anineko_app::{
     DiscoverTab,
 };
 use anineko_core::{AirDay, BangumiSubject};
-use nana_ui::runtime::view::{self, IntoView};
+use nana_ui::runtime::view::{self, IntoView, empty_state, heading_row};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, RadiusTier, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, WhiteSpaceSpec,
+    Activate, AlignSpec, ControlSize, FlexWrap, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
+    SemanticColorRole, Stack, StatusBadge, StatusTone, WhiteSpaceSpec,
 };
-use nana_ui::theme::{TextWeight, TypeRole};
+use nana_ui::theme::SpacingStep;
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, status_dot, surface_panel,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
 };
 use crate::design::{
-    CALENDAR_ICON, CLOCK_ICON, FILTER_ICON, SPARKLES_ICON, ghost_button, meta_text, muted_text,
-    section_title, styled_text,
+    CALENDAR_ICON, CLOCK_ICON, DISCOVER_ICON, FILTER_ICON, SPARKLES_ICON, ghost_button, muted_text,
+    section_title,
 };
 use crate::views::{filter_row_label, poster_rows, poster_tile, send_action};
 
@@ -67,41 +67,28 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     } else {
         format!("Bangumi 本地缓存 · {count} 部")
     };
-    let mut hint_text = meta_text(source_hint, SemanticColorRole::Muted);
-    Arc::make_mut(&mut hint_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-
-    let dot_role = if app.bangumi_hydrating || app.has_pending_discover_queries() {
-        SemanticColorRole::Accent
+    let tone = if app.bangumi_hydrating || app.has_pending_discover_queries() {
+        StatusTone::Info
     } else if app.bangumi_hydrated {
-        SemanticColorRole::Success
+        StatusTone::Success
     } else {
-        SemanticColorRole::Muted
+        StatusTone::Neutral
     };
+    let mut status_badge = StatusBadge::new(source_hint, tone);
+    Arc::make_mut(&mut status_badge.style.layout).flex_shrink = Some(0.0);
+    let source_pill = view::widget(status_badge);
 
-    let source_pill = view::widget(
-        Stack::row(7.0)
-            .surface(SemanticColorRole::Surface)
-            .border(SemanticColorRole::BorderSoft, 1.0)
-            .radius(RadiusTier::Full)
+    let top_bar = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Lg)
+            .padding_step(SpacingStep::Page, SpacingStep::Md)
+            .width(LengthSpec::Fill)
             .with_layout(|l| {
-                l.height = Some(LengthSpec::Px(30.0));
-                l.padding_left = Some(LengthSpec::Px(12.0));
-                l.padding_right = Some(LengthSpec::Px(12.0));
+                l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((status_dot(dot_role), view::widget(hint_text)));
-
-    let top_bar = view::widget(Stack::row(16.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.align_items = AlignSpec::Center;
-        l.padding_left = Some(LengthSpec::Px(24.0));
-        l.padding_right = Some(LengthSpec::Px(24.0));
-        l.padding_top = Some(LengthSpec::Px(12.0));
-        l.padding_bottom = Some(LengthSpec::Px(8.0));
-        l.flex_shrink = Some(0.0);
-    }))
     .children((sub_tabs, source_pill));
 
     let page_content: view::AnyView = match app.discover_tab {
@@ -112,14 +99,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     };
 
     let body = view::widget(
-        Stack::column(18.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xl)
+            .padding_step(SpacingStep::Page, SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
-                l.padding_left = Some(LengthSpec::Px(24.0));
-                l.padding_right = Some(LengthSpec::Px(24.0));
-                l.padding_top = Some(LengthSpec::Px(10.0));
-                l.padding_bottom = Some(LengthSpec::Px(32.0));
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
@@ -181,11 +166,16 @@ fn build_featured_seasonal_shelf(app: &AninekoApp) -> view::AnyView {
     let active_year = app.discover_season_year;
     let active_quarter = app.discover_quarter;
 
-    let left = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.flex_grow = Some(1.0);
-    }))
+    let left = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_grow = Some(1.0);
+            }),
+    )
     .with(|row| {
         row.add(shelf_heading("当季新番"));
         for (year, quarter, label) in QUICK_FEATURED_SEASONS {
@@ -284,11 +274,16 @@ fn build_featured_same_type_shelf(app: &AninekoApp) -> view::AnyView {
 fn build_featured_genre_shelf(app: &AninekoApp) -> view::AnyView {
     let active_genre = app.featured_genre.clone();
 
-    let left = view::widget(Stack::row(6.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.flex_grow = Some(1.0);
-    }))
+    let left = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_grow = Some(1.0);
+            }),
+    )
     .with(|row| {
         row.add(shelf_heading("题材探索"));
         for genre in DISCOVER_GENRES {
@@ -364,19 +359,31 @@ fn build_featured_top_ranked_shelf(app: &AninekoApp) -> view::AnyView {
 // ============================================================================
 
 fn build_seasonal_view(app: &AninekoApp) -> view::AnyView {
-    let year_row = view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
-        .with(|row| {
-            row.add(filter_row_label("年份"));
-            for year in DiscoverSeasonYear::seasonal_choices() {
-                let selected = app.discover_season_year == year;
-                row.add(filter_pill(year.label_zh(), selected, move |cx| {
-                    send_action(cx, AppAction::SetDiscoverSeasonYear(year));
-                }));
-            }
-        });
+    let year_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
+    )
+    .with(|row| {
+        row.add(filter_row_label("年份"));
+        for year in DiscoverSeasonYear::seasonal_choices() {
+            let selected = app.discover_season_year == year;
+            row.add(filter_pill(year.label_zh(), selected, move |cx| {
+                send_action(cx, AppAction::SetDiscoverSeasonYear(year));
+            }));
+        }
+    });
 
     let quarter_row = view::widget(
-        Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
     )
     .with(|row| {
         row.add(filter_row_label("季度"));
@@ -404,7 +411,12 @@ fn build_seasonal_view(app: &AninekoApp) -> view::AnyView {
     };
 
     let sort_left = view::widget(
-        Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
     )
     .with(|row| {
         row.add(filter_row_label("排序"));
@@ -419,19 +431,19 @@ fn build_seasonal_view(app: &AninekoApp) -> view::AnyView {
     let mut summary_text = muted_text(season_caption);
     Arc::make_mut(&mut summary_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-    let sort_row = view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.align_items = AlignSpec::Center;
-    }))
+    let sort_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.align_items = AlignSpec::Center;
+            }),
+    )
     .children((sort_left, view::widget(summary_text)));
 
-    let filter_card = view::widget(surface_panel(8.0).with_layout(|l| {
-        l.padding_left = Some(LengthSpec::Px(16.0));
-        l.padding_right = Some(LengthSpec::Px(16.0));
-        l.padding_top = Some(LengthSpec::Px(12.0));
-        l.padding_bottom = Some(LengthSpec::Px(12.0));
-    }))
-    .children((year_row, quarter_row, sort_row));
+    let filter_card = view::widget(surface_card(SpacingStep::Sm))
+        .children((year_row, quarter_row, sort_row));
 
     let tiles: Vec<view::AnyView> = results
         .into_iter()
@@ -516,7 +528,12 @@ fn build_schedule_view(app: &AninekoApp) -> view::AnyView {
 
 fn build_index_view(app: &AninekoApp) -> view::AnyView {
     let genre_row = view::widget(
-        Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
     )
     .with(|row| {
         row.add(filter_row_label("类型"));
@@ -531,19 +548,31 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
         }
     });
 
-    let year_row = view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
-        .with(|row| {
-            row.add(filter_row_label("年份"));
-            for year in DiscoverSeasonYear::all() {
-                let selected = app.discover_index_year == year;
-                row.add(filter_pill(year.label_zh(), selected, move |cx| {
-                    send_action(cx, AppAction::SetDiscoverIndexYear(year));
-                }));
-            }
-        });
+    let year_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
+    )
+    .with(|row| {
+        row.add(filter_row_label("年份"));
+        for year in DiscoverSeasonYear::all() {
+            let selected = app.discover_index_year == year;
+            row.add(filter_pill(year.label_zh(), selected, move |cx| {
+                send_action(cx, AppAction::SetDiscoverIndexYear(year));
+            }));
+        }
+    });
 
     let quarter_row = view::widget(
-        Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
     )
     .with(|row| {
         row.add(filter_row_label("季度"));
@@ -558,7 +587,12 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
     let results = app.filtered_index_subjects();
 
     let sort_left = view::widget(
-        Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center),
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
     )
     .with(|row| {
         row.add(filter_row_label("排序"));
@@ -570,10 +604,14 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
         }
     });
 
-    let status_right = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let status_right = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .with(|row| {
         if !app.discover_search_query.trim().is_empty() {
             row.add(accent_pill_badge(
@@ -591,19 +629,19 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
         row.add(view::widget(count_text));
     });
 
-    let sort_row = view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.align_items = AlignSpec::Center;
-    }))
+    let sort_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.align_items = AlignSpec::Center;
+            }),
+    )
     .children((sort_left, status_right));
 
-    let filters_card = view::widget(surface_panel(8.0).with_layout(|l| {
-        l.padding_left = Some(LengthSpec::Px(16.0));
-        l.padding_right = Some(LengthSpec::Px(16.0));
-        l.padding_top = Some(LengthSpec::Px(12.0));
-        l.padding_bottom = Some(LengthSpec::Px(12.0));
-    }))
-    .children((genre_row, year_row, quarter_row, sort_row));
+    let filters_card = view::widget(surface_card(SpacingStep::Sm))
+        .children((genre_row, year_row, quarter_row, sort_row));
 
     let tiles: Vec<view::AnyView> = results
         .into_iter()
@@ -652,13 +690,8 @@ fn shelf_more_button(
 ) -> view::AnyView {
     let mut btn = ghost_button(label, ControlSize::Small);
     btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
-    btn.style.radius = Some(RadiusTier::Full);
     {
         let l = Arc::make_mut(&mut btn.style.layout);
-        l.height = Some(LengthSpec::Px(28.0));
-        l.min_height = Some(LengthSpec::Px(28.0));
-        l.padding_left = Some(LengthSpec::Px(10.0));
-        l.padding_right = Some(LengthSpec::Px(10.0));
         l.flex_shrink = Some(0.0);
         l.white_space = WhiteSpaceSpec::Nowrap;
     }
@@ -668,18 +701,13 @@ fn shelf_more_button(
 }
 
 fn shelf_header_row(left: view::AnyView, trailing: view::AnyView) -> view::AnyView {
-    view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.align_items = AlignSpec::Center;
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
-    .children((left, trailing))
-    .into_any()
+    heading_row(left, trailing).into_any()
 }
 
 fn shelf_block(header: view::AnyView, content: view::AnyView) -> view::AnyView {
     view::widget(
-        Stack::column(10.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
@@ -692,19 +720,9 @@ fn shelf_block(header: view::AnyView, content: view::AnyView) -> view::AnyView {
 
 fn tiles_or_empty(tiles: Vec<view::AnyView>, empty_label: &str) -> view::AnyView {
     if tiles.is_empty() {
-        view::widget(surface_panel(8.0).with_layout(|l| {
-            l.padding_top = Some(LengthSpec::Px(44.0));
-            l.padding_bottom = Some(LengthSpec::Px(44.0));
-            l.align_items = AlignSpec::Center;
-        }))
-        .children((view::widget(styled_text(
-            empty_label,
-            TypeRole::Body,
-            TextWeight::Medium,
-            Some(SemanticColorRole::Muted),
-            Some(1),
-        )),))
-        .into_any()
+        empty_state(empty_label.to_owned())
+            .icon(DISCOVER_ICON)
+            .into_any()
     } else {
         poster_rows(tiles, 5, 18.0, 22.0)
     }

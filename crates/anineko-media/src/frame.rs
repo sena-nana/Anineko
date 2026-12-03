@@ -22,8 +22,12 @@ pub struct Dx12SharedSurface {
 #[derive(Clone, PartialEq, Eq)]
 pub enum VideoFrameData {
     /// Straight-alpha RGBA8 pixels ready for direct `HostTexture` upload.
-    /// Row `y` starts at `y * stride` and contains `width * 4` bytes.
-    Rgba { pixels: Arc<Vec<u8>>, stride: usize },
+    /// Row `y` starts at `offset + y * stride` and contains `width * 4` bytes.
+    Rgba {
+        pixels: Arc<Vec<u8>>,
+        offset: usize,
+        stride: usize,
+    },
     /// Zero-copy Windows DX12 shared surface handle produced by ANGLE + `libmpv`.
     Dx12Shared(Dx12SharedSurface),
 }
@@ -31,9 +35,14 @@ pub enum VideoFrameData {
 impl std::fmt::Debug for VideoFrameData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Rgba { pixels, stride } => f
+            Self::Rgba {
+                pixels,
+                offset,
+                stride,
+            } => f
                 .debug_struct("Rgba")
                 .field("bytes", &pixels.len())
+                .field("offset", offset)
                 .field("stride", stride)
                 .finish(),
             Self::Dx12Shared(surface) => f.debug_tuple("Dx12Shared").field(surface).finish(),
@@ -53,11 +62,11 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
-    /// Returns the raw RGBA8 slice when backed by CPU pixels.
+    /// Returns the raw RGBA8 slice starting at the aligned pixel offset when backed by CPU pixels.
     #[must_use]
     pub fn rgba_pixels(&self) -> Option<&[u8]> {
         match &self.rgba_or_handle {
-            VideoFrameData::Rgba { pixels, .. } => Some(pixels.as_slice()),
+            VideoFrameData::Rgba { pixels, offset, .. } => pixels.get(*offset..),
             VideoFrameData::Dx12Shared(_) => None,
         }
     }
@@ -74,21 +83,28 @@ impl VideoFrame {
     /// Returns tightly packed RGBA8 (`width * height * 4` bytes) suitable for `HostTexture` upload.
     #[must_use]
     pub fn to_tightly_packed_rgba(&self) -> Option<Vec<u8>> {
-        let VideoFrameData::Rgba { pixels, stride } = &self.rgba_or_handle else {
+        let VideoFrameData::Rgba {
+            pixels,
+            offset,
+            stride,
+        } = &self.rgba_or_handle
+        else {
             return None;
         };
         let row_bytes = (self.width as usize).checked_mul(4)?;
         let height = self.height as usize;
-        if *stride == row_bytes && pixels.len() >= row_bytes * height {
-            return Some(pixels[..row_bytes * height].to_vec());
+        let used = stride.checked_mul(height)?;
+        let data = pixels.get(*offset..)?.get(..used)?;
+        if *stride == row_bytes {
+            return Some(data.to_vec());
         }
-        if *stride < row_bytes || pixels.len() < stride.checked_mul(height)? {
+        if *stride < row_bytes {
             return None;
         }
         let mut out = Vec::with_capacity(row_bytes * height);
         for y in 0..height {
             let start = y * *stride;
-            out.extend_from_slice(&pixels[start..start + row_bytes]);
+            out.extend_from_slice(&data[start..start + row_bytes]);
         }
         Some(out)
     }
@@ -194,12 +210,30 @@ impl VideoFrameSlot {
         pixels: Vec<u8>,
         render_mode: RenderPipelineMode,
     ) -> u64 {
+        self.publish_rgba_with_offset(width, height, stride, 0, pts_secs, pixels, render_mode)
+    }
+
+    /// Publishes an RGBA8 frame starting at `offset` inside `pixels` (used by aligned
+    /// software render targets so `libmpv` renders straight into the pooled buffer with
+    /// zero intermediate memcpy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_rgba_with_offset(
+        &self,
+        width: u32,
+        height: u32,
+        stride: usize,
+        offset: usize,
+        pts_secs: f64,
+        pixels: Vec<u8>,
+        render_mode: RenderPipelineMode,
+    ) -> u64 {
         self.publish(
             width,
             height,
             pts_secs,
             VideoFrameData::Rgba {
                 pixels: Arc::new(pixels),
+                offset,
                 stride,
             },
             render_mode,

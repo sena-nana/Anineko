@@ -1,21 +1,24 @@
 //! Anineko desktop typography helpers, hairline dividers, pill badges,
-//! and Tabler icons.
+//! media overlay styles, and Tabler icons.
 
 use std::sync::Arc;
 
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{self, IntoView};
+use nana_ui::runtime::view::{self, IntoView, heading_row};
 use nana_ui::runtime::{
-    AlignSpec, Button, ControlSize, Divider, JustifySpec, LengthSpec, MediaTransportIcons,
-    NodeStyle, PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, Text,
-    WhiteSpaceSpec, WordBreakSpec,
+    AlignSpec, Button, ControlSize, Divider, LayoutStyle, LengthSpec, MediaTransportIcons,
+    NodeStyle, PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, StatusBadge,
+    StatusTone, Text, WhiteSpaceSpec, WordBreakSpec,
 };
-use nana_ui::theme::{BorderWidth, TextWeight, ThemeExpr, ThemeToken, TypeRole};
+use nana_ui::theme::{
+    SemanticColorMix, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
+};
 
 pub(crate) const HAIRLINE: f32 = nana_ui::theme::HAIRLINE;
 
 // Tabler icons (tree-shaken by linker; only referenced icons enter the binary).
 pub(crate) use nana_ui::icons_tabler::{
+    ALERT_CIRCLE as ALERT_CIRCLE_ICON, ALERT_TRIANGLE as ALERT_TRIANGLE_ICON,
     ARCHIVE as ARCHIVE_ICON, ARROW_LEFT as BACK_ICON, ARROWS_MAXIMIZE as FULLSCREEN_ICON,
     ARROWS_MINIMIZE as FULLSCREEN_EXIT_ICON, ASPECT_RATIO as PAGE_FULLSCREEN_ICON,
     BOLT as VSR_ICON, CALENDAR as CALENDAR_ICON, CHART_LINE as CHART_LINE_ICON,
@@ -23,13 +26,13 @@ pub(crate) use nana_ui::icons_tabler::{
     CIRCLE_CHECK as CIRCLE_CHECK_ICON, CLOCK as CLOCK_ICON, CLOUD_DOWNLOAD as CLOUD_DOWNLOAD_ICON,
     COMPASS as DISCOVER_ICON, CPU as GPU_ICON, DOWNLOAD as DOWNLOAD_ICON, FILES as FILES_ICON,
     FILTER as FILTER_ICON, FOLDER_OPEN as FOLDER_OPEN_ICON, HDR as HDR_ICON,
-    LAYOUT_GRID as LAYOUT_GRID_ICON, LINK as LINK_ICON, LIST as LIST_ICON, MOON as MOON_ICON,
-    PICTURE_IN_PICTURE as PIP_ICON, PICTURE_IN_PICTURE_OFF as PIP_EXIT_ICON,
-    PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON, PLAYLIST as PLAYLIST_ICON,
-    PLUS as PLUS_ICON, REFRESH as REFRESH_ICON, SEARCH as SEARCH_ICON, SERVER as SERVER_ICON,
-    SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, SUN as SUN_ICON, TRASH as TRASH_ICON,
-    USERS as USERS_ICON, VIDEO as VIDEO_ICON, VOLUME as VOLUME_ICON, VOLUME_OFF as VOLUME_OFF_ICON,
-    X as CLOSE_ICON,
+    INFO_CIRCLE as INFO_CIRCLE_ICON, LAYOUT_GRID as LAYOUT_GRID_ICON, LINK as LINK_ICON,
+    LIST as LIST_ICON, MOON as MOON_ICON, PICTURE_IN_PICTURE as PIP_ICON,
+    PICTURE_IN_PICTURE_OFF as PIP_EXIT_ICON, PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON,
+    PLAYLIST as PLAYLIST_ICON, PLUS as PLUS_ICON, REFRESH as REFRESH_ICON, SEARCH as SEARCH_ICON,
+    SERVER as SERVER_ICON, SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, SUN as SUN_ICON,
+    TRASH as TRASH_ICON, USERS as USERS_ICON, VIDEO as VIDEO_ICON, VOLUME as VOLUME_ICON,
+    VOLUME_OFF as VOLUME_OFF_ICON, X as CLOSE_ICON,
 };
 
 /// Editorial text builder with proper shrinkable `min_width = 0` and clean word wrapping.
@@ -109,47 +112,30 @@ pub(crate) fn hairline_divider() -> view::El<Divider> {
     view::widget(Divider::horizontal())
 }
 
-/// Clean section header with title + quiet subtitle on the left and optional trailing element.
+/// Clean section header backed by NanaUI `heading_row` (no decorative underline).
 pub(crate) fn section_header(
     title: &str,
     subtitle: &str,
     trailing: impl IntoView + 'static,
 ) -> view::AnyView {
-    let left = view::widget(Stack::row(10.0).with_layout(|l| {
-        l.align_items = AlignSpec::Baseline;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.flex_grow = Some(1.0);
-    }))
+    let left = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Baseline;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_grow = Some(1.0);
+            }),
+    )
     .children((
         view::widget(section_title(title)),
         view::widget(muted_text(subtitle)),
     ));
 
-    let bar = view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.padding_bottom = Some(LengthSpec::Px(8.0));
-    }))
-    .children((left, trailing));
-
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.border_sides.top_width = Some(0.0);
-                l.border_sides.left_width = Some(0.0);
-                l.border_sides.right_width = Some(0.0);
-                l.theme.border_bottom_width =
-                    Some(ThemeExpr::token(ThemeToken::Border(BorderWidth::Hairline)));
-            }),
-    )
-    .children((bar,))
-    .into_any()
+    heading_row(left, trailing).into_any()
 }
 
-/// Full-pill tag (`RadiusTier::Full` everywhere).
+/// Full-pill tag (`RadiusTier::Full` everywhere) using theme spacing steps.
 pub(crate) fn quiet_badge(
     label: impl Into<String>,
     bg: SemanticColorRole,
@@ -158,20 +144,67 @@ pub(crate) fn quiet_badge(
     let mut text = styled_text(label, TypeRole::Meta, TextWeight::Medium, Some(fg), Some(1));
     Arc::make_mut(&mut text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
     view::widget(
-        Stack::row(4.0)
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
             .radius(RadiusTier::Full)
             .surface(bg)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(9.0));
-                l.padding_right = Some(LengthSpec::Px(9.0));
-                l.padding_top = Some(LengthSpec::Px(2.0));
-                l.padding_bottom = Some(LengthSpec::Px(2.0));
                 l.flex_shrink = Some(0.0);
             }),
     )
     .children((view::widget(text),))
     .into_any()
+}
+
+/// Soft semantic-tinted full-pill badge (0.10 opacity tint via `SemanticColorMix`, High Contrast safe).
+pub(crate) fn soft_tint_badge(label: impl Into<String>, role: SemanticColorRole) -> view::AnyView {
+    let mut text = styled_text(label, TypeRole::Meta, TextWeight::Medium, Some(role), Some(1));
+    Arc::make_mut(&mut text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+    let mut style = NodeStyle::default();
+    style.interaction.base.background_mix = Some(SemanticColorMix::alpha(role, 0.10));
+    let row = Stack::row(0.0)
+        .style(style)
+        .gap_step(SpacingStep::Xs)
+        .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+        .radius(RadiusTier::Full)
+        .with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        });
+    view::widget(row).children((view::widget(text),)).into_any()
+}
+
+/// Official NanaUI `StatusBadge` wrapped as `AnyView`.
+#[allow(dead_code)]
+pub(crate) fn status_pill(label: impl Into<String>, tone: StatusTone) -> view::AnyView {
+    view::widget(StatusBadge::new(label.into(), tone)).into_any()
+}
+
+/// Centralized dark media-overlay scrim (`paint_rgba` isolated to media-artwork overlays).
+pub(crate) fn apply_media_scrim_style(l: &mut LayoutStyle, alpha: f32, border_alpha: f32) {
+    l.paint_colors.background = Some(crate::theme::paint_rgba([0.04, 0.06, 0.09, alpha]));
+    if border_alpha > 0.0 {
+        l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
+            nana_ui::theme::BorderWidth::Hairline,
+        )));
+        l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, border_alpha]));
+    }
+}
+
+/// Centralized deep cinema canvas fill (`#06080C`) for video stages without leaking RGB literals across views.
+pub(crate) fn apply_cinema_canvas_style(l: &mut LayoutStyle) {
+    l.paint_colors.background = Some(crate::theme::paint_rgba([0.025, 0.032, 0.048, 1.0]));
+}
+
+/// Centralized dark-tinted emerald origin badge for artwork corners (`本地添加`).
+pub(crate) fn apply_media_emerald_badge_style(l: &mut LayoutStyle) {
+    l.paint_colors.background = Some(crate::theme::paint_rgba([0.07, 0.24, 0.19, 0.94]));
+    l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
+        nana_ui::theme::BorderWidth::Hairline,
+    )));
+    l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.16]));
 }
 
 /// Minimalist ghost pill action button.

@@ -55,8 +55,6 @@ pub struct MpvSessionOptions {
 pub struct MpvSession {
     mpv: *mut c_void,
     render: *mut c_void,
-    buf: Vec<u8>,
-    buf_offset: usize,
     sw_format: &'static CStr,
     fix_alpha: bool,
     dead: bool,
@@ -209,8 +207,6 @@ impl MpvSession {
         Ok(Self {
             mpv,
             render,
-            buf: Vec::new(),
-            buf_offset: 0,
             sw_format: ffi::SW_FORMAT_RGBA,
             fix_alpha: false,
             dead: false,
@@ -541,17 +537,25 @@ impl MpvSession {
         width: u32,
         height: u32,
     ) -> Option<(Vec<u8>, usize, f64)> {
-        self.render_software_rgba_with_buffer(width, height, Vec::with_capacity)
+        let (mut out, offset, stride, pts) =
+            self.render_software_rgba_with_buffer(width, height, |needed| vec![0u8; needed])?;
+        let used = stride.checked_mul(height as usize)?;
+        if offset > 0 {
+            out.copy_within(offset..offset + used, 0);
+        }
+        out.truncate(used);
+        Some((out, stride, pts))
     }
 
-    /// Renders the current frame into a caller-provided RGBA8 buffer (e.g. recycled from
-    /// [`crate::VideoFrameSlot::take_reusable_buffer`]), avoiding per-frame heap allocations.
+    /// Renders directly into a caller-provided RGBA8 buffer (e.g. recycled from
+    /// [`crate::VideoFrameSlot::take_reusable_buffer`]), eliminating intermediate full-frame
+    /// CPU copies. Returns `(buffer, aligned_offset, stride, pts)`.
     pub fn render_software_rgba_with_buffer(
         &mut self,
         width: u32,
         height: u32,
         take_buf: impl FnOnce(usize) -> Vec<u8>,
-    ) -> Option<(Vec<u8>, usize, f64)> {
+    ) -> Option<(Vec<u8>, usize, usize, f64)> {
         if self.dead || self.opengl || width == 0 || height == 0 {
             return None;
         }
@@ -565,12 +569,19 @@ impl MpvSession {
         }
         let stride = align_up((width as usize).checked_mul(4)?);
         let needed = stride.checked_mul(height as usize)?;
-        self.ensure_buffer(needed);
+        let required = needed.checked_add(BUFFER_ALIGN)?;
+        let mut out = take_buf(required);
+        if out.len() < required {
+            out.resize(required, 0);
+        }
+        let addr = out.as_ptr() as usize;
+        let rem = addr % BUFFER_ALIGN;
+        let offset = if rem == 0 { 0 } else { BUFFER_ALIGN - rem };
 
         let mut block = c_int::from(self.options.render_pacing);
         let mut fmt = self.sw_format;
         loop {
-            let ptr = self.aligned_data();
+            let ptr = unsafe { out.as_mut_ptr().add(offset).cast::<c_void>() };
             let mut size = [width as c_int, height as c_int];
             let mut stride_val = stride;
             let mut params = [
@@ -598,19 +609,10 @@ impl MpvSession {
         }
         self.rendered_frame = true;
         if self.fix_alpha {
-            fix_alpha(&mut self.buf, self.buf_offset, stride, width, height);
+            fix_alpha(&mut out, offset, stride, width, height);
         }
         let pts = self.time_pos().unwrap_or(0.0);
-        let start = self.buf_offset;
-        let src = &self.buf[start..start + needed];
-        let mut out = take_buf(needed);
-        if out.len() == needed {
-            out.copy_from_slice(src);
-        } else {
-            out.clear();
-            out.extend_from_slice(src);
-        }
-        Some((out, stride, pts))
+        Some((out, offset, stride, pts))
     }
 
     /// Renders directly into the currently bound OpenGL/ANGLE FBO without CPU readback.
@@ -926,20 +928,6 @@ impl MpvSession {
                 .to_string_lossy()
                 .into_owned(),
         )
-    }
-
-    fn ensure_buffer(&mut self, needed: usize) {
-        let required = needed + BUFFER_ALIGN;
-        if self.buf.len() < required {
-            self.buf.resize(required, 0);
-        }
-        let addr = self.buf.as_ptr() as usize;
-        let rem = addr % BUFFER_ALIGN;
-        self.buf_offset = if rem == 0 { 0 } else { BUFFER_ALIGN - rem };
-    }
-
-    fn aligned_data(&mut self) -> *mut c_void {
-        unsafe { self.buf.as_mut_ptr().add(self.buf_offset).cast::<c_void>() }
     }
 }
 
