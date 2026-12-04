@@ -1117,6 +1117,10 @@ pub enum AppAction {
         kind: HomeSectionKind,
         delta: i32,
     },
+    ReorderHomeSection {
+        kind: HomeSectionKind,
+        before: Option<HomeSectionKind>,
+    },
     ResetHomeSections,
     SetHeroCarouselIndex(usize),
     SetDiscoverHeroIndex(usize),
@@ -3221,6 +3225,29 @@ impl AninekoApp {
                         self.settings.home_sections.swap(idx, next_idx);
                         let _ = save_settings(&self.paths, &self.settings);
                     }
+                }
+            }
+            AppAction::ReorderHomeSection { kind, before } => {
+                self.settings.home_sections =
+                    normalize_home_sections(std::mem::take(&mut self.settings.home_sections));
+                if before != Some(kind)
+                    && let Some(src_idx) = self
+                        .settings
+                        .home_sections
+                        .iter()
+                        .position(|s| s.kind == kind)
+                {
+                    let item = self.settings.home_sections.remove(src_idx);
+                    let dst_idx = before
+                        .and_then(|b| {
+                            self.settings
+                                .home_sections
+                                .iter()
+                                .position(|s| s.kind == b)
+                        })
+                        .unwrap_or(self.settings.home_sections.len());
+                    self.settings.home_sections.insert(dst_idx, item);
+                    let _ = save_settings(&self.paths, &self.settings);
                 }
             }
             AppAction::ResetHomeSections => {

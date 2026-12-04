@@ -23,22 +23,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_app::{
-    AninekoApp, AppAction, DiscoverQuarter, DiscoverSeasonYear, DiscoverTab, DownloadFilter,
-    EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem,
-    NoopServiceHooks, Route, TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode,
+    AninekoApp, AppAction, AppServiceHooks, DiscoverQuarter, DiscoverSeasonYear, DiscoverTab,
+    DownloadFilter, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin,
+    LocalMediaItem, Route, TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode,
     rich_demo_catalog,
 };
 use anineko_core::{
     AppPaths, AppSettings, CollectionStatus, RssRuleAction, RssRuleKind, RssSubscriptionRule,
     ThemePreference, WatchHistoryEntry,
 };
-use anineko_media::{RenderPipelineMode, SimulatedFrameGenerator};
+use anineko_media::{RenderPipelineMode, SimulatedFrameGenerator, VideoFrameSlot};
 use nana_ui::NanaTextShaper;
 use nana_ui::runtime::{LayoutViewport, NodeKind};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, write_png_with_metadata};
 
 use crate::shell::AninekoShell;
 use crate::theme::{DARK_PALETTE, LIGHT_PALETTE, rgba};
+
+struct OfflineCaptureServiceHooks {
+    frame_slot: Arc<VideoFrameSlot>,
+}
+
+impl OfflineCaptureServiceHooks {
+    fn new() -> Self {
+        Self {
+            frame_slot: Arc::new(VideoFrameSlot::new()),
+        }
+    }
+}
+
+impl AppServiceHooks for OfflineCaptureServiceHooks {
+    fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
+        Some(Arc::clone(&self.frame_slot))
+    }
+}
 
 struct TempWorkspaceGuard {
     root: Option<PathBuf>,
@@ -145,9 +163,9 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         })
         .ok()
     };
-    let services: Arc<dyn anineko_app::AppServiceHooks> = match &live_hooks {
+    let services: Arc<dyn AppServiceHooks> = match &live_hooks {
         Some(live) => live.clone(),
-        None => Arc::new(NoopServiceHooks),
+        None => Arc::new(OfflineCaptureServiceHooks::new()),
     };
 
     let mut app = AninekoApp::new(paths, services);
@@ -678,6 +696,10 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        let scenario_viewport = LayoutViewport::new(
+            scenario.logical_size.width as f32,
+            scenario.logical_size.height as f32,
+        );
         if let Some(vp_mode) = scenario.viewport_mode {
             shell.apply_action(AppAction::SetWatchViewportMode(vp_mode))?;
         }
@@ -690,6 +712,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             shell.apply_action(AppAction::SeekPlayback(342.0))?;
             publish_simulated_playback_frame(&mut shell);
         }
+        shell.install_theme()?;
+        shell.document.flush(scenario_viewport, &mut shaper)?;
         if let Some(panel) = scenario.watch_overlay {
             if panel == WatchOverlayPanel::Sources {
                 let active_sid = shell.app.active_watch_subject().id;
@@ -721,13 +745,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         if scenario.open_home_layout_dialog {
             shell.apply_action(AppAction::OpenHomeLayoutDialog)?;
         }
-        shell.install_theme()?;
         shell.sync_textures(&gpu.gpu);
 
-        let scenario_viewport = LayoutViewport::new(
-            scenario.logical_size.width as f32,
-            scenario.logical_size.height as f32,
-        );
         for _ in 0..3 {
             shell.document.flush(scenario_viewport, &mut shaper)?;
             clock += Duration::from_secs(1);

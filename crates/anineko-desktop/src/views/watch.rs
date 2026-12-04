@@ -20,23 +20,23 @@ use anineko_core::{
     Anime4kPreset, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol, StorageIntent,
     SuperResolutionPreference,
 };
-use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, Signal, callout, empty_state, signal};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppContext, Button, ControlSize, Entity, FlexWrap,
     FrameworkError, GpuTextureView, IconButton, JustifySpec, LengthSpec, ListItem,
     MediaTransportBar, MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement,
-    MountedView, OverflowSpec, PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier,
-    ScrollAxes, ScrollView, SemanticColorRole, StableNodeId, Stack, StatusTone, TextChanged,
-    TextInput, WhiteSpaceSpec,
+    MountedView, OverflowSpec, OverlayVisibilityChanged, PointerEventsSpec, PointerHoverChanged,
+    PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, StableNodeId, Stack,
+    StatusTone, TextChanged, TextInput, WhiteSpaceSpec,
 };
+use nana_ui::ButtonKind;
 use nana_ui::theme::{
     ElevationRole, SemanticColorMix, SpacingRole, SpacingStep, TextWeight, TypeRole,
 };
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, full_pill_radii, status_dot,
-    subtle_row, surface_card, warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, status_dot, subtle_row,
+    surface_card, warning_pill_badge,
 };
 use crate::design::{
     ADJUSTMENTS_ICON, ALERT_TRIANGLE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON,
@@ -50,8 +50,40 @@ use crate::design::{
 use crate::textures::PLAYER_FRAME_SLOT;
 use crate::views::{UiMsg, send_action};
 
-/// Mounted playback widget handle enabling zero-remount in-place progress/state and overlay
-/// visibility updates without unmounting `GpuTextureView`, episode lists, or pointer hover state.
+/// Entity handles for the 5 Watch transport trailing popover trigger pills, kept synced
+/// in-place whenever `WatchOverlayPanel` changes without remounting the Watch stage.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WatchPanelTriggerRefs {
+    pub episodes: Entity<Button>,
+    pub sources: Entity<Button>,
+    pub speed: Entity<Button>,
+    pub tracks: Entity<Button>,
+    pub enhancement: Entity<Button>,
+}
+
+struct WatchPanelTriggerEntityRefs {
+    episodes: view::EntityRef<Button>,
+    sources: view::EntityRef<Button>,
+    speed: view::EntityRef<Button>,
+    tracks: view::EntityRef<Button>,
+    enhancement: view::EntityRef<Button>,
+}
+
+impl WatchPanelTriggerEntityRefs {
+    fn new() -> Self {
+        Self {
+            episodes: view::entity_ref::<Button>(),
+            sources: view::entity_ref::<Button>(),
+            speed: view::entity_ref::<Button>(),
+            tracks: view::entity_ref::<Button>(),
+            enhancement: view::entity_ref::<Button>(),
+        }
+    }
+}
+
+/// Mounted playback widget handle enabling zero-remount in-place progress/state,
+/// `OverlayVisibility`, and stage floating overlay card updates without unmounting
+/// `GpuTextureView`, episode lists, or pointer hover state.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WatchPlaybackHandle {
     pub transport: Entity<MediaTransportBar>,
@@ -59,6 +91,8 @@ pub(crate) struct WatchPlaybackHandle {
     pub stage_node: StableNodeId,
     pub overlay_visible: Signal<bool>,
     pub edge_progress_visible: Option<Signal<bool>>,
+    pub panel_content_host: Option<StableNodeId>,
+    pub panel_triggers: Option<WatchPanelTriggerRefs>,
 }
 
 /// Mounts the active Watch page and returns the mounted view together with handles for in-place
@@ -95,23 +129,57 @@ pub(crate) fn mount_watch(
                 stage_node,
                 overlay_visible,
                 edge_progress_visible: Some(edge_progress_visible),
+                panel_content_host: None,
+                panel_triggers: None,
             },
         ));
     }
 
-    let (mounted, (bar_entity, stage_node)) = cx.mount_view(host, || {
+    let (
+        mounted,
+        (
+            (bar_entity, stage_node, panel_content_host),
+            [ep_btn, src_btn, spd_btn, trk_btn, enh_btn],
+        ),
+    ) = cx.mount_view(host, || {
         let bar_ref = view::entity_ref::<MediaTransportBar>();
         let stage_ref = view::node_ref();
+        let panel_content_ref = view::node_ref();
+        let trigger_refs = WatchPanelTriggerEntityRefs::new();
         let root = match app.watch_viewport_mode {
-            WatchViewportMode::Normal => {
-                build_normal_watch_view(app, overlay_visible, Some(bar_ref), Some(stage_ref))
-            }
+            WatchViewportMode::Normal => build_normal_watch_view(
+                app,
+                overlay_visible,
+                Some(bar_ref),
+                Some(stage_ref),
+                Some(panel_content_ref),
+                Some(&trigger_refs),
+            ),
             WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
-                build_fullscreen_cinema_view(app, overlay_visible, Some(bar_ref), Some(stage_ref))
+                build_fullscreen_cinema_view(
+                    app,
+                    overlay_visible,
+                    Some(bar_ref),
+                    Some(stage_ref),
+                    Some(panel_content_ref),
+                    Some(&trigger_refs),
+                )
             }
             WatchViewportMode::Pip => unreachable!("handled above"),
         };
-        view::with_refs(root, (bar_ref, stage_ref))
+        view::with_refs(
+            root,
+            (
+                (bar_ref, stage_ref, panel_content_ref),
+                [
+                    trigger_refs.episodes,
+                    trigger_refs.sources,
+                    trigger_refs.speed,
+                    trigger_refs.tracks,
+                    trigger_refs.enhancement,
+                ],
+            ),
+        )
     })?;
     Ok((
         mounted,
@@ -121,6 +189,14 @@ pub(crate) fn mount_watch(
             stage_node,
             overlay_visible,
             edge_progress_visible: None,
+            panel_content_host: Some(panel_content_host),
+            panel_triggers: Some(WatchPanelTriggerRefs {
+                episodes: ep_btn,
+                sources: src_btn,
+                speed: spd_btn,
+                tracks: trk_btn,
+                enhancement: enh_btn,
+            }),
         },
     ))
 }
@@ -130,9 +206,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let initial_visible = app.should_show_watch_overlay();
     let overlay_visible = signal(initial_visible);
     match app.watch_viewport_mode {
-        WatchViewportMode::Normal => build_normal_watch_view(app, overlay_visible, None, None),
+        WatchViewportMode::Normal => {
+            build_normal_watch_view(app, overlay_visible, None, None, None, None)
+        }
         WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
-            build_fullscreen_cinema_view(app, overlay_visible, None, None)
+            build_fullscreen_cinema_view(app, overlay_visible, None, None, None, None)
         }
         WatchViewportMode::Pip => {
             let edge_progress_visible = signal(!initial_visible);
@@ -148,11 +226,32 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     }
 }
 
+fn build_watch_panel_host(
+    overlay_visible: Signal<bool>,
+    panel_content_ref: Option<view::NodeRef>,
+) -> view::AnyView {
+    let mut slot = view::widget(Stack::column(0.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_right = Some(LengthSpec::Px(12.0));
+        l.offset_bottom = Some(LengthSpec::Px(94.0));
+        l.width = Some(LengthSpec::Px(480.0));
+        l.z_index = Some(28);
+    }))
+    .visible(overlay_visible);
+    if let Some(r) = panel_content_ref {
+        slot = slot.node_ref(r);
+    }
+    slot.into_any()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_normal_watch_view(
     app: &AninekoApp,
     overlay_visible: Signal<bool>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
     stage_ref: Option<view::NodeRef>,
+    panel_content_ref: Option<view::NodeRef>,
+    trigger_refs: Option<&WatchPanelTriggerEntityRefs>,
 ) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
@@ -219,29 +318,37 @@ fn build_normal_watch_view(
         )),
     ));
 
-    let left_header = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(1.0);
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
+    let left_header = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
     .children((left_badge,));
 
-    let top_header = view::widget(Stack::row(12.0).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_top = Some(LengthSpec::Px(14.0));
-        l.offset_left = Some(LengthSpec::Px(18.0));
-        l.offset_right = Some(LengthSpec::Px(18.0));
-        l.align_items = AlignSpec::Center;
-        l.justify_content = JustifySpec::Start;
-        l.z_index = Some(25);
-    }))
+    let top_header = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_top = Some(LengthSpec::Px(12.0));
+                l.offset_left = Some(LengthSpec::Px(12.0));
+                l.offset_right = Some(LengthSpec::Px(12.0));
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::Start;
+                l.z_index = Some(25);
+            }),
+    )
     .children((left_header,))
     .visible(overlay_visible);
 
     let mut bar = MediaTransportBar::new()
         .density(MediaTransportDensity::Stacked)
         .placement(MediaTransportPlacement::Overlay)
-        .max_width(1040.0)
+        .max_width(4096.0)
         .icons(transport_icons())
         .show_play(true)
         .show_fullscreen(true);
@@ -258,13 +365,15 @@ fn build_normal_watch_view(
         SemanticColorRole::Subtle,
         SemanticColorRole::Muted,
     );
-    let trailing_controls = build_transport_trailing_controls(app, false);
+    let trailing_controls = build_transport_trailing_controls(app, false, trigger_refs);
 
     let mut transport = view::widget(bar)
         .leading(source_pill)
         .trailing(trailing_controls)
-        .visible(overlay_visible)
-        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx))
+        .on_cx::<OverlayVisibilityChanged>(move |_, ev, _| {
+            overlay_visible.set_if_changed(ev.visible);
+        });
     if let Some(r) = bar_ref {
         transport = transport.entity_ref(r);
     }
@@ -294,19 +403,7 @@ fn build_normal_watch_view(
     }
     stage_children.push(top_header.into_any());
     stage_children.push(transport.into_any());
-
-    if let Some(overlay_card) = build_watch_overlay_card(app) {
-        let wrapped = view::widget(Stack::column(0.0).with_layout(|l| {
-            l.position = PositionSpec::Absolute;
-            l.offset_right = Some(LengthSpec::Px(24.0));
-            l.offset_bottom = Some(LengthSpec::Px(96.0));
-            l.width = Some(LengthSpec::Px(480.0));
-            l.z_index = Some(28);
-        }))
-        .children((overlay_card,))
-        .visible(overlay_visible);
-        stage_children.push(wrapped.into_any());
-    }
+    stage_children.push(build_watch_panel_host(overlay_visible, panel_content_ref));
     if let Some(skip_pill) = build_skip_op_ed_banner(app) {
         stage_children.push(skip_pill);
     }
@@ -343,10 +440,10 @@ fn build_normal_watch_view(
             .width(LengthSpec::Fill)
             .height(LengthSpec::Fill)
             .with_layout(|l| {
-                l.padding_left = Some(LengthSpec::Px(48.0));
-                l.padding_right = Some(LengthSpec::Px(48.0));
-                l.padding_top = Some(LengthSpec::Px(12.0));
-                l.padding_bottom = Some(LengthSpec::Px(12.0));
+                l.padding_left = Some(LengthSpec::Px(20.0));
+                l.padding_right = Some(LengthSpec::Px(20.0));
+                l.padding_top = Some(LengthSpec::Px(16.0));
+                l.padding_bottom = Some(LengthSpec::Px(16.0));
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::Center;
                 l.min_width = Some(LengthSpec::Px(0.0));
@@ -359,11 +456,14 @@ fn build_normal_watch_view(
 }
 
 /// Full-bleed cinema stage shared by `PageFullscreen` and `MonitorFullscreen`.
+#[allow(clippy::too_many_arguments)]
 fn build_fullscreen_cinema_view(
     app: &AninekoApp,
     overlay_visible: Signal<bool>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
     stage_ref: Option<view::NodeRef>,
+    panel_content_ref: Option<view::NodeRef>,
+    trigger_refs: Option<&WatchPanelTriggerEntityRefs>,
 ) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
@@ -434,27 +534,35 @@ fn build_fullscreen_cinema_view(
         send_action(cx, AppAction::ExitSpecialViewportMode);
     });
 
-    let right_controls = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let right_controls = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((pip_btn, alt_fs_btn, exit_btn));
 
-    let top_header = view::widget(Stack::row(12.0).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_top = Some(LengthSpec::Px(14.0));
-        l.offset_left = Some(LengthSpec::Px(18.0));
-        l.offset_right = Some(LengthSpec::Px(18.0));
-        l.align_items = AlignSpec::Center;
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.z_index = Some(25);
-    }))
+    let top_header = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_top = Some(LengthSpec::Px(12.0));
+                l.offset_left = Some(LengthSpec::Px(12.0));
+                l.offset_right = Some(LengthSpec::Px(12.0));
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.z_index = Some(25);
+            }),
+    )
     .children((left_badge, right_controls));
 
     let mut bar = MediaTransportBar::new()
         .density(MediaTransportDensity::Stacked)
         .placement(MediaTransportPlacement::Overlay)
-        .max_width(980.0)
+        .max_width(4096.0)
         .icons(transport_icons())
         .show_play(true)
         .show_fullscreen(true);
@@ -471,13 +579,15 @@ fn build_fullscreen_cinema_view(
         SemanticColorRole::Subtle,
         SemanticColorRole::Muted,
     );
-    let trailing_controls = build_transport_trailing_controls(app, true);
+    let trailing_controls = build_transport_trailing_controls(app, true, trigger_refs);
 
     let mut transport = view::widget(bar)
         .leading(source_pill)
         .trailing(trailing_controls)
-        .visible(overlay_visible)
-        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx))
+        .on_cx::<OverlayVisibilityChanged>(move |_, ev, _| {
+            overlay_visible.set_if_changed(ev.visible);
+        });
     if let Some(r) = bar_ref {
         transport = transport.entity_ref(r);
     }
@@ -486,19 +596,8 @@ fn build_fullscreen_cinema_view(
         view::widget(video_tex).into_any(),
         top_header.visible(overlay_visible).into_any(),
         transport.into_any(),
+        build_watch_panel_host(overlay_visible, panel_content_ref),
     ];
-    if let Some(overlay_card) = build_watch_overlay_card(app) {
-        let wrapped = view::widget(Stack::column(0.0).with_layout(|l| {
-            l.position = PositionSpec::Absolute;
-            l.offset_right = Some(LengthSpec::Px(24.0));
-            l.offset_bottom = Some(LengthSpec::Px(96.0));
-            l.width = Some(LengthSpec::Px(480.0));
-            l.z_index = Some(28);
-        }))
-        .children((overlay_card,))
-        .visible(overlay_visible);
-        stage_children.push(wrapped.into_any());
-    }
     if let Some(skip_pill) = build_skip_op_ed_banner(app) {
         stage_children.push(skip_pill);
     }
@@ -591,21 +690,29 @@ fn build_pip_mini_view(
         send_action(cx, AppAction::ClosePipAndPause);
     });
 
-    let top_actions = view::widget(Stack::row(6.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let top_actions = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((restore_btn, close_btn));
 
-    let top_strip = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_top = Some(LengthSpec::Px(8.0));
-        l.offset_left = Some(LengthSpec::Px(10.0));
-        l.offset_right = Some(LengthSpec::Px(10.0));
-        l.align_items = AlignSpec::Center;
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.z_index = Some(25);
-    }))
+    let top_strip = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_top = Some(LengthSpec::Px(8.0));
+                l.offset_left = Some(LengthSpec::Px(10.0));
+                l.offset_right = Some(LengthSpec::Px(10.0));
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.z_index = Some(25);
+            }),
+    )
     .children((drag_badge, top_actions))
     .visible(overlay_visible);
 
@@ -624,8 +731,11 @@ fn build_pip_mini_view(
     bar.seekable = true;
 
     let mut transport = view::widget(bar)
-        .visible(overlay_visible)
-        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx));
+        .on_cx::<MediaTransportEvent>(|_, ev, cx| handle_transport_event(ev, cx))
+        .on_cx::<OverlayVisibilityChanged>(move |_, ev, _| {
+            overlay_visible.set_if_changed(ev.visible);
+            edge_progress_visible.set_if_changed(!ev.visible);
+        });
     if let Some(r) = bar_ref {
         transport = transport.entity_ref(r);
     }
@@ -702,6 +812,9 @@ fn handle_transport_event(
         }
         MediaTransportEvent::Mute(_) => send_action(cx, AppAction::ToggleMute),
         MediaTransportEvent::Fullscreen => send_action(cx, AppAction::ToggleMonitorFullscreen),
+        MediaTransportEvent::MenuOpened | MediaTransportEvent::MenuClosed => {
+            cx.dispatch_program_all(UiMsg::SyncWatchOverlay);
+        }
         _ => {}
     }
 }
@@ -721,7 +834,6 @@ fn overlay_action_pill(
         .size(ControlSize::Small)
         .icon(icon)
         .icon_size(14.0);
-    btn.style.radius = Some(RadiusTier::Full);
     if primary {
         btn.style.background = Some(SemanticColorRole::Accent);
         btn.style.foreground = Some(SemanticColorRole::AccentText);
@@ -757,7 +869,6 @@ fn pip_icon_button(
         .icon_size(14.0)
         .with_tooltip(tooltip)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Full);
     btn.style.foreground = Some(SemanticColorRole::OnMedia);
     btn.style.interaction.hovered.background = Some(SemanticColorRole::Accent);
     btn.style.interaction.hovered.foreground = Some(SemanticColorRole::AccentText);
@@ -768,7 +879,6 @@ fn pip_icon_button(
         l.height = Some(LengthSpec::Px(26.0));
         l.min_height = Some(LengthSpec::Px(26.0));
         l.flex_shrink = Some(0.0);
-        l.paint.border_radii = Some(full_pill_radii());
         apply_media_scrim_style(l, 0.80, 0.16);
     }
     view::widget(btn)
@@ -792,7 +902,6 @@ fn transport_icon_button(
         .icon_size(15.0)
         .with_tooltip(tooltip)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Full);
     if active {
         btn.style.background = Some(SemanticColorRole::Selected);
         btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
@@ -808,31 +917,21 @@ fn transport_icon_button(
         l.height = Some(LengthSpec::Px(28.0));
         l.min_height = Some(LengthSpec::Px(28.0));
         l.flex_shrink = Some(0.0);
-        l.paint.border_radii = Some(full_pill_radii());
     }
     view::widget(btn)
         .on_cx::<Activate>(move |_, _, cx| on_click(cx))
         .into_any()
 }
 
-fn transport_status_pill(
-    label: String,
-    icon: nana_ui::Icon,
-    active: bool,
-    warning: bool,
-    on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, Button>) + Send + 'static,
-) -> view::AnyView {
-    let mut btn = Button::new(label)
+fn apply_transport_status_pill_style(btn: &mut Button, active: bool, warning: bool) {
+    *btn = btn
+        .clone()
         .kind(if warning || active {
             ButtonKind::Subtle
         } else {
             ButtonKind::Ghost
         })
-        .size(ControlSize::Small)
-        .icon(icon)
-        .icon_size(13.0)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Full);
     if warning {
         btn.style.background = Some(SemanticColorRole::WarningSoft);
         btn.style.foreground = Some(SemanticColorRole::Warning);
@@ -843,6 +942,21 @@ fn transport_status_pill(
         btn.style.background = Some(SemanticColorRole::Subtle);
         btn.style.foreground = Some(SemanticColorRole::Muted);
     }
+}
+
+fn transport_status_pill(
+    label: String,
+    icon: nana_ui::Icon,
+    active: bool,
+    warning: bool,
+    entity_ref: Option<view::EntityRef<Button>>,
+    on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, Button>) + Send + 'static,
+) -> view::AnyView {
+    let mut btn = Button::new(label)
+        .size(ControlSize::Small)
+        .icon(icon)
+        .icon_size(13.0);
+    apply_transport_status_pill_style(&mut btn, active, warning);
     {
         let l = Arc::make_mut(&mut btn.style.layout);
         l.height = Some(LengthSpec::Px(24.0));
@@ -852,9 +966,59 @@ fn transport_status_pill(
         l.flex_shrink = Some(0.0);
         l.white_space = WhiteSpaceSpec::Nowrap;
     }
-    view::widget(btn)
-        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
-        .into_any()
+    let mut el = view::widget(btn).on_cx::<Activate>(move |_, _, cx| on_click(cx));
+    if let Some(r) = entity_ref {
+        el = el.entity_ref(r);
+    }
+    el.into_any()
+}
+
+pub(crate) fn sync_transport_panel_triggers(
+    cx: &mut AppContext,
+    triggers: WatchPanelTriggerRefs,
+    app: &AninekoApp,
+) -> Result<(), FrameworkError> {
+    let enh = &app.playback.enhancement;
+    let vsr_pref = app.settings.player.super_resolution;
+    let hdr_pref = app.settings.player.hdr_mode;
+    let speed_active = (app.playback.speed - 1.0).abs() >= 0.01
+        || app.watch_overlay_panel == WatchOverlayPanel::Speed;
+    let enh_warning = (vsr_pref == SuperResolutionPreference::NvidiaVsr
+        && enh.fallback_reason.is_some())
+        || (hdr_pref == HdrPreference::Passthrough && !enh.display_hdr_supported);
+
+    cx.update_component(triggers.episodes, |btn, _| {
+        apply_transport_status_pill_style(
+            btn,
+            app.watch_overlay_panel == WatchOverlayPanel::Episodes,
+            false,
+        );
+    })?;
+    cx.update_component(triggers.sources, |btn, _| {
+        apply_transport_status_pill_style(
+            btn,
+            app.watch_overlay_panel == WatchOverlayPanel::Sources,
+            false,
+        );
+    })?;
+    cx.update_component(triggers.speed, |btn, _| {
+        apply_transport_status_pill_style(btn, speed_active, false);
+    })?;
+    cx.update_component(triggers.tracks, |btn, _| {
+        apply_transport_status_pill_style(
+            btn,
+            app.watch_overlay_panel == WatchOverlayPanel::Tracks,
+            false,
+        );
+    })?;
+    cx.update_component(triggers.enhancement, |btn, _| {
+        apply_transport_status_pill_style(
+            btn,
+            app.watch_overlay_panel == WatchOverlayPanel::Enhancement,
+            enh_warning,
+        );
+    })?;
+    Ok(())
 }
 
 fn format_speed_pill_label(speed: f64) -> String {
@@ -867,7 +1031,11 @@ fn format_speed_pill_label(speed: f64) -> String {
     }
 }
 
-fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> view::AnyView {
+fn build_transport_trailing_controls(
+    app: &AninekoApp,
+    in_fullscreen: bool,
+    trigger_refs: Option<&WatchPanelTriggerEntityRefs>,
+) -> view::AnyView {
     let enh = &app.playback.enhancement;
     let vsr_pref = app.settings.player.super_resolution;
     let hdr_pref = app.settings.player.hdr_mode;
@@ -885,6 +1053,7 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         PLAYLIST_ICON,
         app.watch_overlay_panel == WatchOverlayPanel::Episodes,
         false,
+        trigger_refs.map(|r| r.episodes),
         |cx| {
             send_action(
                 cx,
@@ -898,6 +1067,7 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         SERVER_ICON,
         app.watch_overlay_panel == WatchOverlayPanel::Sources,
         false,
+        trigger_refs.map(|r| r.sources),
         |cx| {
             send_action(
                 cx,
@@ -913,6 +1083,7 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         CLOCK_ICON,
         speed_active,
         false,
+        trigger_refs.map(|r| r.speed),
         |cx| {
             send_action(
                 cx,
@@ -933,13 +1104,19 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         "音轨/字幕".to_owned()
     };
     let tracks_active = app.watch_overlay_panel == WatchOverlayPanel::Tracks;
-    let tracks_pill =
-        transport_status_pill(tracks_label, SUBTITLES_ICON, tracks_active, false, |cx| {
+    let tracks_pill = transport_status_pill(
+        tracks_label,
+        SUBTITLES_ICON,
+        tracks_active,
+        false,
+        trigger_refs.map(|r| r.tracks),
+        |cx| {
             send_action(
                 cx,
                 AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Tracks),
             )
-        });
+        },
+    );
 
     let enh_warning = (vsr_pref == SuperResolutionPreference::NvidiaVsr
         && enh.fallback_reason.is_some())
@@ -955,6 +1132,7 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         ADJUSTMENTS_ICON,
         enh_active,
         enh_warning,
+        trigger_refs.map(|r| r.enhancement),
         |cx| {
             send_action(
                 cx,
@@ -983,10 +1161,14 @@ fn build_transport_trailing_controls(app: &AninekoApp, in_fullscreen: bool) -> v
         |cx| send_action(cx, AppAction::TogglePageFullscreen),
     );
 
-    view::widget(Stack::row(5.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((
         ep_pill,
         sources_pill,
@@ -1090,7 +1272,7 @@ fn pill_rows(items: Vec<view::AnyView>) -> view::AnyView {
     .into_any()
 }
 
-fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView> {
+pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView> {
     if app.watch_overlay_panel == WatchOverlayPanel::None {
         return None;
     }
@@ -1143,14 +1325,18 @@ fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView> {
                         .into_any(),
                 );
             }
-            let row = view::widget(Stack::row(8.0).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-            }))
+            let row = view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Center;
+                    }),
+            )
             .children(pills);
             let hint = muted_text("快捷键：[ / ] 步进变速，Backspace 恢复 1.0x");
             (
                 "播放倍速",
-                view::widget(Stack::column(8.0))
+                view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm))
                     .children((row, view::widget(hint)))
                     .into_any(),
             )
@@ -1622,7 +1808,6 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
     status_indicator.style.background = None;
     status_indicator.style.interaction.hovered.background = None;
     status_indicator.style.interaction.pressed.background = None;
-    status_indicator.style.radius = Some(RadiusTier::Full);
     {
         let l = Arc::make_mut(&mut status_indicator.style.layout);
         l.width = Some(LengthSpec::Px(22.0));
@@ -1631,7 +1816,6 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
         l.min_height = Some(LengthSpec::Px(22.0));
         l.flex_shrink = Some(0.0);
         l.pointer_events = Some(PointerEventsSpec::None);
-        l.paint.border_radii = Some(full_pill_radii());
     }
     let leading_icon = view::widget(status_indicator);
 
@@ -1754,7 +1938,6 @@ fn compact_episode_icon_btn(
         .with_tooltip(tooltip)
         .disabled(disabled)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Full);
     btn.style.foreground = Some(foreground);
     btn.style.background = None;
     btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
@@ -1767,7 +1950,6 @@ fn compact_episode_icon_btn(
         l.height = Some(LengthSpec::Px(26.0));
         l.min_height = Some(LengthSpec::Px(26.0));
         l.flex_shrink = Some(0.0);
-        l.paint.border_radii = Some(full_pill_radii());
     }
     btn
 }
@@ -1787,7 +1969,6 @@ fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::A
     if !active {
         btn = btn.colors_from_style();
     }
-    btn.style.radius = Some(RadiusTier::Full);
     {
         let layout = Arc::make_mut(&mut btn.style.layout);
         layout.width = Some(LengthSpec::Px(51.0));

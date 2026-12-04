@@ -24,15 +24,16 @@ use nana_ui::runtime::{
 use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, full_pill_radii,
-    surface_card, warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
+    warning_pill_badge,
 };
 use crate::design::{
     ARCHIVE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOCK_ICON,
     CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, HAIRLINE, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON,
     PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, STAR_ICON, apply_badge_dark_scrim_style,
-    apply_hero_scrim_style, body_text, media_filter_pill, media_primary_button,
-    media_secondary_button, muted_text, on_media_text, quiet_badge, styled_text,
+    apply_hero_scrim_style, apply_media_poster_border_style, body_text, media_filter_pill,
+    media_primary_button, media_secondary_button, muted_text, on_media_text, quiet_badge,
+    styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::watch::{
@@ -124,8 +125,7 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
                 l.flex_shrink = Some(0.0);
-                l.border_width = Some(HAIRLINE);
-                l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.16]));
+                apply_media_poster_border_style(l);
             }),
     )
     .children((view::widget(poster),));
@@ -532,10 +532,15 @@ fn build_episode_cards_grid(app: &AninekoApp, subject: &BangumiSubject) -> view:
     let mut rows = Vec::new();
     for chunk in subject.episodes.chunks(3) {
         let missing = 3usize.saturating_sub(chunk.len());
-        let row = view::widget(Stack::row(12.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.align_items = AlignSpec::Stretch;
-            l.min_width = Some(LengthSpec::Px(0.0));
-        }))
+        let row = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Md)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Stretch;
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }),
+        )
         .with(|r| {
             for ep in chunk {
                 let active = subject_id == pb.subject_id
@@ -550,7 +555,8 @@ fn build_episode_cards_grid(app: &AninekoApp, subject: &BangumiSubject) -> view:
     }
 
     view::widget(
-        Stack::column(12.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
@@ -697,7 +703,6 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     .icon_size(15.0)
     .disabled(is_unaired)
     .colors_from_style();
-    check_btn.style.radius = Some(RadiusTier::Full);
     check_btn.style.foreground = Some(if is_watched {
         SemanticColorRole::Success
     } else {
@@ -708,7 +713,6 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         let l = Arc::make_mut(&mut check_btn.style.layout);
         l.width = Some(LengthSpec::Px(26.0));
         l.height = Some(LengthSpec::Px(26.0));
-        l.paint.border_radii = Some(full_pill_radii());
     }
     let check_view = view::widget(check_btn).on_cx::<Activate>(move |_, _, cx| {
         send_action(
@@ -732,7 +736,6 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         .icon_size(15.0)
         .disabled(is_unaired)
         .colors_from_style();
-    cache_btn.style.radius = Some(RadiusTier::Full);
     cache_btn.style.foreground = Some(match ep.status {
         EpisodeStatus::Cached => SemanticColorRole::AccentOnSoft,
         EpisodeStatus::Downloading => SemanticColorRole::Warning,
@@ -743,7 +746,6 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         let l = Arc::make_mut(&mut cache_btn.style.layout);
         l.width = Some(LengthSpec::Px(26.0));
         l.height = Some(LengthSpec::Px(26.0));
-        l.paint.border_radii = Some(full_pill_radii());
     }
     let ep_status = ep.status;
     let cache_view = view::widget(cache_btn).on_cx::<Activate>(move |_, _, cx| match ep_status {

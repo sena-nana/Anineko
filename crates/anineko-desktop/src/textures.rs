@@ -148,6 +148,7 @@ pub(crate) struct TextureStore {
     player_frame_initialized: bool,
     last_piece_sig: u64,
     last_video_gen: u64,
+    appearance: nana_ui::ThemeAppearance,
     covers: CoverImageLoader,
 }
 
@@ -173,8 +174,21 @@ impl TextureStore {
             player_frame_initialized: false,
             last_piece_sig: 0,
             last_video_gen: 0,
+            appearance: nana_ui::ThemeAppearance::Dark,
             covers: CoverImageLoader::new(),
         }
+    }
+
+    pub(crate) fn set_appearance(&mut self, appearance: nana_ui::ThemeAppearance) {
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        self.placeholder_pool = None;
+        self.backdrop_placeholder_pool = None;
+        self.last_visible_sig = None;
+        self.last_piece_sig = 0;
+        self.registered_placeholders.clear();
     }
 
     #[must_use]
@@ -442,7 +456,8 @@ impl TextureStore {
         if sig == self.last_piece_sig && self.owned.contains_key(PIECE_MAP_SLOT) {
             return;
         }
-        let (w, h, rgba) = render_piece_map(512, 104, pieces);
+        let light = self.appearance == nana_ui::ThemeAppearance::Light;
+        let (w, h, rgba) = render_piece_map(512, 104, pieces, light);
         self.upload_rgba(gpu, PIECE_MAP_SLOT, w, h, &rgba);
         self.last_piece_sig = sig;
     }
@@ -497,13 +512,12 @@ impl TextureStore {
         if self.placeholder_pool.is_some() && self.backdrop_placeholder_pool.is_some() {
             return;
         }
-        let mut poster_raws = Vec::with_capacity(PLACEHOLDER_POOL_SIZE);
+        let light = self.appearance == nana_ui::ThemeAppearance::Light;
         let pool: [HostTexture; PLACEHOLDER_POOL_SIZE] = std::array::from_fn(|idx| {
             let slot = format!("placeholder:{idx}");
             let (pw, ph, rgba) =
-                render_subtle_placeholder(PLACEHOLDER_WIDTH, PLACEHOLDER_HEIGHT, idx as u64);
+                render_subtle_placeholder(PLACEHOLDER_WIDTH, PLACEHOLDER_HEIGHT, idx as u64, light);
             self.upload_rgba(gpu, &slot, pw, ph, &rgba);
-            poster_raws.push((pw, ph, rgba));
             self.owned
                 .get(&slot)
                 .expect("shared placeholder texture just uploaded")
@@ -512,9 +526,11 @@ impl TextureStore {
         });
         let bd_pool: [HostTexture; PLACEHOLDER_POOL_SIZE] = std::array::from_fn(|idx| {
             let slot = format!("backdrop-placeholder:{idx}");
-            let (pw, ph, ref src) = poster_raws[idx];
+            // Keep Hero / media card backdrop placeholders dark so `OnMedia` text stays legible.
+            let (pw, ph, dark_src) =
+                render_subtle_placeholder(PLACEHOLDER_WIDTH, PLACEHOLDER_HEIGHT, idx as u64, false);
             let bd_rgba = render_atmospheric_backdrop(
-                src,
+                &dark_src,
                 pw,
                 ph,
                 BACKDROP_WIDTH,
@@ -668,11 +684,27 @@ impl TextureStore {
 }
 
 /// Clean, calm neutral placeholder shown only while a real Bangumi cover is downloading or offline.
-fn render_subtle_placeholder(width: u32, height: u32, variant: u64) -> (u32, u32, Vec<u8>) {
+fn render_subtle_placeholder(
+    width: u32,
+    height: u32,
+    variant: u64,
+    light: bool,
+) -> (u32, u32, Vec<u8>) {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     let tint = (variant % PLACEHOLDER_POOL_SIZE as u64) as f32;
-    let top = [28.0 + tint * 2.0, 31.0 + tint * 1.5, 38.0 + tint * 2.5];
-    let bot = [20.0 + tint * 1.5, 22.0 + tint, 28.0 + tint * 2.0];
+    let (top, bot, sheen_target) = if light {
+        (
+            [232.0 + tint * 1.5, 235.0 + tint * 1.5, 240.0 + tint * 1.5],
+            [218.0 + tint * 1.5, 222.0 + tint * 1.5, 229.0 + tint * 1.5],
+            [248.0, 250.0, 253.0],
+        )
+    } else {
+        (
+            [28.0 + tint * 2.0, 31.0 + tint * 1.5, 38.0 + tint * 2.5],
+            [20.0 + tint * 1.5, 22.0 + tint, 28.0 + tint * 2.0],
+            [96.0, 108.0, 130.0],
+        )
+    };
     let wf = width as f32;
     let hf = height as f32;
 
@@ -683,7 +715,7 @@ fn render_subtle_placeholder(width: u32, height: u32, variant: u64) -> (u32, u32
             let mut col = lerp3(top, bot, ny);
             // Subtle diagonal sheen
             let sheen = (-((nx - 0.5) * 0.8 + (ny - 0.35)).powi(2) * 8.0).exp() * 0.08;
-            col = lerp3(col, [96.0, 108.0, 130.0], sheen);
+            col = lerp3(col, sheen_target, sheen);
             let idx = ((y * width + x) * 4) as usize;
             pixels[idx] = col[0].clamp(0.0, 255.0) as u8;
             pixels[idx + 1] = col[1].clamp(0.0, 255.0) as u8;
@@ -722,9 +754,18 @@ fn render_cinema_frame(width: u32, height: u32) -> (u32, u32, Vec<u8>) {
 }
 
 /// Renders a crisp multi-row BitTorrent Piece Map grid texture for the `缓存` Inspector.
-fn render_piece_map(width: u32, height: u32, pieces: &[PieceState]) -> (u32, u32, Vec<u8>) {
+fn render_piece_map(
+    width: u32,
+    height: u32,
+    pieces: &[PieceState],
+    light: bool,
+) -> (u32, u32, Vec<u8>) {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let bg = [24u8, 28, 36, 255];
+    let bg = if light {
+        [241u8, 243, 246, 255]
+    } else {
+        [24u8, 28, 36, 255]
+    };
     for px in pixels.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&bg);
     }
@@ -743,11 +784,20 @@ fn render_piece_map(width: u32, height: u32, pieces: &[PieceState]) -> (u32, u32
         if row >= rows {
             break;
         }
-        let color: [u8; 4] = match state {
-            PieceState::Downloaded => [16, 185, 129, 255],
-            PieceState::StreamWindow => [92, 168, 255, 255],
-            PieceState::Requested => [245, 158, 11, 255],
-            PieceState::Missing => [43, 52, 66, 255],
+        let color: [u8; 4] = if light {
+            match state {
+                PieceState::Downloaded => [5, 150, 105, 255],
+                PieceState::StreamWindow => [14, 116, 214, 255],
+                PieceState::Requested => [217, 119, 6, 255],
+                PieceState::Missing => [216, 221, 228, 255],
+            }
+        } else {
+            match state {
+                PieceState::Downloaded => [16, 185, 129, 255],
+                PieceState::StreamWindow => [92, 168, 255, 255],
+                PieceState::Requested => [245, 158, 11, 255],
+                PieceState::Missing => [43, 52, 66, 255],
+            }
         };
         let x0 = pad + col * (cell_w + gap);
         let y0 = pad + row * (cell_h + gap);
@@ -974,9 +1024,11 @@ mod tests {
 
         // Two subjects congruent mod 5 share the exact same placeholder slot & pixel output.
         assert_eq!(placeholder_slot_index(400_602), placeholder_slot_index(2));
-        let (_, _, a) = render_subtle_placeholder(18, 27, 400_602);
-        let (_, _, b) = render_subtle_placeholder(18, 27, 2);
+        let (_, _, a) = render_subtle_placeholder(18, 27, 400_602, false);
+        let (_, _, b) = render_subtle_placeholder(18, 27, 2, false);
+        let (_, _, light_a) = render_subtle_placeholder(18, 27, 400_602, true);
         assert_eq!(a, b);
+        assert_ne!(a, light_a);
     }
 
     #[test]

@@ -7,16 +7,16 @@
 ## 1. Core Principles
 
 1. **Obsidian Cinema Canvas & Flat Borders**
-   - Dark mode adopts Seanime's deep zinc obsidian scale (`#09090B` canvas, `#111114` flat card surface, `#18181C` raised controls) with crisp `1px` `BorderSoft` outlines (`#26262C`) instead of noisy drop shadows.
-   - Light mode adopts matching **Editorial Zinc Light** (`#FAFAFB` canvas, `#FFFFFF` elevated cards, `#F1F2F6` subtle rows, `#E3E5EA` crisp hairlines).
+   - Dark mode adopts Seanime's deep zinc obsidian scale (`#09090B` canvas, `#111114` flat bordered card surface, `#18181C` raised controls) with crisp `1px` `BorderSoft` outlines (`#202026`).
+   - Light mode adopts matching **Editorial Zinc Light** (`#FAFAFB` canvas, `#FFFFFF` elevated cards, `#F4F4F6` subtle rows, `#E4E4EA` crisp hairlines).
    - High-contrast active selection pills follow Seanime: `#FAFAFA` pill + `#09090B` ink in Dark mode; `#18181B` pill + `#FAFAFA` ink in Light mode (`SemanticColorRole::Highlight` / `HighlightText`).
 2. **Restrained Brand Accent & Semantic Discipline**
    - Retained Anineko sky-blue accent (`#74BCFF` in Dark, `#0969C6` in Light) reserved strictly for primary Play / Sync CTAs, buffering/progress indicators, today's schedule focus, and active playback state.
    - WCAG AA (`>= 4.5:1` text/label on Surface, Subtle, Card, Selection, Header, and `>= 1.5x` hierarchy between Label & Detail) is verified by `theme::tests::palettes_satisfy_wcag_aa_and_nanaui_hierarchy_in_both_modes`.
 3. **Continuous Geometry & Protective Guardrails**
-   - `CurveStyle::Superellipse(1.35)` across cards, posters, thumbnails, and dialogs; `DEFAULT_RADIUS_LG = 14.0`; `RadiusTier::Full` capsules on buttons, segmented pills, filter tags, and badges.
+   - `CurveStyle::Superellipse(1.35)` across cards, posters, thumbnails, and dialogs; `DEFAULT_RADIUS_LG = 14.0`; `RadiusTier::Full` capsules via `ShapeRecipe` on buttons, icon buttons, tags, segmented controls, tabs, and badges.
    - Poster hit guardrail (`poster_hit_button`): `hovered.background == None` and `hovered.background_mix == None`, surfacing only a crisp `Accent` rim border on hover/focus so cover art is never veiled by solid blue masks.
-   - Zero ad-hoc `paint_rgba` on non-media UI surfaces; all UI chrome uses `SemanticColorRole` tokens (`DesignScrim` / `apply_badge_dark_scrim_style` / `apply_hero_scrim_style` are scoped strictly to media overlays).
+   - Zero ad-hoc `paint_rgba` on non-media UI surfaces; all non-media UI chrome uses `SemanticColorRole` tokens (`apply_media_scrim_style` / `apply_badge_dark_scrim_style` / `apply_hero_scrim_style` / `apply_media_poster_border_style` / `apply_media_progress_track_style` are scoped strictly to media overlays).
 4. **Windows 11 Material Chrome**
    - Supports `WindowMaterialPreference::{Mica, Acrylic, Solid}` (default `Mica` on Windows 11 with transparent `Header` + `AppTitleBar(controls_capsule = false)`).
 
@@ -28,24 +28,24 @@
 | :--- | :--- | :--- | :--- |
 | `Background` | `#09090B` | `#FAFAFB` | Main workspace viewport canvas |
 | `Surface` | `#111114` | `#FFFFFF` | Cards, group containers, inputs |
-| `Subtle` | `#18181C` | `#F1F2F6` | Nested rows, secondary pills, KPI strips |
-| `BorderSoft` | `#26262C` | `#E3E5EA` | Default `1px` hairline card/separator stroke |
+| `Subtle` | `#141418` | `#F4F4F6` | Nested rows, secondary pills, KPI strips |
+| `BorderSoft` | `#202026` | `#E4E4EA` | Default `1px` hairline card/separator stroke |
 | `Highlight` / `HighlightText` | `#FAFAFA` / `#09090B` | `#18181B` / `#FAFAFA` | Active capsule tabs, filter pills, Primary CTA |
-| `Selected` / `SelectedHover` | `#1D2736` / `#243144` | `#E6F0FD` / `#DCE9FC` | Selected table/list rows, connected account pill |
-| `Accent` / `AccentOnSoft` | `#74BCFF` / `#98D0FF` | `#0969C6` / `#0757A8` | Progress fills, focus rings, sky-blue emphasis |
-| `Danger` | `#E11D48` (crimson badge) | `#CF222E` | Unwatched count pill (`24`), destructive confirm |
+| `Selected` / `SelectedHover` | `#1D2736` / `#253245` | `#E6EFFA` / `#D7E7FA` | Selected table/list rows, connected account pill |
+| `Accent` / `AccentOnSoft` | `#74BCFF` / `#B8DFFF` | `#0969C6` / `#074B91` | Progress fills, focus rings, sky-blue emphasis |
+| `Danger` | `#FB7B7B` (badge `Surface`) | `#C81E3A` (badge `Surface`) | Unwatched/download count pill, destructive confirm |
 
 ---
 
 ## 3. Window Chrome & Navigation (`shell.rs` + `capsule.rs`)
 
-- **Top Titlebar (`42px`)**:
+- **Top Titlebar (`44px` band wrapping `AppTitleBar`)**:
   - Left: Brand emblem + `"Anineko"` wordmark on primary routes; `← 返回` capsule pill + anime title on `Route::Detail` and `Route::Watch`.
-  - Center: Streamlined `248px` search & command trigger pill (`搜索番剧或指令…  Ctrl+K`) opening `CommandPalette` (replacing the wide persistent text field).
+  - Center: Streamlined `340px` search & command trigger pill (`搜索番剧或指令…  Ctrl+K`) opening `CommandPalette` (replacing the wide persistent text field).
   - Right: Bangumi account status pill + Dark/Light toggle button + native OS window buttons.
 - **Collapsible Left Sidebar (`AppSettings::sidebar_expanded`)**:
   - **Default Collapsed Rail (`60px`)**: Compact icon buttons with unread/active badges (watching/schedule badge, active downloads badge) and an expand toggle (`SIDEBAR_EXPAND_ICON`).
-  - **Expanded Mode (`180px`)**: Official NanaUI `SidebarFrame` + `SidebarSection` + `SidebarRow` across `首页` / `新番周历` / `发现找番` / `本地库` / `下载缓存` / `系统设置` plus a collapse toggle (`SIDEBAR_COLLAPSE_ICON`).
+  - **Expanded Mode (`180px`)**: Official NanaUI `SidebarFrame` + `SidebarRow` across `首页` / `新番周历` / `发现找番` / `本地库` / `下载缓存` / `系统设置` plus a collapse toggle (`SIDEBAR_COLLAPSE_ICON`).
 
 ---
 

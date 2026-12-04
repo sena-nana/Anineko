@@ -192,10 +192,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let dht_sig = signal(app.settings.download.enable_dht);
 
     let perm_dir = app.settings.download.permanent_library_dir.clone();
-    let perm_controls = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let perm_controls = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
@@ -207,10 +211,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     ));
 
     let cache_dir = app.settings.download.stream_cache_dir.clone();
-    let cache_controls = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let cache_controls = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
@@ -336,10 +344,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             SemanticColorRole::Muted,
         )
     };
-    let capability_badges = view::widget(Stack::row(6.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let capability_badges = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .with(|row| {
         row.add(gpu_badge);
         row.add(hdr_display_badge);
@@ -885,7 +897,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let pref_fansub_sig = signal(app.settings.preferred_fansub_groups.join(", "));
     let pref_sub_sig = signal(app.settings.preferred_subtitle_langs.join(", "));
     let pref_fansub_input = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(240.0));
+        l.width = Some(LengthSpec::Px(320.0));
     }))
     .children((view::widget(
         TextInput::new("")
@@ -900,7 +912,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         );
     }),));
     let pref_sub_input = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(240.0));
+        l.width = Some(LengthSpec::Px(320.0));
     }))
     .children((view::widget(
         TextInput::new("")
@@ -1065,7 +1077,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .gap_step(SpacingStep::Md)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
-                l.padding_top = Some(LengthSpec::Px(4.0));
             }),
     )
     .children((
@@ -1101,7 +1112,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .padding_step(SpacingStep::Page, SpacingStep::Xl)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
-                l.max_width = Some(LengthSpec::Px(880.0));
+                l.max_width = Some(LengthSpec::Px(900.0));
                 l.align_items = AlignSpec::Stretch;
                 l.padding_bottom = Some(LengthSpec::Px(32.0));
             }),
@@ -1116,6 +1127,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         save_bar,
     ));
 
+    let centered_rail = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((rail,));
+
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("应用设置");
     {
         let l = Arc::make_mut(&mut scroll.style.layout);
@@ -1124,5 +1145,5 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         l.min_width = Some(LengthSpec::Px(0.0));
         l.min_height = Some(LengthSpec::Px(0.0));
     }
-    view::widget(scroll).children((rail,)).into_any()
+    view::widget(scroll).children((centered_rail,)).into_any()
 }

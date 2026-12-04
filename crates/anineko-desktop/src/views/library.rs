@@ -31,7 +31,7 @@ use crate::capsule::{
     surface_card,
 };
 use crate::design::{
-    FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
+    FOLDER_OPEN_ICON, HAIRLINE, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
     VIDEO_ICON, apply_badge_dark_scrim_style, apply_media_emerald_badge_style,
     apply_media_scrim_style, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
     secondary_button, styled_text,
@@ -228,44 +228,52 @@ fn build_user_dirs_strip(app: &AninekoApp) -> Option<view::AnyView> {
 
 fn build_kpi_strip(app: &AninekoApp) -> view::AnyView {
     let kpi = app.library_kpi_summary();
-    let cells = [
-        (format_bytes(kpi.total_bytes), "总占用空间"),
-        (format!("{} 个", kpi.file_count), "视频文件"),
-        (format!("{} 部", kpi.anime_count), "番剧条目"),
-        (format!("{} 部", kpi.cached_count), "缓存 / 归档"),
-        (format!("{} 部", kpi.user_added_count), "本地目录添加"),
-        (format!("{} 个", kpi.watched_dirs_count), "监听目录"),
+    let metrics = [
+        ("总占用空间", format_bytes(kpi.total_bytes)),
+        ("视频文件", format!("{} 个", kpi.file_count)),
+        ("监听目录", format!("{} 个", kpi.watched_dirs_count)),
     ];
 
-    view::widget(Stack::row(10.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Stretch;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.flex_shrink = Some(0.0);
-    }))
-    .with(|row| {
-        for (value, label) in cells {
-            let mut card = surface_card(SpacingStep::Xxs);
-            card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Sm);
-            {
-                let l = Arc::make_mut(&mut card.style.layout);
-                l.flex_grow = Some(1.0);
-                l.flex_basis = Some(LengthSpec::Px(0.0));
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Start;
+    let strip = Stack::row(0.0)
+        .gap_step(SpacingStep::Lg)
+        .padding_step(SpacingStep::Md, SpacingStep::Sm)
+        .width(LengthSpec::Fill)
+        .surface(SemanticColorRole::Surface)
+        .border(SemanticColorRole::BorderSoft, HAIRLINE)
+        .radius(RadiusTier::Md)
+        .with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_wrap = FlexWrap::Wrap;
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.flex_shrink = Some(0.0);
+        });
+
+    view::widget(strip)
+        .with(|row| {
+            for (idx, (label, value)) in metrics.iter().enumerate() {
+                if idx > 0 {
+                    row.add(view::widget(muted_text("·")));
+                }
+                row.add(
+                    view::widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .with_layout(|l| l.align_items = AlignSpec::Center),
+                    )
+                    .children((
+                        view::widget(muted_text(*label)),
+                        view::widget(styled_text(
+                            value.clone(),
+                            TypeRole::Body,
+                            TextWeight::Bold,
+                            None,
+                            Some(1),
+                        )),
+                    )),
+                );
             }
-            row.add(view::widget(card).children((
-                view::widget(styled_text(
-                    value,
-                    TypeRole::Heading,
-                    TextWeight::Bold,
-                    None,
-                    Some(1),
-                )),
-                view::widget(muted_text(label)),
-            )));
-        }
-    })
-    .into_any()
+        })
+        .into_any()
 }
 
 fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
@@ -305,15 +313,15 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         Arc::make_mut(&mut dir_hint.style.layout).min_width = Some(LengthSpec::Px(0.0));
 
         view::widget(
-            Stack::column(10.0)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Md)
+                .padding_step(SpacingStep::Lg, SpacingStep::Lg)
                 .width(LengthSpec::Fill)
                 .height(LengthSpec::Fill)
                 .surface(SemanticColorRole::Surface)
                 .with_layout(|l| {
                     l.align_items = AlignSpec::Center;
                     l.justify_content = JustifySpec::Center;
-                    l.padding_left = Some(LengthSpec::Px(16.0));
-                    l.padding_right = Some(LengthSpec::Px(16.0));
                 }),
         )
         .children((
@@ -401,7 +409,7 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         });
     let bottom_pill = view::widget(bottom_stack).children((view::widget(bottom_text),));
 
-    let poster_hit = poster_hit_button();
+    let poster_hit = poster_hit_button(format!("打开 {}", group.title));
 
     let play_title_art = play_title.clone();
     let play_path_art = play_path.clone();
@@ -427,7 +435,7 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         }));
     });
 
-    let title_hit = poster_title_hit_button();
+    let title_hit = poster_title_hit_button(format!("打开 {}", group.title));
 
     let mut tech_parts = Vec::new();
     if let Some(ep) = first_ep {
@@ -467,14 +475,19 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     let mut sub_text = muted_text(sub_line);
     Arc::make_mut(&mut sub_text.style.layout).pointer_events = Some(PointerEventsSpec::None);
 
-    let meta_block = view::widget(Stack::column(2.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.position = PositionSpec::Relative;
-        l.align_items = AlignSpec::Stretch;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.padding_left = Some(LengthSpec::Px(2.0));
-        l.padding_right = Some(LengthSpec::Px(2.0));
-        l.padding_top = Some(LengthSpec::Px(2.0));
-    }))
+    let meta_block = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.position = PositionSpec::Relative;
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.padding_left = Some(LengthSpec::Px(2.0));
+                l.padding_right = Some(LengthSpec::Px(2.0));
+                l.padding_top = Some(LengthSpec::Px(2.0));
+            }),
+    )
     .children((
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
             if let Some(sid) = play_subject_id {
@@ -495,12 +508,16 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         view::widget(sub_text),
     ));
 
-    view::widget(Stack::column(7.0).with_layout(|l| {
-        l.flex_grow = Some(1.0);
-        l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.align_items = AlignSpec::Stretch;
-    }))
+    view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.flex_basis = Some(LengthSpec::Px(0.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Stretch;
+            }),
+    )
     .children((art_box, meta_block))
     .into_any()
 }

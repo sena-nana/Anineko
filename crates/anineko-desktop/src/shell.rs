@@ -1,17 +1,19 @@
-//! Production NanaUI NanaDesign Desktop Shell for Anineko.
+//! Production NanaUI NanaDesign v2 Desktop Shell for Anineko.
 //!
 //! Architecture:
-//! - Full Anineko NanaDesign `ThemeDefinition` installed via `RuntimeProgram::theme` +
-//!   `set_theme_tokens` in both Light (`#F1F4F8` canvas, `#FFFFFF` elevated surfaces, `#0969C6`
-//!   clear sky blue) and Dark (`#111318` graphite-slate canvas, `#1D2129` surfaces, `#74BCFF`
-//!   luminous sky blue), with `zh-CN` default language shaping for Noto Sans SC.
-//! - Clean integrated top `AppTitleBar` (`controls_capsule(false)` for native window controls):
-//!   - Left: Anineko mark + wordmark (in Watch: `← 返回` pill + anime title).
-//!   - Center: Clean full-pill search input (`搜索 Bangumi 番剧… Enter / Ctrl+K`).
+//! - Full Anineko NanaDesign `ThemeDefinition`s registered in `ThemeRegistry` and installed via
+//!   `RuntimeProgram::theme` + `set_theme_tokens` in both Light (Editorial Zinc `#FAFAFB` canvas,
+//!   `#FFFFFF` elevated surfaces, `#0969C6` clear sky blue) and Dark (Obsidian Cinema `#09090B`
+//!   canvas, `#111114` flat surfaces, `#74BCFF` luminous sky blue), with `zh-CN` default language
+//!   shaping for Noto Sans SC.
+//! - Clean integrated top `AppTitleBar` (`44px` header band with `controls_capsule(false)` for
+//!   native window controls):
+//!   - Left: Anineko mark + wordmark (in Detail / Watch: `← 返回` pill + anime title).
+//!   - Center: Streamlined `340px` search trigger pill (`搜索番剧或指令…  Ctrl+K`) opening `CommandPalette`.
 //!   - Right: Clickable Bangumi account pill (`● 登录 Bangumi` / `● Bangumi · <昵称>`) + round theme toggle + native buttons.
-//! - Clean `180px` left navigation sidebar built with NanaUI `SidebarFrame` + `SidebarRow` over
-//!   transparent Mica/Acrylic chrome, paired with an opaque `Background` primary workspace.
-//! - Full-window `OverlayHost` (`CommandPalette` + `Dialog`s) and `ToastStack`.
+//! - Collapsible left navigation rail (`60px` icon rail / `180px` expanded `SidebarFrame` + `SidebarRow`)
+//!   over transparent Mica/Acrylic chrome, paired with an opaque `Background` primary workspace.
+//! - Full-window `OverlayHost` (`CommandPalette` + `Dialog` / `ConfirmDialog`) and `ToastStack`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -29,15 +31,18 @@ use anineko_core::{
     StorageIntent, StreamingSourceConfig, StreamingSourceKind, ThemePreference,
     WindowMaterialPreference,
 };
-use nana_ui::runtime::view::{self, IntoView, Signal, callout, signal, switch, text_input};
+use nana_ui::runtime::view::{
+    self, IntoView, Signal, callout, footer_bar, signal, switch, text_input,
+};
 use nana_ui::runtime::{
-    Activate, AlignSpec, AppTitleBar, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
-    ContentFit, ControlSize, Dialog, DialogToggled, DocumentId, Entity, FrameworkError, IconButton,
-    IconGlyph, JustifySpec, LanguageTag, LayoutBox, LengthSpec, MountedView, NodeStyle,
-    OverflowSpec, OverlayHost, PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec,
-    RadiusTier, RuntimeDocument, SemanticColorRole, StableNodeId, Stack, StatusTone, TextChanged,
-    TextSubmitted, Thumbnail, Toast, ToastDismissed, ToastStack, ToastTone, ToggleChanged, View,
-    WhiteSpaceSpec,
+    Activate, AlignSpec, AppTitleBar, Button, CommandPalette, CommandPaletteEvent,
+    CommandPaletteItem, ConfirmDialog, ConfirmIntent, ContentFit, ControlSize, Dialog,
+    DialogToggled, DocumentId, Entity, FrameworkError, IconButton, IconGlyph, JustifySpec,
+    LanguageTag, LayoutBox, LengthSpec, MountedView, NodeStyle, OverflowSpec,
+    OverlayHost, PanelInsets, PointerEventsSpec, PopoverAlignment, PositionSpec,
+    RadiusTier, ReorderItem, ReorderList, ReorderListEvent, RuntimeDocument, SemanticColorRole,
+    StableNodeId, Stack, StatusTone, TextChanged, TextSubmitted, Thumbnail, Toast, ToastDismissed,
+    ToastStack, ToastTone, ToggleChanged, View, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     BorderWidth, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
@@ -55,8 +60,7 @@ use nana_ui_platform::{
 
 use crate::capsule::{
     CapsuleTabItem, NavSidebarSnapshot, accent_pill_badge, build_nav_sidebar,
-    capsule_tab_bar_fill, emerald_pill_badge, full_pill_radii, sidebar_width_for, status_dot,
-    subtle_row,
+    capsule_tab_bar_fill, emerald_pill_badge, sidebar_width_for, status_dot, subtle_row,
 };
 use crate::design::{
     ALERT_CIRCLE_ICON, ARROW_DOWN_ICON, ARROW_UP_ICON, BACK_ICON, FOLDER_OPEN_ICON, HAIRLINE,
@@ -74,8 +78,6 @@ const SEARCH_PILL_HEIGHT: f32 = 32.0;
 const NORMAL_MIN_WINDOW_SIZE: (f64, f64) = (960.0, 640.0);
 const PIP_MIN_WINDOW_SIZE: (f64, f64) = (320.0, 180.0);
 const PIP_WINDOW_SIZE: (f32, f32) = (480.0, 270.0);
-const WATCH_OVERLAY_IDLE_HIDE: Duration = Duration::from_secs(3);
-const WATCH_OVERLAY_LEAVE_DEBOUNCE: Duration = Duration::from_millis(120);
 const PIP_DRAG_THRESHOLD_PX: f32 = 5.0;
 const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(400);
 const DOUBLE_CLICK_MAX_DISTANCE_PX: f32 = 6.0;
@@ -84,6 +86,63 @@ const WAKE_CADENCE_WATCH_PLAYING: Duration = Duration::from_millis(33);
 const WAKE_CADENCE_SESSION_CHECK: Duration = Duration::from_millis(50);
 const WAKE_CADENCE_ACTIVE_WORK: Duration = Duration::from_millis(250);
 const WAKE_CADENCE_IDLE: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChromeSnapshot {
+    sidebar: NavSidebarSnapshot,
+    leading_title: Option<String>,
+    bangumi_connected: bool,
+    bangumi_assumed_logged_in: bool,
+    bangumi_nickname: Option<String>,
+    bangumi_username: Option<String>,
+    bangumi_sync_busy: bool,
+    bangumi_session_checking: bool,
+    bangumi_auth_busy: bool,
+    bangumi_oauth_waiting: bool,
+}
+
+impl ChromeSnapshot {
+    fn capture(app: &AninekoApp, appearance: ThemeAppearance) -> Self {
+        let sidebar = NavSidebarSnapshot {
+            route: app.route,
+            previous_route: app.previous_route,
+            detail_return_route: app.detail_return_route,
+            active_dl_count: app.active_download_count(),
+            today_schedule_count: app.today_schedule_count(),
+            expanded: app.settings.sidebar_expanded,
+            appearance,
+        };
+        let leading_title = match app.route {
+            Route::Watch(_) => Some(
+                app.active_watch_subject_opt()
+                    .map(|s| s.display_title().to_owned())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "观看".to_owned()),
+            ),
+            Route::Detail(_) => {
+                let title = app.active_detail_subject().display_title();
+                Some(if title.trim().is_empty() {
+                    "作品详情".to_owned()
+                } else {
+                    title.to_owned()
+                })
+            }
+            _ => None,
+        };
+        Self {
+            sidebar,
+            leading_title,
+            bangumi_connected: app.settings.bangumi.connected,
+            bangumi_assumed_logged_in: app.is_bangumi_assumed_logged_in(),
+            bangumi_nickname: app.settings.bangumi.nickname.clone(),
+            bangumi_username: app.settings.bangumi.username.clone(),
+            bangumi_sync_busy: app.bangumi_sync_busy,
+            bangumi_session_checking: app.bangumi_session_checking,
+            bangumi_auth_busy: app.bangumi_auth_busy,
+            bangumi_oauth_waiting: app.bangumi_oauth_waiting,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BangumiDialogSnapshot {
@@ -166,6 +225,7 @@ pub(crate) struct AninekoShell {
     pub(crate) app: AninekoApp,
     pub(crate) document: RuntimeDocument,
     pub(crate) textures: TextureStore,
+    theme_registry: nana_ui::theme::ThemeRegistry,
     compiled_theme: Arc<CompiledTheme>,
     chrome_visible: Signal<bool>,
     root_shell: Entity<Stack>,
@@ -180,6 +240,7 @@ pub(crate) struct AninekoShell {
     mounted_trailing: Option<MountedView>,
     mounted_sidebar: Option<MountedView>,
     active_page_view: Option<MountedView>,
+    last_chrome_snapshot: Option<ChromeSnapshot>,
     watch_playback_handle: Option<WatchPlaybackHandle>,
     page_remount_count: u64,
     palette_entity: Entity<CommandPalette>,
@@ -193,11 +254,9 @@ pub(crate) struct AninekoShell {
     bangumi_token_sig: Signal<String>,
     bangumi_oauth_id_sig: Signal<String>,
     bangumi_oauth_secret_sig: Signal<String>,
-    delete_dialog: Entity<Dialog>,
+    delete_dialog: Entity<ConfirmDialog>,
     delete_dialog_body_host: StableNodeId,
-    delete_dialog_footer_host: StableNodeId,
     mounted_delete_body: Option<MountedView>,
-    mounted_delete_footer: Option<MountedView>,
     delete_files_sig: Signal<bool>,
     source_dialog: Entity<Dialog>,
     source_dialog_body_host: StableNodeId,
@@ -244,9 +303,7 @@ pub(crate) struct AninekoShell {
     saved_normal_bounds: Option<SavedWindowBounds>,
     saved_pip_bounds: Option<SavedPipBounds>,
     applied_viewport_mode: WatchViewportMode,
-    watch_overlay_revealed: bool,
-    watch_overlay_hide_at: Option<Instant>,
-    watch_overlay_leave_hide_at: Option<Instant>,
+    mounted_watch_panel: Option<MountedView>,
     watch_last_pointer_pos: Option<(f32, f32)>,
     watch_control_pointer_down: bool,
     stage_pending_press: Option<StagePress>,
@@ -267,7 +324,10 @@ impl AninekoShell {
         let doc_id = DocumentId::new(1).expect("non-zero document id");
         let mut document = RuntimeDocument::new(doc_id);
         let appearance = resolve_theme(app.settings.theme);
-        let compiled_theme = compile_anineko_theme(appearance);
+        let theme_registry = theme::build_theme_registry();
+        let compiled_theme = theme_registry
+            .get(&theme::theme_id_for(appearance))
+            .unwrap_or_else(|| compile_anineko_theme(appearance));
         document
             .context_mut()
             .set_default_language(LanguageTag::new("zh-CN"));
@@ -310,7 +370,6 @@ impl AninekoShell {
                         bangumi_body_host,
                         bangumi_footer_host,
                         delete_body_host,
-                        delete_footer_host,
                     ),
                     (
                         (source_body_host, source_footer_host),
@@ -344,7 +403,6 @@ impl AninekoShell {
             let bangumi_body_ref = view::node_ref();
             let bangumi_footer_ref = view::node_ref();
             let delete_body_ref = view::node_ref();
-            let delete_footer_ref = view::node_ref();
             let source_body_ref = view::node_ref();
             let source_footer_ref = view::node_ref();
             let rss_body_ref = view::node_ref();
@@ -358,7 +416,7 @@ impl AninekoShell {
             let dialog_ref = view::entity_ref::<Dialog>();
             let add_lib_dialog_ref = view::entity_ref::<Dialog>();
             let bangumi_dialog_ref = view::entity_ref::<Dialog>();
-            let delete_dialog_ref = view::entity_ref::<Dialog>();
+            let delete_dialog_ref = view::entity_ref::<ConfirmDialog>();
             let source_dialog_ref = view::entity_ref::<Dialog>();
             let rss_dialog_ref = view::entity_ref::<Dialog>();
             let merge_dialog_ref = view::entity_ref::<Dialog>();
@@ -397,6 +455,7 @@ impl AninekoShell {
                 Stack::row(0.0).with_layout(|l| {
                     l.pointer_events = Some(PointerEventsSpec::None);
                     l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
                 }),
             )
             .children((quiet_badge(
@@ -404,14 +463,15 @@ impl AninekoShell {
                 SemanticColorRole::Subtle,
                 SemanticColorRole::Muted,
             ),));
-            let search_hit = overlay_hit_button(Some(RadiusTier::Full), |s| {
+            let search_hit = overlay_hit_button("搜索番剧或打开命令面板", Some(RadiusTier::Full), |s| {
                 s.interaction.hovered.background = Some(SemanticColorRole::Hover);
                 s.interaction.pressed.background = Some(SemanticColorRole::Active);
             });
 
             let title_center = view::widget(
-                Stack::row(8.0)
-                    .width(LengthSpec::Px(248.0))
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .width(LengthSpec::Px(340.0))
                     .height(LengthSpec::Px(SEARCH_PILL_HEIGHT))
                     .radius(RadiusTier::Full)
                     .surface(SemanticColorRole::Surface)
@@ -438,7 +498,7 @@ impl AninekoShell {
                     .transparent(true)
                     .controls_capsule(false)
                     .edge_inset(SpacingStep::Md)
-                    .center_width(264.0),
+                    .center_width(356.0),
             )
             .leading(leading_slot)
             .center(title_center)
@@ -558,22 +618,25 @@ impl AninekoShell {
                     .with_layout(|l| l.align_items = AlignSpec::Stretch),
             )
             .node_ref(delete_body_ref);
-            let delete_footer_slot = view::widget(
-                Stack::row(0.0)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            let delete_dialog_view = view::widget(
+                ConfirmDialog::new("确认移除 / 删除", "")
+                    .size(DialogSize::Medium)
+                    .cancel_label("取消")
+                    .confirm_label("仅移除任务"),
             )
-            .node_ref(delete_footer_ref);
-            let delete_dialog_view =
-                view::widget(Dialog::new("确认移除 / 删除").size(DialogSize::Medium))
-                    .entity_ref(delete_dialog_ref)
-                    .body(delete_body_slot)
-                    .footer(delete_footer_slot)
-                    .on_cx::<DialogToggled>(|_, ev, cx| {
-                        if !ev.open {
-                            send_action(cx, AppAction::CloseDeleteConfirmDialog);
-                        }
-                    });
+            .entity_ref(delete_dialog_ref)
+            .body(delete_body_slot)
+            .on_cx::<ConfirmIntent>(|_, intent, cx| match intent {
+                ConfirmIntent::Confirm { .. } => send_action(cx, AppAction::ConfirmDeleteDialog),
+                ConfirmIntent::Cancel | ConfirmIntent::Secondary => {
+                    send_action(cx, AppAction::CloseDeleteConfirmDialog)
+                }
+            })
+            .on_cx::<DialogToggled>(|_, ev, cx| {
+                if !ev.open {
+                    send_action(cx, AppAction::CloseDeleteConfirmDialog);
+                }
+            });
 
             let source_body_slot = view::widget(
                 Stack::column(0.0)
@@ -724,7 +787,6 @@ impl AninekoShell {
                             bangumi_body_ref,
                             bangumi_footer_ref,
                             delete_body_ref,
-                            delete_footer_ref,
                         ),
                         (
                             (source_body_ref, source_footer_ref),
@@ -757,6 +819,7 @@ impl AninekoShell {
             app,
             document,
             textures: TextureStore::new(),
+            theme_registry,
             compiled_theme,
             chrome_visible: chrome_visible_sig,
             root_shell: root_shell_entity,
@@ -786,9 +849,7 @@ impl AninekoShell {
             bangumi_oauth_secret_sig,
             delete_dialog: delete_dialog_entity,
             delete_dialog_body_host: delete_body_host,
-            delete_dialog_footer_host: delete_footer_host,
             mounted_delete_body: None,
-            mounted_delete_footer: None,
             delete_files_sig,
             source_dialog: source_dialog_entity,
             source_dialog_body_host: source_body_host,
@@ -827,6 +888,7 @@ impl AninekoShell {
             mounted_home_layout_body: None,
             mounted_home_layout_footer: None,
             toast_stack: toast_entity,
+            last_chrome_snapshot: None,
             last_toast_id: 0,
             file_dialog_req_id: 0,
             pending_file_dialogs: HashMap::new(),
@@ -835,9 +897,7 @@ impl AninekoShell {
             saved_normal_bounds: None,
             saved_pip_bounds: None,
             applied_viewport_mode: WatchViewportMode::Normal,
-            watch_overlay_revealed: false,
-            watch_overlay_hide_at: None,
-            watch_overlay_leave_hide_at: None,
+            mounted_watch_panel: None,
             watch_last_pointer_pos: None,
             watch_control_pointer_down: false,
             stage_pending_press: None,
@@ -916,11 +976,14 @@ impl AninekoShell {
             });
     }
 
-    /// Reinstalls Anineko's compiled NanaDesign `ThemeDefinition` for the current appearance
-    /// and syncs titlebar chrome translucency with `window_material`.
+    /// Reinstalls Anineko's compiled NanaDesign `ThemeDefinition` from [`ThemeRegistry`] for
+    /// the current appearance and syncs titlebar chrome translucency with `window_material`.
     pub(crate) fn install_theme(&mut self) -> Result<(), FrameworkError> {
         let appearance = resolve_theme(self.app.settings.theme);
-        let compiled = compile_anineko_theme(appearance);
+        let compiled = self
+            .theme_registry
+            .get(&theme::theme_id_for(appearance))
+            .unwrap_or_else(|| compile_anineko_theme(appearance));
         self.document
             .context_mut()
             .set_theme_tokens(Arc::clone(&compiled))?;
@@ -1008,6 +1071,14 @@ impl AninekoShell {
                 | AppAction::DisconnectBangumi
         );
         let is_hover_action = matches!(action, AppAction::SetWatchStageHovered(_));
+        let watch_hover_action = match &action {
+            AppAction::SetWatchStageHovered(hovered) => Some(*hovered),
+            _ => None,
+        };
+        let is_watch_panel_action = matches!(
+            action,
+            AppAction::ToggleWatchOverlayPanel(_) | AppAction::CloseWatchOverlayPanel
+        );
         let is_in_place_playback_action = matches!(
             action,
             AppAction::SeekPlayback(_)
@@ -1022,6 +1093,7 @@ impl AninekoShell {
         let is_in_place_watch_control = matches!(self.app.route, Route::Watch(_))
             && self.watch_playback_handle.is_some()
             && (is_hover_action
+                || is_watch_panel_action
                 || (is_in_place_playback_action
                     && !matches!(
                         prev_playback_state,
@@ -1062,6 +1134,7 @@ impl AninekoShell {
                 | AppAction::CloseHomeLayoutDialog
                 | AppAction::ToggleHomeSection(_)
                 | AppAction::MoveHomeSection { .. }
+                | AppAction::ReorderHomeSection { .. }
                 | AppAction::ResetHomeSections
         );
         let needs_source_dialog_remount = matches!(
@@ -1085,15 +1158,6 @@ impl AninekoShell {
 
         let is_opening_bangumi = matches!(action, AppAction::OpenBangumiAccountDialog);
 
-        if let AppAction::SetWatchStageHovered(hovered) = action
-            && self.app.is_special_watch_viewport()
-        {
-            self.watch_overlay_revealed = hovered;
-            if !hovered {
-                self.watch_overlay_hide_at = None;
-                self.watch_overlay_leave_hide_at = None;
-            }
-        }
         self.app.dispatch(action);
         if self.app.settings.proxy != prev_proxy {
             self.textures.set_cover_proxy(
@@ -1113,14 +1177,6 @@ impl AninekoShell {
         }
         if self.app.route != prev_route || self.app.watch_viewport_mode != prev_viewport_mode {
             self.reset_watch_overlay_interaction();
-        }
-        if self.app.playback.state != prev_playback_state && self.app.is_special_watch_viewport() {
-            if self.app.playback.state != PlaybackState::Playing {
-                self.watch_overlay_hide_at = None;
-                self.watch_overlay_leave_hide_at = None;
-            } else if self.watch_overlay_revealed && !self.watch_control_pointer_down {
-                self.watch_overlay_hide_at = Some(Instant::now() + WATCH_OVERLAY_IDLE_HIDE);
-            }
         }
         let special_viewport = self.app.is_special_watch_viewport();
         self.chrome_visible.set(!special_viewport);
@@ -1174,7 +1230,21 @@ impl AninekoShell {
             self.remount_chrome()?;
             self.remount_active_page()?;
         } else if is_in_place_watch_control {
-            self.sync_watch_playback_in_place()?;
+            if let Some(hovered) = watch_hover_action
+                && self.app.is_special_watch_viewport()
+            {
+                let now = Instant::now();
+                if hovered {
+                    let _ = self.reveal_watch_overlay(now);
+                } else if !self.watch_control_pointer_down {
+                    let _ = self.conceal_watch_overlay();
+                }
+            } else {
+                if is_watch_panel_action {
+                    self.sync_watch_overlay_panel()?;
+                }
+                self.sync_watch_playback_in_place()?;
+            }
         }
 
         if needs_bangumi_dialog_remount && !is_bangumi_text_edit {
@@ -1260,6 +1330,8 @@ impl AninekoShell {
     /// Uploads viewport-scoped Bangumi cover textures (shared placeholders + newly decoded real
     /// covers under VRAM LRU), active BT Piece Map on `Cache`, and live media frames on `Watch`.
     pub(crate) fn sync_textures(&mut self, gpu: &GpuContext) {
+        self.textures
+            .set_appearance(resolve_theme(self.app.settings.theme));
         self.textures.ensure_brand_icon(gpu);
         let visible = collect_visible_subjects(&self.app);
         self.textures.ensure_visible_textures(gpu, &visible);
@@ -1277,18 +1349,35 @@ impl AninekoShell {
         }
     }
 
+    fn watch_overlay_may_hide(&self) -> bool {
+        if !matches!(self.app.route, Route::Watch(_))
+            || self.app.watch_overlay_panel != WatchOverlayPanel::None
+            || self.app.playback.state != PlaybackState::Playing
+            || self.watch_control_pointer_down
+        {
+            return false;
+        }
+        if !self.app.is_special_watch_viewport() && self.app.watch_stage_hovered {
+            return false;
+        }
+        true
+    }
+
     /// Computes whether the Watch stage overlay (top badge / controls) should currently be visible.
     #[must_use]
     pub(crate) fn watch_overlay_visible(&self) -> bool {
+        if let Some(handle) = self.watch_playback_handle
+            && let Ok(shown) = self.document.context().read(handle.transport, |bar| bar.shown())
+        {
+            return shown;
+        }
         if matches!(self.app.route, Route::Watch(_))
             && self.app.watch_overlay_panel != WatchOverlayPanel::None
         {
             return true;
         }
         if self.app.is_special_watch_viewport() {
-            self.app.playback.state != PlaybackState::Playing
-                || self.watch_control_pointer_down
-                || self.watch_overlay_revealed
+            self.app.playback.state != PlaybackState::Playing || self.watch_control_pointer_down
         } else {
             self.app.should_show_watch_overlay()
         }
@@ -1301,50 +1390,98 @@ impl AninekoShell {
     }
 
     fn reset_watch_overlay_interaction(&mut self) {
-        self.watch_overlay_revealed = false;
-        self.watch_overlay_hide_at = None;
-        self.watch_overlay_leave_hide_at = None;
         self.watch_last_pointer_pos = None;
         self.watch_control_pointer_down = false;
         self.stage_pending_press = None;
         self.stage_last_click = None;
     }
 
-    fn reveal_watch_overlay(&mut self, now: Instant) {
-        if !self.app.is_special_watch_viewport() {
-            return;
+    fn apply_overlay_visibility_signals(&mut self, handle: WatchPlaybackHandle, visible: bool) {
+        handle.overlay_visible.set_if_changed(visible);
+        if let Some(edge_vis) = handle.edge_progress_visible {
+            edge_vis.set_if_changed(!visible);
         }
-        self.watch_overlay_leave_hide_at = None;
-        self.watch_overlay_revealed = true;
-        self.app.watch_stage_hovered = true;
-        self.watch_overlay_hide_at = if self.app.playback.state == PlaybackState::Playing
-            && !self.watch_control_pointer_down
-        {
-            Some(now + WATCH_OVERLAY_IDLE_HIDE)
-        } else {
-            None
-        };
+        let _ = self.document.context_mut().flush_reactive();
     }
 
-    fn hide_watch_overlay_if_unlocked(&mut self) -> bool {
-        if !self.app.is_special_watch_viewport() {
-            self.watch_overlay_hide_at = None;
-            self.watch_overlay_leave_hide_at = None;
+    fn sync_watch_overlay_visibility(&mut self, now: Instant) -> bool {
+        let Some(handle) = self.watch_playback_handle else {
+            return false;
+        };
+        let before = self.watch_overlay_visible();
+        let may_hide = self.watch_overlay_may_hide();
+        let special = self.app.is_special_watch_viewport();
+        {
+            let cx = self.document.context_mut();
+            if !may_hide {
+                let _ = cx.reveal_overlay(handle.transport, now);
+                let _ = cx.sync_overlay_visibility(handle.transport, now, false);
+            } else if !special {
+                let _ = cx.conceal_overlay(handle.transport);
+                let _ = cx.sync_overlay_visibility(handle.transport, now, true);
+            } else {
+                let _ = cx.sync_overlay_visibility(handle.transport, now, true);
+            }
+        }
+        let after = self.watch_overlay_visible();
+        self.apply_overlay_visibility_signals(handle, after);
+        before != after
+    }
+
+    fn reveal_watch_overlay(&mut self, now: Instant) -> bool {
+        let Some(handle) = self.watch_playback_handle else {
+            return false;
+        };
+        let before = self.watch_overlay_visible();
+        self.app.watch_stage_hovered = true;
+        let may_hide = self.watch_overlay_may_hide();
+        {
+            let cx = self.document.context_mut();
+            let _ = cx.sync_overlay_visibility(handle.transport, now, may_hide);
+            let _ = cx.reveal_overlay(handle.transport, now);
+        }
+        let after = self.watch_overlay_visible();
+        self.apply_overlay_visibility_signals(handle, after);
+        before != after
+    }
+
+    fn conceal_watch_overlay(&mut self) -> bool {
+        if !self.watch_overlay_may_hide() {
             return false;
         }
-        self.watch_overlay_hide_at = None;
-        self.watch_overlay_leave_hide_at = None;
-        if self.app.playback.state != PlaybackState::Playing || self.watch_control_pointer_down {
+        let Some(handle) = self.watch_playback_handle else {
             return false;
-        }
-        let changed = self.watch_overlay_revealed || self.app.watch_stage_hovered;
-        self.watch_overlay_revealed = false;
+        };
+        let before = self.watch_overlay_visible();
         self.app.watch_stage_hovered = false;
-        if changed {
-            let _ = self.sync_watch_playback_in_place();
-            let _ = self.document.context_mut().flush_reactive();
+        {
+            let cx = self.document.context_mut();
+            let _ = cx.conceal_overlay(handle.transport);
         }
-        changed
+        let after = self.watch_overlay_visible();
+        self.apply_overlay_visibility_signals(handle, after);
+        before != after
+    }
+
+    fn sync_watch_overlay_panel(&mut self) -> Result<(), FrameworkError> {
+        let Some(handle) = self.watch_playback_handle else {
+            self.mounted_watch_panel = None;
+            return Ok(());
+        };
+        let cx = self.document.context_mut();
+        if let Some(triggers) = handle.panel_triggers {
+            views::watch::sync_transport_panel_triggers(cx, triggers, &self.app)?;
+        }
+        if let Some(prev) = self.mounted_watch_panel.take() {
+            prev.unmount(cx)?;
+        }
+        if let (Some(content_host), Some(card_view)) = (
+            handle.panel_content_host,
+            views::watch::build_watch_overlay_card(&self.app),
+        ) {
+            self.mounted_watch_panel = Some(cx.mount_view(content_host, || card_view)?);
+        }
+        Ok(())
     }
 
     fn sync_smtc(&mut self, force: bool) {
@@ -1379,7 +1516,6 @@ impl AninekoShell {
         let duration = pb.duration_secs;
         let volume = f64::from(pb.volume) * 100.0;
         let muted = pb.muted;
-        let overlay_vis = self.watch_overlay_visible();
 
         self.document
             .context_mut()
@@ -1390,11 +1526,7 @@ impl AninekoShell {
                 bar.volume = volume;
                 bar.muted = muted;
             })?;
-        handle.overlay_visible.set(overlay_vis);
 
-        if let Some(edge_vis) = handle.edge_progress_visible {
-            edge_vis.set(!overlay_vis);
-        }
         if let Some(fill_entity) = handle.pip_edge_progress {
             let progress_pct = if duration > 0.0 {
                 ((position / duration) * 100.0).clamp(0.0, 100.0) as f32
@@ -1407,17 +1539,15 @@ impl AninekoShell {
                     stack.layout_mut().width = Some(LengthSpec::Percent(progress_pct));
                 })?;
         }
+        self.sync_watch_overlay_visibility(Instant::now());
         Ok(true)
     }
 
     pub(crate) fn tick_watch_overlay_timers(&mut self, now: Instant) -> bool {
-        let leave_due = self.watch_overlay_leave_hide_at.is_some_and(|t| now >= t);
-        let idle_due = self.watch_overlay_hide_at.is_some_and(|t| now >= t);
-        if leave_due || idle_due {
-            self.hide_watch_overlay_if_unlocked()
-        } else {
-            false
+        if self.watch_playback_handle.is_none() || !self.app.is_special_watch_viewport() {
+            return false;
         }
+        self.sync_watch_overlay_visibility(now)
     }
 
     pub(crate) fn handle_routed_input(
@@ -1474,14 +1604,8 @@ impl AninekoShell {
                         });
                     }
 
-                    if in_special && moved {
-                        let was_visible = self.watch_overlay_visible();
-                        self.reveal_watch_overlay(now);
-                        if !was_visible {
-                            let _ = self.sync_watch_playback_in_place();
-                            let _ = self.document.context_mut().flush_reactive();
-                            return Ok(self.redraw_with_viewport_sync());
-                        }
+                    if in_special && moved && self.reveal_watch_overlay(now) {
+                        return Ok(self.redraw_with_viewport_sync());
                     }
                 }
                 PointerPhase::Down if ptr.button == 0 => {
@@ -1492,26 +1616,14 @@ impl AninekoShell {
                             in_pip,
                             drag_started: false,
                         });
-                        if in_special {
-                            let was_visible = self.watch_overlay_visible();
-                            self.reveal_watch_overlay(now);
-                            if !was_visible {
-                                let _ = self.sync_watch_playback_in_place();
-                                let _ = self.document.context_mut().flush_reactive();
-                                return Ok(self.redraw_with_viewport_sync());
-                            }
+                        if in_special && self.reveal_watch_overlay(now) {
+                            return Ok(self.redraw_with_viewport_sync());
                         }
                     } else if in_special || input.pointer_hit.is_some() {
                         self.watch_control_pointer_down = true;
                         self.stage_pending_press = None;
-                        if in_special {
-                            let was_visible = self.watch_overlay_visible();
-                            self.reveal_watch_overlay(now);
-                            if !was_visible {
-                                let _ = self.sync_watch_playback_in_place();
-                                let _ = self.document.context_mut().flush_reactive();
-                                return Ok(self.redraw_with_viewport_sync());
-                            }
+                        if in_special && self.reveal_watch_overlay(now) {
+                            return Ok(self.redraw_with_viewport_sync());
                         }
                     }
                 }
@@ -1519,7 +1631,7 @@ impl AninekoShell {
                     let was_control_down = self.watch_control_pointer_down;
                     self.watch_control_pointer_down = false;
                     if in_special && was_control_down {
-                        self.reveal_watch_overlay(now);
+                        let _ = self.reveal_watch_overlay(now);
                     }
 
                     if let Some(press) = self.stage_pending_press.take()
@@ -1541,8 +1653,6 @@ impl AninekoShell {
                                 self.stage_last_click = None;
                                 self.apply_action(AppAction::TogglePlayback)?;
                                 self.reveal_watch_overlay(now);
-                                let _ = self.sync_watch_playback_in_place();
-                                let _ = self.document.context_mut().flush_reactive();
                                 return Ok(self.redraw_with_viewport_sync());
                             } else {
                                 self.stage_last_click = Some(StageClick {
@@ -1573,8 +1683,6 @@ impl AninekoShell {
                             self.apply_action(AppAction::TogglePlayback)?;
                             if in_special {
                                 self.reveal_watch_overlay(now);
-                                let _ = self.sync_watch_playback_in_place();
-                                let _ = self.document.context_mut().flush_reactive();
                             }
                             return Ok(self.redraw_with_viewport_sync());
                         }
@@ -1805,18 +1913,14 @@ impl AninekoShell {
 
     fn remount_chrome(&mut self) -> Result<(), FrameworkError> {
         let appearance = resolve_theme(self.app.settings.theme);
-        let sidebar_snap = NavSidebarSnapshot {
-            route: self.app.route,
-            previous_route: self.app.previous_route,
-            detail_return_route: self.app.detail_return_route,
-            active_dl_count: self.app.active_download_count(),
-            today_schedule_count: self.app.today_schedule_count(),
-            expanded: self.app.settings.sidebar_expanded,
-            appearance,
-        };
+        let snap = ChromeSnapshot::capture(&self.app, appearance);
+        if self.last_chrome_snapshot.as_ref() == Some(&snap) {
+            return Ok(());
+        }
 
         let leading_view = build_top_leading(&self.app);
         let trailing_view = build_top_trailing(&self.app, appearance);
+        let sidebar_snap = snap.sidebar;
 
         let cx = self.document.context_mut();
         if let Some(prev) = self.mounted_leading.take() {
@@ -1833,13 +1937,15 @@ impl AninekoShell {
         self.mounted_trailing = Some(cx.mount_view(self.title_trailing_host, || trailing_view)?);
         self.mounted_sidebar =
             Some(cx.mount_view(self.sidebar_host, || build_nav_sidebar(sidebar_snap))?);
+        self.last_chrome_snapshot = Some(snap);
         Ok(())
     }
 
     fn remount_active_page(&mut self) -> Result<(), FrameworkError> {
+        self.watch_playback_handle = None;
+        self.mounted_watch_panel = None;
         let initial_overlay_visible = self.watch_overlay_visible();
         let cx = self.document.context_mut();
-        self.watch_playback_handle = None;
         if let Some(prev) = self.active_page_view.take() {
             prev.unmount(cx)?;
         }
@@ -1849,6 +1955,11 @@ impl AninekoShell {
                 views::watch::mount_watch(cx, self.primary_host, app_ref, initial_overlay_visible)?;
             self.active_page_view = Some(mounted);
             self.watch_playback_handle = Some(handle);
+            if !initial_overlay_visible {
+                let _ = self.document.context_mut().conceal_overlay(handle.transport);
+            }
+            self.sync_watch_overlay_panel()?;
+            let _ = self.sync_watch_overlay_visibility(Instant::now());
         } else {
             let mounted = cx.mount_view(self.primary_host, || views::build_page(app_ref))?;
             self.active_page_view = Some(mounted);
@@ -1880,18 +1991,34 @@ impl AninekoShell {
     }
 
     fn remount_delete_dialog(&mut self) -> Result<(), FrameworkError> {
+        let remove_files = self.app.delete_confirm_remove_files;
+        let confirm_label: Arc<str> = Arc::from(if remove_files {
+            "确认删除本地文件"
+        } else {
+            "仅移除任务"
+        });
         let body_view = build_delete_dialog_body(&self.app, self.delete_files_sig);
-        let footer_view = build_delete_dialog_footer(&self.app);
         let cx = self.document.context_mut();
+        cx.update_component(self.delete_dialog, |d, _| {
+            d.danger = remove_files;
+            d.confirm_label = Some(Arc::clone(&confirm_label));
+        })?;
+        cx.assemble_confirm_dialog(self.delete_dialog)?;
+        if let Some(confirm_id) = cx.read(self.delete_dialog, |d| {
+            d.confirm_slots().map(|s| s.confirm)
+        })? {
+            cx.update_component(Entity::<Button>::from_stable_id(confirm_id), |btn, _| {
+                *btn = btn.clone().kind(if remove_files {
+                    ButtonKind::Danger
+                } else {
+                    ButtonKind::Primary
+                });
+            })?;
+        }
         if let Some(prev) = self.mounted_delete_body.take() {
             prev.unmount(cx)?;
         }
-        if let Some(prev) = self.mounted_delete_footer.take() {
-            prev.unmount(cx)?;
-        }
         self.mounted_delete_body = Some(cx.mount_view(self.delete_dialog_body_host, || body_view)?);
-        self.mounted_delete_footer =
-            Some(cx.mount_view(self.delete_dialog_footer_host, || footer_view)?);
         Ok(())
     }
 
@@ -2347,10 +2474,9 @@ impl AninekoShell {
                 id: WindowId::PRIMARY,
                 inside: true,
             } => {
-                if self.app.is_special_watch_viewport() {
-                    self.reveal_watch_overlay(Instant::now());
-                    let _ = self.sync_watch_playback_in_place();
-                    let _ = self.document.context_mut().flush_reactive();
+                if self.app.is_special_watch_viewport()
+                    && self.reveal_watch_overlay(Instant::now())
+                {
                     return self.redraw_with_viewport_sync();
                 }
             }
@@ -2361,8 +2487,9 @@ impl AninekoShell {
                 self.stage_pending_press = None;
                 self.watch_control_pointer_down = false;
                 if self.app.is_special_watch_viewport() {
-                    self.watch_overlay_leave_hide_at =
-                        Some(Instant::now() + WATCH_OVERLAY_LEAVE_DEBOUNCE);
+                    if self.conceal_watch_overlay() {
+                        return self.redraw_with_viewport_sync();
+                    }
                 } else if self.app.watch_stage_hovered {
                     if let Err(err) = self.apply_action(AppAction::SetWatchStageHovered(false)) {
                         eprintln!("Anineko pointer presence reset error: {err}");
@@ -2548,13 +2675,13 @@ impl AninekoShell {
                     let now = Instant::now();
                     if self.app.is_special_watch_viewport() {
                         if hovered {
-                            self.reveal_watch_overlay(now);
-                            let _ = self.sync_watch_playback_in_place();
-                            let _ = self.document.context_mut().flush_reactive();
+                            if self.reveal_watch_overlay(now) {
+                                return self.redraw_with_viewport_sync();
+                            }
+                        } else if !self.watch_control_pointer_down
+                            && self.conceal_watch_overlay()
+                        {
                             return self.redraw_with_viewport_sync();
-                        } else if !self.watch_control_pointer_down {
-                            self.watch_overlay_leave_hide_at =
-                                Some(now + WATCH_OVERLAY_LEAVE_DEBOUNCE);
                         }
                         return RuntimeProgramUpdate::default();
                     }
@@ -2565,6 +2692,12 @@ impl AninekoShell {
                 if let Err(err) = self.apply_action(action) {
                     eprintln!("Anineko UI update error: {err}");
                 }
+            }
+            UiMsg::SyncWatchOverlay => {
+                if self.sync_watch_overlay_visibility(Instant::now()) {
+                    return self.redraw_with_viewport_sync();
+                }
+                return RuntimeProgramUpdate::default();
             }
             UiMsg::ToggleThemeQuick => {
                 let next = match self.app.settings.theme {
@@ -2815,13 +2948,16 @@ impl RuntimeProgram for AninekoShell {
 
     fn next_wakeup(&self) -> Option<Instant> {
         let mut earliest = self.live_polling.then_some(self.next_service_tick);
-        for candidate in [self.watch_overlay_hide_at, self.watch_overlay_leave_hide_at]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(overlay_wakeup) = self.watch_playback_handle.and_then(|handle| {
+            self.document
+                .context()
+                .overlay_wakeup(handle.transport)
+                .ok()
+                .flatten()
+        }) {
             earliest = Some(match earliest {
-                Some(cur) => cur.min(candidate),
-                None => candidate,
+                Some(cur) => cur.min(overlay_wakeup),
+                None => overlay_wakeup,
             });
         }
         earliest
@@ -2954,7 +3090,6 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| fallback.to_owned());
         let mut back_btn = secondary_button("返回", ControlSize::Small).icon(BACK_ICON);
-        back_btn.style.radius = Some(RadiusTier::Full);
         {
             let l = Arc::make_mut(&mut back_btn.style.layout);
             l.height = Some(LengthSpec::Px(28.0));
@@ -2972,10 +3107,14 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
             l.white_space = WhiteSpaceSpec::Nowrap;
         }
 
-        return view::widget(Stack::row(10.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.padding_left = Some(LengthSpec::Px(4.0));
-        }))
+        return view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.padding_left = Some(LengthSpec::Px(4.0));
+                }),
+        )
         .children((
             view::widget(back_btn).on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AppAction::GoBack);
@@ -3010,10 +3149,14 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
     );
     Arc::make_mut(&mut wordmark.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-    view::widget(Stack::row(9.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.padding_left = Some(LengthSpec::Px(4.0));
-    }))
+    view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.padding_left = Some(LengthSpec::Px(4.0));
+            }),
+    )
     .children((emblem, view::widget(wordmark)))
     .into_any()
 }
@@ -3059,7 +3202,7 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let account_hit = overlay_hit_button(Some(RadiusTier::Full), |s| {
+    let account_hit = overlay_hit_button("打开 Bangumi 账号设置", Some(RadiusTier::Full), |s| {
         s.interaction.hovered.background = Some(if assumed_logged_in {
             SemanticColorRole::SelectedHover
         } else {
@@ -3091,7 +3234,8 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
     );
 
     let account_pill = view::widget(
-        Stack::row(7.0)
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
             .radius(RadiusTier::Full)
             .surface(if assumed_logged_in {
                 SemanticColorRole::Selected
@@ -3126,20 +3270,22 @@ fn build_top_trailing(app: &AninekoApp, appearance: ThemeAppearance) -> view::An
                 "切换至深色模式"
             });
     theme_btn.icon_size = Some(16.0);
-    theme_btn.style.radius = Some(RadiusTier::Full);
     {
         let l = Arc::make_mut(&mut theme_btn.style.layout);
         l.width = Some(LengthSpec::Px(30.0));
         l.min_width = Some(LengthSpec::Px(30.0));
         l.height = Some(LengthSpec::Px(30.0));
         l.min_height = Some(LengthSpec::Px(30.0));
-        l.paint.border_radii = Some(full_pill_radii());
     }
 
-    view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.padding_right = Some(LengthSpec::Px(4.0));
-    }))
+    view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.padding_right = Some(LengthSpec::Px(4.0));
+            }),
+    )
     .children((
         account_pill,
         view::widget(theme_btn).on_cx::<Activate>(|_, _, cx| {
@@ -3154,7 +3300,8 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
     let title_sig = signal(String::new());
 
     let body = view::widget(
-        Stack::column(12.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -3174,7 +3321,7 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
         )),
     ));
 
-    let footer = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+    let footer = view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::End;
         l.align_items = AlignSpec::Center;
     }))
@@ -3218,9 +3365,14 @@ fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVi
 fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyView {
     let path_sig = signal(String::new());
 
-    let picker_row = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-    }))
+    let picker_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+            }),
+    )
     .children((
         view::widget(secondary_button("浏览文件夹…", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>(|_, _, cx| {
@@ -3233,7 +3385,8 @@ fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVie
     ));
 
     let body = view::widget(
-        Stack::column(12.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -3257,7 +3410,7 @@ fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> view::AnyVie
         )),
     ));
 
-    let footer = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+    let footer = view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::End;
         l.align_items = AlignSpec::Center;
     }))
@@ -3315,9 +3468,13 @@ fn build_bangumi_dialog_body(
             .user_id
             .map(|uid| accent_pill_badge(format!("UID {uid}"), false));
 
-        let identity_row = view::widget(Stack::row(8.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-        }))
+        let identity_row = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                }),
+        )
         .with(|row| {
             row.add(status_dot(SemanticColorRole::Success));
             row.add(view::widget(styled_text(
@@ -3345,9 +3502,14 @@ fn build_bangumi_dialog_body(
             )
         };
 
-        let counts_row = view::widget(Stack::row(6.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-        }))
+        let counts_row = view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Xs)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                }),
+        )
         .with(|row| {
             for st in CollectionStatus::all() {
                 let cnt = app.subjects_in_collection(st).len();
@@ -3624,7 +3786,7 @@ fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             "立即同步追番"
         };
 
-        return view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        return view::widget(footer_bar().with_layout(|l| {
             l.justify_content = JustifySpec::SpaceBetween;
             l.align_items = AlignSpec::Center;
         }))
@@ -3632,24 +3794,28 @@ fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             view::widget(logout_btn).on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AppAction::DisconnectBangumi);
             }),
-            view::widget(Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center))
-                .children((
-                    view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
-                        |_, _, cx| {
-                            send_action(cx, AppAction::CloseBangumiAccountDialog);
-                        },
-                    ),
-                    view::widget(primary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
-                        .on_cx::<Activate>(|_, _, cx| {
-                            send_action(cx, AppAction::SyncBangumiCollections);
-                        }),
-                )),
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .children((
+                view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
+                    |_, _, cx| {
+                        send_action(cx, AppAction::CloseBangumiAccountDialog);
+                    },
+                ),
+                view::widget(primary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::SyncBangumiCollections);
+                    }),
+            )),
         ))
         .into_any();
     }
 
     if app.bangumi_session_checking {
-        return view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+        return view::widget(footer_bar().with_layout(|l| {
             l.justify_content = JustifySpec::End;
             l.align_items = AlignSpec::Center;
         }))
@@ -3670,7 +3836,7 @@ fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             } else {
                 "验证并登录"
             };
-            view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+            view::widget(footer_bar().with_layout(|l| {
                 l.justify_content = JustifySpec::End;
                 l.align_items = AlignSpec::Center;
             }))
@@ -3690,7 +3856,7 @@ fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
         }
         BangumiAuthMethod::OAuth2 => {
             if app.bangumi_oauth_waiting {
-                view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+                view::widget(footer_bar().with_layout(|l| {
                     l.justify_content = JustifySpec::End;
                     l.align_items = AlignSpec::Center;
                 }))
@@ -3707,7 +3873,7 @@ fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
                 } else {
                     "在浏览器中授权"
                 };
-                view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+                view::widget(footer_bar().with_layout(|l| {
                     l.justify_content = JustifySpec::End;
                     l.align_items = AlignSpec::Center;
                 }))
@@ -3798,7 +3964,8 @@ fn build_delete_dialog_body(app: &AninekoApp, delete_files_sig: Signal<bool>) ->
         });
 
     view::widget(
-        Stack::column(12.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -3806,36 +3973,6 @@ fn build_delete_dialog_body(app: &AninekoApp, delete_files_sig: Signal<bool>) ->
         info_card,
         delete_toggle,
         view::widget(muted_text(extra_note)),
-    ))
-    .into_any()
-}
-
-fn build_delete_dialog_footer(app: &AninekoApp) -> view::AnyView {
-    let remove_files = app.delete_confirm_remove_files;
-    let confirm_label = if remove_files {
-        "确认删除本地文件"
-    } else {
-        "仅移除任务"
-    };
-    let confirm_btn = nana_ui::runtime::Button::new(confirm_label)
-        .kind(if remove_files {
-            ButtonKind::Danger
-        } else {
-            ButtonKind::Primary
-        })
-        .size(ControlSize::Small);
-
-    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.justify_content = JustifySpec::End;
-        l.align_items = AlignSpec::Center;
-    }))
-    .children((
-        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::CloseDeleteConfirmDialog);
-        }),
-        view::widget(confirm_btn).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::ConfirmDeleteDialog);
-        }),
     ))
     .into_any()
 }
@@ -3870,7 +4007,8 @@ fn build_merge_dialog_body(app: &AninekoApp) -> view::AnyView {
     ));
 
     view::widget(
-        Stack::column(12.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -3879,7 +4017,7 @@ fn build_merge_dialog_body(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_merge_dialog_footer() -> view::AnyView {
-    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+    view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::End;
         l.align_items = AlignSpec::Center;
     }))
@@ -3944,7 +4082,8 @@ fn build_source_dialog_body(
             ));
 
             view::widget(
-                Stack::column(10.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
                     .width(LengthSpec::Fill)
                     .with_layout(|l| l.align_items = AlignSpec::Stretch),
             )
@@ -3972,7 +4111,8 @@ fn build_source_dialog_body(
             });
 
             view::widget(
-                Stack::column(10.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
                     .width(LengthSpec::Fill)
                     .with_layout(|l| l.align_items = AlignSpec::Stretch),
             )
@@ -4010,7 +4150,8 @@ fn build_source_dialog_body(
                 .model(custom_kind_sig);
 
             view::widget(
-                Stack::column(9.0)
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
                     .width(LengthSpec::Fill)
                     .with_layout(|l| l.align_items = AlignSpec::Stretch),
             )
@@ -4242,7 +4383,7 @@ fn build_source_dialog_footer(
             }
         };
 
-    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+    view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::End;
         l.align_items = AlignSpec::Center;
     }))
@@ -4260,7 +4401,8 @@ fn build_rss_dialog_body(
     autodl_sig: Signal<bool>,
 ) -> view::AnyView {
     view::widget(
-        Stack::column(10.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -4284,14 +4426,23 @@ fn build_rss_dialog_body(
             .placeholder("例如：720p|CAM|合集")
             .model(exclude_sig),
         view::widget(muted_text("偏好字幕组 / 分辨率（可选）：")),
-        view::widget(Stack::row(8.0).width(LengthSpec::Fill)).children((
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .width(LengthSpec::Fill),
+        )
+        .children((
             text_input().placeholder("LoliHouse").model(fansub_sig),
             text_input().placeholder("1080p").model(res_sig),
         )),
-        view::widget(Stack::row(8.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.justify_content = JustifySpec::SpaceBetween;
-        }))
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::SpaceBetween;
+                }),
+        )
         .children((
             view::widget(body_text("命中后自动下载入库（关闭则仅提醒）")),
             switch("").model(autodl_sig),
@@ -4347,7 +4498,7 @@ fn build_rss_dialog_footer(
             send_action(cx, AppAction::SaveRssRule(Box::new(rule)));
         },
     );
-    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+    view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::End;
         l.align_items = AlignSpec::Center;
     }))
@@ -4355,15 +4506,36 @@ fn build_rss_dialog_footer(
     .into_any()
 }
 
+fn home_section_key(kind: HomeSectionKind) -> &'static str {
+    match kind {
+        HomeSectionKind::Hero => "hero",
+        HomeSectionKind::ContinueWatching => "continue_watching",
+        HomeSectionKind::TrackingGrid => "tracking_grid",
+        HomeSectionKind::TodaySchedule => "today_schedule",
+        HomeSectionKind::LocalLibraryQuick => "local_library_quick",
+    }
+}
+
+fn home_section_from_key(key: &str) -> Option<HomeSectionKind> {
+    match key {
+        "hero" => Some(HomeSectionKind::Hero),
+        "continue_watching" => Some(HomeSectionKind::ContinueWatching),
+        "tracking_grid" => Some(HomeSectionKind::TrackingGrid),
+        "today_schedule" => Some(HomeSectionKind::TodaySchedule),
+        "local_library_quick" => Some(HomeSectionKind::LocalLibraryQuick),
+        _ => None,
+    }
+}
+
 fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
     let total = app.settings.home_sections.len();
-    let mut rows: Vec<view::AnyView> = Vec::with_capacity(total + 1);
-    rows.push(
-        view::widget(muted_text(
-            "调整首页各内容板块的上下顺序与显示开关，变更会立即保存并同步刷新首页视图。",
-        ))
-        .into_any(),
-    );
+    let reorder_items: Vec<ReorderItem> = app
+        .settings
+        .home_sections
+        .iter()
+        .map(|s| ReorderItem::new(home_section_key(s.kind), s.kind.label_zh()))
+        .collect();
+    let mut rows: Vec<view::AnyView> = Vec::with_capacity(total);
 
     for (idx, section) in app.settings.home_sections.iter().enumerate() {
         let kind = section.kind;
@@ -4376,11 +4548,13 @@ fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
         ));
         let desc = view::widget(muted_text(kind.description_zh()));
         let text_col = view::widget(
-            Stack::column(2.0).with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Stretch;
-            }),
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xxs)
+                .with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.align_items = AlignSpec::Stretch;
+                }),
         )
         .children((label, desc));
 
@@ -4412,10 +4586,12 @@ fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
         });
 
         let controls = view::widget(
-            Stack::row(6.0).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }),
         )
         .children((up_view, down_view, toggle));
 
@@ -4431,12 +4607,40 @@ fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
         );
     }
 
+    let reorder_list = view::widget(
+        ReorderList::new(reorder_items)
+            .live_rows(true)
+            .spacing(nana_ui::theme::space::SM)
+            .label("首页模块顺序"),
+    )
+    .on_cx::<ReorderListEvent>(|_, ev, cx| {
+        if let ReorderListEvent::Reorder { source, before } = ev
+            && let Some(kind) = home_section_from_key(source.as_ref())
+        {
+            let before_kind = before.as_deref().and_then(home_section_from_key);
+            send_action(
+                cx,
+                AppAction::ReorderHomeSection {
+                    kind,
+                    before: before_kind,
+                },
+            );
+        }
+    })
+    .children(rows);
+
     view::widget(
-        Stack::column(8.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
-    .children(rows)
+    .children((
+        view::widget(muted_text(
+            "拖拽或使用上下箭头调整首页各内容板块顺序，并用开关控制显示状态，变更立即保存。",
+        )),
+        reorder_list,
+    ))
     .into_any()
 }
 
@@ -4451,7 +4655,7 @@ fn build_home_layout_dialog_footer() -> view::AnyView {
             send_action(cx, AppAction::CloseHomeLayoutDialog);
         },
     );
-    view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
+    view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::SpaceBetween;
         l.align_items = AlignSpec::Center;
     }))
@@ -5387,7 +5591,7 @@ mod tests {
 
     #[test]
     fn pip_stage_is_hittable_and_supports_drag_double_click_and_overlay_timers() {
-        use nana_ui::runtime::LayoutViewport;
+        use nana_ui::runtime::{LayoutViewport, OVERLAY_IDLE};
         use nana_ui_platform::{
             CanonicalInputEvent, DeviceId, EndpointGeneration, InputDisposition, InputMetadata,
             InputSequence, InputSourceId, InputTimestamp, PointerInput,
@@ -5531,7 +5735,7 @@ mod tests {
         assert!(shell.watch_overlay_visible());
         assert!(!shell.tick_watch_overlay_timers(t_play + Duration::from_secs(2)));
         assert!(shell.watch_overlay_visible());
-        assert!(shell.tick_watch_overlay_timers(t_play + WATCH_OVERLAY_IDLE_HIDE));
+        assert!(shell.tick_watch_overlay_timers(t_play + OVERLAY_IDLE));
         assert!(!shell.watch_overlay_visible());
         assert!(!handle.overlay_visible.get_untracked());
 
@@ -5557,13 +5761,11 @@ mod tests {
             )
             .expect("ctrl up");
         assert!(
-            shell.tick_watch_overlay_timers(
-                t_ctrl + Duration::from_secs(6) + WATCH_OVERLAY_IDLE_HIDE
-            )
+            shell.tick_watch_overlay_timers(t_ctrl + Duration::from_secs(6) + OVERLAY_IDLE)
         );
         assert!(!shell.watch_overlay_visible());
 
-        // 5. Leave debounce (~120ms) hides overlay, and re-entering within 120ms cancels the hide.
+        // 5. Leaving the PiP window immediately conceals the overlay; re-entering reveals it.
         let t_leave = t_ctrl + Duration::from_secs(10);
         let mv3 = make_ptr(PointerPhase::Move, 230.0, 150.0);
         let _ = shell
@@ -5578,22 +5780,18 @@ mod tests {
             id: WindowId::PRIMARY,
             inside: false,
         });
-        assert!(shell.watch_overlay_visible());
-        // Re-enter cancels pending leave hide.
+        assert!(!shell.watch_overlay_visible());
+        // Re-enter immediately reveals again.
         let _ = shell.handle_window_event(WindowEvent::PointerPresenceChanged {
             id: WindowId::PRIMARY,
             inside: true,
         });
-        assert!(!shell.tick_watch_overlay_timers(Instant::now() + WATCH_OVERLAY_LEAVE_DEBOUNCE));
         assert!(shell.watch_overlay_visible());
-        // Leaving without re-entering hides after 120ms.
+        // Leaving again conceals immediately.
         let _ = shell.handle_window_event(WindowEvent::PointerPresenceChanged {
             id: WindowId::PRIMARY,
             inside: false,
         });
-        assert!(shell.tick_watch_overlay_timers(
-            Instant::now() + WATCH_OVERLAY_LEAVE_DEBOUNCE + Duration::from_millis(5)
-        ));
         assert!(!shell.watch_overlay_visible());
 
         // 6. Dragging >= 5px in PiP emits WindowCommand::Drag and does NOT toggle playback.

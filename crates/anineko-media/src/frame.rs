@@ -383,24 +383,14 @@ impl SimulatedFrameGenerator {
         let hue_shift = ((self.seed & 0xff) as f32) / 255.0;
         let t = (pts_secs.max(0.0) * 0.35) as f32;
         let band_pos = ((pts_secs * 0.12).fract() as f32).clamp(0.0, 1.0);
-        let letterbox = (h as f32 * 0.045) as usize;
 
         for y in 0..h {
             let v = y as f32 / h as f32;
-            let in_letterbox = y < letterbox || y >= h.saturating_sub(letterbox);
             let horizon = (1.0 - ((v - 0.62).abs() * 3.2).clamp(0.0, 1.0)).powi(2);
 
             for x in 0..w {
                 let u = x as f32 / w as f32;
                 let idx = (y * w + x) * 4;
-
-                if in_letterbox {
-                    pixels[idx] = 10;
-                    pixels[idx + 1] = 12;
-                    pixels[idx + 2] = 18;
-                    pixels[idx + 3] = 255;
-                    continue;
-                }
 
                 // Smooth anime dusk sky gradient + animated aurora ribbon + crisp horizon glow.
                 let wave = ((u * 4.5 + t + hue_shift * std::f32::consts::TAU).sin() * 0.5 + 0.5)

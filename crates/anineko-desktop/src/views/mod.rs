@@ -31,8 +31,8 @@ use nana_ui::runtime::{
 use nana_ui::theme::{ElevationRole, SemanticColorMix, SpacingStep, TextWeight, TypeRole};
 
 use crate::design::{
-    HAIRLINE, STAR_ICON, apply_badge_dark_scrim_style, apply_hero_scrim_style, muted_text,
-    on_media_text, overlay_hit_button, styled_text,
+    HAIRLINE, STAR_ICON, apply_badge_dark_scrim_style, apply_hero_scrim_style,
+    apply_media_poster_border_style, muted_text, on_media_text, overlay_hit_button, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::theme::NANA_SETTLE;
@@ -58,6 +58,7 @@ pub(crate) enum UiMsg {
     OpenExternalUrl(String),
     RemoveToast { id: u64, entity: Entity<Toast> },
     CoversReady,
+    SyncWatchOverlay,
 }
 
 use nana_ui::runtime::Entity;
@@ -86,8 +87,8 @@ pub(crate) fn build_page(app: &AninekoApp) -> view::AnyView {
 
 /// Transparent full-poster hit target with zero color mask over the artwork and a crisp
 /// `1.5px` Fluent luminous rim border on hover/press.
-pub(crate) fn poster_hit_button() -> Button {
-    overlay_hit_button(Some(RadiusTier::Lg), |s| {
+pub(crate) fn poster_hit_button(accessible_name: impl Into<String>) -> Button {
+    overlay_hit_button(accessible_name, Some(RadiusTier::Lg), |s| {
         s.interaction.base.border_mix =
             Some(SemanticColorMix::alpha(SemanticColorRole::BorderSoft, 0.55));
         s.interaction.hovered.border_mix = Some(SemanticColorMix::alpha(
@@ -102,8 +103,8 @@ pub(crate) fn poster_hit_button() -> Button {
 }
 
 /// Transparent title-area hit target placed behind caption text without any hover color wash.
-pub(crate) fn poster_title_hit_button() -> Button {
-    overlay_hit_button(Some(RadiusTier::Sm), |_| {})
+pub(crate) fn poster_title_hit_button(accessible_name: impl Into<String>) -> Button {
+    overlay_hit_button(accessible_name, Some(RadiusTier::Sm), |_| {})
 }
 
 /// Builds the shared 2:3 poster art frame (`256px` height for 6-col desktop density, `Lg`
@@ -192,7 +193,7 @@ pub(crate) fn poster_tile(
         thumb.style.radius = Some(RadiusTier::Lg);
     }
 
-    let poster_hit = poster_hit_button();
+    let poster_hit = poster_hit_button(format!("查看 {} 详情", subject.display_title()));
 
     let corner_left_label = if show_tracking_badge {
         if subject.total_episodes > 0 {
@@ -266,7 +267,7 @@ pub(crate) fn poster_tile(
         }));
     });
 
-    let title_hit = poster_title_hit_button();
+    let title_hit = poster_title_hit_button(format!("查看 {} 详情", subject.display_title()));
     let mut title_text = styled_text(
         subject.display_title(),
         TypeRole::Body,
@@ -445,8 +446,7 @@ pub(crate) fn hero_banner_card(
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
                 l.flex_shrink = Some(0.0);
-                l.border_width = Some(HAIRLINE);
-                l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.16]));
+                apply_media_poster_border_style(l);
             }),
     )
     .children((view::widget(mini_poster),));
@@ -617,14 +617,18 @@ pub(crate) fn hero_carousel_dots(
     active_idx: usize,
     make_action: impl Fn(usize) -> AppAction + Copy + Send + 'static,
 ) -> view::AnyView {
-    view::widget(Stack::row(6.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-    }))
+    view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+            }),
+    )
     .with(|r| {
         for i in 0..len {
             let active = i == active_idx;
             let w = if active { 22.0 } else { 7.0 };
-            let hit = overlay_hit_button(Some(RadiusTier::Full), move |s| {
+            let hit = overlay_hit_button(format!("切换到第 {} 项", i + 1), Some(RadiusTier::Full), move |s| {
                 s.interaction.hovered.background = Some(SemanticColorRole::OnMedia);
                 let l = Arc::make_mut(&mut s.layout);
                 l.width = Some(LengthSpec::Px(w));

@@ -16,13 +16,13 @@ use anineko_core::{
 };
 use nana_ui::ButtonKind;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
-use nana_ui::runtime::view::{self, IntoView, callout, empty_state, progress, select, signal, switch};
+use nana_ui::runtime::view::{self, IntoView, callout, empty_state, progress, signal, switch};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Chart, ControlSize, DisplaySpec, FlexDirection, GpuTextureView,
+    Activate, AlignSpec, Chart, ControlSize, DisplaySpec, Divider, FlexDirection, GpuTextureView,
     IconButton, JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec,
-    PropertyGrid, PropertyRow, PropertySection, RadiusTier, ScrollAxes, ScrollView, SelectChanged,
-    SelectOption, SemanticColorRole, Stack, StatusBar, StatusTone, Table, TableCell, TableRow,
-    TextChanged, TextInput, ToggleChanged, Toolbar, WhiteSpaceSpec,
+    PropertyGrid, PropertyRow, PropertySection, RadiusTier, ScrollAxes, ScrollView, Select,
+    SelectChanged, SelectOption, SemanticColorRole, Stack, StatusBar, StatusTone, Table, TableCell,
+    TableRow, TextChanged, TextInput, ToggleChanged, Toolbar, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     BorderWidth, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
@@ -58,7 +58,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         let table_pane = build_task_table(app);
         let inspector_pane = build_inspector(app);
         view::widget(
-            Stack::column(12.0)
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Md)
                 .width(LengthSpec::Fill)
                 .height(LengthSpec::Fill)
                 .with_layout(|l| {
@@ -76,8 +77,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     };
 
     let status_bar = build_view_local_status_bar(app);
+    let is_rss = app.download_filter == DownloadFilter::RssSubscriptions;
 
-    view::widget(
+    let root = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Md)
             .padding_step(SpacingStep::Page, SpacingStep::Md)
@@ -88,22 +90,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.min_width = Some(LengthSpec::Px(0.0));
                 l.min_height = Some(LengthSpec::Px(0.0));
             }),
-    )
-    .children((toolbar, filter_bar, main_area, status_bar))
-    .into_any()
-}
-
-fn v_separator(height_px: f32) -> view::AnyView {
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Px(HAIRLINE))
-            .height(LengthSpec::Px(height_px))
-            .surface(SemanticColorRole::BorderSoft)
-            .with_layout(|l| {
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .into_any()
+    );
+    if is_rss {
+        root.children((filter_bar, main_area, status_bar)).into_any()
+    } else {
+        root.children((toolbar, filter_bar, main_area, status_bar))
+            .into_any()
+    }
 }
 
 fn build_toolbar(app: &AninekoApp) -> view::AnyView {
@@ -116,14 +109,21 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
         SpeedLimitMode::Scheduled => "scheduled".into(),
     };
     let speed_sig = signal(Some(speed_value));
-    let speed_select = select()
+    let mut speed_widget = Select::new(None::<Arc<str>>)
         .label("限速模式")
+        .size(ControlSize::Small)
         .fit_options(true)
         .options(vec![
             SelectOption::new("unlimited", "限速: 全速"),
             SelectOption::new("manual", "限速: 4 MB/s"),
             SelectOption::new("scheduled", "限速: 定时计划"),
-        ])
+        ]);
+    {
+        let l = Arc::make_mut(&mut speed_widget.style.layout);
+        l.width = Some(LengthSpec::Shrink);
+        l.flex_shrink = Some(0.0);
+    }
+    let speed_select = view::widget(speed_widget)
         .model(speed_sig)
         .on_cx::<SelectChanged>(|_, ev, cx| {
             let mode = match ev.value.as_ref() {
@@ -169,7 +169,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ResumeAllDownloads)),
             view::widget(secondary_button("全部暂停", ControlSize::Small).icon(PAUSE_ICON))
                 .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::PauseAllDownloads)),
-            v_separator(18.0),
+            compact_v_divider(),
             speed_select,
             view::widget(ghost_button("清理流缓存", ControlSize::Small).icon(TRASH_ICON))
                 .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ClearStreamCache)),
@@ -208,15 +208,7 @@ fn build_filter_tabs(app: &AninekoApp) -> view::AnyView {
             .collect(),
     );
 
-    let toggle_label = if app.cache_inspector_open {
-        "收起底部检视器"
-    } else {
-        "展开底部检视器"
-    };
-    let toggle_btn = view::widget(secondary_button(toggle_label, ControlSize::Small))
-        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleCacheInspector));
-
-    view::widget(
+    let row = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
@@ -225,9 +217,23 @@ fn build_filter_tabs(app: &AninekoApp) -> view::AnyView {
                 l.align_items = AlignSpec::Center;
                 l.flex_shrink = Some(0.0);
             }),
-    )
-    .children((tabs, toggle_btn))
-    .into_any()
+    );
+
+    if matches!(
+        app.download_filter,
+        DownloadFilter::ArchivedLibrary | DownloadFilter::RssSubscriptions
+    ) {
+        row.children((tabs,)).into_any()
+    } else {
+        let toggle_label = if app.cache_inspector_open {
+            "收起底部检视器"
+        } else {
+            "展开底部检视器"
+        };
+        let toggle_btn = view::widget(secondary_button(toggle_label, ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleCacheInspector));
+        row.children((tabs, toggle_btn)).into_any()
+    }
 }
 
 fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
@@ -259,20 +265,30 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                 }),
         )
         .children((
-                view::widget(Stack::column(6.0).with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.flex_basis = Some(LengthSpec::Px(0.0));
-                    l.align_items = AlignSpec::Stretch;
-                }))
+                view::widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .with_layout(|l| {
+                            l.flex_grow = Some(1.0);
+                            l.flex_basis = Some(LengthSpec::Px(0.0));
+                            l.align_items = AlignSpec::Stretch;
+                        }),
+                )
                 .children((
-                    view::widget(Stack::row(8.0).with_layout(|l| {
-                        l.justify_content = JustifySpec::SpaceBetween;
-                        l.align_items = AlignSpec::Center;
-                    }))
+                    view::widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .with_layout(|l| {
+                                l.justify_content = JustifySpec::SpaceBetween;
+                                l.align_items = AlignSpec::Center;
+                            }),
+                    )
                     .children((
                         view::widget(muted_text("永久媒体库 (Windows NTFS Hardlink)")),
                         view::widget(
-                            Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .with_layout(|l| l.align_items = AlignSpec::Center),
                         )
                         .children((
                             view::widget(
@@ -307,23 +323,33 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                         .track(SemanticColorRole::Subtle)
                         .fill(SemanticColorRole::Success),
                 )),
-                view::widget(Stack::column(6.0).with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.flex_basis = Some(LengthSpec::Px(0.0));
-                    l.align_items = AlignSpec::Stretch;
-                }))
+                view::widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .with_layout(|l| {
+                            l.flex_grow = Some(1.0);
+                            l.flex_basis = Some(LengthSpec::Px(0.0));
+                            l.align_items = AlignSpec::Stretch;
+                        }),
+                )
                 .children((
-                    view::widget(Stack::row(8.0).with_layout(|l| {
-                        l.justify_content = JustifySpec::SpaceBetween;
-                        l.align_items = AlignSpec::Center;
-                    }))
+                    view::widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .with_layout(|l| {
+                                l.justify_content = JustifySpec::SpaceBetween;
+                                l.align_items = AlignSpec::Center;
+                            }),
+                    )
                     .children((
                         view::widget(muted_text(format!(
                             "边下边播临时流缓存 (LRU 配额 {} GiB)",
                             app.settings.download.stream_cache_quota_gib
                         ))),
                         view::widget(
-                            Stack::row(4.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .with_layout(|l| l.align_items = AlignSpec::Center),
                         )
                         .children((
                             view::widget(
@@ -375,7 +401,8 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
     );
 
     let rows = view::widget(
-        Stack::column(6.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -415,14 +442,20 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
 
             let row = view::widget(subtle_row(SpacingStep::Lg, SpacingStep::Md, SpacingStep::Sm))
                 .children((
-                view::widget(Stack::column(2.0).with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.align_items = AlignSpec::Stretch;
-                }))
+                view::widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xxs)
+                        .with_layout(|l| {
+                            l.flex_grow = Some(1.0);
+                            l.min_width = Some(LengthSpec::Px(0.0));
+                            l.align_items = AlignSpec::Stretch;
+                        }),
+                )
                 .children((
                     view::widget(
-                        Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center),
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .with_layout(|l| l.align_items = AlignSpec::Center),
                     )
                     .children((
                         view::widget(styled_text(
@@ -503,7 +536,8 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
     let list_card = view::widget(surface_card(SpacingStep::Md)).children((list_header, rows));
 
     let body = view::widget(
-        Stack::column(14.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
@@ -683,14 +717,22 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                     detail_parts.push(format!("排除 /{}/", rule.exclude_regex.trim()));
                 }
 
-                let info_col = view::widget(Stack::column(4.0).with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                }))
+                let info_col = view::widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .with_layout(|l| {
+                            l.flex_grow = Some(1.0);
+                            l.min_width = Some(LengthSpec::Px(0.0));
+                        }),
+                )
                 .children((
-                    view::widget(Stack::row(8.0).with_layout(|l| {
-                        l.align_items = AlignSpec::Center;
-                    }))
+                    view::widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .with_layout(|l| {
+                                l.align_items = AlignSpec::Center;
+                            }),
+                    )
                     .children((
                         view::widget(styled_text(
                             rule.name.clone(),
@@ -705,10 +747,14 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                     view::widget(muted_text(detail_parts.join(" · "))),
                 ));
 
-                let controls = view::widget(Stack::row(8.0).with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.flex_shrink = Some(0.0);
-                }))
+                let controls = view::widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .with_layout(|l| {
+                            l.align_items = AlignSpec::Center;
+                            l.flex_shrink = Some(0.0);
+                        }),
+                )
                 .children((
                     view::widget(secondary_button("编辑", ControlSize::Small)).on_cx::<Activate>(
                         move |_, _, cx| {
@@ -758,10 +804,14 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                 );
                 view::widget(subtle_row(SpacingStep::Sm, SpacingStep::Md, SpacingStep::Sm))
                     .children((
-                        view::widget(Stack::column(2.0).with_layout(|l| {
-                            l.flex_grow = Some(1.0);
-                            l.min_width = Some(LengthSpec::Px(0.0));
-                        }))
+                        view::widget(
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .with_layout(|l| {
+                                    l.flex_grow = Some(1.0);
+                                    l.min_width = Some(LengthSpec::Px(0.0));
+                                }),
+                        )
                         .children((
                             view::widget(styled_text(
                                 seen.title.clone(),
@@ -814,7 +864,12 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
     }
     view::widget(scroll)
         .children(
-            (view::widget(Stack::column(12.0).width(LengthSpec::Fill)).children(content_col),),
+            (view::widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .width(LengthSpec::Fill),
+            )
+            .children(content_col),),
         )
         .into_any()
 }
@@ -852,14 +907,11 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         if tasks.is_empty() {
             let empty_row = view::widget(
                 Stack::row(0.0)
+                    .padding_step(SpacingStep::Xl, SpacingStep::Xl)
                     .width(LengthSpec::Fill)
                     .with_layout(|l| {
                         l.justify_content = JustifySpec::Center;
                         l.align_items = AlignSpec::Center;
-                        l.padding_top = Some(LengthSpec::Px(48.0));
-                        l.padding_bottom = Some(LengthSpec::Px(48.0));
-                        l.padding_left = Some(LengthSpec::Px(24.0));
-                        l.padding_right = Some(LengthSpec::Px(24.0));
                     }),
             )
             .children((view::widget(muted_text(
@@ -884,7 +936,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 .clone()
                 .unwrap_or_else(|| task.save_dir.clone());
 
-            let row_hit = overlay_hit_button(None, |s| {
+            let row_hit = overlay_hit_button(format!("选择任务 {}", task.name), None, |s| {
                 s.interaction.hovered.background = Some(if selected {
                     SemanticColorRole::SelectedHover
                 } else {
@@ -897,13 +949,17 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 });
             });
 
-            let name_col = view::widget(Stack::column(2.0).with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.flex_basis = Some(LengthSpec::Px(0.0));
-                l.min_width = Some(LengthSpec::Px(180.0));
-                l.align_items = AlignSpec::Stretch;
-                l.pointer_events = Some(PointerEventsSpec::None);
-            }))
+            let name_col = view::widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xxs)
+                    .with_layout(|l| {
+                        l.flex_grow = Some(1.0);
+                        l.flex_basis = Some(LengthSpec::Px(0.0));
+                        l.min_width = Some(LengthSpec::Px(180.0));
+                        l.align_items = AlignSpec::Stretch;
+                        l.pointer_events = Some(PointerEventsSpec::None);
+                    }),
+            )
             .with(|col| {
                 col.add(view::widget(styled_text(
                     name_display,
@@ -1182,10 +1238,14 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
         del_btn.icon_size = Some(15.0);
         del_btn.style.foreground = Some(SemanticColorRole::Danger);
 
-        view::widget(Stack::row(6.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }),
+        )
         .children((
             view::widget(toggle_btn).on_cx::<Activate>({
                 let tid = tid.clone();
@@ -1231,16 +1291,14 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     }
 
     let header = view::widget(
-        Stack::row(12.0)
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .padding_step(SpacingStep::Md, SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
                 l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
-                l.padding_left = Some(LengthSpec::Px(14.0));
-                l.padding_right = Some(LengthSpec::Px(14.0));
-                l.padding_top = Some(LengthSpec::Px(8.0));
-                l.padding_bottom = Some(LengthSpec::Px(8.0));
                 l.flex_shrink = Some(0.0);
                 l.border_sides.top_width = Some(0.0);
                 l.border_sides.left_width = Some(0.0);
@@ -1250,13 +1308,17 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
             }),
     )
     .children((
-        view::widget(Stack::row(10.0).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_grow = Some(1.0);
-            l.flex_shrink = Some(1.0);
-            l.min_width = Some(LengthSpec::Px(0.0));
-            l.overflow_x = OverflowSpec::Hidden;
-        }))
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Md)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_grow = Some(1.0);
+                    l.flex_shrink = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.overflow_x = OverflowSpec::Hidden;
+                }),
+        )
         .children((view::widget(title_txt), quick_actions)),
         insp_tabs,
     ));
@@ -1544,10 +1606,14 @@ fn build_inspector_files(task: &DownloadTaskSnapshot) -> view::AnyView {
         for file in &task.files {
             let row = view::widget(subtle_row(SpacingStep::Md, SpacingStep::Md, SpacingStep::Sm))
                 .children((
-                    view::widget(Stack::column(2.0).with_layout(|l| {
-                        l.flex_grow = Some(1.0);
-                        l.min_width = Some(LengthSpec::Px(0.0));
-                    }))
+                    view::widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Xxs)
+                            .with_layout(|l| {
+                                l.flex_grow = Some(1.0);
+                                l.min_width = Some(LengthSpec::Px(0.0));
+                            }),
+                    )
                     .children((view::widget(styled_text(
                         &file.relative_path,
                         TypeRole::Body,
@@ -1783,7 +1849,7 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
             "纯 Rust librqbit + HTTP/HLS",
             SemanticColorRole::Text,
         )),
-        v_separator(14.0),
+        compact_v_divider(),
         nowrap(muted_text(format!("DHT {} 节点", app.dht_nodes))),
         nowrap(muted_text(format!(
             "活跃任务 {}",
@@ -1807,7 +1873,7 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
             SemanticColorRole::Subtle,
             SemanticColorRole::Success,
         ),
-        v_separator(14.0),
+        compact_v_divider(),
         nowrap(muted_text(if app.free_disk_gib > 0.0 {
             format!("磁盘剩余 {:.1} GiB", app.free_disk_gib)
         } else {
@@ -1825,4 +1891,15 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
     view::widget(bar)
         .children((left_group, right_group))
         .into_any()
+}
+
+/// Constrained 18px vertical divider for horizontal `Toolbar` and `StatusBar` rows
+/// (bare `Divider::vertical()` defaults to `Fill` height and can expand a row container).
+fn compact_v_divider() -> view::AnyView {
+    let mut div = Divider::vertical();
+    let l = Arc::make_mut(&mut div.style.layout);
+    l.height = Some(LengthSpec::Px(18.0));
+    l.min_height = Some(LengthSpec::Px(18.0));
+    l.flex_shrink = Some(0.0);
+    view::widget(div).into_any()
 }

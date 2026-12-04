@@ -237,13 +237,17 @@ pub(crate) fn apply_hero_scrim_style(l: &mut LayoutStyle) {
     l.paint_colors.background = Some(crate::theme::paint_rgba([0.035, 0.035, 0.045, 0.34]));
 }
 
-/// Seanime crimson notification badge (`#DC2626`) for download counts / alerts.
-pub(crate) fn apply_crimson_badge_style(l: &mut LayoutStyle) {
-    l.paint_colors.background = Some(crate::theme::paint_rgba([0.863, 0.149, 0.149, 0.96]));
+/// Subtle translucent border on posters placed over dark atmospheric media backdrops.
+pub(crate) fn apply_media_poster_border_style(l: &mut LayoutStyle) {
     l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
         nana_ui::theme::BorderWidth::Hairline,
     )));
-    l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.18]));
+    l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.16]));
+}
+
+/// Subtle translucent progress track over blurred continue-watching media thumbnails.
+pub(crate) fn apply_media_progress_track_style(l: &mut LayoutStyle) {
+    l.paint_colors.background = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.22]));
 }
 
 /// Minimalist ghost pill action button.
@@ -286,7 +290,6 @@ pub(crate) fn media_primary_button(label: impl Into<String>, size: ControlSize) 
         .kind(ButtonKind::Primary)
         .size(size)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Full);
     btn.style.foreground = None;
     btn.style.background = Some(SemanticColorRole::OnMedia);
     btn.style.interaction.hovered.background_mix =
@@ -306,7 +309,6 @@ pub(crate) fn media_secondary_button(label: impl Into<String>, size: ControlSize
         .kind(ButtonKind::Ghost)
         .size(size)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Full);
     btn.style.foreground = Some(SemanticColorRole::OnMedia);
     btn.style.interaction.hovered.background_mix =
         Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.16));
@@ -338,6 +340,7 @@ pub(crate) fn media_filter_pill(
 /// [`Button::colors_from_style`] so NanaUI's `ButtonKind::Ghost` recipe does
 /// not overwrite custom hover/press/focus backgrounds during projection.
 pub(crate) fn overlay_hit_button(
+    accessible_name: impl Into<String>,
     radius: Option<RadiusTier>,
     configure: impl FnOnce(&mut NodeStyle),
 ) -> Button {
@@ -345,6 +348,7 @@ pub(crate) fn overlay_hit_button(
         .kind(ButtonKind::Ghost)
         .size(ControlSize::Small)
         .colors_from_style();
+    btn.accessible_name = accessible_name.into();
     btn.style.shape = None;
     btn.style.radius = radius;
     btn.style.control_padding_x = None;
@@ -361,9 +365,6 @@ pub(crate) fn overlay_hit_button(
         l.offset_top = Some(LengthSpec::Px(0.0));
         l.width = Some(LengthSpec::Percent(100.0));
         l.height = Some(LengthSpec::Percent(100.0));
-        if radius == Some(RadiusTier::Full) {
-            l.paint.border_radii = Some(crate::capsule::full_pill_radii());
-        }
     }
     configure(&mut btn.style);
     btn

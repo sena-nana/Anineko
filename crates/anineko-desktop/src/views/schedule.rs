@@ -108,11 +108,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .into_any()
     } else {
         view::widget(
-            Stack::row(10.0)
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Md)
                 .padding_step(SpacingStep::Page, SpacingStep::Md)
                 .width(LengthSpec::Fill)
                 .with_layout(|l| {
-                    l.align_items = AlignSpec::Start;
+                    l.align_items = AlignSpec::Stretch;
                     l.min_width = Some(LengthSpec::Px(0.0));
                     l.padding_bottom = Some(LengthSpec::Px(28.0));
                 }),
@@ -161,7 +162,7 @@ fn build_day_column(
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
         l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(140.0));
+        l.min_height = Some(LengthSpec::Px(360.0));
         l.align_items = AlignSpec::Stretch;
     }
 
@@ -201,7 +202,8 @@ fn build_day_column(
     .children((view::widget(day_title), count_badge));
 
     let items_col = view::widget(
-        Stack::column(8.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
@@ -253,10 +255,10 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
     thumb.style.radius = Some(RadiusTier::Sm);
     {
         let l = Arc::make_mut(&mut thumb.style.layout);
-        l.width = Some(LengthSpec::Px(40.0));
-        l.height = Some(LengthSpec::Px(56.0));
-        l.min_width = Some(LengthSpec::Px(40.0));
-        l.min_height = Some(LengthSpec::Px(56.0));
+        l.width = Some(LengthSpec::Px(36.0));
+        l.height = Some(LengthSpec::Px(50.0));
+        l.min_width = Some(LengthSpec::Px(36.0));
+        l.min_height = Some(LengthSpec::Px(50.0));
         l.flex_shrink = Some(0.0);
         l.pointer_events = Some(PointerEventsSpec::None);
     }
@@ -268,7 +270,12 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
         None,
         Some(2),
     );
-    Arc::make_mut(&mut title_txt.style.layout).pointer_events = Some(PointerEventsSpec::None);
+    {
+        let l = Arc::make_mut(&mut title_txt.style.layout);
+        l.overflow_x = OverflowSpec::Hidden;
+        l.text_overflow_ellipsis = true;
+        l.pointer_events = Some(PointerEventsSpec::None);
+    }
 
     let air = entry.air_time.trim();
     let sub_str = match (entry.latest_episode > 0, !air.is_empty()) {
@@ -278,7 +285,12 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
         (false, false) => format!("★ {:.1}", entry.score),
     };
     let mut sub_txt = muted_text(sub_str);
-    Arc::make_mut(&mut sub_txt.style.layout).pointer_events = Some(PointerEventsSpec::None);
+    {
+        let l = Arc::make_mut(&mut sub_txt.style.layout);
+        l.overflow_x = OverflowSpec::Hidden;
+        l.text_overflow_ellipsis = true;
+        l.pointer_events = Some(PointerEventsSpec::None);
+    }
 
     let bottom_meta = view::widget(
         Stack::row(0.0)
@@ -309,14 +321,18 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
     )
     .children((view::widget(title_txt), bottom_meta));
 
-    let hit = overlay_hit_button(Some(RadiusTier::Md), |s| {
-        s.interaction.hovered.background = Some(SemanticColorRole::Hover);
-        s.interaction.pressed.background = Some(SemanticColorRole::Active);
-    });
+    let hit = overlay_hit_button(
+        format!("查看 {display_name} 详情"),
+        Some(RadiusTier::Md),
+        |s| {
+            s.interaction.hovered.background = Some(SemanticColorRole::Hover);
+            s.interaction.pressed.background = Some(SemanticColorRole::Active);
+        },
+    );
 
     view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingStep::Xs)
             .padding_step(SpacingStep::Xs, SpacingStep::Xs)
             .width(LengthSpec::Fill)
             .surface(SemanticColorRole::Subtle)

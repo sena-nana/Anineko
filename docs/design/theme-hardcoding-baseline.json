@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "mode": "lint",
+  "paths": [
+    "crates/anineko-desktop/src"
+  ],
+  "totals": {
+    "color_literal": 66,
+    "design_number": 42,
+    "motion": 14,
+    "pixel_length": 206
+  }
+}

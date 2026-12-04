@@ -21,19 +21,20 @@ use nana_ui::runtime::view::{self, IntoView, empty_state, progress};
 use nana_ui::runtime::{
     Activate, AlignSpec, ContentFit, ControlSize, IconButton, IconGlyph, JustifySpec,
     LengthSpec, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, Thumbnail,
+    SemanticColorRole, Skeleton, Stack, Thumbnail,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
-    CapsuleTabItem, capsule_tab_bar, full_pill_radii, status_dot, subtle_row, surface_card,
+    CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_card,
 };
 use crate::design::{
     ADJUSTMENTS_ICON, CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, CLOCK_ICON,
-    CLOSE_ICON, FOLDER_OPEN_ICON, HAIRLINE, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON,
-    TRASH_ICON, apply_badge_dark_scrim_style, apply_hero_scrim_style, media_primary_button,
-    media_secondary_button, meta_text, muted_text, on_media_text, overlay_hit_button,
-    primary_button, secondary_button, section_header, styled_text,
+    CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON,
+    TRASH_ICON, apply_badge_dark_scrim_style, apply_hero_scrim_style,
+    apply_media_progress_track_style, media_primary_button, media_secondary_button, meta_text,
+    muted_text, on_media_text, overlay_hit_button, primary_button, secondary_button,
+    section_header, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::{
@@ -151,8 +152,12 @@ fn build_compact_dashboard_header(app: &AninekoApp) -> view::AnyView {
     section_header(
         "首页",
         "我的追番、继续观看与每日更新",
-        view::widget(Stack::row(8.0).with_layout(|l| l.align_items = AlignSpec::Center))
-            .children(right),
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .with_layout(|l| l.align_items = AlignSpec::Center),
+        )
+        .children(right),
     )
 }
 
@@ -216,10 +221,14 @@ fn build_hero_section(app: &AninekoApp) -> view::AnyView {
             })
             .into_any(),
     );
-    let top_right = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let top_right = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children(top_right_items)
     .into_any();
 
@@ -234,7 +243,8 @@ fn build_hero_section(app: &AninekoApp) -> view::AnyView {
         });
         let dots = super::hero_carousel_dots(len, idx, AppAction::SetHeroCarouselIndex);
         view::widget(
-            Stack::row(8.0)
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
                 .width(LengthSpec::Fill)
                 .with_layout(|l| {
                     l.justify_content = JustifySpec::SpaceBetween;
@@ -243,8 +253,12 @@ fn build_hero_section(app: &AninekoApp) -> view::AnyView {
         )
         .children((
             dots,
-            view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
-                .children((prev_btn, next_btn)),
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
+            .children((prev_btn, next_btn)),
         ))
         .into_any()
     });
@@ -283,13 +297,11 @@ fn hero_nav_icon_btn(
         .icon_size(14.0)
         .with_tooltip(tip)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Full);
     btn.style.foreground = Some(SemanticColorRole::OnMedia);
     {
         let l = Arc::make_mut(&mut btn.style.layout);
         l.width = Some(LengthSpec::Px(28.0));
         l.height = Some(LengthSpec::Px(28.0));
-        l.paint.border_radii = Some(full_pill_radii());
         apply_badge_dark_scrim_style(l);
     }
     view::widget(btn)
@@ -305,10 +317,15 @@ fn build_continue_watching_section(app: &AninekoApp) -> Option<view::AnyView> {
 
     let cards: Vec<view::AnyView> = items.iter().take(4).map(continue_watching_card).collect();
     let missing = 4usize.saturating_sub(cards.len());
-    let row = view::widget(Stack::row(14.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Start;
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
+    let row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Start;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
     .with(|r| {
         for card in cards {
             r.add(card);
@@ -412,12 +429,15 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
                 l.offset_right = Some(LengthSpec::Px(0.0));
                 l.offset_bottom = Some(LengthSpec::Px(0.0));
                 l.pointer_events = Some(PointerEventsSpec::None);
-                l.paint_colors.background = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.22]));
+                apply_media_progress_track_style(l);
             }),
     )
     .children((progress_fill,));
 
-    let hit = overlay_hit_button(Some(RadiusTier::Lg), |s| {
+    let hit = overlay_hit_button(
+        format!("继续观看 {} 第 {} 话", item.title, format_ep(item.episode_number)),
+        Some(RadiusTier::Lg),
+        |s| {
         s.interaction.base.border_mix = Some(nana_ui::theme::SemanticColorMix::alpha(
             SemanticColorRole::BorderSoft,
             0.55,
@@ -827,10 +847,14 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 .track(SemanticColorRole::Hover)
                 .fill(SemanticColorRole::Accent);
 
-            let info_col = view::widget(Stack::column(5.0).with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }))
+            let info_col = view::widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .with_layout(|l| {
+                        l.flex_grow = Some(1.0);
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                    }),
+            )
             .children((
                 view::widget(styled_text(
                     entry.title.clone(),
@@ -843,10 +867,14 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 bar,
             ));
 
-            let actions = view::widget(Stack::row(8.0).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }))
+            let actions = view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Center;
+                        l.flex_shrink = Some(0.0);
+                    }),
+            )
             .children((
                 view::widget(primary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
                     .on_cx::<Activate>(move |_, _, cx| {
@@ -872,10 +900,15 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
 }
 
 fn build_loading_placeholder(mode: TrackingViewMode) -> view::AnyView {
-    let status_row = view::widget(Stack::row(8.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.padding_bottom = Some(LengthSpec::Px(14.0));
-    }))
+    let status_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.padding_bottom = Some(LengthSpec::Px(14.0));
+            }),
+    )
     .children((
         status_dot(SemanticColorRole::Accent),
         view::widget(muted_text("正在同步 Bangumi 追番列表…")),
@@ -898,47 +931,44 @@ fn build_loading_placeholder(mode: TrackingViewMode) -> view::AnyView {
 }
 
 fn skeleton_bar(width: LengthSpec, height: f32) -> view::AnyView {
-    view::widget(
-        Stack::row(0.0)
-            .width(width)
-            .height(LengthSpec::Px(height))
-            .radius(RadiusTier::Full)
-            .surface(SemanticColorRole::Hover),
-    )
-    .into_any()
+    let mut skel = Skeleton::new(width, height);
+    skel.style.radius = Some(RadiusTier::Full);
+    view::widget(skel).into_any()
 }
 
 fn placeholder_poster_tile() -> view::AnyView {
-    let art_box = view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(POSTER_FRAME_HEIGHT))
-            .radius(RadiusTier::Lg)
-            .surface(SemanticColorRole::Surface)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .with_layout(|l| {
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    );
+    let mut art_skel = Skeleton::fill_width(POSTER_FRAME_HEIGHT);
+    art_skel.style.radius = Some(RadiusTier::Lg);
+    Arc::make_mut(&mut art_skel.style.layout).min_width = Some(LengthSpec::Px(0.0));
+    let art_box = view::widget(art_skel);
 
-    let meta_block = view::widget(Stack::column(6.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Start;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.padding_left = Some(LengthSpec::Px(2.0));
-        l.padding_right = Some(LengthSpec::Px(2.0));
-        l.padding_top = Some(LengthSpec::Px(4.0));
-    }))
+    let meta_block = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Start;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.padding_left = Some(LengthSpec::Px(2.0));
+                l.padding_right = Some(LengthSpec::Px(2.0));
+                l.padding_top = Some(LengthSpec::Px(4.0));
+            }),
+    )
     .children((
         skeleton_bar(LengthSpec::Percent(78.0), 14.0),
         skeleton_bar(LengthSpec::Percent(48.0), 11.0),
     ));
 
-    view::widget(Stack::column(7.0).with_layout(|l| {
-        l.flex_grow = Some(1.0);
-        l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.align_items = AlignSpec::Stretch;
-    }))
+    view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.flex_basis = Some(LengthSpec::Px(0.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Stretch;
+            }),
+    )
     .children((art_box, meta_block))
     .into_any()
 }
@@ -947,16 +977,10 @@ fn build_placeholder_rows() -> view::AnyView {
     view::widget(surface_card(SpacingStep::Sm))
         .with(|list| {
             for _ in 0..5 {
-                let thumb = view::widget(
-                    Stack::column(0.0)
-                        .width(LengthSpec::Px(54.0))
-                        .height(LengthSpec::Px(80.0))
-                        .radius(RadiusTier::Sm)
-                        .surface(SemanticColorRole::Hover)
-                        .with_layout(|l| {
-                            l.flex_shrink = Some(0.0);
-                        }),
-                );
+                let mut thumb_skel = Skeleton::new(LengthSpec::Px(54.0), 80.0);
+                thumb_skel.style.radius = Some(RadiusTier::Sm);
+                Arc::make_mut(&mut thumb_skel.style.layout).flex_shrink = Some(0.0);
+                let thumb = view::widget(thumb_skel);
 
                 let mid = view::widget(
                     Stack::column(0.0)

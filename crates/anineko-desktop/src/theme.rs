@@ -1,19 +1,17 @@
-//! Anineko's native NanaDesign system — fusing Windows Fluent 2 restraint with
-//! NanaLive「光环 Halo」capsule touchpoints.
+//! Anineko's native NanaDesign v2 system — Obsidian Cinema × Halo Capsule.
 //!
-//! - **Light Mode**: crisp `#FFFFFF` elevated cards over a calm cool-neutral workspace
-//!   canvas (`#F1F4F8`), recessed `#EAEEF4` subtle containers, deep ink typography
-//!   (`#161F2D`), and WCAG AA calibrated sky-blue accents (`#0969C6`).
-//! - **Dark Mode**: deep graphite-slate canvas (`#111318`), clearly stepped elevated
-//!   surfaces (`#1D2129` / `#242933`), recessed `#171A21` subtle containers, crisp mist ink
-//!   (`#EDF1F7`), and luminous ice-sky blue accents (`#74BCFF`) with deep slate ink
-//!   (`#0C1827`) on solid primary buttons.
+//! - **Light Mode (Editorial Zinc Light)**: crisp `#FFFFFF` elevated cards over a `#FAFAFB`
+//!   canvas, `#F4F4F6` subtle containers, `#E4E4EA` hairlines, deep `#09090B` ink, and WCAG AA
+//!   calibrated sky-blue accents (`#0969C6`) + high-contrast `#18181B` selection pills.
+//! - **Dark Mode (Obsidian Cinema)**: deep `#09090B` canvas, flat `#111114` bordered cards,
+//!   `#18181C` raised controls, `#141418` subtle containers, `#FAFAFA` mist ink, luminous
+//!   ice-sky blue accents (`#74BCFF`), and high-contrast `#FAFAFA` selection pills.
 //! - **Superellipse(1.35) & Radius Ladder**: `Xs` (`3px`), `Sm` (`7px`), `Md` (`11px`),
 //!   `Lg` (`14px`), `Xl` (`18px`), `Xxl` (`22px`), paired with `RadiusTier::Full` capsule
-//!   touchpoints for buttons, icon buttons, tags, segmented controls, and tabs.
-//! - **Restrained Button & Scrollbar Recipes**: solid `Primary` (`AccentText` on `Accent`)
-//!   paired with neutral `Subtle` (`Text` on `Hover`/`Background` + `BorderSoft`) and soft
-//!   `Selected` (`AccentOnSoft` on `Selected`), plus Halo's thin neutral scrollbar.
+//!   touchpoints via [`SHAPE`] (`ShapeRecipe`) for buttons, icon buttons, tags, segmented controls, and tabs.
+//! - **Restrained Button & Scrollbar Recipes**: high-contrast `Primary` (`HighlightText` on
+//!   `Highlight`) paired with neutral `Subtle` (`Text` on `Raised`/`Surface` + `BorderSoft`) and
+//!   soft `Selected` (`AccentOnSoft` on `Selected`), plus Halo's thin neutral scrollbar.
 
 use std::sync::Arc;
 
@@ -418,15 +416,19 @@ fn apply_toasts(definition: &mut ThemeDefinition) {
     });
 }
 
+/// Returns the stable `ThemeId` for Anineko's NanaDesign `mode`.
+#[must_use]
+pub(crate) fn theme_id_for(mode: ThemeAppearance) -> ThemeId {
+    match mode {
+        ThemeAppearance::Dark => ThemeId::new("anineko.nanadesign.dark"),
+        ThemeAppearance::Light | ThemeAppearance::Custom => ThemeId::new("anineko.nanadesign.light"),
+    }
+}
+
 /// Builds Anineko's complete NanaDesign [`ThemeDefinition`] for `mode`.
 #[must_use]
 pub(crate) fn anineko_definition(mode: ThemeAppearance) -> ThemeDefinition {
-    let id = match mode {
-        ThemeAppearance::Dark => ThemeId::new("anineko.nanadesign.dark"),
-        ThemeAppearance::Light | ThemeAppearance::Custom => {
-            ThemeId::new("anineko.nanadesign.light")
-        }
-    };
+    let id = theme_id_for(mode);
     let mut def = apply_scrollbar(
         mode,
         mode.definition()
@@ -461,6 +463,21 @@ pub(crate) fn compile_anineko_theme(mode: ThemeAppearance) -> Arc<CompiledTheme>
         .compile()
         .map(Arc::new)
         .unwrap_or_else(|_| nana_ui::builtin_theme_arc(mode))
+}
+
+/// Registers both Light and Dark NanaDesign definitions into a NanaUI [`ThemeRegistry`].
+#[must_use]
+pub(crate) fn build_theme_registry() -> nana_ui::theme::ThemeRegistry {
+    let mut registry = nana_ui::theme::ThemeRegistry::default();
+    let _ = registry.register_with_label(
+        anineko_definition(ThemeAppearance::Light),
+        "NanaDesign 浅色",
+    );
+    let _ = registry.register_with_label(
+        anineko_definition(ThemeAppearance::Dark),
+        "NanaDesign 深色",
+    );
+    registry
 }
 
 #[cfg(test)]
@@ -506,6 +523,7 @@ mod tests {
 
     #[test]
     fn anineko_definitions_compile_cleanly_in_both_modes() {
+        let registry = build_theme_registry();
         for mode in [ThemeAppearance::Light, ThemeAppearance::Dark] {
             let compiled = anineko_definition(mode)
                 .compile()
@@ -517,6 +535,10 @@ mod tests {
                 compiled.style_model().metrics.corner_shape,
                 CORNER_SHAPE
             );
+            let registered = registry
+                .get(&theme_id_for(mode))
+                .expect("theme registered in ThemeRegistry");
+            assert_eq!(registered.recipes().shape(), SHAPE);
         }
     }
 

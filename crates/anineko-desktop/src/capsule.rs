@@ -3,7 +3,7 @@
 //! Provides:
 //! - [`surface_card`]: flat `Card` (`CardKind::Surface`, `RadiusTier::Lg`, `1px BorderSoft` hairline, subtle elevation).
 //! - [`subtle_row`]: soft `Subtle` `Md` row for structured non-interactive sub-rows.
-//! - [`capsule_tab_bar`] / [`capsule_tab_bar_fill`]: NanaUI `SegmentedControl` + `SegmentedOption`
+//! - [`capsule_tab_bar`] / [`capsule_tab_bar_fill`]: horizontal capsule tab strip
 //!   with Seanime high-contrast `Highlight` active pills.
 //! - [`filter_pill`]: full-pill filter button with `Highlight` active contrast.
 //! - [`accent_pill_badge`] / [`warning_pill_badge`] / [`emerald_pill_badge`] / [`crimson_pill_badge`]:
@@ -20,13 +20,13 @@ use nana_ui::runtime::{
     SemanticColorRole, SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, Stack, Text,
     ViewContext, WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 use nana_ui::{ButtonKind, CardKind, Icon};
 
 use crate::design::{
     CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, HOME_ICON,
-    SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, apply_crimson_badge_style,
-    on_media_text, soft_tint_badge, styled_text,
+    SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, on_media_text, soft_tint_badge,
+    styled_text,
 };
 use crate::views::send_action;
 
@@ -45,20 +45,13 @@ pub(crate) const fn sidebar_width_for(expanded: bool) -> f32 {
     }
 }
 
-/// Full-pill corner radii (`50%` of short side).
-#[must_use]
-pub(crate) fn full_pill_radii() -> [LengthSpec; 4] {
-    [LengthSpec::Percent(50.0); 4]
-}
-
 /// Clean Seanime-inspired flat hairline-bordered `Card` (`CardKind::Surface`, `RadiusTier::Lg`,
-/// `1px BorderSoft`, restrained elevation).
+/// `1px BorderSoft`).
 #[must_use]
 pub(crate) fn surface_card(gap: impl Into<Option<SpacingStep>>) -> Card {
     let mut card = Card::new().kind(CardKind::Surface);
     card.style.radius = Some(RadiusTier::Lg);
     card.style.border = Some(SemanticColorRole::BorderSoft);
-    card.style.set_elevation(Some(ElevationRole::Surface));
     card.style.gap_step = gap.into();
     let l = Arc::make_mut(&mut card.style.layout);
     l.direction = Some(FlexDirection::Column);
@@ -99,7 +92,7 @@ pub(crate) fn emerald_pill_badge(label: impl Into<String>) -> view::AnyView {
     soft_tint_badge(label, SemanticColorRole::Success)
 }
 
-/// Seanime crimson full-pill notification badge (`#DC2626` with crisp white label).
+/// Semantic danger full-pill notification badge (`SemanticColorRole::Danger` with crisp `OnMedia` label).
 pub(crate) fn crimson_pill_badge(label: impl Into<String>) -> view::AnyView {
     let mut text = on_media_text(label, TypeRole::Meta, TextWeight::Bold, Some(1));
     Arc::make_mut(&mut text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
@@ -107,8 +100,9 @@ pub(crate) fn crimson_pill_badge(label: impl Into<String>) -> view::AnyView {
         Stack::row(0.0)
             .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
             .radius(RadiusTier::Full)
+            .surface(SemanticColorRole::Danger)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
-                apply_crimson_badge_style(l);
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::Center;
                 l.flex_shrink = Some(0.0);
@@ -172,7 +166,8 @@ pub(crate) fn capsule_tab_bar_fill(items: Vec<CapsuleTabItem>) -> view::AnyView 
 }
 
 fn capsule_tab_bar_inner(items: Vec<CapsuleTabItem>, fill_width: bool) -> view::AnyView {
-    let mut track = Stack::row(3.0)
+    let mut track = Stack::row(0.0)
+        .gap_step(SpacingStep::Xxs)
         .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
         .surface(SemanticColorRole::Subtle)
         .border(SemanticColorRole::BorderSoft, HAIRLINE)
@@ -205,7 +200,6 @@ fn capsule_tab_bar_inner(items: Vec<CapsuleTabItem>, fill_width: bool) -> view::
                 if let Some(ic) = item.icon {
                     btn = btn.icon(ic).icon_size(14.0);
                 }
-                btn.style.radius = Some(RadiusTier::Full);
                 if !item.active {
                     btn.style.foreground = Some(SemanticColorRole::Muted);
                 }
@@ -242,7 +236,6 @@ pub(crate) fn filter_pill(
             ButtonKind::Subtle
         })
         .size(ControlSize::Small);
-    btn.style.radius = Some(RadiusTier::Full);
     Arc::make_mut(&mut btn.style.layout).flex_shrink = Some(0.0);
     view::widget(btn)
         .on_cx::<Activate>(move |_, _, cx| on_click(cx))
@@ -422,8 +415,9 @@ fn rail_route_item(
             Stack::row(0.0)
                 .padding_step(SpacingStep::Xs, SpacingStep::Xxs)
                 .radius(RadiusTier::Full)
+                .surface(SemanticColorRole::Danger)
+                .border(SemanticColorRole::BorderSoft, HAIRLINE)
                 .with_layout(|l| {
-                    apply_crimson_badge_style(l);
                     l.position = PositionSpec::Absolute;
                     l.offset_right = Some(LengthSpec::Px(-2.0));
                     l.offset_top = Some(LengthSpec::Px(-2.0));
@@ -510,10 +504,9 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
         ),
     ));
 
-    let mut collapse_row = SidebarRow::new("收起侧栏")
+    let collapse_row = SidebarRow::new("收起侧栏")
         .state(SidebarRowState::Idle)
         .size(ControlSize::Medium);
-    collapse_row.style.radius = Some(RadiusTier::Md);
     let collapse_item = view::widget(collapse_row)
         .leading(view::widget(SidebarRowIcon::new(SIDEBAR_COLLAPSE_ICON)))
         .on_cx::<Activate>(|_, _, cx| {

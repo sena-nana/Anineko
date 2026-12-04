@@ -12,13 +12,13 @@ use anineko_core::BangumiSubject;
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, heading_row};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec, RadiusTier,
-    ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusBadge, StatusTone, WhiteSpaceSpec,
+    Activate, AlignSpec, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec, ScrollAxes,
+    ScrollView, SemanticColorRole, Stack, StatusBadge, StatusTone, WhiteSpaceSpec,
 };
 use nana_ui::theme::SpacingStep;
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, full_pill_radii, surface_card,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
 };
 use crate::design::{
     CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, DISCOVER_ICON, FILTER_ICON, PLAY_ICON,
@@ -85,10 +85,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         view::widget(secondary_button("放送日历 →", ControlSize::Small).icon(CALENDAR_ICON))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Schedule)));
 
-    let right_group = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    let right_group = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
     .children((schedule_btn, source_pill));
 
     let top_bar = view::widget(
@@ -159,7 +163,8 @@ fn build_featured_view(app: &AninekoApp) -> view::AnyView {
     let shelf_top_ranked = build_featured_top_ranked_shelf(app);
 
     view::widget(
-        Stack::column(18.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Lg)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
@@ -218,13 +223,11 @@ fn build_discover_spotlight_hero(app: &AninekoApp) -> Option<view::AnyView> {
                 .icon_size(14.0)
                 .with_tooltip(tip)
                 .colors_from_style();
-            btn.style.radius = Some(RadiusTier::Full);
             btn.style.foreground = Some(SemanticColorRole::OnMedia);
             {
                 let l = Arc::make_mut(&mut btn.style.layout);
                 l.width = Some(LengthSpec::Px(28.0));
                 l.height = Some(LengthSpec::Px(28.0));
-                l.paint.border_radii = Some(full_pill_radii());
                 apply_badge_dark_scrim_style(l);
             }
             view::widget(btn)
@@ -235,7 +238,8 @@ fn build_discover_spotlight_hero(app: &AninekoApp) -> Option<view::AnyView> {
         };
         let dots = super::hero_carousel_dots(len, idx, AppAction::SetDiscoverHeroIndex);
         view::widget(
-            Stack::row(8.0)
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
                 .width(LengthSpec::Fill)
                 .with_layout(|l| {
                     l.justify_content = JustifySpec::SpaceBetween;
@@ -244,7 +248,11 @@ fn build_discover_spotlight_hero(app: &AninekoApp) -> Option<view::AnyView> {
         )
         .children((
             dots,
-            view::widget(Stack::row(6.0).with_layout(|l| l.align_items = AlignSpec::Center))
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .with_layout(|l| l.align_items = AlignSpec::Center),
+            )
                 .children((
                     nav_btn(CHEVRON_LEFT_ICON, "上一部", prev_idx),
                     nav_btn(CHEVRON_RIGHT_ICON, "下一部", next_idx),
@@ -336,11 +344,15 @@ fn build_featured_same_type_shelf(app: &AninekoApp) -> view::AnyView {
         .unwrap_or_else(|| "奇幻".to_owned());
 
     let title_text = format!("同类型推荐 · {reason}");
-    let left = view::widget(Stack::row(8.0).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.flex_grow = Some(1.0);
-    }))
+    let left = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_grow = Some(1.0);
+            }),
+    )
     .with(|row| {
         row.add(shelf_heading(&title_text));
         for tag in matched_tags.iter().take(3) {
@@ -422,11 +434,15 @@ fn build_featured_genre_shelf(app: &AninekoApp) -> view::AnyView {
 
 /// Shelf 4: 「Bangumi 高分口碑榜」 top-ranked masterpieces with `#rank` & `★ score`.
 fn build_featured_top_ranked_shelf(app: &AninekoApp) -> view::AnyView {
-    let left = view::widget(Stack::row(10.0).with_layout(|l| {
-        l.align_items = AlignSpec::Baseline;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.flex_grow = Some(1.0);
-    }))
+    let left = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Baseline;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_grow = Some(1.0);
+            }),
+    )
     .children((
         shelf_heading("Bangumi 高分口碑榜"),
         view::widget(muted_text("全站评分与排名殿堂佳作")),
@@ -562,7 +578,8 @@ fn build_seasonal_view(app: &AninekoApp) -> view::AnyView {
     };
 
     view::widget(
-        Stack::column(16.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Lg)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
@@ -714,7 +731,8 @@ fn build_index_view(app: &AninekoApp) -> view::AnyView {
     };
 
     view::widget(
-        Stack::column(16.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Lg)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
