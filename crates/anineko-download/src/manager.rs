@@ -603,7 +603,31 @@ impl DownloadManager {
                     ..LibrqbitEngineConfig::default()
                 });
             bt_cfg.initial_limits = initial_limits;
-            Some(Arc::new(LibrqbitEngine::new(bt_cfg).await?))
+            match LibrqbitEngine::new(bt_cfg.clone()).await {
+                Ok(engine) => Some(Arc::new(engine)),
+                Err(first_err) => {
+                    eprintln!(
+                        "anineko-download: librqbit init failed ({first_err}), retrying in degraded offline-safe mode"
+                    );
+                    let degraded_cfg = LibrqbitEngineConfig {
+                        enable_dht: false,
+                        enable_upnp: false,
+                        enable_listener: false,
+                        disable_local_service_discovery: true,
+                        socks5_proxy_url: None,
+                        ..bt_cfg
+                    };
+                    match LibrqbitEngine::new(degraded_cfg).await {
+                        Ok(engine) => Some(Arc::new(engine)),
+                        Err(fallback_err) => {
+                            eprintln!(
+                                "anineko-download: librqbit degraded init also failed ({fallback_err}), continuing without BT engine"
+                            );
+                            None
+                        }
+                    }
+                }
+            }
         } else {
             None
         };

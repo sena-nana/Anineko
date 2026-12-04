@@ -1,17 +1,18 @@
-//! Anineko's native NanaDesign v2 system — Obsidian Cinema × Halo Capsule.
+//! Anineko's native NanaDesign v3 system — Frameless Obsidian Cinema × NanaUI Refinement.
 //!
 //! - **Light Mode (Editorial Zinc Light)**: crisp `#FFFFFF` elevated cards over a `#FAFAFB`
 //!   canvas, `#F4F4F6` subtle containers, `#E4E4EA` hairlines, deep `#09090B` ink, and WCAG AA
-//!   calibrated sky-blue accents (`#0969C6`) + high-contrast `#18181B` selection pills.
-//! - **Dark Mode (Obsidian Cinema)**: deep `#09090B` canvas, flat `#111114` bordered cards,
-//!   `#18181C` raised controls, `#141418` subtle containers, `#FAFAFA` mist ink, luminous
-//!   ice-sky blue accents (`#74BCFF`), and high-contrast `#FAFAFA` selection pills.
-//! - **Superellipse(1.35) & Radius Ladder**: `Xs` (`3px`), `Sm` (`7px`), `Md` (`11px`),
-//!   `Lg` (`14px`), `Xl` (`18px`), `Xxl` (`22px`), paired with `RadiusTier::Full` capsule
-//!   touchpoints via [`SHAPE`] (`ShapeRecipe`) for buttons, icon buttons, tags, segmented controls, and tabs.
-//! - **Restrained Button & Scrollbar Recipes**: high-contrast `Primary` (`HighlightText` on
-//!   `Highlight`) paired with neutral `Subtle` (`Text` on `Raised`/`Surface` + `BorderSoft`) and
-//!   soft `Selected` (`AccentOnSoft` on `Selected`), plus Halo's thin neutral scrollbar.
+//!   calibrated sky-blue primary accents (`#0969C6`) + restrained neutral selections.
+//! - **Dark Mode (Obsidian Cinema)**: deep `#09090B` canvas, flat `#111114` surfaces,
+//!   `#18181C` raised controls, `#141418` subtle containers, `#FAFAFA` mist ink, and luminous
+//!   ice-sky blue primary CTAs (`#74BCFF`).
+//! - **Superellipse(1.35) & Refined Radius Ladder**: `Xs` (`3px`), `Sm` (`6px`), `Md` (`10px`),
+//!   `Lg` (`12px`), `Xl` (`18px`), `Xxl` (`22px`), using crisp `RadiusTier::Sm` for buttons,
+//!   inputs, tabs, and segmented controls via [`SHAPE`] (`ShapeRecipe`), reserving `RadiusTier::Full`
+//!   strictly for semantic tags, status badges, and dots.
+//! - **Restrained Button & Scrollbar Recipes**: brand sky-blue `Primary` (`AccentText` on
+//!   `Accent`, max 1 CTA per view) paired with neutral `Subtle` (`Text` on `Raised`/`Surface` +
+//!   `BorderSoft`) and soft `Selected` (`AccentOnSoft` on `Selected`), plus Halo's thin neutral scrollbar.
 
 use std::sync::Arc;
 
@@ -30,10 +31,10 @@ pub(crate) const NANA_SETTLE: Easing = Easing::CubicBezier([0.22, 1.3, 0.36, 1.0
 /// Slightly crisper spring-settle curve for small interactive pills and sidebar items.
 pub(crate) const NANA_SNAPPY: Easing = Easing::CubicBezier([0.22, 1.18, 0.36, 1.0]);
 
-/// Default medium corner radius for fields, selects, segmented controls, and rows (`11px`).
-pub(crate) const DEFAULT_RADIUS_MD: f32 = 11.0;
-/// Large corner radius for posters and surface panels (`14px`).
-pub(crate) const DEFAULT_RADIUS_LG: f32 = 14.0;
+/// Default medium corner radius for list rows and small panels (`10px`).
+pub(crate) const DEFAULT_RADIUS_MD: f32 = 10.0;
+/// Large corner radius for posters and surface panels (`12px`).
+pub(crate) const DEFAULT_RADIUS_LG: f32 = 12.0;
 /// Gentle superellipse corner curvature (`1.35`) preserving circular pills & dots alongside
 /// soft Nana-series surface corners.
 pub(crate) const CORNER_SHAPE: CornerShape = CornerShape::Superellipse(1.35);
@@ -43,11 +44,12 @@ pub(crate) const SURFACE_ELEVATION: (f32, f32, f32) = (2.0, 10.0, -4.0);
 /// Overlay / dialog shadow geometry `(offset_y, blur_radius, spread_radius)`.
 pub(crate) const OVERLAY_ELEVATION: (f32, f32, f32) = (10.0, 28.0, -4.0);
 
-/// Typography heading scale.
-pub(crate) const TYPOGRAPHY_SECTION: f32 = 15.0;
-pub(crate) const TYPOGRAPHY_HEADING: f32 = 18.0;
-pub(crate) const TYPOGRAPHY_TITLE: f32 = 21.0;
-pub(crate) const TYPOGRAPHY_DISPLAY: f32 = 24.0;
+/// Steeper Seanime-aligned editorial typography heading scale.
+pub(crate) const TYPOGRAPHY_CARD_TITLE: f32 = 15.0;
+pub(crate) const TYPOGRAPHY_SECTION: f32 = 18.0;
+pub(crate) const TYPOGRAPHY_HEADING: f32 = 20.0;
+pub(crate) const TYPOGRAPHY_TITLE: f32 = 24.0;
+pub(crate) const TYPOGRAPHY_DISPLAY: f32 = 34.0;
 
 /// Bright ice-sky blue wash base for Light Mode translucent accents.
 const SKY_BLUE_LIGHT: (u8, u8, u8) = (9, 105, 198);
@@ -148,18 +150,19 @@ pub(crate) const DARK_PALETTE: SemanticPalette = SemanticPalette {
     danger: SemanticColor::rgb8(251, 123, 123),         // #FB7B7B
 };
 
-/// NanaDesign shape recipe: capsule touchpoints (`Full` for buttons, icon buttons, tags,
-/// segmented controls, and tabs) paired with refined container corners (`Md` for fields/selects/list rows).
+/// NanaDesign v3 shape recipe: crisp `RadiusTier::Sm` (`6px`) across controls, segmented strips,
+/// fields, and tabs (matching NanaUI defaults and Seanime's refined geometry), `Md` for list rows,
+/// and `RadiusTier::Full` reserved strictly for semantic tags and badges.
 pub(crate) const SHAPE: ShapeRecipe = ShapeRecipe {
-    button: RadiusTier::Full,
-    icon_button: RadiusTier::Full,
+    button: RadiusTier::Sm,
+    icon_button: RadiusTier::Sm,
     tag: RadiusTier::Full,
-    field: RadiusTier::Md,
-    select: RadiusTier::Md,
+    field: RadiusTier::Sm,
+    select: RadiusTier::Sm,
     list_item: RadiusTier::Md,
-    segmented: RadiusTier::Full,
+    segmented: RadiusTier::Sm,
     menu_row: RadiusTier::Sm,
-    tab: RadiusTier::Full,
+    tab: RadiusTier::Sm,
     radio_row: RadiusTier::Sm,
     tree_row: RadiusTier::Sm,
 };
@@ -217,7 +220,7 @@ pub(crate) const fn chrome_backdrop_paint(
     Some(paint_color(color))
 }
 
-/// Anineko `Superellipse(1.35)` radius ladder and desktop control metrics (`md = 11px`, `lg = 14px`).
+/// Anineko `Superellipse(1.35)` radius ladder and desktop control metrics (`sm = 6px`, `md = 10px`, `lg = 12px`).
 #[must_use]
 pub(crate) fn anineko_metrics() -> ThemeMetrics {
     let mut metrics = ThemeMetrics {
@@ -225,9 +228,9 @@ pub(crate) fn anineko_metrics() -> ThemeMetrics {
         control_padding_x: 14.0,
         large_control_padding_x: 18.0,
         field_padding_x: 12.0,
-        icon_button_size: 30.0,
+        icon_button_size: 28.0,
         radius_xs: 3.0,
-        radius_sm: 7.0,
+        radius_sm: 6.0,
         radius_md: DEFAULT_RADIUS_MD,
         radius_lg: DEFAULT_RADIUS_LG,
         radius_xl: 18.0,
@@ -243,6 +246,7 @@ pub(crate) fn anineko_metrics() -> ThemeMetrics {
 }
 
 fn apply_typography(definition: &mut ThemeDefinition) {
+    definition.typography.card_title = TYPOGRAPHY_CARD_TITLE;
     definition.typography.section = TYPOGRAPHY_SECTION;
     definition.typography.heading = TYPOGRAPHY_HEADING;
     definition.typography.title = TYPOGRAPHY_TITLE;
@@ -261,10 +265,10 @@ fn apply_elevation(definition: &mut ThemeDefinition) {
     definition.effects.overlay.spread_radius = os;
 }
 
-/// Restrained NanaDesign v2 button ladder:
-/// - `Primary`: Seanime high-contrast pill (`HighlightText` on `Highlight`).
-/// - `Subtle`: calm flat dark/zinc pill (`Text` on `Raised`/`Surface` + `1px BorderSoft`).
-/// - `Selected`: soft sky-blue selection pill (`AccentOnSoft` on `Selected` + `1px BorderSoft`).
+/// Restrained NanaDesign v3 button ladder:
+/// - `Primary`: Restrained Anineko sky-blue accent (`AccentText` on `Accent`, strictly 1 CTA per screen).
+/// - `Subtle`: calm flat dark/zinc surface button (`Text` on `Raised`/`Surface` + `1px BorderSoft`).
+/// - `Selected`: soft sky-blue selection surface (`AccentOnSoft` on `Selected` + `1px BorderSoft`).
 fn apply_buttons(mode: ThemeAppearance, definition: &mut ThemeDefinition) {
     let mut recipe = definition.components.button;
     let (subtle_bg, subtle_hover, subtle_pressed) = match mode {
@@ -276,11 +280,11 @@ fn apply_buttons(mode: ThemeAppearance, definition: &mut ThemeDefinition) {
     for (kind, foreground, background, border, hovered, pressed) in [
         (
             ButtonKind::Primary,
-            Role::HighlightText,
-            Role::Highlight,
+            Role::AccentText,
+            Role::Accent,
             None,
-            Role::HighlightHover,
-            Role::HighlightPressed,
+            Role::AccentStrong,
+            Role::AccentStrong,
         ),
         (
             ButtonKind::Subtle,

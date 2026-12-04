@@ -29,8 +29,8 @@ use nana_ui::theme::{
 };
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, status_dot, subtle_row, surface_card,
-    warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, framed_surface_card, status_dot,
+    subtle_row, surface_card, warning_pill_badge,
 };
 use crate::design::{
     ALERT_CIRCLE_ICON, ARCHIVE_ICON, CHART_LINE_ICON, FILES_ICON, FOLDER_OPEN_ICON, HAIRLINE,
@@ -39,7 +39,7 @@ use crate::design::{
     quiet_badge, secondary_button, section_header, styled_text,
 };
 use crate::textures::PIECE_MAP_SLOT;
-use crate::views::{UiMsg, send_action};
+use crate::views::{UiMsg, send_action, titlebar_clearance};
 
 /// Fixed compact height for the bottom inspector panel so the speed chart,
 /// BT Piece Map, and PropertyGrid sit snugly without empty void while the
@@ -92,10 +92,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }),
     );
     if is_rss {
-        root.children((filter_bar, main_area, status_bar)).into_any()
-    } else {
-        root.children((toolbar, filter_bar, main_area, status_bar))
+        root.children((titlebar_clearance(), filter_bar, main_area, status_bar))
             .into_any()
+    } else {
+        root.children((
+            titlebar_clearance(),
+            toolbar,
+            filter_bar,
+            main_area,
+            status_bar,
+        ))
+        .into_any()
     }
 }
 
@@ -476,7 +483,7 @@ fn build_archived_library_body(app: &AninekoApp) -> view::AnyView {
                     format_bytes(entry.size_bytes),
                     SemanticColorRole::Muted,
                 )),
-                view::widget(primary_button("播放", ControlSize::Small).icon(PLAY_ICON))
+                view::widget(secondary_button("播放", ControlSize::Small).icon(PLAY_ICON))
                     .on_cx::<Activate>(move |_, _, cx| {
                         if let Some(subject_id) = sid {
                             send_action(
@@ -990,11 +997,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 _ => None,
             };
 
-            let mut play_btn = if selected {
-                primary_button("播放", ControlSize::Small).icon(PLAY_ICON)
-            } else {
-                secondary_button("播放", ControlSize::Small).icon(PLAY_ICON)
-            };
+            let mut play_btn = secondary_button("播放", ControlSize::Small).icon(PLAY_ICON);
             if task.subject_id.is_none()
                 && local_video_path.is_none()
                 && task.state == DownloadState::Error
@@ -1119,8 +1122,8 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         l.min_height = Some(LengthSpec::Px(0.0));
     }
 
-    // Clean elevated Surface card absorbing all remaining vertical height above the inspector.
-    let mut table_card = surface_card(None).padding(0.0);
+    // Clean elevated framed Surface card absorbing all remaining vertical height above the inspector.
+    let mut table_card = framed_surface_card(None).padding(0.0);
     {
         let l = Arc::make_mut(&mut table_card.style.layout);
         l.height = Some(LengthSpec::Fill);
@@ -1359,7 +1362,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     )
     .children((body,));
 
-    let mut insp_card = surface_card(None)
+    let mut insp_card = framed_surface_card(None)
         .padding(0.0)
         .height(INSPECTOR_HEIGHT);
     {

@@ -43,9 +43,9 @@ use crate::design::{
     CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON,
     FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, LAYOUT_GRID_ICON, LIST_ICON,
     PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAY_ICON, PLAYLIST_ICON, REFRESH_ICON,
-    SERVER_ICON, SUBTITLES_ICON, VSR_ICON, apply_cinema_canvas_style,
-    apply_cinema_stage_border_style, apply_media_scrim_style, hairline_divider, muted_text,
-    on_media_text, primary_button, quiet_badge, secondary_button, styled_text, transport_icons,
+    SERVER_ICON, SUBTITLES_ICON, VSR_ICON, apply_cinema_canvas_style, apply_media_scrim_style,
+    hairline_divider, muted_text, on_media_text, primary_button, quiet_badge, secondary_button,
+    styled_text, transport_icons,
 };
 use crate::textures::PLAYER_FRAME_SLOT;
 use crate::views::{UiMsg, send_action};
@@ -424,7 +424,6 @@ fn build_normal_watch_view(
             l.flex_shrink = Some(0.0);
             l.pointer_events = Some(PointerEventsSpec::Auto);
             apply_cinema_canvas_style(l);
-            apply_cinema_stage_border_style(l);
         });
     let mut video_stage = view::widget(video_stage_stack)
         .on_cx::<PointerHoverChanged>(|_, ev, cx| {
@@ -1313,7 +1312,10 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 let active = (app.playback.speed - preset).abs() < 0.02;
                 let label = format_speed_pill_label(preset);
                 let btn = if active {
-                    primary_button(label, ControlSize::Small).icon(CHECK_ICON)
+                    Button::new(label)
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                        .icon(CHECK_ICON)
                 } else {
                     secondary_button(label, ControlSize::Small)
                 };
@@ -1392,7 +1394,10 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
             let mut sub_btns = Vec::new();
             let off_active = app.playback.active_subtitle_track.is_none();
             let off_btn = if off_active {
-                primary_button("关闭字幕", ControlSize::Small).icon(CLOSE_ICON)
+                Button::new("关闭字幕")
+                    .kind(ButtonKind::Selected)
+                    .size(ControlSize::Small)
+                    .icon(CLOSE_ICON)
             } else {
                 secondary_button("关闭字幕", ControlSize::Small)
             };
@@ -1415,7 +1420,10 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 }
                 let id = t.id;
                 let btn = if active {
-                    primary_button(label, ControlSize::Small).icon(CHECK_ICON)
+                    Button::new(label)
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                        .icon(CHECK_ICON)
                 } else {
                     secondary_button(label, ControlSize::Small)
                 };
@@ -1486,7 +1494,9 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 for preset in Anime4kPreset::all() {
                     let active = app.settings.player.anime4k_preset == preset;
                     let btn = if active {
-                        primary_button(preset.short_label_zh(), ControlSize::Small)
+                        Button::new(preset.short_label_zh())
+                            .kind(ButtonKind::Selected)
+                            .size(ControlSize::Small)
                     } else {
                         secondary_button(preset.short_label_zh(), ControlSize::Small)
                     };
@@ -1505,7 +1515,9 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     let active = app.settings.player.vsr_quality == q;
                     let label = format!("VSR L{q}");
                     let btn = if active {
-                        primary_button(label, ControlSize::Small)
+                        Button::new(label)
+                            .kind(ButtonKind::Selected)
+                            .size(ControlSize::Small)
                     } else {
                         secondary_button(label, ControlSize::Small)
                     };
@@ -2330,8 +2342,18 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                         src.video_codec.as_deref().unwrap_or("HEVC")
                     ))),
                 )),
-                view::widget(primary_button("播放", ControlSize::Small)).on_cx::<Activate>(
-                    move |_, _, cx| {
+                {
+                    let is_active = pb.source_label == src.title || pb.source_label == sid;
+                    view::widget(
+                        Button::new(if is_active { "播放中" } else { "播放" })
+                            .kind(if is_active {
+                                ButtonKind::Selected
+                            } else {
+                                ButtonKind::Subtle
+                            })
+                            .size(ControlSize::Small),
+                    )
+                    .on_cx::<Activate>(move |_, _, cx| {
                         send_action(
                             cx,
                             AppAction::PlayEpisode {
@@ -2340,8 +2362,8 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                                 source_id: Some(sid.clone()),
                             },
                         );
-                    },
-                ),
+                    })
+                },
                 view::widget(secondary_button("缓存", ControlSize::Small)).on_cx::<Activate>(
                     move |_, _, cx| {
                         send_action(

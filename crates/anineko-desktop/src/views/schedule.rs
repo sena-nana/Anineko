@@ -16,12 +16,15 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
-use crate::capsule::{accent_pill_badge, filter_pill, status_dot, surface_card};
-use crate::design::{
-    CALENDAR_ICON, HAIRLINE, muted_text, overlay_hit_button, quiet_badge, styled_text,
+use crate::capsule::{
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, status_dot, surface_card,
 };
-use crate::textures::poster_slot;
-use crate::views::send_action;
+use crate::design::{
+    CALENDAR_ICON, calendar_artwork_scrim, muted_text, on_media_text, overlay_hit_button,
+    quiet_badge, styled_text,
+};
+use crate::textures::backdrop_slot;
+use crate::views::{page_bottom_padding, send_action, titlebar_clearance};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let today = AninekoApp::today_air_day();
@@ -46,19 +49,24 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ),
     ));
 
-    let filter_pills = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| l.align_items = AlignSpec::Center),
-    )
-    .children((
-        filter_pill("全部放送", !app.schedule_watching_only, |cx| {
-            send_action(cx, AppAction::SetScheduleWatchingOnly(false));
-        }),
-        filter_pill("仅看在追", app.schedule_watching_only, |cx| {
-            send_action(cx, AppAction::SetScheduleWatchingOnly(true));
-        }),
-    ));
+    let filter_tabs = capsule_tab_bar(vec![
+        CapsuleTabItem {
+            label: "全部放送".into(),
+            icon: None,
+            active: !app.schedule_watching_only,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetScheduleWatchingOnly(false));
+            }),
+        },
+        CapsuleTabItem {
+            label: "仅看在追".into(),
+            icon: None,
+            active: app.schedule_watching_only,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetScheduleWatchingOnly(true));
+            }),
+        },
+    ]);
 
     let top_bar = view::widget(
         Stack::row(0.0)
@@ -71,7 +79,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((left_header, filter_pills));
+    .children((left_header, filter_tabs));
 
     let mut total_visible = 0usize;
     let columns: Vec<view::AnyView> = AirDay::all()
@@ -115,7 +123,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .with_layout(|l| {
                     l.align_items = AlignSpec::Stretch;
                     l.min_width = Some(LengthSpec::Px(0.0));
-                    l.padding_bottom = Some(LengthSpec::Px(28.0));
+                    page_bottom_padding(l);
                 }),
         )
         .children(columns)
@@ -142,7 +150,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.min_height = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((top_bar, view::widget(scroll).children((main_content,))))
+    .children((
+        titlebar_clearance(),
+        top_bar,
+        view::widget(scroll).children((main_content,)),
+    ))
     .into_any()
 }
 
@@ -152,35 +164,54 @@ fn build_day_column(
     is_today: bool,
     entries: &[&ScheduleEntry],
 ) -> view::AnyView {
+    let has_art = !entries.is_empty();
+
     let mut card = surface_card(SpacingStep::Sm);
-    card.style = card.style.padding_step(SpacingStep::Sm, SpacingStep::Sm);
-    if is_today {
-        card.style.border = Some(SemanticColorRole::Accent);
-    }
+    card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Md);
     {
         let l = Arc::make_mut(&mut card.style.layout);
+        l.position = PositionSpec::Relative;
+        l.overflow_x = OverflowSpec::Hidden;
+        l.overflow_y = OverflowSpec::Hidden;
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
         l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(360.0));
         l.align_items = AlignSpec::Stretch;
     }
 
-    let mut day_title = styled_text(
-        day.label_zh(),
-        TypeRole::Body,
-        TextWeight::Bold,
-        if is_today {
-            Some(SemanticColorRole::Accent)
-        } else {
-            None
-        },
-        Some(1),
-    );
+    let mut day_title = if has_art {
+        on_media_text(
+            day.label_zh(),
+            TypeRole::Body,
+            TextWeight::Bold,
+            Some(1),
+        )
+    } else {
+        styled_text(
+            day.label_zh(),
+            TypeRole::Body,
+            TextWeight::Bold,
+            if is_today {
+                Some(SemanticColorRole::Accent)
+            } else {
+                None
+            },
+            Some(1),
+        )
+    };
     Arc::make_mut(&mut day_title.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
     let count_badge = if is_today {
         accent_pill_badge("今日", true)
+    } else if has_art {
+        let mut count_txt = on_media_text(
+            entries.len().to_string(),
+            TypeRole::Meta,
+            TextWeight::Semibold,
+            Some(1),
+        );
+        Arc::make_mut(&mut count_txt.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+        view::widget(count_txt).into_any()
     } else {
         quiet_badge(
             entries.len().to_string(),
@@ -192,9 +223,9 @@ fn build_day_column(
     let col_header = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Xs, SpacingStep::Xxs)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
+                l.position = PositionSpec::Relative;
                 l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
             }),
@@ -203,9 +234,10 @@ fn build_day_column(
 
     let items_col = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingStep::Xs)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
+                l.position = PositionSpec::Relative;
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
@@ -224,16 +256,50 @@ fn build_day_column(
             return;
         }
         for entry in entries {
-            col.add(schedule_cell_card(app, entry));
+            col.add(schedule_compact_row(app, entry));
         }
     });
 
     view::widget(card)
-        .children((col_header, items_col))
+        .with(|c| {
+            if let Some(first) = entries.first() {
+                let mut bg = Thumbnail::new(backdrop_slot(first.subject_id))
+                    .fit(ContentFit::Cover)
+                    .label(day.label_zh());
+                {
+                    let l = Arc::make_mut(&mut bg.style.layout);
+                    l.position = PositionSpec::Absolute;
+                    l.offset_left = Some(LengthSpec::Px(0.0));
+                    l.offset_top = Some(LengthSpec::Px(0.0));
+                    l.width = Some(LengthSpec::Percent(100.0));
+                    l.height = Some(LengthSpec::Percent(100.0));
+                    l.pointer_events = Some(PointerEventsSpec::None);
+                }
+                c.add(view::widget(bg));
+                c.add(calendar_artwork_scrim());
+            }
+            if is_today {
+                c.add(view::widget(
+                    Stack::row(0.0)
+                        .width(LengthSpec::Fill)
+                        .height(LengthSpec::Px(3.0))
+                        .surface(SemanticColorRole::Accent)
+                        .with_layout(|l| {
+                            l.position = PositionSpec::Absolute;
+                            l.offset_left = Some(LengthSpec::Px(0.0));
+                            l.offset_right = Some(LengthSpec::Px(0.0));
+                            l.offset_top = Some(LengthSpec::Px(0.0));
+                            l.pointer_events = Some(PointerEventsSpec::None);
+                        }),
+                ));
+            }
+            c.add(col_header);
+            c.add(items_col);
+        })
         .into_any()
 }
 
-fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView {
+fn schedule_compact_row(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView {
     let subject_id = entry.subject_id;
     let is_watching = app
         .subject(subject_id)
@@ -249,29 +315,16 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
         })
         .unwrap_or(entry.title.as_str());
 
-    let mut thumb = Thumbnail::new(poster_slot(subject_id))
-        .fit(ContentFit::Cover)
-        .label(display_name);
-    thumb.style.radius = Some(RadiusTier::Sm);
-    {
-        let l = Arc::make_mut(&mut thumb.style.layout);
-        l.width = Some(LengthSpec::Px(36.0));
-        l.height = Some(LengthSpec::Px(50.0));
-        l.min_width = Some(LengthSpec::Px(36.0));
-        l.min_height = Some(LengthSpec::Px(50.0));
-        l.flex_shrink = Some(0.0);
-        l.pointer_events = Some(PointerEventsSpec::None);
-    }
-
-    let mut title_txt = styled_text(
+    let mut title_txt = on_media_text(
         display_name,
         TypeRole::Meta,
         TextWeight::Semibold,
-        None,
-        Some(2),
+        Some(1),
     );
     {
         let l = Arc::make_mut(&mut title_txt.style.layout);
+        l.flex_grow = Some(1.0);
+        l.min_width = Some(LengthSpec::Px(0.0));
         l.overflow_x = OverflowSpec::Hidden;
         l.text_overflow_ellipsis = true;
         l.pointer_events = Some(PointerEventsSpec::None);
@@ -279,51 +332,22 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
 
     let air = entry.air_time.trim();
     let sub_str = match (entry.latest_episode > 0, !air.is_empty()) {
-        (true, true) => format!("第 {} 话 · {air}", entry.latest_episode),
-        (true, false) => format!("第 {} 话", entry.latest_episode),
+        (true, true) => format!("E{} · {air}", entry.latest_episode),
+        (true, false) => format!("E{}", entry.latest_episode),
         (false, true) => air.to_owned(),
         (false, false) => format!("★ {:.1}", entry.score),
     };
-    let mut sub_txt = muted_text(sub_str);
+    let mut sub_txt = on_media_text(sub_str, TypeRole::Meta, TextWeight::Regular, Some(1));
     {
         let l = Arc::make_mut(&mut sub_txt.style.layout);
-        l.overflow_x = OverflowSpec::Hidden;
-        l.text_overflow_ellipsis = true;
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        l.flex_shrink = Some(0.0);
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let bottom_meta = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.pointer_events = Some(PointerEventsSpec::None);
-            }),
-    )
-    .with(|r| {
-        if is_watching {
-            r.add(status_dot(SemanticColorRole::Accent));
-        }
-        r.add(view::widget(sub_txt));
-    });
-
-    let info_col = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Stretch;
-                l.pointer_events = Some(PointerEventsSpec::None);
-            }),
-    )
-    .children((view::widget(title_txt), bottom_meta));
-
     let hit = overlay_hit_button(
         format!("查看 {display_name} 详情"),
-        Some(RadiusTier::Md),
+        Some(RadiusTier::Sm),
         |s| {
             s.interaction.hovered.background = Some(SemanticColorRole::Hover);
             s.interaction.pressed.background = Some(SemanticColorRole::Active);
@@ -335,9 +359,7 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
             .gap_step(SpacingStep::Xs)
             .padding_step(SpacingStep::Xs, SpacingStep::Xs)
             .width(LengthSpec::Fill)
-            .surface(SemanticColorRole::Subtle)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .radius(RadiusTier::Md)
+            .radius(RadiusTier::Sm)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
@@ -346,12 +368,15 @@ fn schedule_cell_card(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView 
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((
-        view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
+    .with(|r| {
+        r.add(view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::OpenAnimeDetail(subject_id));
-        }),
-        view::widget(thumb),
-        info_col,
-    ))
+        }));
+        if is_watching {
+            r.add(status_dot(SemanticColorRole::Accent));
+        }
+        r.add(view::widget(title_txt));
+        r.add(view::widget(sub_txt));
+    })
     .into_any()
 }

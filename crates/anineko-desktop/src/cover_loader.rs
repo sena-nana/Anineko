@@ -66,6 +66,7 @@ struct SharedQueue {
     net_jobs: Mutex<VecDeque<(u64, String)>>,
     net_cv: Condvar,
     shutdown: AtomicBool,
+    offline: AtomicBool,
     inflight: AtomicUsize,
     wake_ui: RwLock<Option<WakeCallback>>,
 }
@@ -121,6 +122,7 @@ impl CoverImageLoader {
             net_jobs: Mutex::new(VecDeque::new()),
             net_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             wake_ui: RwLock::new(None),
         });
@@ -197,6 +199,17 @@ impl CoverImageLoader {
         if let Ok(mut guard) = self.agent.write() {
             *guard = build_cover_agent(proxy_url);
         }
+        self.clear_failed_cooldowns();
+    }
+
+    pub(crate) fn set_offline_mode(&mut self, offline: bool) {
+        self.queue.offline.store(offline, Ordering::SeqCst);
+    }
+
+    /// Resets transient failure cooldowns so covers can be retried after network recovery.
+    pub(crate) fn clear_failed_cooldowns(&mut self) {
+        self.drain_failed();
+        self.failed_attempts.clear();
     }
 
     /// Registers a callback invoked when decoded covers transition from empty to ready
@@ -275,10 +288,14 @@ impl CoverImageLoader {
         {
             return;
         }
+        let offline = self.queue.offline.load(Ordering::SeqCst);
+        let is_cached = cache_file_path(&self.cache_dir, subject_id, trimmed).is_file();
+        if offline && !is_cached {
+            return;
+        }
         if !self.requested.insert(key.clone()) {
             return;
         }
-        let is_cached = cache_file_path(&self.cache_dir, subject_id, trimmed).is_file();
         self.queue.inflight.fetch_add(1, Ordering::SeqCst);
         let pushed = if is_cached {
             if let Ok(mut guard) = self.queue.disk_jobs.lock() {
@@ -476,7 +493,9 @@ fn worker_loop_impl(
             Err(_) => return,
         };
 
-        if let Some(decoded) = fetch_or_load_cover(&agent, cache_dir, worker_idx, subject_id, &url)
+        let offline = queue.offline.load(Ordering::SeqCst);
+        if let Some(decoded) =
+            fetch_or_load_cover(&agent, cache_dir, worker_idx, subject_id, &url, offline)
         {
             let prev_ready = ready_count.fetch_add(1, Ordering::AcqRel);
             if tx.send(decoded).is_err() {
@@ -500,6 +519,7 @@ fn fetch_or_load_cover(
     worker_idx: usize,
     subject_id: u64,
     url: &str,
+    offline: bool,
 ) -> Option<DecodedCover> {
     let cache_path = cache_file_path(cache_dir, subject_id, url);
 
@@ -514,6 +534,10 @@ fn fetch_or_load_cover(
             write_cache_file_atomic(&cache_path, worker_idx, &compact);
         }
         return Some(decoded);
+    }
+
+    if offline {
+        return None;
     }
 
     // 2. Download over HTTP(S) using workspace ureq 3.4.2.
@@ -711,6 +735,471 @@ fn cache_file_path(cache_dir: &Path, subject_id: u64, url: &str) -> PathBuf {
     cache_dir.join(format!("bgm_{subject_id}_{hash:016x}.img"))
 }
 
+// ============================================================================
+// AniList Banner Image Resolver & Disk Cache (no API key required)
+// ============================================================================
+
+const ANILIST_GRAPHQL_URL: &str = "https://graphql.anilist.co";
+const BANNER_WORKER_COUNT: usize = 2;
+const MAX_BANNER_WIDTH: u32 = 1280;
+const MAX_BANNER_HEIGHT: u32 = 480;
+const BANNER_MISS_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Decoded RGBA8 wide anime banner image ready for GPU upload onto `backdrop:{subject_id}`.
+pub(crate) struct DecodedBanner {
+    pub subject_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+struct BannerJob {
+    subject_id: u64,
+    search_titles: Vec<String>,
+    explicit_url: Option<String>,
+}
+
+struct SharedBannerQueue {
+    jobs: Mutex<VecDeque<BannerJob>>,
+    cv: Condvar,
+    shutdown: AtomicBool,
+    offline: AtomicBool,
+    inflight: AtomicUsize,
+    wake_ui: RwLock<Option<WakeCallback>>,
+}
+
+/// Non-blocking AniList `bannerImage` fetcher with persistent disk cache and negative miss cache.
+pub(crate) struct BannerImageLoader {
+    cache_dir: PathBuf,
+    queue: Arc<SharedBannerQueue>,
+    agent: Arc<RwLock<ureq::Agent>>,
+    rx: mpsc::Receiver<DecodedBanner>,
+    failed_rx: mpsc::Receiver<u64>,
+    ready_count: Arc<AtomicUsize>,
+    requested: HashSet<u64>,
+    loaded: HashSet<u64>,
+    failed_attempts: HashMap<u64, (u8, Instant)>,
+}
+
+impl BannerImageLoader {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        let cache_dir = AppPaths::resolve().cache_dir.join("banner_cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        Self::with_cache_dir(cache_dir)
+    }
+
+    #[must_use]
+    pub(crate) fn with_cache_dir(cache_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let (tx, rx) = mpsc::channel();
+        let (failed_tx, failed_rx) = mpsc::channel();
+        let ready_count = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(SharedBannerQueue {
+            jobs: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
+            wake_ui: RwLock::new(None),
+        });
+        let shared_agent = Arc::new(RwLock::new(build_cover_agent(None)));
+
+        let prune_dir = cache_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("anineko-banner-prune".into())
+            .spawn(move || {
+                let _ = prune_disk_cache(&prune_dir, MAX_DISK_CACHE_BYTES);
+            });
+
+        for worker_idx in 0..BANNER_WORKER_COUNT {
+            let q = Arc::clone(&queue);
+            let agent = Arc::clone(&shared_agent);
+            let tx_clone = tx.clone();
+            let failed_clone = failed_tx.clone();
+            let ready_clone = Arc::clone(&ready_count);
+            let dir = cache_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("anineko-banner-{worker_idx}"))
+                .spawn(move || {
+                    banner_worker_loop(
+                        &q,
+                        &agent,
+                        &tx_clone,
+                        &failed_clone,
+                        &ready_clone,
+                        &dir,
+                        worker_idx,
+                    );
+                });
+        }
+
+        Self {
+            cache_dir,
+            queue,
+            agent: shared_agent,
+            rx,
+            failed_rx,
+            ready_count,
+            requested: HashSet::new(),
+            loaded: HashSet::new(),
+            failed_attempts: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn set_proxy(&mut self, proxy_url: Option<&str>) {
+        if let Ok(mut guard) = self.agent.write() {
+            *guard = build_cover_agent(proxy_url);
+        }
+        self.clear_failed_cooldowns();
+    }
+
+    pub(crate) fn set_offline_mode(&mut self, offline: bool) {
+        self.queue.offline.store(offline, Ordering::SeqCst);
+    }
+
+    pub(crate) fn clear_failed_cooldowns(&mut self) {
+        self.drain_failed();
+        self.failed_attempts.clear();
+    }
+
+    fn drain_failed(&mut self) {
+        while let Ok(subject_id) = self.failed_rx.try_recv() {
+            self.requested.remove(&subject_id);
+            let now = Instant::now();
+            let entry = self.failed_attempts.entry(subject_id).or_insert((0, now));
+            entry.0 = entry.0.saturating_add(1);
+            let cooldown = match entry.0 {
+                1 => Duration::from_secs(3),
+                2 => Duration::from_secs(8),
+                _ => Duration::from_secs(3600),
+            };
+            entry.1 = now + cooldown;
+        }
+    }
+
+    pub(crate) fn set_wake_callback(&mut self, wake: WakeCallback) {
+        if let Ok(mut guard) = self.queue.wake_ui.write() {
+            *guard = Some(wake);
+        }
+    }
+
+    pub(crate) fn enqueue(
+        &mut self,
+        subject_id: u64,
+        search_titles: Vec<String>,
+        explicit_url: Option<String>,
+    ) {
+        self.drain_failed();
+        if subject_id == 0 {
+            return;
+        }
+        if let Some(&(attempts, retry_after)) = self.failed_attempts.get(&subject_id)
+            && (attempts >= MAX_RETRY_ATTEMPTS || Instant::now() < retry_after)
+        {
+            return;
+        }
+        let offline = self.queue.offline.load(Ordering::SeqCst);
+        let is_cached = banner_cache_path(&self.cache_dir, subject_id).is_file();
+        if offline && !is_cached {
+            return;
+        }
+        let filtered_titles: Vec<String> = search_titles
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let filtered_url = explicit_url
+            .map(|u| u.trim().to_owned())
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+        if !is_cached && filtered_titles.is_empty() && filtered_url.is_none() {
+            return;
+        }
+        if !self.requested.insert(subject_id) {
+            return;
+        }
+        self.queue.inflight.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.queue.jobs.lock() {
+            guard.push_back(BannerJob {
+                subject_id,
+                search_titles: filtered_titles,
+                explicit_url: filtered_url,
+            });
+            self.queue.cv.notify_one();
+        } else {
+            self.queue.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn drain_ready(&mut self) -> Vec<DecodedBanner> {
+        self.drain_failed();
+        let mut out = Vec::new();
+        while let Ok(banner) = self.rx.try_recv() {
+            self.ready_count.fetch_sub(1, Ordering::AcqRel);
+            self.loaded.insert(banner.subject_id);
+            self.failed_attempts.remove(&banner.subject_id);
+            out.push(banner);
+        }
+        out
+    }
+
+    #[must_use]
+    pub(crate) fn has_ready(&self) -> bool {
+        self.ready_count.load(Ordering::Acquire) > 0
+    }
+
+    #[must_use]
+    pub(crate) fn has_real_banner(&self, subject_id: u64) -> bool {
+        self.loaded.contains(&subject_id)
+    }
+
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.queue.inflight.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn evict_subject(&mut self, subject_id: u64) {
+        self.loaded.remove(&subject_id);
+        self.requested.remove(&subject_id);
+    }
+
+    pub(crate) fn reset_for_device_loss(&mut self) {
+        self.requested.clear();
+        self.loaded.clear();
+        self.failed_attempts.clear();
+    }
+}
+
+impl Drop for BannerImageLoader {
+    fn drop(&mut self) {
+        self.queue.shutdown.store(true, Ordering::SeqCst);
+        self.queue.cv.notify_all();
+    }
+}
+
+fn banner_cache_path(cache_dir: &Path, subject_id: u64) -> PathBuf {
+    cache_dir.join(format!("anilist_{subject_id}.jpg"))
+}
+
+fn banner_miss_path(cache_dir: &Path, subject_id: u64) -> PathBuf {
+    cache_dir.join(format!("anilist_{subject_id}.miss"))
+}
+
+fn is_fresh_miss(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age < BANNER_MISS_TTL)
+}
+
+enum BannerFetchOutcome {
+    Loaded(DecodedBanner),
+    PermanentMiss,
+    TransientError,
+}
+
+fn banner_worker_loop(
+    queue: &SharedBannerQueue,
+    agent_lock: &RwLock<ureq::Agent>,
+    tx: &mpsc::Sender<DecodedBanner>,
+    failed_tx: &mpsc::Sender<u64>,
+    ready_count: &AtomicUsize,
+    cache_dir: &Path,
+    worker_idx: usize,
+) {
+    loop {
+        let job = {
+            let Ok(mut guard) = queue.jobs.lock() else {
+                return;
+            };
+            while guard.is_empty() && !queue.shutdown.load(Ordering::SeqCst) {
+                let Ok(next) = queue.cv.wait(guard) else {
+                    return;
+                };
+                guard = next;
+            }
+            if queue.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            guard.pop_front()
+        };
+        let Some(job) = job else {
+            continue;
+        };
+
+        let offline = queue.offline.load(Ordering::SeqCst);
+        let agent = match agent_lock.read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return,
+        };
+
+        match fetch_or_load_banner(&agent, cache_dir, worker_idx, &job, offline) {
+            BannerFetchOutcome::Loaded(decoded) => {
+                let prev = ready_count.fetch_add(1, Ordering::AcqRel);
+                if tx.send(decoded).is_err() {
+                    ready_count.fetch_sub(1, Ordering::AcqRel);
+                } else if prev == 0
+                    && let Ok(guard) = queue.wake_ui.read()
+                    && let Some(wake) = guard.as_ref()
+                {
+                    wake();
+                }
+            }
+            BannerFetchOutcome::PermanentMiss => {}
+            BannerFetchOutcome::TransientError => {
+                let _ = failed_tx.send(job.subject_id);
+            }
+        }
+        queue.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn fetch_or_load_banner(
+    agent: &ureq::Agent,
+    cache_dir: &Path,
+    worker_idx: usize,
+    job: &BannerJob,
+    offline: bool,
+) -> BannerFetchOutcome {
+    let img_path = banner_cache_path(cache_dir, job.subject_id);
+    if let Ok(bytes) = std::fs::read(&img_path)
+        && let Some(decoded) = decode_banner_bytes(job.subject_id, &bytes)
+    {
+        return BannerFetchOutcome::Loaded(decoded);
+    }
+    if offline {
+        return BannerFetchOutcome::TransientError;
+    }
+
+    let miss_path = banner_miss_path(cache_dir, job.subject_id);
+    if is_fresh_miss(&miss_path) {
+        return BannerFetchOutcome::PermanentMiss;
+    }
+
+    let mut banner_url = job.explicit_url.clone();
+    let mut saw_valid_graphql_miss = false;
+
+    if banner_url.is_none() {
+        for title in &job.search_titles {
+            match query_anilist_banner(agent, title) {
+                AniListBannerLookup::Found(url) => {
+                    banner_url = Some(url);
+                    break;
+                }
+                AniListBannerLookup::Empty => {
+                    saw_valid_graphql_miss = true;
+                }
+                AniListBannerLookup::TransientError => {}
+            }
+        }
+    }
+
+    let Some(url) = banner_url else {
+        if saw_valid_graphql_miss {
+            let _ = std::fs::write(&miss_path, b"miss");
+            return BannerFetchOutcome::PermanentMiss;
+        }
+        return BannerFetchOutcome::TransientError;
+    };
+
+    let Some(bytes) = fetch_image_once(agent, &url) else {
+        return BannerFetchOutcome::TransientError;
+    };
+    let Some(decoded) = decode_banner_bytes(job.subject_id, &bytes) else {
+        return BannerFetchOutcome::TransientError;
+    };
+    if let Some(compact) = encode_compact_cover(decoded.width, decoded.height, &decoded.rgba) {
+        write_cache_file_atomic(&img_path, worker_idx, &compact);
+    }
+    let _ = std::fs::remove_file(&miss_path);
+    BannerFetchOutcome::Loaded(decoded)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AniListBannerLookup {
+    Found(String),
+    Empty,
+    TransientError,
+}
+
+fn query_anilist_banner(agent: &ureq::Agent, title: &str) -> AniListBannerLookup {
+    let payload = serde_json::json!({
+        "query": "query ($search: String) { Media(search: $search, type: ANIME) { bannerImage } }",
+        "variables": { "search": title }
+    });
+    let Ok(body_str) = serde_json::to_string(&payload) else {
+        return AniListBannerLookup::TransientError;
+    };
+    let Ok(mut resp) = agent
+        .post(ANILIST_GRAPHQL_URL)
+        .header("User-Agent", USER_AGENT)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .send(body_str.as_bytes())
+    else {
+        return AniListBannerLookup::TransientError;
+    };
+    let Ok(raw) = resp
+        .body_mut()
+        .with_config()
+        .limit(512 * 1024)
+        .read_to_string()
+    else {
+        return AniListBannerLookup::TransientError;
+    };
+    parse_anilist_banner_response(&raw)
+}
+
+fn parse_anilist_banner_response(json_str: &str) -> AniListBannerLookup {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return AniListBannerLookup::TransientError;
+    };
+    if val.get("data").is_none() {
+        return AniListBannerLookup::TransientError;
+    }
+    let banner = val
+        .get("data")
+        .and_then(|d| d.get("Media"))
+        .and_then(|m| m.get("bannerImage"))
+        .and_then(|b| b.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+    match banner {
+        Some(url) => AniListBannerLookup::Found(url.to_owned()),
+        None => AniListBannerLookup::Empty,
+    }
+}
+
+fn decode_banner_bytes(subject_id: u64, bytes: &[u8]) -> Option<DecodedBanner> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = if img.width() > MAX_BANNER_WIDTH || img.height() > MAX_BANNER_HEIGHT {
+        img.resize(
+            MAX_BANNER_WIDTH,
+            MAX_BANNER_HEIGHT,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(DecodedBanner {
+        subject_id,
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +1382,113 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].subject_id, 1);
         assert!(woke.load(Ordering::SeqCst) >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_anilist_banner_response_extracts_url_or_distinguishes_miss() {
+        let hit = r#"{"data":{"Media":{"bannerImage":"https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587-ivn82Q.jpg"}}}"#;
+        assert_eq!(
+            parse_anilist_banner_response(hit),
+            AniListBannerLookup::Found(
+                "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587-ivn82Q.jpg"
+                    .to_owned()
+            )
+        );
+
+        let null_banner = r#"{"data":{"Media":{"bannerImage":null}}}"#;
+        assert_eq!(
+            parse_anilist_banner_response(null_banner),
+            AniListBannerLookup::Empty
+        );
+
+        let not_found = r#"{"data":{"Media":null}}"#;
+        assert_eq!(
+            parse_anilist_banner_response(not_found),
+            AniListBannerLookup::Empty
+        );
+
+        assert_eq!(
+            parse_anilist_banner_response("not-json"),
+            AniListBannerLookup::TransientError
+        );
+    }
+
+    #[test]
+    fn banner_loader_reads_disk_cache_even_in_offline_mode_and_respects_miss_ttl() {
+        let dir = temp_test_dir("banner_cache_offline");
+        let png = make_solid_png(320, 120, [92, 168, 255, 255]);
+        std::fs::write(banner_cache_path(&dir, 400_602), &png).expect("seed banner");
+
+        let mut loader = BannerImageLoader::with_cache_dir(dir.clone());
+        loader.set_offline_mode(true);
+        loader.enqueue(400_602, vec!["葬送のフリーレン".into()], None);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !loader.has_ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let banners = loader.drain_ready();
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].subject_id, 400_602);
+        assert_eq!(banners[0].width, 320);
+        assert_eq!(banners[0].height, 120);
+
+        let miss_file = banner_miss_path(&dir, 999);
+        std::fs::write(&miss_file, b"miss").expect("write miss marker");
+        assert!(is_fresh_miss(&miss_file));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_loader_offline_mode_reads_disk_cache_and_skips_uncached_urls() {
+        let dir = temp_test_dir("cover_offline_skip");
+        let cached_url = "https://example.invalid/cached.jpg";
+        let uncached_url = "https://example.invalid/uncached.jpg";
+        let png = make_solid_png(120, 180, [48, 128, 240, 255]);
+        std::fs::write(cache_file_path(&dir, 10, cached_url), &png).expect("seed cached cover");
+
+        let mut loader = CoverImageLoader::with_cache_dir(dir.clone());
+        loader.set_offline_mode(true);
+        loader.enqueue(10, cached_url);
+        loader.enqueue(20, uncached_url);
+
+        assert!(!loader.requested.contains(&(20, uncached_url.to_owned())));
+        let decoded = loader.wait_until_idle(Duration::from_secs(3));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].subject_id, 10);
+        assert_eq!(loader.pending_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn banner_loader_transient_failure_is_cleared_by_cooldown_reset_and_retries() {
+        let dir = temp_test_dir("banner_retry_cooldown");
+        let png = make_solid_png(320, 120, [255, 120, 60, 255]);
+        std::fs::write(banner_cache_path(&dir, 777), &png).expect("seed banner");
+
+        let mut loader = BannerImageLoader::with_cache_dir(dir.clone());
+        loader.set_offline_mode(true);
+        // Simulate offline transient enqueue block + failed retry backoff record.
+        loader.failed_attempts.insert(777, (3, Instant::now() + Duration::from_secs(3600)));
+        loader.enqueue(777, vec!["Cached Title".into()], None);
+        assert_eq!(loader.pending_count(), 0);
+
+        // Network returns and user triggers retry cooldown reset.
+        loader.set_offline_mode(false);
+        loader.clear_failed_cooldowns();
+        loader.enqueue(777, vec!["Cached Title".into()], None);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !loader.has_ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let banners = loader.drain_ready();
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].subject_id, 777);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

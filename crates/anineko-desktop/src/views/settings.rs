@@ -25,7 +25,7 @@ use crate::design::{
     SETTINGS_ICON, SUN_ICON, VSR_ICON, muted_text, primary_button, quiet_badge, secondary_button,
     styled_text,
 };
-use crate::views::{UiMsg, send_action};
+use crate::views::{UiMsg, page_bottom_padding, send_action, titlebar_clearance};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     // 1. Appearance & Windows Material Group
@@ -125,7 +125,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .control(accent_pill_badge("验证凭据中…", false)),
         )
     } else {
-        let login_btn = view::widget(primary_button("登录 Bangumi", ControlSize::Small))
+        let login_btn = view::widget(secondary_button("登录 Bangumi", ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AppAction::OpenBangumiAccountDialog);
             });
@@ -206,7 +206,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             let dir = perm_dir.clone();
             move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
         }),
-        view::widget(primary_button("更改目录", ControlSize::Small))
+        view::widget(secondary_button("更改目录", ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickPermanentLibraryDir)),
     ));
 
@@ -225,7 +225,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             let dir = cache_dir.clone();
             move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
         }),
-        view::widget(primary_button("更改目录", ControlSize::Small))
+        view::widget(secondary_button("更改目录", ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir)),
     ));
 
@@ -860,7 +860,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }),
     )
     .children((
-        view::widget(primary_button("导入 Animeko 订阅", ControlSize::Small).icon(LINK_ICON))
+        view::widget(secondary_button("导入 Animeko 订阅", ControlSize::Small).icon(LINK_ICON))
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(
                     cx,
@@ -1114,10 +1114,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .with_layout(|l| {
                 l.max_width = Some(LengthSpec::Px(900.0));
                 l.align_items = AlignSpec::Stretch;
-                l.padding_bottom = Some(LengthSpec::Px(32.0));
+                page_bottom_padding(l);
             }),
     )
     .children((
+        titlebar_clearance(),
         header,
         appearance_group,
         proxy_group,

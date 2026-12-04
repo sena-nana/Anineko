@@ -33,7 +33,9 @@ pub use bangumi::{
     year_air_date_bounds,
 };
 pub use oauth::OAuthLoopbackSession;
-pub use service::{TRACKER_CACHE_SCHEMA_VERSION, TrackerCache, TrackerService};
+pub use service::{
+    SessionRestoreOutcome, TRACKER_CACHE_SCHEMA_VERSION, TrackerCache, TrackerService,
+};
 #[cfg(windows)]
 pub use token_store::WindowsCredentialStore;
 pub use token_store::{

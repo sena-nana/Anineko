@@ -1588,6 +1588,7 @@ pub struct AninekoApp {
     pub rss_rule_dialog_open: bool,
     pub rss_editing_rule: Option<RssSubscriptionRule>,
     pub rss_poll_busy: bool,
+    rss_poll_manual: bool,
     last_rss_poll_at: Option<Instant>,
     notified_rss_complete_uris: HashSet<String>,
     pending_system_notifications: Vec<PendingSystemNotification>,
@@ -1909,6 +1910,7 @@ impl AninekoApp {
             rss_rule_dialog_open: false,
             rss_editing_rule: None,
             rss_poll_busy: false,
+            rss_poll_manual: false,
             last_rss_poll_at: None,
             notified_rss_complete_uris: HashSet::new(),
             pending_system_notifications: Vec::new(),
@@ -2017,36 +2019,43 @@ impl AninekoApp {
         let Some(cached) = self.services.load_cached_bangumi_state() else {
             return;
         };
-        if !cached.account.connected || cached.subjects.is_empty() {
+        if cached.subjects.is_empty() && cached.schedule.is_empty() {
             return;
         }
-        self.settings.bangumi = cached.account;
-        self.bangumi_cached_session_unverified = true;
+        let logged_in = cached.account.connected;
+        if logged_in {
+            self.settings.bangumi = cached.account;
+            self.bangumi_cached_session_unverified = true;
+        }
 
         let subjects: Vec<BangumiSubject> = cached
             .subjects
             .into_iter()
             .filter(|s| !s.display_title().trim().is_empty())
+            .map(|mut s| {
+                if !logged_in {
+                    s.collection = None;
+                }
+                s
+            })
             .collect();
-        if subjects.is_empty() {
-            return;
+        if !subjects.is_empty() {
+            let mut trending_pool: Vec<&BangumiSubject> = subjects
+                .iter()
+                .filter(|s| s.images.poster_url.starts_with("http"))
+                .collect();
+            trending_pool.sort_by(|a, b| b.score.total_cmp(&a.score));
+            let trending_ids: Vec<SubjectId> =
+                trending_pool.into_iter().take(25).map(|s| s.id).collect();
+
+            let mut ranked: Vec<&BangumiSubject> = subjects.iter().collect();
+            ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
+            let top_ranked_ids: Vec<SubjectId> = ranked.into_iter().map(|s| s.id).collect();
+
+            self.replace_subjects(subjects);
+            self.trending_subject_ids = trending_ids;
+            self.top_ranked_subject_ids = top_ranked_ids;
         }
-
-        let mut trending_pool: Vec<&BangumiSubject> = subjects
-            .iter()
-            .filter(|s| s.images.poster_url.starts_with("http"))
-            .collect();
-        trending_pool.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let trending_ids: Vec<SubjectId> =
-            trending_pool.into_iter().take(25).map(|s| s.id).collect();
-
-        let mut ranked: Vec<&BangumiSubject> = subjects.iter().collect();
-        ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
-        let top_ranked_ids: Vec<SubjectId> = ranked.into_iter().map(|s| s.id).collect();
-
-        self.replace_subjects(subjects);
-        self.trending_subject_ids = trending_ids;
-        self.top_ranked_subject_ids = top_ranked_ids;
 
         if !cached.schedule.is_empty() {
             self.catalog.schedule = cached.schedule;
@@ -2762,7 +2771,8 @@ impl AninekoApp {
         let rss_results = self.services.poll_rss_results();
         if !rss_results.is_empty() {
             self.rss_poll_busy = false;
-            if self.apply_rss_poll_results(rss_results) {
+            let manual = std::mem::take(&mut self.rss_poll_manual);
+            if self.apply_rss_poll_results_with_mode(rss_results, manual) {
                 changes.downloads_changed = true;
             }
         }
@@ -3142,21 +3152,29 @@ impl AninekoApp {
                             self.previous_route = self.route;
                         }
                         self.route = Route::Watch(subject_id);
-                        if self.playback.subject_id != subject_id
+                        let opened_local_file = if self.playback.subject_id != subject_id
                             || (self.services.is_live_runtime()
                                 && self.playback.state == PlaybackState::Idle)
                         {
-                            self.activate_watch_subject(subject_id, None, None, false);
-                        }
-                        if self.settings.bangumi.connected || self.services.is_live_runtime() {
-                            let _ = self.services.request_refresh_subject_detail(subject_id);
-                        }
+                            self.activate_watch_subject(subject_id, None, None, false)
+                        } else {
+                            false
+                        };
                         if self.services.is_live_runtime() {
-                            let ep = self.playback.episode_number;
-                            let _ = self.request_episode_sources(
-                                subject_id,
-                                (ep > 0.0).then_some(ep),
-                            );
+                            if self
+                                .subject(subject_id)
+                                .is_some_and(|s| s.episodes.is_empty())
+                                || (self.settings.bangumi.connected && !opened_local_file)
+                            {
+                                let _ = self.services.request_refresh_subject_detail(subject_id);
+                            }
+                            if !opened_local_file {
+                                let ep = self.playback.episode_number;
+                                let _ = self.request_episode_sources(
+                                    subject_id,
+                                    (ep > 0.0).then_some(ep),
+                                );
+                            }
                         }
                     }
                     other => {
@@ -3414,6 +3432,7 @@ impl AninekoApp {
                     let title = subject.display_title().to_owned();
                     self.bump_catalog_revision();
                     if is_cloud || !self.services.is_live_bangumi_service() {
+                        self.services.ensure_cached_subject(&subject);
                         self.services.on_collection_updated(subject_id, status);
                     }
                     if !is_cloud {
@@ -3424,7 +3443,7 @@ impl AninekoApp {
                         self.save_local_tracking();
                     }
                     let detail = if is_cloud {
-                        Some("正在同步至 Bangumi 收藏".into())
+                        Some("已保存本地，正在同步至 Bangumi".into())
                     } else if self.services.is_live_bangumi_service() {
                         Some("已保存至本地追番（登录 Bangumi 后可云同步）".into())
                     } else {
@@ -3445,6 +3464,11 @@ impl AninekoApp {
                 let is_cloud = self.settings.bangumi.connected;
                 let updated = self.mutate_episode_status(subject_id, episode_id, status);
                 if let Some((title, ep_num)) = updated {
+                    if let Some(sub) = self.subject(subject_id).cloned()
+                        && (is_cloud || !self.services.is_live_bangumi_service())
+                    {
+                        self.services.ensure_cached_subject(&sub);
+                    }
                     if is_cloud || !self.services.is_live_bangumi_service() {
                         self.services
                             .on_episode_status_updated(subject_id, episode_id, status);
@@ -3464,7 +3488,7 @@ impl AninekoApp {
                         self.save_local_tracking();
                     }
                     let detail = if is_cloud {
-                        Some("正在同步至 Bangumi 点格子".into())
+                        Some("已保存本地，正在同步至 Bangumi".into())
                     } else if self.services.is_live_bangumi_service() {
                         Some("已保存至本地追番进度".into())
                     } else {
@@ -3508,12 +3532,36 @@ impl AninekoApp {
                     .find(|e| e.id == entry_id)
                     .cloned()
                 {
+                    let entry_local_exists = entry
+                        .local_path
+                        .as_deref()
+                        .filter(|p| Path::new(p).is_file());
                     if let Some(sid) = entry.subject_id {
                         if let Some(ep_id) = entry.episode_id {
                             self.local_tracking
                                 .set_resume(sid, ep_id, entry.position_secs);
                         }
-                        if self.subject(sid).is_some() {
+                        if let Some(sub) = self.subject(sid) {
+                            let catalog_ep_has_local_file = sub
+                                .episodes
+                                .iter()
+                                .find(|ep| {
+                                    entry.episode_id == Some(ep.id)
+                                        || (ep.number - entry.episode_number).abs() < 0.05
+                                })
+                                .and_then(|ep| ep.local_path.as_deref())
+                                .is_some_and(|p| Path::new(p).is_file());
+                            if !catalog_ep_has_local_file
+                                && let Some(path) = entry_local_exists
+                            {
+                                self.play_local_file(
+                                    Some(sid),
+                                    &entry.title,
+                                    entry.episode_number,
+                                    path,
+                                );
+                                return;
+                            }
                             self.dispatch(AppAction::PlayEpisode {
                                 subject_id: sid,
                                 episode_id: entry.episode_id,
@@ -3522,9 +3570,7 @@ impl AninekoApp {
                             return;
                         }
                     }
-                    if let Some(path) = entry.local_path.as_deref()
-                        && Path::new(path).is_file()
-                    {
+                    if let Some(path) = entry_local_exists {
                         self.play_local_file(
                             entry.subject_id,
                             &entry.title,
@@ -3563,17 +3609,18 @@ impl AninekoApp {
                 if !matches!(self.route, Route::Watch(_)) {
                     self.previous_route = self.route;
                 }
-                self.activate_watch_subject(subject_id, episode_id, source_id.as_deref(), true);
+                let opened_local_file =
+                    self.activate_watch_subject(subject_id, episode_id, source_id.as_deref(), true);
                 self.route = Route::Watch(subject_id);
                 if self.services.is_live_runtime() {
                     if self
                         .subject(subject_id)
                         .is_some_and(|s| s.episodes.is_empty())
-                        || self.settings.bangumi.connected
+                        || (self.settings.bangumi.connected && !opened_local_file)
                     {
                         let _ = self.services.request_refresh_subject_detail(subject_id);
                     }
-                    if source_id.is_none() {
+                    if source_id.is_none() && !opened_local_file {
                         let ep = self.playback.episode_number;
                         let _ = self.request_episode_sources(subject_id, (ep > 0.0).then_some(ep));
                     }
@@ -5857,19 +5904,34 @@ impl AninekoApp {
         }
         self.detail_subject_id = subject_id;
         self.route = Route::Detail(subject_id);
-        if self.settings.bangumi.connected || self.services.is_live_runtime() {
-            let _ = self.services.request_refresh_subject_detail(subject_id);
-        }
-        if self.services.is_live_runtime() && self.sources_subject_id != Some(subject_id) {
-            let target_ep = self.subject(subject_id).and_then(|s| {
-                s.episodes
+
+        let (has_cached_detail, target_ep, target_has_local_file) = self
+            .subject(subject_id)
+            .map(|s| {
+                let target_ep_obj = s
+                    .episodes
                     .iter()
                     .find(|ep| {
                         ep.status != EpisodeStatus::Watched && ep.status != EpisodeStatus::Unaired
                     })
-                    .or_else(|| s.episodes.first())
-                    .map(|ep| ep.number)
-            });
+                    .or_else(|| s.episodes.first());
+                let target_ep = target_ep_obj.map(|ep| ep.number);
+                let target_has_local_file = target_ep_obj
+                    .and_then(|ep| ep.local_path.as_deref())
+                    .is_some_and(|p| Path::new(p).is_file());
+                let has_cached_detail = !s.episodes.is_empty() && !s.summary.trim().is_empty();
+                (has_cached_detail, target_ep, target_has_local_file)
+            })
+            .unwrap_or((false, None, false));
+
+        if self.settings.bangumi.connected || (self.services.is_live_runtime() && !has_cached_detail)
+        {
+            let _ = self.services.request_refresh_subject_detail(subject_id);
+        }
+        if self.services.is_live_runtime()
+            && self.sources_subject_id != Some(subject_id)
+            && !target_has_local_file
+        {
             let _ = self.request_episode_sources(subject_id, target_ep);
         }
     }
@@ -6606,10 +6668,17 @@ impl AninekoApp {
                 self.settings.bangumi = BangumiAccountConfig::default();
                 self.settings.bangumi_last_sync_unix = None;
                 self.clear_all_collection_flags();
+                self.apply_local_tracking_to_catalog();
                 if was_connected {
                     let _ = save_settings(&self.paths, &self.settings);
                 }
-                self.open_bangumi_login_dialog(None);
+                let has_local_activity = !self.local_tracking.collections.is_empty()
+                    || !self.local_tracking.watched_episodes.is_empty()
+                    || !self.settings.user_library_dirs.is_empty()
+                    || !self.watch_history.is_empty();
+                if was_connected || !has_local_activity {
+                    self.open_bangumi_login_dialog(None);
+                }
             }
             BangumiAsyncEvent::SessionExpired(msg) => {
                 self.bangumi_session_checking = false;
@@ -6620,6 +6689,7 @@ impl AninekoApp {
                 self.settings.bangumi = BangumiAccountConfig::default();
                 self.settings.bangumi_last_sync_unix = None;
                 self.clear_all_collection_flags();
+                self.apply_local_tracking_to_catalog();
                 let _ = save_settings(&self.paths, &self.settings);
                 self.push_toast(
                     "Bangumi 登录凭据已过期",
@@ -6776,6 +6846,22 @@ impl AninekoApp {
                 }
                 if existing.episodes.is_empty() {
                     existing.episodes = incoming.episodes;
+                } else if !incoming.episodes.is_empty() {
+                    for ep in &mut existing.episodes {
+                        if let Some(inc) = incoming
+                            .episodes
+                            .iter()
+                            .find(|inc| inc.id == ep.id)
+                            .or_else(|| {
+                                incoming
+                                    .episodes
+                                    .iter()
+                                    .find(|inc| (inc.number - ep.number).abs() < 0.05)
+                            })
+                        {
+                            ep.status = inc.status;
+                        }
+                    }
                 } else {
                     for ep in &mut existing.episodes {
                         let ep_num = ep.number.round() as u32;
@@ -7060,7 +7146,7 @@ impl AninekoApp {
         episode_id: Option<u64>,
         source_id: Option<&str>,
         emit_toast: bool,
-    ) {
+    ) -> bool {
         // Capture current playback progress before switching to a different episode/source.
         let prev_subject_id = self.playback.subject_id;
         let prev_episode_id = self.playback.episode_id;
@@ -7071,7 +7157,7 @@ impl AninekoApp {
         }
 
         let Some(subject) = self.subject(subject_id).cloned() else {
-            return;
+            return false;
         };
         let is_live = self.services.is_live_runtime();
         let target_ep = episode_id
@@ -7240,7 +7326,7 @@ impl AninekoApp {
                     ToastSeverity::Info,
                 );
             }
-            return;
+            return false;
         }
 
         // Live production mode: resolve ONLY real sources, real local files, or active downloads.
@@ -7294,6 +7380,7 @@ impl AninekoApp {
         let mut open_headers = MediaPlaybackHeaders::default();
         let mut download_id = None;
         let mut open_immediately = false;
+        let mut opened_local_file = false;
         let mut toast_detail: Option<String> = None;
 
         if let Some(src) = explicit_source {
@@ -7314,6 +7401,7 @@ impl AninekoApp {
             effective_uri = path;
             next_state = PlaybackState::Playing;
             open_immediately = true;
+            opened_local_file = true;
             toast_detail = Some("本地视频已就绪".into());
         } else if let Some((dl_id, file_idx)) = matching_dl {
             download_id = Some(dl_id.clone());
@@ -7383,7 +7471,9 @@ impl AninekoApp {
             enhancement: self.playback.enhancement.clone(),
         };
         self.watch_overlay_panel = WatchOverlayPanel::None;
-        let _ = self.services.submit_aniskip_query(subject_id, ep_num);
+        if !opened_local_file {
+            let _ = self.services.submit_aniskip_query(subject_id, ep_num);
+        }
         self.recompute_skip_segments();
         if open_immediately && !effective_uri.is_empty() {
             self.services.on_playback_open_at(
@@ -7417,6 +7507,7 @@ impl AninekoApp {
                 ToastSeverity::Info,
             );
         }
+        opened_local_file
     }
 
     fn prepare_live_source_playback(
@@ -8225,7 +8316,7 @@ impl AninekoApp {
                 if !matches!(self.route, Route::Watch(_)) {
                     self.previous_route = self.route;
                 }
-                self.activate_watch_subject(sid, Some(ep_id), None, true);
+                let _ = self.activate_watch_subject(sid, Some(ep_id), None, true);
                 self.route = Route::Watch(sid);
             }
             return;
@@ -8888,6 +8979,7 @@ impl AninekoApp {
             self.settings.clone(),
         ) {
             self.rss_poll_busy = true;
+            self.rss_poll_manual = notify_if_unavailable;
             if notify_if_unavailable {
                 self.push_toast("正在后台检查 RSS 更新…", None, ToastSeverity::Info);
             }
@@ -8900,7 +8992,16 @@ impl AninekoApp {
         }
     }
 
+    #[cfg(test)]
     fn apply_rss_poll_results(&mut self, results: Vec<RssPollResult>) -> bool {
+        self.apply_rss_poll_results_with_mode(results, true)
+    }
+
+    fn apply_rss_poll_results_with_mode(
+        &mut self,
+        results: Vec<RssPollResult>,
+        notify_on_error: bool,
+    ) -> bool {
         let mut any_changed = false;
         let mut total_hits = 0usize;
 
@@ -8921,11 +9022,13 @@ impl AninekoApp {
             if let Some(err) = res.error
                 && res.matched.is_empty()
             {
-                self.push_toast(
-                    format!("RSS 检查失败：{rule_name}"),
-                    Some(err),
-                    ToastSeverity::Warning,
-                );
+                if notify_on_error {
+                    self.push_toast(
+                        format!("RSS 检查失败：{rule_name}"),
+                        Some(err),
+                        ToastSeverity::Warning,
+                    );
+                }
                 continue;
             }
 
@@ -12900,6 +13003,374 @@ mod tests {
         assert_eq!(kpi.anime_count, app.local_library_group_count(LocalLibraryFilter::All));
         assert!(!app.home_hero_subjects().is_empty());
 
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn logged_out_startup_hydrates_cached_public_catalog_and_local_tracking() {
+        struct PublicCacheStub {
+            cached_subject: BangumiSubject,
+        }
+
+        impl AppServiceHooks for PublicCacheStub {
+            fn is_live_bangumi_service(&self) -> bool {
+                true
+            }
+            fn load_cached_bangumi_state(&self) -> Option<CachedBangumiStartupState> {
+                Some(CachedBangumiStartupState {
+                    account: BangumiAccountConfig::default(),
+                    subjects: vec![self.cached_subject.clone()],
+                    schedule: vec![ScheduleDay {
+                        day: AirDay::Friday,
+                        items: vec![ScheduleEntry {
+                            subject_id: self.cached_subject.id,
+                            title: self.cached_subject.name.clone(),
+                            title_cn: self.cached_subject.name_cn.clone(),
+                            poster_url: self.cached_subject.images.poster_url.clone(),
+                            air_time: "23:00".into(),
+                            latest_episode: 1,
+                            score: 8.8,
+                            has_source: false,
+                            best_fansub: None,
+                        }],
+                    }],
+                })
+            }
+        }
+
+        let mut cached_subject = rich_demo_catalog().subjects.into_iter().next().unwrap();
+        cached_subject.collection = Some(CollectionStatus::Done);
+        let sid = cached_subject.id;
+
+        let paths = temp_app_paths("logged-out-public-cache");
+        let stub = Arc::new(PublicCacheStub { cached_subject });
+        let app = AninekoApp::load_or_default(paths.clone(), stub).expect("load succeeds");
+
+        assert!(!app.settings.bangumi.connected);
+        assert!(app.bangumi_hydrated);
+        assert_eq!(app.catalog.schedule.len(), 1);
+        let loaded = app.subject(sid).expect("cached subject available offline");
+        assert_eq!(
+            loaded.collection, None,
+            "logged-out cached catalog must strip stale cloud collection flags"
+        );
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn play_episode_with_local_file_skips_online_source_search_until_tab_selected() {
+        struct LocalFileLiveStub {
+            source_queries: AtomicUsize,
+        }
+
+        impl AppServiceHooks for LocalFileLiveStub {
+            fn is_live_runtime(&self) -> bool {
+                true
+            }
+            fn submit_sources_query(
+                &self,
+                _subject_id: SubjectId,
+                _episode_number: f32,
+                _query: SourceQuery,
+            ) -> bool {
+                self.source_queries.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "anineko-app-local-play-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video_path = dir.join("ep01.mkv");
+        std::fs::write(&video_path, b"dummy").unwrap();
+
+        let stub = Arc::new(LocalFileLiveStub {
+            source_queries: AtomicUsize::new(0),
+        });
+        let mut app = AninekoApp::new(temp_app_paths("local-play-skip-search"), stub.clone());
+        let mut sub = rich_demo_catalog().subjects.into_iter().next().unwrap();
+        let sid = sub.id;
+        let ep_id = sub.episodes[0].id;
+        sub.episodes[0].local_path = Some(video_path.to_string_lossy().into_owned());
+        app.push_subject(sub);
+
+        app.dispatch(AppAction::PlayEpisode {
+            subject_id: sid,
+            episode_id: Some(ep_id),
+            source_id: None,
+        });
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+        assert_eq!(
+            stub.source_queries.load(Ordering::SeqCst),
+            0,
+            "playing local file must not trigger online source search"
+        );
+
+        app.dispatch(AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+        assert_eq!(
+            stub.source_queries.load(Ordering::SeqCst),
+            1,
+            "explicitly opening Sources tab should query sources on demand"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_rss_poll_error_is_quiet_while_manual_rss_poll_notifies() {
+        let mut app = AninekoApp::new(temp_app_paths("rss-quiet-error"), Arc::new(NoopServiceHooks));
+        app.dispatch(AppAction::Navigate(Route::Watch(400_602)));
+        app.dispatch(AppAction::QuickFollowCurrentAnimeRss);
+        let rule_id = app.rss_store.rules[0].id.clone();
+
+        let err_res = RssPollResult {
+            rule_id,
+            checked_at_unix: 100,
+            matched: Vec::new(),
+            error: Some("network unreachable".into()),
+        };
+        app.apply_rss_poll_results_with_mode(vec![err_res.clone()], false);
+        assert!(
+            !app.toasts
+                .iter()
+                .any(|t| t.title.starts_with("RSS 检查失败")),
+            "background RSS failure must not spam Warning toast"
+        );
+
+        app.apply_rss_poll_results_with_mode(vec![err_res], true);
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| t.title.starts_with("RSS 检查失败")),
+            "manual RSS check failure should still notify the user"
+        );
+    }
+
+    #[test]
+    fn session_missing_and_expired_preserve_local_tracking_and_skip_popup_for_local_users() {
+        let paths = temp_app_paths("session-missing-preserves-local");
+        let mut app = AninekoApp::new(paths.clone(), Arc::new(NoopServiceHooks));
+        let sid = app.catalog.subjects[0].id;
+        let ep_id = app.catalog.subjects[0].episodes[1].id;
+
+        // Clear any default collection flags and simulate logged-out local tracking activity.
+        app.clear_all_collection_flags();
+        app.local_tracking
+            .collections
+            .insert(sid, CollectionStatus::Watching);
+        app.local_tracking.watched_episodes.insert(sid, vec![ep_id]);
+        app.apply_local_tracking_to_catalog();
+        assert_eq!(
+            app.subject(sid).and_then(|s| s.collection),
+            Some(CollectionStatus::Watching)
+        );
+
+        // SessionMissing for a logged-out local user must keep local_tracking flags and NOT pop up login dialog.
+        app.apply_bangumi_event(BangumiAsyncEvent::SessionMissing);
+        assert!(!app.bangumi_dialog_open);
+        assert_eq!(
+            app.subject(sid).and_then(|s| s.collection),
+            Some(CollectionStatus::Watching),
+            "SessionMissing must preserve local_tracking collection status"
+        );
+        assert_eq!(
+            app.subject(sid)
+                .and_then(|s| s.episodes.iter().find(|e| e.id == ep_id))
+                .map(|e| e.status),
+            Some(EpisodeStatus::Watched)
+        );
+
+        // SessionExpired also preserves local_tracking flags after clearing cloud flags, while opening login dialog.
+        app.settings.bangumi.connected = true;
+        app.apply_bangumi_event(BangumiAsyncEvent::SessionExpired("HTTP 401".into()));
+        assert!(app.bangumi_dialog_open);
+        assert_eq!(
+            app.subject(sid).and_then(|s| s.collection),
+            Some(CollectionStatus::Watching),
+            "SessionExpired must fall back to preserved local_tracking collection status"
+        );
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn apply_bangumi_collections_preserves_non_sequential_episode_statuses() {
+        let paths = temp_app_paths("collections-non-seq-episodes");
+        let mut app = AninekoApp::new(paths.clone(), Arc::new(NoopServiceHooks));
+        let mut incoming = app.catalog.subjects[0].clone();
+        let sid = incoming.id;
+        assert!(incoming.episodes.len() >= 3);
+        for ep in &mut incoming.episodes {
+            ep.status = EpisodeStatus::Unwatched;
+        }
+        // Only Ep 1 and Ep 3 watched (watched_episodes == 2, non-sequential!).
+        incoming.episodes[0].status = EpisodeStatus::Watched;
+        incoming.episodes[2].status = EpisodeStatus::Watched;
+        incoming.watched_episodes = 2;
+        incoming.collection = Some(CollectionStatus::Watching);
+
+        app.apply_bangumi_collections(vec![incoming], 1_700_000_000);
+        let updated = app.subject(sid).expect("subject present");
+        assert_eq!(updated.episodes[0].status, EpisodeStatus::Watched);
+        assert_eq!(updated.episodes[1].status, EpisodeStatus::Unwatched);
+        assert_eq!(
+            updated.episodes[2].status,
+            EpisodeStatus::Watched,
+            "Ep 3 watched status must not be overwritten by ep_num <= watched prefix"
+        );
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn resume_watch_history_prefers_existing_entry_local_path_when_catalog_lacks_file() {
+        struct QueryCountingStub {
+            source_queries: AtomicUsize,
+        }
+
+        impl AppServiceHooks for QueryCountingStub {
+            fn is_live_runtime(&self) -> bool {
+                true
+            }
+            fn submit_sources_query(
+                &self,
+                _subject_id: SubjectId,
+                _episode_number: f32,
+                _query: SourceQuery,
+            ) -> bool {
+                self.source_queries.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "anineko-app-resume-local-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let standalone_file = dir.join("standalone_ep01.mkv");
+        std::fs::write(&standalone_file, b"video").unwrap();
+
+        let stub = Arc::new(QueryCountingStub {
+            source_queries: AtomicUsize::new(0),
+        });
+        let paths = temp_app_paths("resume-prefers-entry-local");
+        let mut app = AninekoApp::new(paths.clone(), stub.clone());
+        let mut sub = rich_demo_catalog().subjects.into_iter().next().unwrap();
+        let sid = sub.id;
+        let ep_id = sub.episodes[0].id;
+        let ep_num = sub.episodes[0].number;
+        sub.episodes[0].local_path = None;
+        app.push_subject(sub);
+
+        let entry = WatchHistoryEntry {
+            id: "hist-local-1".into(),
+            subject_id: Some(sid),
+            title: app.subject(sid).unwrap().display_title().to_owned(),
+            episode_id: Some(ep_id),
+            episode_number: ep_num,
+            episode_title: "Ep 1".into(),
+            position_secs: 120.0,
+            duration_secs: 1440.0,
+            last_watched_unix: 1_700_000_000,
+            source_label: "本地文件".into(),
+            local_path: Some(standalone_file.to_string_lossy().into_owned()),
+            poster_url: String::new(),
+        };
+        app.watch_history.push(entry);
+
+        app.dispatch(AppAction::ResumeWatchHistory("hist-local-1".into()));
+        assert_eq!(app.playback.state, PlaybackState::Playing);
+        assert_eq!(
+            app.playback.stream_uri,
+            standalone_file.to_string_lossy()
+        );
+        assert_eq!(
+            stub.source_queries.load(Ordering::SeqCst),
+            0,
+            "resuming a watch history entry with a valid local_path must play locally without querying online sources"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn open_anime_detail_skips_source_search_when_target_episode_has_local_file() {
+        struct DetailLiveStub {
+            source_queries: AtomicUsize,
+            detail_refreshes: AtomicUsize,
+        }
+
+        impl AppServiceHooks for DetailLiveStub {
+            fn is_live_runtime(&self) -> bool {
+                true
+            }
+            fn submit_sources_query(
+                &self,
+                _subject_id: SubjectId,
+                _episode_number: f32,
+                _query: SourceQuery,
+            ) -> bool {
+                self.source_queries.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+            fn request_refresh_subject_detail(&self, _subject_id: SubjectId) -> bool {
+                self.detail_refreshes.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "anineko-app-detail-local-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video_path = dir.join("ep01.mkv");
+        std::fs::write(&video_path, b"video").unwrap();
+
+        let stub = Arc::new(DetailLiveStub {
+            source_queries: AtomicUsize::new(0),
+            detail_refreshes: AtomicUsize::new(0),
+        });
+        let paths = temp_app_paths("detail-local-skip-sources");
+        let mut app = AninekoApp::new(paths.clone(), stub.clone());
+        app.settings.bangumi.connected = false;
+        let mut sub = rich_demo_catalog().subjects.into_iter().next().unwrap();
+        let sid = sub.id;
+        sub.summary = "已缓存简介".into();
+        for ep in &mut sub.episodes {
+            ep.status = EpisodeStatus::Unwatched;
+        }
+        sub.episodes[0].local_path = Some(video_path.to_string_lossy().into_owned());
+        app.push_subject(sub);
+
+        app.dispatch(AppAction::OpenAnimeDetail(sid));
+        assert_eq!(app.route, Route::Detail(sid));
+        assert_eq!(
+            stub.source_queries.load(Ordering::SeqCst),
+            0,
+            "detail page for locally available target episode must not auto-query online sources"
+        );
+        assert_eq!(
+            stub.detail_refreshes.load(Ordering::SeqCst),
+            0,
+            "logged-out cached subject with summary and episodes must not trigger detail refresh"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

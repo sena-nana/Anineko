@@ -34,8 +34,8 @@ use anineko_source::{
 };
 use anineko_tracker::{
     AniSkipCacheStore, BangumiClient, BangumiClientConfig, BangumiSort, BangumiTracker,
-    OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, StoredToken, TrackerError,
-    TrackerService, calendar_to_schedule_days, fetch_aniskip_segments,
+    OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, SessionRestoreOutcome, StoredToken,
+    TrackerError, TrackerService, calendar_to_schedule_days, fetch_aniskip_segments,
 };
 
 use crate::SubjectId;
@@ -485,12 +485,16 @@ impl AppServiceHooks for LiveServiceHooks {
         if self.offline_mode {
             return None;
         }
-        let (account, subjects, schedule) = self.tracker.cached_authenticated_state()?;
+        let (account, subjects, schedule) = self.tracker.cached_startup_state()?;
         Some(CachedBangumiStartupState {
             account,
             subjects,
             schedule,
         })
+    }
+
+    fn ensure_cached_subject(&self, subject: &BangumiSubject) {
+        self.tracker.cache_subject_if_missing(subject.clone());
     }
 
     fn on_bangumi_connect(
@@ -514,39 +518,54 @@ impl AppServiceHooks for LiveServiceHooks {
         let tracker = Arc::clone(&self.tracker);
         let tx = self.bangumi_tx.clone();
         self.tokio_rt
-            .spawn_blocking(move || match tracker.restore_saved_session() {
-                Ok(None) => {
+            .spawn_blocking(move || match tracker.restore_saved_session_status() {
+                Ok(SessionRestoreOutcome::Missing) => {
                     let _ = tx.send(BangumiAsyncEvent::SessionMissing);
                 }
-                Ok(Some(account)) => match tracker.sync_user_collections() {
-                    Ok(collections) => {
-                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
-                            account,
-                            collections,
-                            synced_at_unix: now_unix_secs(),
-                            silent: true,
-                        });
+                Ok(SessionRestoreOutcome::Verified(account)) => {
+                    match tracker.sync_user_collections() {
+                        Ok(collections) => {
+                            let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                                account,
+                                collections,
+                                synced_at_unix: now_unix_secs(),
+                                silent: true,
+                            });
+                        }
+                        Err(TrackerError::Unauthorized) => {
+                            let _ = tracker.disconnect();
+                            let _ = tx.send(BangumiAsyncEvent::SessionExpired(
+                                "保存的 Bangumi 令牌已失效 (HTTP 401)，请重新登录".into(),
+                            ));
+                        }
+                        Err(err) => {
+                            let cached = tracker.cached_collections(None).unwrap_or_default();
+                            let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                                account,
+                                collections: cached,
+                                synced_at_unix: now_unix_secs(),
+                                silent: true,
+                            });
+                            let _ = tx.send(BangumiAsyncEvent::SyncError {
+                                operation: "启动同步".into(),
+                                message: tracker_error_zh(&err),
+                            });
+                        }
                     }
-                    Err(TrackerError::Unauthorized) => {
-                        let _ = tracker.disconnect();
-                        let _ = tx.send(BangumiAsyncEvent::SessionExpired(
-                            "保存的 Bangumi 令牌已失效 (HTTP 401)，请重新登录".into(),
-                        ));
-                    }
-                    Err(err) => {
-                        let cached = tracker.list_collection(None).unwrap_or_default();
-                        let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
-                            account,
-                            collections: cached,
-                            synced_at_unix: now_unix_secs(),
-                            silent: true,
-                        });
-                        let _ = tx.send(BangumiAsyncEvent::SyncError {
-                            operation: "启动同步".into(),
-                            message: tracker_error_zh(&err),
-                        });
-                    }
-                },
+                }
+                Ok(SessionRestoreOutcome::OfflineCached { account, reason }) => {
+                    let cached = tracker.cached_collections(None).unwrap_or_default();
+                    let _ = tx.send(BangumiAsyncEvent::AuthSucceeded {
+                        account,
+                        collections: cached,
+                        synced_at_unix: now_unix_secs(),
+                        silent: true,
+                    });
+                    let _ = tx.send(BangumiAsyncEvent::SyncError {
+                        operation: "启动同步".into(),
+                        message: format!("网络不可达，已载入本地缓存：{reason}"),
+                    });
+                }
                 Err(TrackerError::Unauthorized) => {
                     let _ = tx.send(BangumiAsyncEvent::SessionExpired(
                         "保存的 Bangumi 令牌已失效或被撤销 (HTTP 401)，请重新登录".into(),

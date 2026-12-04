@@ -19,8 +19,8 @@ use anineko_core::{
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, progress};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ContentFit, ControlSize, IconButton, IconGlyph, JustifySpec,
-    LengthSpec, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
+    Activate, AlignSpec, ContentFit, ControlSize, IconButton, JustifySpec, LengthSpec,
+    OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
     SemanticColorRole, Skeleton, Stack, Thumbnail,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
@@ -31,26 +31,29 @@ use crate::capsule::{
 use crate::design::{
     ADJUSTMENTS_ICON, CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, CLOCK_ICON,
     CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON,
-    TRASH_ICON, apply_badge_dark_scrim_style, apply_hero_scrim_style,
-    apply_media_progress_track_style, media_primary_button, media_secondary_button, meta_text,
-    muted_text, on_media_text, overlay_hit_button, primary_button, secondary_button,
-    section_header, styled_text,
+    TRASH_ICON, apply_badge_dark_scrim_style, apply_media_progress_track_style,
+    media_primary_button, media_secondary_button, meta_text, muted_text, overlay_hit_button,
+    poster_bottom_scrim, primary_button, secondary_button, section_header, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::{
-    POSTER_FRAME_HEIGHT, POSTER_GAP_X, POSTER_GAP_Y, POSTER_GRID_COLS, grid_filler,
-    hero_banner_card, poster_rows, poster_tile, send_action,
+    POSTER_GAP_X, POSTER_GAP_Y, continue_watching_cols_for_width, grid_filler, hero_banner_card,
+    page_bottom_padding, poster_cols_for_width, poster_rows, poster_tile, send_action,
+    titlebar_clearance,
 };
 
-pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    let mut section_views: Vec<view::AnyView> = Vec::new();
+pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
+    let heroes = app.home_hero_subjects();
     let hero_visible = app
         .settings
         .home_sections
         .iter()
         .any(|s| s.kind == HomeSectionKind::Hero && s.visible);
 
-    if !hero_visible {
+    let mut top_hero: Option<view::AnyView> = None;
+    let mut section_views: Vec<view::AnyView> = Vec::new();
+
+    if !hero_visible || heroes.is_empty() {
         section_views.push(build_compact_dashboard_header(app));
     }
 
@@ -60,30 +63,36 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         }
         match sec.kind {
             HomeSectionKind::Hero => {
-                section_views.push(build_hero_section(app));
+                if !heroes.is_empty() {
+                    if top_hero.is_none() && section_views.is_empty() {
+                        top_hero = Some(build_hero_section(app));
+                    } else {
+                        section_views.push(build_hero_section(app));
+                    }
+                }
             }
             HomeSectionKind::ContinueWatching => {
-                if let Some(v) = build_continue_watching_section(app) {
+                if let Some(v) = build_continue_watching_section(app, content_width) {
                     section_views.push(v);
                 }
             }
             HomeSectionKind::TrackingGrid => {
-                section_views.push(build_tracking_grid_section(app));
+                section_views.push(build_tracking_grid_section(app, content_width));
             }
             HomeSectionKind::TodaySchedule => {
-                if let Some(v) = build_today_schedule_section(app) {
+                if let Some(v) = build_today_schedule_section(app, content_width) {
                     section_views.push(v);
                 }
             }
             HomeSectionKind::LocalLibraryQuick => {
-                if let Some(v) = build_local_library_quick_section(app) {
+                if let Some(v) = build_local_library_quick_section(app, content_width) {
                     section_views.push(v);
                 }
             }
         }
     }
 
-    if section_views.is_empty() {
+    if top_hero.is_none() && section_views.is_empty() {
         section_views.push(build_compact_dashboard_header(app));
         section_views.push(
             empty_state("首页模块已全部隐藏")
@@ -99,18 +108,38 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         );
     }
 
-    let body = view::widget(
+    let padded_sections = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Lg)
-            .padding_step(SpacingStep::Page, SpacingStep::Md)
+            .gap_step(SpacingStep::Xxxl)
+            .padding_step(SpacingStep::Page, SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));
-                l.padding_bottom = Some(LengthSpec::Px(28.0));
+                page_bottom_padding(l);
             }),
     )
-    .children(section_views);
+    .children(section_views)
+    .into_any();
+
+    let mut root_children: Vec<view::AnyView> = Vec::new();
+    if let Some(hero) = top_hero {
+        root_children.push(hero);
+    } else {
+        root_children.push(titlebar_clearance());
+    }
+    root_children.push(padded_sections);
+
+    let body = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children(root_children);
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("首页与我的追番");
     {
@@ -279,10 +308,11 @@ fn build_hero_section(app: &AninekoApp) -> view::AnyView {
         subject,
         eyebrow,
         extra_meta,
-        228.0,
+        400.0,
         vec![play_cta.into_any(), detail_cta.into_any()],
         Some(top_right),
         footer,
+        false,
     )
 }
 
@@ -309,17 +339,18 @@ fn hero_nav_icon_btn(
         .into_any()
 }
 
-fn build_continue_watching_section(app: &AninekoApp) -> Option<view::AnyView> {
+fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
     let items = app.continue_watching_items();
     if items.is_empty() {
         return None;
     }
 
-    let cards: Vec<view::AnyView> = items.iter().take(4).map(continue_watching_card).collect();
-    let missing = 4usize.saturating_sub(cards.len());
+    let cols = continue_watching_cols_for_width(content_width);
+    let cards: Vec<view::AnyView> = items.iter().take(cols).map(continue_watching_card).collect();
+    let missing = cols.saturating_sub(cards.len());
     let row = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
+            .gap_step(SpacingStep::Lg)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Start;
@@ -347,10 +378,7 @@ fn build_continue_watching_section(app: &AninekoApp) -> Option<view::AnyView> {
                 .width(LengthSpec::Fill)
                 .with_layout(|l| l.align_items = AlignSpec::Stretch),
         )
-        .children((
-            section_header("继续观看", "点击 16:9 卡片直接进入影院续播", history_btn),
-            row,
-        ))
+        .children((section_header("继续观看", "", history_btn), row))
         .into_any(),
     )
 }
@@ -373,46 +401,10 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let play_circle = view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Px(30.0))
-            .height(LengthSpec::Px(30.0))
-            .radius(RadiusTier::Full)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::Center;
-                l.pointer_events = Some(PointerEventsSpec::None);
-                apply_badge_dark_scrim_style(l);
-            }),
-    )
-    .children((view::widget(IconGlyph::new(PLAY_ICON).size(14.0).style(
-        nana_ui::runtime::NodeStyle {
-            foreground: Some(SemanticColorRole::OnMedia),
-            ..Default::default()
-        },
-    )),));
-
-    let ep_badge = view::widget(
-        Stack::row(0.0)
-            .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
-            .radius(RadiusTier::Full)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.pointer_events = Some(PointerEventsSpec::None);
-                apply_badge_dark_scrim_style(l);
-            }),
-    )
-    .children((view::widget(on_media_text(
-        format!("第 {} 话", format_ep(item.episode_number)),
-        TypeRole::Meta,
-        TextWeight::Bold,
-        Some(1),
-    )),));
-
     let pct = (item.progress_ratio * 100.0).clamp(0.0, 100.0);
     let progress_fill = view::widget(
         Stack::row(0.0)
-            .height(LengthSpec::Px(3.0))
+            .height(LengthSpec::Px(2.0))
             .surface(SemanticColorRole::Accent)
             .with_layout(move |l| {
                 l.width = Some(LengthSpec::Percent(pct));
@@ -422,7 +414,7 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     let progress_track = view::widget(
         Stack::row(0.0)
             .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(3.0))
+            .height(LengthSpec::Px(2.0))
             .with_layout(|l| {
                 l.position = PositionSpec::Absolute;
                 l.offset_left = Some(LengthSpec::Px(0.0));
@@ -438,39 +430,21 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
         format!("继续观看 {} 第 {} 话", item.title, format_ep(item.episode_number)),
         Some(RadiusTier::Lg),
         |s| {
-        s.interaction.base.border_mix = Some(nana_ui::theme::SemanticColorMix::alpha(
-            SemanticColorRole::BorderSoft,
-            0.55,
-        ));
-        s.interaction.hovered.border_mix = Some(nana_ui::theme::SemanticColorMix::alpha(
-            SemanticColorRole::AccentStrong,
-            0.92,
-        ));
-        let l = Arc::make_mut(&mut s.layout);
-        l.border_width = Some(1.5);
-    });
-
-    let inner_overlay = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Md, SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.position = PositionSpec::Relative;
-                l.align_items = AlignSpec::End;
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.pointer_events = Some(PointerEventsSpec::None);
-            }),
-    )
-    .children((play_circle, ep_badge));
+            s.interaction.hovered.border_mix = Some(nana_ui::theme::SemanticColorMix::alpha(
+                SemanticColorRole::AccentStrong,
+                0.92,
+            ));
+            let l = Arc::make_mut(&mut s.layout);
+            l.border_width = Some(1.5);
+        },
+    );
 
     let art = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(124.0))
             .radius(RadiusTier::Lg)
             .with_layout(|l| {
+                l.aspect_ratio = Some(16.0 / 9.0);
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
@@ -479,16 +453,7 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     )
     .children((
         view::widget(bd),
-        view::widget(Stack::row(0.0).with_layout(|l| {
-            l.position = PositionSpec::Absolute;
-            l.offset_left = Some(LengthSpec::Px(0.0));
-            l.offset_top = Some(LengthSpec::Px(0.0));
-            l.width = Some(LengthSpec::Percent(100.0));
-            l.height = Some(LengthSpec::Percent(100.0));
-            l.pointer_events = Some(PointerEventsSpec::None);
-            apply_hero_scrim_style(l);
-        })),
-        inner_overlay,
+        poster_bottom_scrim(),
         progress_track,
         view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
             if subject_id > 0 {
@@ -511,16 +476,37 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     } else {
         format!("{ep_base} · {sub_title}")
     };
-    let time_meta = if item.position_secs > 1.0 {
+    let left_meta = format!("{} · {}", item.title, item.source_label);
+    let right_meta = (item.position_secs > 1.0).then(|| {
         format!(
-            "{} · {} / {}",
-            item.title,
+            "{} / {}",
             format_mm_ss(item.position_secs),
             format_mm_ss(item.duration_secs.max(item.position_secs))
         )
-    } else {
-        format!("{} · {}", item.title, item.source_label)
-    };
+    });
+
+    let mut meta_children: Vec<view::AnyView> = vec![view::widget(muted_text(left_meta)).into_any()];
+    if let Some(dur) = right_meta {
+        let mut dur_txt = muted_text(dur);
+        {
+            let l = Arc::make_mut(&mut dur_txt.style.layout);
+            l.white_space = nana_ui::runtime::WhiteSpaceSpec::Nowrap;
+            l.flex_shrink = Some(0.0);
+        }
+        meta_children.push(view::widget(dur_txt).into_any());
+    }
+
+    let meta_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.align_items = AlignSpec::Center;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children(meta_children);
 
     view::widget(
         Stack::column(0.0)
@@ -536,17 +522,17 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
         art,
         view::widget(styled_text(
             ep_heading,
-            TypeRole::Body,
+            TypeRole::CardTitle,
             TextWeight::Semibold,
             None,
             Some(1),
         )),
-        view::widget(muted_text(time_meta)),
+        meta_row,
     ))
     .into_any()
 }
 
-fn build_tracking_grid_section(app: &AninekoApp) -> view::AnyView {
+fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let mut tabs: Vec<CapsuleTabItem> = CollectionStatus::all()
         .into_iter()
         .map(|st| {
@@ -631,11 +617,12 @@ fn build_tracking_grid_section(app: &AninekoApp) -> view::AnyView {
     )
     .children((state_tabs, right_controls));
 
+    let cols = poster_cols_for_width(content_width);
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
     let content: view::AnyView = if app.tracking_show_history {
         build_watch_history_view(&app.watch_history)
     } else if app.bangumi_session_checking || (app.bangumi_sync_busy && subjects.is_empty()) {
-        build_loading_placeholder(app.tracking_view_mode)
+        build_loading_placeholder(app.tracking_view_mode, cols)
     } else if subjects.is_empty() {
         let discover_btn =
             view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small)).on_cx::<Activate>(
@@ -644,7 +631,7 @@ fn build_tracking_grid_section(app: &AninekoApp) -> view::AnyView {
         let empty_actions = if app.is_bangumi_assumed_logged_in() {
             discover_btn.into_any()
         } else {
-            let login_btn = view::widget(primary_button("登录 Bangumi", ControlSize::Small))
+            let login_btn = view::widget(secondary_button("登录 Bangumi", ControlSize::Small))
                 .on_cx::<Activate>(|_, _, cx| {
                     send_action(cx, AppAction::OpenBangumiAccountDialog)
                 });
@@ -678,7 +665,7 @@ fn build_tracking_grid_section(app: &AninekoApp) -> view::AnyView {
                         poster_tile(s, Some(sub_line), true)
                     })
                     .collect();
-                poster_rows(tiles, POSTER_GRID_COLS, POSTER_GAP_X, POSTER_GAP_Y)
+                poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
             }
             TrackingViewMode::TrackingRows => build_tracking_rows(&subjects),
         }
@@ -697,16 +684,17 @@ fn build_tracking_grid_section(app: &AninekoApp) -> view::AnyView {
     .into_any()
 }
 
-fn build_today_schedule_section(app: &AninekoApp) -> Option<view::AnyView> {
+fn build_today_schedule_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
     let today = AninekoApp::today_air_day();
     let entries = app.schedule_for_day(today);
     if entries.is_empty() {
         return None;
     }
 
+    let cols = poster_cols_for_width(content_width);
     let tiles: Vec<view::AnyView> = entries
         .iter()
-        .take(6)
+        .take(cols)
         .filter_map(|e| {
             app.subject(e.subject_id).map(|sub| {
                 let air = e.air_time.trim();
@@ -738,25 +726,26 @@ fn build_today_schedule_section(app: &AninekoApp) -> Option<view::AnyView> {
         )
         .children((
             section_header(
-                "今日放送",
-                &format!("{} · {} 部同步更新", today.label_zh(), entries.len()),
+                &format!("今日放送 · {}", today.label_zh()),
+                "",
                 full_cal_btn,
             ),
-            poster_rows(tiles, POSTER_GRID_COLS, POSTER_GAP_X, POSTER_GAP_Y),
+            poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y),
         ))
         .into_any(),
     )
 }
 
-fn build_local_library_quick_section(app: &AninekoApp) -> Option<view::AnyView> {
+fn build_local_library_quick_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
     let groups = app.local_library_groups_for_filter(LocalLibraryFilter::All);
     if groups.is_empty() {
         return None;
     }
 
+    let cols = poster_cols_for_width(content_width);
     let tiles: Vec<view::AnyView> = groups
         .iter()
-        .take(6)
+        .take(cols)
         .filter_map(|g| {
             g.subject_id.and_then(|sid| {
                 app.subject(sid).map(|sub| {
@@ -786,8 +775,8 @@ fn build_local_library_quick_section(app: &AninekoApp) -> Option<view::AnyView> 
                 .with_layout(|l| l.align_items = AlignSpec::Stretch),
         )
         .children((
-            section_header("本地库快捷入口", "已缓存及扫描到的本地番剧", open_lib_btn),
-            poster_rows(tiles, POSTER_GRID_COLS, POSTER_GAP_X, POSTER_GAP_Y),
+            section_header("本地库", "", open_lib_btn),
+            poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y),
         ))
         .into_any(),
     )
@@ -876,7 +865,7 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                     }),
             )
             .children((
-                view::widget(primary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
+                view::widget(secondary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
                     .on_cx::<Activate>(move |_, _, cx| {
                     send_action(cx, AppAction::ResumeWatchHistory(resume_id.clone()));
                 }),
@@ -899,7 +888,7 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
         .into_any()
 }
 
-fn build_loading_placeholder(mode: TrackingViewMode) -> view::AnyView {
+fn build_loading_placeholder(mode: TrackingViewMode, cols: usize) -> view::AnyView {
     let status_row = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Sm)
@@ -916,8 +905,8 @@ fn build_loading_placeholder(mode: TrackingViewMode) -> view::AnyView {
 
     let body = match mode {
         TrackingViewMode::PosterGrid => {
-            let tiles = (0..12).map(|_| placeholder_poster_tile()).collect();
-            poster_rows(tiles, POSTER_GRID_COLS, POSTER_GAP_X, POSTER_GAP_Y)
+            let tiles = (0..(cols * 2)).map(|_| placeholder_poster_tile()).collect();
+            poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
         }
         TrackingViewMode::TrackingRows => build_placeholder_rows(),
     };
@@ -937,10 +926,28 @@ fn skeleton_bar(width: LengthSpec, height: f32) -> view::AnyView {
 }
 
 fn placeholder_poster_tile() -> view::AnyView {
-    let mut art_skel = Skeleton::fill_width(POSTER_FRAME_HEIGHT);
+    let mut art_skel = Skeleton::new(LengthSpec::Percent(100.0), 0.0);
     art_skel.style.radius = Some(RadiusTier::Lg);
-    Arc::make_mut(&mut art_skel.style.layout).min_width = Some(LengthSpec::Px(0.0));
-    let art_box = view::widget(art_skel);
+    {
+        let l = Arc::make_mut(&mut art_skel.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }
+    let art_box = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .radius(RadiusTier::Lg)
+            .with_layout(|l| {
+                l.aspect_ratio = Some(2.0 / 3.0);
+                l.position = PositionSpec::Relative;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((view::widget(art_skel),));
 
     let meta_block = view::widget(
         Stack::column(0.0)
@@ -1103,7 +1110,7 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                                 }),
                         )
                         .children((
-                            view::widget(primary_button(next_str, ControlSize::Small).icon(PLAY_ICON))
+                            view::widget(secondary_button(next_str, ControlSize::Small).icon(PLAY_ICON))
                                 .on_cx::<Activate>(move |_, _, cx| {
                                     send_action(
                                         cx,

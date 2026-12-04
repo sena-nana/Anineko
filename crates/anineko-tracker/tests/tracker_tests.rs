@@ -10,9 +10,9 @@ use anineko_core::{AirDay, BangumiAccountConfig, CollectionStatus, EpisodeStatus
 use anineko_tracker::{
     BangumiClient, BangumiClientConfig, BangumiSort, BangumiTracker, CollectionUpdateRequest,
     DEFAULT_USER_AGENT, EpisodeCollectionType, FileTokenStore, MemoryTokenStore, OAuthConfig,
-    OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, StoredToken, TokenStore, TrackerError,
-    TrackerService, apply_user_episode_collections, calendar_to_schedule_days,
-    matches_air_date_bounds, parse_calendar_json, parse_episodes_json,
+    OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, SessionRestoreOutcome, StoredToken,
+    TokenStore, TrackerError, TrackerService, apply_user_episode_collections,
+    calendar_to_schedule_days, matches_air_date_bounds, parse_calendar_json, parse_episodes_json,
     parse_oauth_token_response_json, parse_search_response_json, parse_subject_json,
     parse_user_collections_json, parse_user_collections_page_json, parse_user_episodes_json,
     parse_user_profile_json, season_air_date_bounds, year_air_date_bounds,
@@ -1512,5 +1512,248 @@ fn online_service_with_empty_cache_never_leaks_demo_catalog() {
         Err(TrackerError::NotFound(400_602))
     ));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn offline_episode_checkin_promotes_watching_and_sync_preserves_pending_updates() {
+    let dir = unique_temp_path("offline-checkin-overlay");
+    let cache_path = dir.join("tracker_cache.json");
+    let mut sub = parse_subject_json(SUBJECT_DETAIL_FIXTURE).expect("fixture subject");
+    sub.episodes = parse_episodes_json(EPISODES_FIXTURE).expect("fixture episodes");
+    let subject_id = sub.id;
+    let target_ep_id = sub.episodes[0].id;
+    sub.collection = None;
+    for ep in &mut sub.episodes {
+        ep.status = EpisodeStatus::Unwatched;
+    }
+    sub.watched_episodes = 0;
+
+    // Seed offline logged-in account & subject into tracker_cache.json
+    let token_store = Arc::new(MemoryTokenStore::default());
+    token_store
+        .save(&StoredToken {
+            access_token: "tok-offline".into(),
+            refresh_token: None,
+            expires_at_unix: None,
+            username: Some("demo_user".into()),
+        })
+        .expect("save token");
+
+    let dead_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let dead_addr = dead_listener.local_addr().expect("addr");
+    drop(dead_listener);
+
+    let seed_client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{dead_addr}"),
+        timeout: Duration::from_millis(250),
+        ..BangumiClientConfig::default()
+    });
+    let offline_service = TrackerService::new(seed_client, cache_path.clone(), token_store.clone());
+    offline_service.cache_subject_if_missing(sub);
+    offline_service
+        .set_episode_status(subject_id, target_ep_id, EpisodeStatus::Watched)
+        .expect("offline check-in succeeds");
+
+    let snap = offline_service.cache_snapshot();
+    assert_eq!(
+        snap.pending_episode_updates.get(&target_ep_id),
+        Some(&EpisodeStatus::Watched)
+    );
+    assert_eq!(
+        snap.pending_collection_updates.get(&subject_id),
+        Some(&CollectionStatus::Watching),
+        "auto-promoted Watching collection status must enter pending_collection_updates"
+    );
+
+    // Also test logged-out cached_startup_state strips cloud collection but retains public catalog.
+    let logged_out_service = TrackerService::new(
+        BangumiClient::default(),
+        cache_path.clone(),
+        Arc::new(MemoryTokenStore::default()),
+    );
+    let (acc, subjects, _) = logged_out_service
+        .cached_startup_state()
+        .expect("cached startup state returned when logged out");
+    assert!(!acc.connected);
+    assert!(subjects.iter().all(|s| s.collection.is_none()));
+
+    // Now simulate sync where PUT collection / PUT episode fail with 500 (still pending), while
+    // GET collections returns empty list: local pending items must NOT be rolled back.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        loop {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_http_request(&mut stream);
+            let is_list_collections = req.starts_with("GET /v0/users/demo_user/collections");
+            let resp = if is_list_collections {
+                let body = r#"{"data":[],"total":0,"limit":50,"offset":0}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            stream.write_all(resp.as_bytes()).expect("write");
+            if is_list_collections {
+                break;
+            }
+        }
+    });
+
+    let online_client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_secs(3),
+        ..BangumiClientConfig::default()
+    });
+    let sync_service = TrackerService::new(online_client, cache_path, token_store);
+    let _ = sync_service
+        .restore_saved_session()
+        .expect("network 500 preserves cached session");
+    let synced = sync_service
+        .sync_user_collections()
+        .expect("sync preserves pending overlay on partial flush failure");
+    let preserved = synced
+        .iter()
+        .find(|s| s.id == subject_id)
+        .expect("pending subject kept in synced list");
+    assert_eq!(preserved.collection, Some(CollectionStatus::Watching));
+    assert_eq!(
+        preserved
+            .episodes
+            .iter()
+            .find(|e| e.id == target_ep_id)
+            .map(|e| e.status),
+        Some(EpisodeStatus::Watched)
+    );
+
+    handle.join().expect("server thread finished");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_saved_session_status_returns_offline_cached_and_cached_collections_is_local_only() {
+    let dir = unique_temp_path("offline-session-status");
+    let cache_path = dir.join("tracker_cache.json");
+    let token_store = Arc::new(MemoryTokenStore::default());
+    token_store
+        .save(&StoredToken {
+            access_token: "tok-offline".into(),
+            refresh_token: None,
+            expires_at_unix: None,
+            username: Some("demo_user".into()),
+        })
+        .expect("save token");
+
+    let dead_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let dead_addr = dead_listener.local_addr().expect("addr");
+    drop(dead_listener);
+
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{dead_addr}"),
+        timeout: Duration::from_millis(250),
+        ..BangumiClientConfig::default()
+    });
+    let service = TrackerService::new(client, cache_path, token_store);
+    let mut sub = parse_subject_json(SUBJECT_DETAIL_FIXTURE).expect("fixture subject");
+    sub.collection = Some(CollectionStatus::Watching);
+    let sid = sub.id;
+    service.cache_subject_if_missing(sub);
+    {
+        let mut snap = service.cache_snapshot();
+        snap.subjects.get_mut(&sid).expect("cached").collection = Some(CollectionStatus::Watching);
+        snap.save_atomic(service.cache_path()).expect("save seed");
+        service.reload_cache().expect("reload seed");
+    }
+
+    let status = service
+        .restore_saved_session_status()
+        .expect("network failure falls back cleanly");
+    assert!(
+        matches!(status, SessionRestoreOutcome::OfflineCached { ref account, .. } if account.connected),
+        "unreachable network should return OfflineCached, got {status:?}"
+    );
+
+    let cached = service
+        .cached_collections(None)
+        .expect("cached_collections is pure local read");
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].id, sid);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_pending_updates_stops_on_first_network_error_and_keeps_remaining_queue() {
+    let dir = unique_temp_path("flush-break-network");
+    let cache_path = dir.join("tracker_cache.json");
+    let token_store = Arc::new(MemoryTokenStore::default());
+    token_store
+        .save(&StoredToken {
+            access_token: "tok-flush".into(),
+            refresh_token: None,
+            expires_at_unix: None,
+            username: Some("demo_user".into()),
+        })
+        .expect("save token");
+
+    // Accept ONLY the first collection update POST (sid 101) with 204, then drop listener so
+    // sid 102 immediately encounters a network error and breaks out before episode flushes.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept first");
+        let req = read_http_request(&mut stream);
+        assert!(
+            req.starts_with("POST /v0/users/-/collections/101"),
+            "unexpected first request: {req}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("write 204");
+        drop(listener);
+    });
+
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        timeout: Duration::from_millis(250),
+        ..BangumiClientConfig::default()
+    });
+    let service = TrackerService::new(client, cache_path, token_store);
+    {
+        let mut snap = service.cache_snapshot();
+        snap.account.connected = true;
+        snap.account.username = Some("demo_user".into());
+        snap.pending_collection_updates
+            .insert(101, CollectionStatus::Watching);
+        snap.pending_collection_updates
+            .insert(102, CollectionStatus::Done);
+        snap.pending_episode_updates
+            .insert(9001, EpisodeStatus::Watched);
+        snap.save_atomic(service.cache_path()).expect("save seed");
+        service.reload_cache().expect("reload seed");
+    }
+
+    let flushed = service
+        .flush_pending_updates()
+        .expect("network break returns Ok(flushed_count)");
+    assert_eq!(flushed, 1);
+
+    let after = service.cache_snapshot();
+    assert!(!after.pending_collection_updates.contains_key(&101));
+    assert_eq!(
+        after.pending_collection_updates.get(&102),
+        Some(&CollectionStatus::Done)
+    );
+    assert_eq!(
+        after.pending_episode_updates.get(&9001),
+        Some(&EpisodeStatus::Watched),
+        "remaining episode queue must stay intact without waiting through cascading timeouts"
+    );
+
+    handle.join().expect("server thread finished");
     let _ = std::fs::remove_dir_all(&dir);
 }

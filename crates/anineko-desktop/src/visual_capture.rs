@@ -194,6 +194,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         .unwrap_or(400_602);
 
     let mut shell = AninekoShell::mount(app)?;
+    shell.textures.set_offline_mode(offline);
 
     // Gather subjects whose Bangumi covers should be preloaded onto the offscreen GPU.
     let mut cover_targets: Vec<_> = Vec::new();
@@ -675,6 +676,10 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         if let Some(mode) = scenario.episode_mode {
             shell.apply_action(AppAction::SetEpisodeDisplayMode(mode))?;
         }
+        shell.set_viewport_size((
+            scenario.logical_size.width as f32,
+            scenario.logical_size.height as f32,
+        ));
         shell.apply_action(AppAction::Navigate(scenario.route))?;
         if let Some(side_tab) = scenario.watch_side_tab {
             shell.apply_action(AppAction::SelectWatchSideTab(side_tab))?;

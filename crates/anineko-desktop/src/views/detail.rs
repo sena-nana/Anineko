@@ -17,51 +17,63 @@ use anineko_core::{BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus}
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, ControlSize, FlexWrap, IconButton, IconGlyph,
-    JustifySpec, LengthSpec, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier,
-    ScrollAxes, ScrollView, SemanticColorRole, Stack, Thumbnail, WhiteSpaceSpec,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, ContentFit, ControlSize, FlexWrap,
+    IconButton, IconGlyph, JustifySpec, LengthSpec, OverflowSpec, PointerEventsSpec,
+    PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, Thumbnail,
+    WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
     warning_pill_badge,
 };
 use crate::design::{
-    ARCHIVE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOCK_ICON,
-    CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, HAIRLINE, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON,
-    PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, STAR_ICON, apply_badge_dark_scrim_style,
-    apply_hero_scrim_style, apply_media_poster_border_style, body_text, media_filter_pill,
-    media_primary_button, media_secondary_button, muted_text, on_media_text, quiet_badge,
-    styled_text,
+    ARCHIVE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON, CIRCLE_ICON,
+    CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLAYLIST_ICON,
+    REFRESH_ICON, SERVER_ICON, STAR_ICON, apply_badge_dark_scrim_style,
+    apply_media_poster_border_style, body_text, hero_bottom_fade, hero_left_scrim, hero_top_scrim,
+    media_filter_pill, media_primary_button, media_secondary_button, muted_text, on_media_text,
+    overlay_hit_button, poster_bottom_scrim, quiet_badge, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::watch::{
     build_episodes_grid_view, build_episodes_list_view, build_sources_tab,
 };
-use crate::views::{grid_filler, send_action};
+use crate::views::{grid_filler, page_bottom_padding, send_action, titlebar_clearance};
 
-pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
+pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let subject = app.active_detail_subject();
-    let subject_id = subject.id;
 
     let hero = build_detail_hero(app, subject);
     let synopsis_card = build_synopsis_card(subject);
     let control_bar = build_detail_control_bar(app, subject);
-    let main_body = build_detail_main_body(app, subject);
+    let main_body = build_detail_main_body(app, subject, content_width);
 
-    let flow = view::widget(
+    let padded_body = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Lg)
-            .padding_step(SpacingStep::Page, SpacingStep::Lg)
+            .gap_step(SpacingStep::Xxl)
+            .padding_step(SpacingStep::Page, SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));
-                l.padding_bottom = Some(LengthSpec::Px(28.0));
+                page_bottom_padding(l);
             }),
     )
-    .children((hero, synopsis_card, control_bar, main_body));
+    .children((synopsis_card, control_bar, main_body))
+    .into_any();
+
+    let flow = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Lg)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((hero, padded_body));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("番剧详情");
     {
@@ -73,7 +85,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         l.min_height = Some(LengthSpec::Px(0.0));
     }
 
-    let _ = subject_id;
     view::widget(scroll).children((flow,)).into_any()
 }
 
@@ -92,16 +103,6 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         l.height = Some(LengthSpec::Percent(100.0));
         l.pointer_events = Some(PointerEventsSpec::None);
     }
-
-    let scrim = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        l.pointer_events = Some(PointerEventsSpec::None);
-        apply_hero_scrim_style(l);
-    }));
 
     let mut poster = Thumbnail::new(poster_slot(subject_id))
         .fit(ContentFit::Cover)
@@ -275,26 +276,28 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
     });
 
-    let checkin_btn = view::widget(
-        media_secondary_button("标记下集已看", ControlSize::Medium).icon(CHECK_ICON),
+    let more_menu = view::widget(
+        ActionMenu::new()
+            .trigger("更多操作")
+            .trigger_kind(ButtonKind::Subtle),
     )
-    .on_cx::<Activate>(move |_, _, cx| {
-        send_action(cx, AppAction::QuickCheckInNext(subject_id));
-    });
-
-    let perm_btn = view::widget(
-        media_secondary_button("转永久保留", ControlSize::Medium).icon(ARCHIVE_ICON),
-    )
-    .on_cx::<Activate>(|_, _, cx| {
-        send_action(cx, AppAction::PromoteActiveStreamToPermanent);
-    });
-
-    let rss_btn = view::widget(
-        media_secondary_button("RSS 追新", ControlSize::Medium).icon(REFRESH_ICON),
-    )
-    .on_cx::<Activate>(|_, _, cx| {
-        send_action(cx, AppAction::QuickFollowCurrentAnimeRss);
-    });
+    .children((
+        view::widget(ActionMenuItem::new("标记下集已看").leading(CHECK_ICON)).on_cx::<Activate>(
+            move |_, _, cx| {
+                send_action(cx, AppAction::QuickCheckInNext(subject_id));
+            },
+        ),
+        view::widget(ActionMenuItem::new("转永久保留").leading(ARCHIVE_ICON)).on_cx::<Activate>(
+            |_, _, cx| {
+                send_action(cx, AppAction::PromoteActiveStreamToPermanent);
+            },
+        ),
+        view::widget(ActionMenuItem::new("RSS 追新").leading(REFRESH_ICON)).on_cx::<Activate>(
+            |_, _, cx| {
+                send_action(cx, AppAction::QuickFollowCurrentAnimeRss);
+            },
+        ),
+    ));
 
     let action_row = view::widget(
         Stack::row(0.0)
@@ -304,7 +307,7 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
                 l.flex_wrap = FlexWrap::Wrap;
             }),
     )
-    .children((play_btn, checkin_btn, batch_btn, perm_btn, rss_btn));
+    .children((play_btn, batch_btn, more_menu));
 
     let info_col = view::widget(
         Stack::column(0.0)
@@ -329,33 +332,49 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
     let content_row = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xl)
-            .padding_step(SpacingStep::Xl, SpacingStep::Xl)
+            .padding_step(SpacingStep::Page, SpacingStep::Lg)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
-                l.align_items = AlignSpec::Center;
+                l.align_items = AlignSpec::End;
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
     .children((poster_box, info_col));
 
+    let hero_fg = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.position = PositionSpec::Relative;
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((titlebar_clearance(), content_row));
+
     let _ = app;
     view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
-            .radius(RadiusTier::Lg)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
-                l.min_height = Some(LengthSpec::Px(308.0));
+                l.min_height = Some(LengthSpec::Px(340.0));
                 l.overflow_x = OverflowSpec::Hidden;
                 l.overflow_y = OverflowSpec::Hidden;
                 l.min_width = Some(LengthSpec::Px(0.0));
                 l.flex_shrink = Some(0.0);
-                l.justify_content = JustifySpec::Center;
+                l.justify_content = JustifySpec::End;
             }),
     )
-    .children((view::widget(bd_thumb), scrim, content_row))
+    .children((
+        view::widget(bd_thumb),
+        hero_top_scrim(),
+        hero_left_scrim(),
+        hero_bottom_fade(),
+        hero_fg,
+    ))
     .into_any()
 }
 
@@ -482,7 +501,11 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
     .into_any()
 }
 
-fn build_detail_main_body(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyView {
+fn build_detail_main_body(
+    app: &AninekoApp,
+    subject: &BangumiSubject,
+    content_width: f32,
+) -> view::AnyView {
     let subject_id = subject.id;
     match app.watch_side_tab {
         WatchSideTab::Episodes => {
@@ -497,7 +520,9 @@ fn build_detail_main_body(app: &AninekoApp, subject: &BangumiSubject) -> view::A
                     .into_any();
             }
             match app.detail_episode_mode {
-                DetailEpisodeMode::Cards => build_episode_cards_grid(app, subject),
+                DetailEpisodeMode::Cards => {
+                    build_episode_cards_grid(app, subject, content_width)
+                }
                 DetailEpisodeMode::List => {
                     let mut card = surface_card(SpacingStep::Sm);
                     card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Md);
@@ -524,14 +549,19 @@ fn build_detail_main_body(app: &AninekoApp, subject: &BangumiSubject) -> view::A
     }
 }
 
-/// Seanime-style 3-column compact episode cards (`#111114` flat hairline cards).
-fn build_episode_cards_grid(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyView {
+/// Seanime-style compact episode cards (borderless `surface_card`, whole-card clickable).
+fn build_episode_cards_grid(
+    app: &AninekoApp,
+    subject: &BangumiSubject,
+    content_width: f32,
+) -> view::AnyView {
     let subject_id = subject.id;
     let pb = &app.playback;
+    let cols = if content_width < 920.0 { 2 } else { 3 };
 
     let mut rows = Vec::new();
-    for chunk in subject.episodes.chunks(3) {
-        let missing = 3usize.saturating_sub(chunk.len());
+    for chunk in subject.episodes.chunks(cols) {
+        let missing = cols.saturating_sub(chunk.len());
         let row = view::widget(
             Stack::row(0.0)
                 .gap_step(SpacingStep::Md)
@@ -579,7 +609,11 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
 
     let ep_badge_num = format!("{:02}", ep.number.round() as u32);
     let mut num_txt = on_media_text(ep_badge_num, TypeRole::Section, TextWeight::Bold, Some(1));
-    Arc::make_mut(&mut num_txt.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+    {
+        let l = Arc::make_mut(&mut num_txt.style.layout);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        l.pointer_events = Some(PointerEventsSpec::None);
+    }
 
     let mut bd_mini = Thumbnail::new(backdrop_slot(subject_id))
         .fit(ContentFit::Cover)
@@ -597,10 +631,9 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
 
     let left_tile = view::widget(
         Stack::column(0.0)
-            .width(LengthSpec::Px(72.0))
+            .width(LengthSpec::Px(80.0))
             .height(LengthSpec::Px(52.0))
             .radius(RadiusTier::Md)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 l.overflow_x = OverflowSpec::Hidden;
@@ -608,18 +641,12 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::Center;
                 l.flex_shrink = Some(0.0);
+                l.pointer_events = Some(PointerEventsSpec::None);
             }),
     )
     .children((
         view::widget(bd_mini),
-        view::widget(Stack::row(0.0).with_layout(|l| {
-            l.position = PositionSpec::Absolute;
-            l.offset_left = Some(LengthSpec::Px(0.0));
-            l.offset_top = Some(LengthSpec::Px(0.0));
-            l.width = Some(LengthSpec::Percent(100.0));
-            l.height = Some(LengthSpec::Percent(100.0));
-            apply_hero_scrim_style(l);
-        })),
+        poster_bottom_scrim(),
         view::widget(num_txt),
     ));
 
@@ -627,18 +654,23 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         .duration_secs
         .map(|s| format!("{}m", (s / 60).max(1)))
         .unwrap_or_else(|| "24m".to_owned());
-    let ep_meta = muted_text(format!("第 {} 话 · {dur_str}", format_ep(ep.number)));
-    let status_badge = match ep.status {
-        EpisodeStatus::Watched => {
-            quiet_badge("已看", SemanticColorRole::Subtle, SemanticColorRole::Success)
-        }
-        EpisodeStatus::Cached => accent_pill_badge("已缓存", false),
-        EpisodeStatus::Downloading => warning_pill_badge("下载中"),
-        EpisodeStatus::Unwatched => {
-            quiet_badge("未看", SemanticColorRole::Subtle, SemanticColorRole::Muted)
-        }
-        EpisodeStatus::Unaired => {
-            quiet_badge("未播", SemanticColorRole::Subtle, SemanticColorRole::Faint)
+    let mut ep_meta = muted_text(format!("第 {} 话 · {dur_str}", format_ep(ep.number)));
+    Arc::make_mut(&mut ep_meta.style.layout).pointer_events = Some(PointerEventsSpec::None);
+    let status_badge = if active {
+        accent_pill_badge("播放中", true)
+    } else {
+        match ep.status {
+            EpisodeStatus::Watched => {
+                quiet_badge("已看", SemanticColorRole::Subtle, SemanticColorRole::Success)
+            }
+            EpisodeStatus::Cached => accent_pill_badge("已缓存", false),
+            EpisodeStatus::Downloading => warning_pill_badge("下载中"),
+            EpisodeStatus::Unwatched => {
+                quiet_badge("未看", SemanticColorRole::Subtle, SemanticColorRole::Muted)
+            }
+            EpisodeStatus::Unaired => {
+                quiet_badge("未播", SemanticColorRole::Subtle, SemanticColorRole::Faint)
+            }
         }
     };
 
@@ -649,6 +681,7 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::SpaceBetween;
+                l.pointer_events = Some(PointerEventsSpec::None);
             }),
     )
     .children((view::widget(ep_meta), status_badge));
@@ -658,37 +691,15 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     } else {
         ep.display_title().to_owned()
     };
-    let ep_title = view::widget(styled_text(
+    let mut ep_title_txt = styled_text(
         ep_title_str,
         TypeRole::Body,
         TextWeight::Semibold,
         None,
         Some(1),
-    ));
-
-    let play_btn = view::widget(
-        Button::new(if active { "播放中" } else { "播放" })
-            .kind(if active {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Subtle
-            })
-            .size(ControlSize::Small)
-            .icon(PLAY_ICON)
-            .disabled(is_unaired),
-    )
-    .on_cx::<Activate>(move |_, _, cx| {
-        if !is_unaired {
-            send_action(
-                cx,
-                AppAction::PlayEpisode {
-                    subject_id,
-                    episode_id: Some(ep_id),
-                    source_id: None,
-                },
-            );
-        }
-    });
+    );
+    Arc::make_mut(&mut ep_title_txt.style.layout).pointer_events = Some(PointerEventsSpec::None);
+    let ep_title = view::widget(ep_title_txt);
 
     let mut check_btn = IconButton::new(
         if is_watched {
@@ -709,11 +720,6 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         SemanticColorRole::Muted
     });
     check_btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
-    {
-        let l = Arc::make_mut(&mut check_btn.style.layout);
-        l.width = Some(LengthSpec::Px(26.0));
-        l.height = Some(LengthSpec::Px(26.0));
-    }
     let check_view = view::widget(check_btn).on_cx::<Activate>(move |_, _, cx| {
         send_action(
             cx,
@@ -742,11 +748,6 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         _ => SemanticColorRole::Muted,
     });
     cache_btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
-    {
-        let l = Arc::make_mut(&mut cache_btn.style.layout);
-        l.width = Some(LengthSpec::Px(26.0));
-        l.height = Some(LengthSpec::Px(26.0));
-    }
     let ep_status = ep.status;
     let cache_view = view::widget(cache_btn).on_cx::<Activate>(move |_, _, cx| match ep_status {
         EpisodeStatus::Cached | EpisodeStatus::Downloading => {
@@ -764,19 +765,22 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         EpisodeStatus::Unaired => {}
     });
 
-    let footer_actions = view::widget(
+    let title_and_actions = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::SpaceBetween;
+                l.pointer_events = Some(PointerEventsSpec::None);
             }),
     )
     .children((
-        play_btn,
+        ep_title,
         view::widget(Stack::row(0.0).gap_step(SpacingStep::Xxs).with_layout(|l| {
             l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+            l.pointer_events = Some(PointerEventsSpec::Auto);
         }))
         .children((check_view, cache_view)),
     ));
@@ -789,9 +793,24 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
                 l.flex_grow = Some(1.0);
                 l.min_width = Some(LengthSpec::Px(0.0));
                 l.align_items = AlignSpec::Stretch;
+                l.pointer_events = Some(PointerEventsSpec::None);
             }),
     )
-    .children((top_meta_line, ep_title, footer_actions));
+    .children((top_meta_line, title_and_actions));
+
+    let hit = overlay_hit_button(
+        format!("播放 第 {} 话", format_ep(ep.number)),
+        Some(RadiusTier::Lg),
+        |s| {
+            s.interaction.hovered.border_mix = Some(nana_ui::theme::SemanticColorMix::alpha(
+                SemanticColorRole::AccentStrong,
+                0.75,
+            ));
+            s.interaction.hovered.background = Some(SemanticColorRole::Hover);
+            let l = Arc::make_mut(&mut s.layout);
+            l.border_width = Some(1.5);
+        },
+    );
 
     let mut card = surface_card(SpacingStep::Sm);
     card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Sm);
@@ -800,16 +819,32 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     }
     {
         let l = Arc::make_mut(&mut card.style.layout);
+        l.position = PositionSpec::Relative;
+        l.overflow_x = OverflowSpec::Hidden;
+        l.overflow_y = OverflowSpec::Hidden;
         l.direction = Some(nana_ui::runtime::FlexDirection::Row);
         l.align_items = AlignSpec::Center;
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
         l.min_width = Some(LengthSpec::Px(0.0));
-        l.gap = Some(LengthSpec::Px(10.0));
     }
 
-    let _ = (SpacingRole::Attach, CLOCK_ICON);
     view::widget(card)
-        .children((left_tile, right_col))
+        .children((
+            view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
+                if !is_unaired {
+                    send_action(
+                        cx,
+                        AppAction::PlayEpisode {
+                            subject_id,
+                            episode_id: Some(ep_id),
+                            source_id: None,
+                        },
+                    );
+                }
+            }),
+            left_tile,
+            right_col,
+        ))
         .into_any()
 }

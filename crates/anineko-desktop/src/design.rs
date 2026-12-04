@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{self, IntoView, heading_row};
+use nana_ui::runtime::view::{self, IntoView, css, heading_row};
 use nana_ui::runtime::{
     AlignSpec, Button, ControlSize, Divider, LayoutStyle, LengthSpec, MediaTransportIcons,
     NodeStyle, PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, StatusBadge,
@@ -118,25 +118,35 @@ pub(crate) fn hairline_divider() -> view::El<Divider> {
     view::widget(Divider::horizontal())
 }
 
-/// Clean section header backed by NanaUI `heading_row` (no decorative underline).
+/// Clean editorial section header backed by NanaUI `heading_row` (no decorative underline;
+/// omits subtitle completely when empty for Seanime-level breathing room).
 pub(crate) fn section_header(
     title: &str,
     subtitle: &str,
     trailing: impl IntoView + 'static,
 ) -> view::AnyView {
-    let left = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Baseline;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.flex_grow = Some(1.0);
-            }),
-    )
-    .children((
-        view::widget(section_title(title)),
-        view::widget(muted_text(subtitle)),
+    let title_view = view::widget(styled_text(
+        title,
+        TypeRole::Heading,
+        TextWeight::Bold,
+        None,
+        Some(1),
     ));
+    let left: view::AnyView = if subtitle.trim().is_empty() {
+        title_view.into_any()
+    } else {
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Md)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Baseline;
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.flex_grow = Some(1.0);
+                }),
+        )
+        .children((title_view, view::widget(muted_text(subtitle))))
+        .into_any()
+    };
 
     heading_row(left, trailing).into_any()
 }
@@ -222,21 +232,6 @@ pub(crate) fn apply_badge_dark_scrim_style(l: &mut LayoutStyle) {
     l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.12]));
 }
 
-/// Subtle dark translucent hairline border (`rgba(255,255,255,0.08)`) for the black cinema stage,
-/// avoiding a harsh white outline in Light mode.
-pub(crate) fn apply_cinema_stage_border_style(l: &mut LayoutStyle) {
-    l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
-        nana_ui::theme::BorderWidth::Hairline,
-    )));
-    l.paint_colors.border = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.08]));
-}
-
-/// Layered dark scrim over Hero atmospheric backdrops (`0.34` alpha) for crisp white copy
-/// while letting anime artwork breathe on the right half.
-pub(crate) fn apply_hero_scrim_style(l: &mut LayoutStyle) {
-    l.paint_colors.background = Some(crate::theme::paint_rgba([0.035, 0.035, 0.045, 0.34]));
-}
-
 /// Subtle translucent border on posters placed over dark atmospheric media backdrops.
 pub(crate) fn apply_media_poster_border_style(l: &mut LayoutStyle) {
     l.theme.border_width = Some(ThemeExpr::token(ThemeToken::Border(
@@ -250,55 +245,129 @@ pub(crate) fn apply_media_progress_track_style(l: &mut LayoutStyle) {
     l.paint_colors.background = Some(crate::theme::paint_rgba([1.0, 1.0, 1.0, 0.22]));
 }
 
+/// Seamless bottom fade blending Hero artwork into the active theme's `Background` canvas
+/// (works in both Obsidian Dark `#09090B` and Editorial Zinc Light `#FAFAFB`).
+pub(crate) fn hero_bottom_fade() -> view::AnyView {
+    view::widget(
+        Stack::row(0.0)
+            .surface(SemanticColorRole::Background)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_left = Some(LengthSpec::Px(0.0));
+                l.offset_right = Some(LengthSpec::Px(0.0));
+                l.offset_bottom = Some(LengthSpec::Px(0.0));
+                l.height = Some(LengthSpec::Percent(30.0));
+                l.pointer_events = Some(nana_ui::runtime::PointerEventsSpec::None);
+            }),
+    )
+    .css(css! {
+        mask-image: linear-gradient(180deg, rgba(255, 255, 255, 0.0) 0%, rgba(255, 255, 255, 0.35) 50%, rgba(255, 255, 255, 1.0) 100%);
+    })
+    .into_any()
+}
+
+/// Left directional dark vignette over Hero artwork so `OnMedia` white typography reads cleanly
+/// while letting the right side of the anime artwork shine clearly.
+pub(crate) fn hero_left_scrim() -> view::AnyView {
+    view::widget(Stack::row(0.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.offset_bottom = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(75.0));
+        l.pointer_events = Some(nana_ui::runtime::PointerEventsSpec::None);
+    }))
+    .css(css! {
+        background: linear-gradient(90deg, rgba(9, 9, 11, 0.88) 0%, rgba(9, 9, 11, 0.56) 56%, rgba(9, 9, 11, 0.0) 100%);
+    })
+    .into_any()
+}
+
+/// Subtle top edge scrim keeping the floating `36px` transparent titlebar controls legible
+/// over bright Hero artwork in both Light and Dark themes.
+pub(crate) fn hero_top_scrim() -> view::AnyView {
+    view::widget(Stack::row(0.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_right = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.height = Some(LengthSpec::Percent(24.0));
+        l.pointer_events = Some(nana_ui::runtime::PointerEventsSpec::None);
+    }))
+    .css(css! {
+        background: linear-gradient(180deg, rgba(9, 9, 11, 0.62) 0%, rgba(9, 9, 11, 0.0) 100%);
+    })
+    .into_any()
+}
+
+/// Quiet bottom linear gradient over 2:3 posters and calendar artwork cells so bottom labels
+/// remain crisp without boxed pill borders.
+pub(crate) fn poster_bottom_scrim() -> view::AnyView {
+    view::widget(Stack::row(0.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_right = Some(LengthSpec::Px(0.0));
+        l.offset_bottom = Some(LengthSpec::Px(0.0));
+        l.height = Some(LengthSpec::Percent(42.0));
+        l.pointer_events = Some(nana_ui::runtime::PointerEventsSpec::None);
+    }))
+    .css(css! {
+        background: linear-gradient(180deg, rgba(9, 9, 11, 0.0) 0%, rgba(9, 9, 11, 0.82) 100%);
+    })
+    .into_any()
+}
+
+/// Full-height dark translucent scrim over Seanime-style calendar column backdrop artwork so
+/// `OnMedia` text rows remain legible across bright and dark illustrations alike.
+pub(crate) fn calendar_artwork_scrim() -> view::AnyView {
+    view::widget(Stack::row(0.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(0.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.width = Some(LengthSpec::Percent(100.0));
+        l.height = Some(LengthSpec::Percent(100.0));
+        l.pointer_events = Some(nana_ui::runtime::PointerEventsSpec::None);
+    }))
+    .css(css! {
+        background: linear-gradient(180deg, rgba(9, 9, 11, 0.72) 0%, rgba(9, 9, 11, 0.86) 100%);
+    })
+    .into_any()
+}
+
 /// Minimalist ghost pill action button.
 pub(crate) fn ghost_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into()).kind(ButtonKind::Ghost).size(size)
 }
 
-/// High-contrast Seanime primary pill CTA button (`HighlightText` on `Highlight`).
+/// Primary sky-blue CTA button (`AccentText` on `Accent`, strictly 1 per screen).
 pub(crate) fn primary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Primary)
         .size(size)
 }
 
-/// Anineko sky-blue brand CTA pill button (`AccentText` on `Accent`).
+/// Anineko sky-blue brand CTA button (`AccentText` on `Accent`).
 #[allow(dead_code)]
 pub(crate) fn accent_button(label: impl Into<String>, size: ControlSize) -> Button {
-    let mut btn = Button::new(label.into())
+    Button::new(label.into())
         .kind(ButtonKind::Primary)
         .size(size)
-        .colors_from_style();
-    btn.style.foreground = Some(SemanticColorRole::AccentText);
-    btn.style.background = Some(SemanticColorRole::Accent);
-    btn.style.interaction.hovered.background = Some(SemanticColorRole::AccentStrong);
-    btn.style.interaction.pressed.background = Some(SemanticColorRole::AccentOnSoft);
-    btn
 }
 
-/// Restrained neutral pill button (`Text` on `Hover`/`Background` + `1px BorderSoft`).
+/// Restrained neutral button (`Text` on `Raised`/`Surface` + `1px BorderSoft`).
 pub(crate) fn secondary_button(label: impl Into<String>, size: ControlSize) -> Button {
     Button::new(label.into())
         .kind(ButtonKind::Subtle)
         .size(size)
 }
 
-/// Fixed-contrast primary CTA for dark Hero/media banners in both Dark & Light modes
-/// (`#09090B` ink on `#FAFAFA` pill, never inverting when Light mode is active).
+/// Primary CTA for dark Hero/media banners (`ButtonKind::Primary` — restrained sky-blue `Accent`
+/// with high-contrast `AccentText` ink).
 pub(crate) fn media_primary_button(label: impl Into<String>, size: ControlSize) -> Button {
     let mut btn = Button::new(label.into())
         .kind(ButtonKind::Primary)
-        .size(size)
-        .colors_from_style();
-    btn.style.foreground = None;
-    btn.style.background = Some(SemanticColorRole::OnMedia);
-    btn.style.interaction.hovered.background_mix =
-        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.88));
-    btn.style.interaction.pressed.background_mix =
-        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.78));
-    let l = Arc::make_mut(&mut btn.style.layout);
-    l.paint_colors.color = Some(crate::theme::paint_rgba([0.035, 0.035, 0.043, 1.0]));
-    l.flex_shrink = Some(0.0);
+        .size(size);
+    Arc::make_mut(&mut btn.style.layout).flex_shrink = Some(0.0);
     btn
 }
 
@@ -320,14 +389,18 @@ pub(crate) fn media_secondary_button(label: impl Into<String>, size: ControlSize
     btn
 }
 
-/// Theme-invariant pill selector for dark Hero/media headers (`media_primary_button` when selected).
+/// Restrained selector pill for dark Hero/media headers (`ButtonKind::Selected` when active).
 pub(crate) fn media_filter_pill(
     label: impl Into<String>,
     selected: bool,
     on_click: impl Fn(&mut ViewContext<'_, Button>) + Send + 'static,
 ) -> view::AnyView {
     let btn = if selected {
-        media_primary_button(label, ControlSize::Small)
+        let mut b = Button::new(label.into())
+            .kind(ButtonKind::Selected)
+            .size(ControlSize::Small);
+        Arc::make_mut(&mut b.style.layout).flex_shrink = Some(0.0);
+        b
     } else {
         media_secondary_button(label, ControlSize::Small)
     };

@@ -1,37 +1,39 @@
-//! Anineko's NanaDesign v2 primitives and Collapsible Left Navigation Rail (`60px` / `180px`).
+//! Anineko's NanaDesign v3 primitives and Collapsible Left Navigation Rail (`56px` / `180px`).
 //!
 //! Provides:
-//! - [`surface_card`]: flat `Card` (`CardKind::Surface`, `RadiusTier::Lg`, `1px BorderSoft` hairline, subtle elevation).
+//! - [`surface_card`]: borderless `Card` (`CardKind::Surface`, `RadiusTier::Lg`, `ElevationRole::Surface`).
+//! - [`framed_surface_card`]: bordered `Card` (`1px BorderSoft`) for structured tables/inspectors.
 //! - [`subtle_row`]: soft `Subtle` `Md` row for structured non-interactive sub-rows.
-//! - [`capsule_tab_bar`] / [`capsule_tab_bar_fill`]: horizontal capsule tab strip
-//!   with Seanime high-contrast `Highlight` active pills.
-//! - [`filter_pill`]: full-pill filter button with `Highlight` active contrast.
+//! - [`capsule_tab_bar`] / [`capsule_tab_bar_fill`]: backed by NanaUI native `SegmentedControl`.
+//! - [`filter_pill`]: backed by NanaUI native `Chip`.
 //! - [`accent_pill_badge`] / [`warning_pill_badge`] / [`emerald_pill_badge`] / [`crimson_pill_badge`]:
 //!   full-pill semantic badges.
-//! - [`build_nav_sidebar`]: collapsible `60px` Seanime icon rail / `180px` expanded `SidebarFrame`.
+//! - [`build_nav_sidebar`]: NanaUI `SidebarFrame` in both `56px` icon rail and `180px` expanded mode.
 
 use std::sync::Arc;
 
 use anineko_app::{AppAction, Route};
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, Card, ControlSize, Divider, FlexDirection, FlexWrap, IconButton,
+    Activate, AlignSpec, Card, Chip, ContentFit, ControlSize, Divider, FlexDirection, IconButton,
     IconGlyph, JustifySpec, LengthSpec, NodeStyle, PointerEventsSpec, PositionSpec, RadiusTier,
-    SemanticColorRole, SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, Stack, Text,
-    ViewContext, WhiteSpaceSpec,
+    SegmentedControl, SegmentedOption, SegmentedOptionChosen, SemanticColorRole, SidebarFrame,
+    SidebarRow, SidebarRowIcon, SidebarRowState, Stack, Text, Thumbnail, ViewContext,
+    WhiteSpaceSpec,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
-use nana_ui::{ButtonKind, CardKind, Icon};
+use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::{ButtonKind, CardKind, Icon, ThemeAppearance};
 
 use crate::design::{
     CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, HOME_ICON,
-    SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, on_media_text, soft_tint_badge,
-    styled_text,
+    MOON_ICON, SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON,
+    USERS_ICON, on_media_text, soft_tint_badge, styled_text,
 };
-use crate::views::send_action;
+use crate::textures::APP_BRAND_SLOT;
+use crate::views::{UiMsg, send_action};
 
-/// Collapsed Seanime icon rail width (`60px`).
-pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 60.0;
+/// Collapsed Seanime-inspired icon rail width (`56px`).
+pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 56.0;
 /// Expanded labeled sidebar width (`180px`).
 pub(crate) const SIDEBAR_EXPANDED_WIDTH: f32 = 180.0;
 
@@ -45,20 +47,28 @@ pub(crate) const fn sidebar_width_for(expanded: bool) -> f32 {
     }
 }
 
-/// Clean Seanime-inspired flat hairline-bordered `Card` (`CardKind::Surface`, `RadiusTier::Lg`,
-/// `1px BorderSoft`).
+/// Clean borderless `Card` (`CardKind::Surface`, `RadiusTier::Lg`, `ElevationRole::Surface`)
+/// following NanaUI `look.md` (depth via surface tone & elevation, without noisy box strokes).
 #[must_use]
 pub(crate) fn surface_card(gap: impl Into<Option<SpacingStep>>) -> Card {
     let mut card = Card::new().kind(CardKind::Surface);
     card.style.radius = Some(RadiusTier::Lg);
-    card.style.border = Some(SemanticColorRole::BorderSoft);
+    card.style.set_elevation(Some(ElevationRole::Surface));
     card.style.gap_step = gap.into();
     let l = Arc::make_mut(&mut card.style.layout);
     l.direction = Some(FlexDirection::Column);
     l.align_items = AlignSpec::Stretch;
     l.width = Some(LengthSpec::Fill);
     l.min_width = Some(LengthSpec::Px(0.0));
-    l.border_width = Some(HAIRLINE);
+    card
+}
+
+/// Structured bordered `Card` (`1px BorderSoft`) for data tables & dense inspectors.
+#[must_use]
+pub(crate) fn framed_surface_card(gap: impl Into<Option<SpacingStep>>) -> Card {
+    let mut card = surface_card(gap);
+    card.style.border = Some(SemanticColorRole::BorderSoft);
+    Arc::make_mut(&mut card.style.layout).border_width = Some(HAIRLINE);
     card
 }
 
@@ -145,7 +155,8 @@ pub(crate) fn accent_pill_badge(label: impl Into<String>, solid: bool) -> view::
 }
 
 /// Callback invoked when a tab option inside [`capsule_tab_bar`] is chosen.
-pub(crate) type SegmentedSelectCb = Box<dyn Fn(&mut ViewContext<'_, Button>) + Send + 'static>;
+pub(crate) type SegmentedSelectCb =
+    Box<dyn Fn(&mut ViewContext<'_, SegmentedOption>) + Send + 'static>;
 
 /// Descriptor for one option inside [`capsule_tab_bar`] / [`capsule_tab_bar_fill`].
 pub(crate) struct CapsuleTabItem {
@@ -155,95 +166,62 @@ pub(crate) struct CapsuleTabItem {
     pub on_select: SegmentedSelectCb,
 }
 
-/// Horizontal capsule tab strip with Seanime high-contrast `Highlight` active pills and auto-wrapping.
+/// Horizontal segmented tab bar backed by NanaUI native `SegmentedControl`.
 pub(crate) fn capsule_tab_bar(items: Vec<CapsuleTabItem>) -> view::AnyView {
     capsule_tab_bar_inner(items, false)
 }
 
-/// Full-width horizontal capsule tab strip where options share equal width.
+/// Full-width horizontal segmented tab bar where options share equal width.
 pub(crate) fn capsule_tab_bar_fill(items: Vec<CapsuleTabItem>) -> view::AnyView {
     capsule_tab_bar_inner(items, true)
 }
 
 fn capsule_tab_bar_inner(items: Vec<CapsuleTabItem>, fill_width: bool) -> view::AnyView {
-    let mut track = Stack::row(0.0)
-        .gap_step(SpacingStep::Xxs)
-        .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
-        .surface(SemanticColorRole::Subtle)
-        .border(SemanticColorRole::BorderSoft, HAIRLINE)
-        .radius(RadiusTier::Full)
-        .with_layout(move |l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_wrap = if fill_width {
-                FlexWrap::NoWrap
-            } else {
-                FlexWrap::Wrap
-            };
-            if fill_width {
-                l.width = Some(LengthSpec::Fill);
-            }
-        });
+    let mut ctrl = SegmentedControl::new()
+        .size(ControlSize::Small)
+        .fill(fill_width)
+        .wrap(!fill_width);
     if fill_width {
-        track = track.width(LengthSpec::Fill);
+        let l = Arc::make_mut(&mut ctrl.style.layout);
+        l.width = Some(LengthSpec::Fill);
+        l.min_width = Some(LengthSpec::Px(0.0));
     }
 
-    view::widget(track)
+    view::widget(ctrl)
         .with(|row| {
             for item in items {
-                let mut btn = Button::new(item.label)
-                    .kind(if item.active {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Ghost
-                    })
-                    .size(ControlSize::Small);
+                let mut opt = SegmentedOption::new(item.label.clone()).with_selected(item.active);
                 if let Some(ic) = item.icon {
-                    btn = btn.icon(ic).icon_size(14.0);
-                }
-                if !item.active {
-                    btn.style.foreground = Some(SemanticColorRole::Muted);
-                }
-                {
-                    let l = Arc::make_mut(&mut btn.style.layout);
-                    l.height = Some(LengthSpec::Px(26.0));
-                    l.min_height = Some(LengthSpec::Px(26.0));
-                    l.white_space = WhiteSpaceSpec::Nowrap;
-                    if fill_width {
-                        l.flex_grow = Some(1.0);
-                        l.flex_basis = Some(LengthSpec::Px(0.0));
-                        l.min_width = Some(LengthSpec::Px(0.0));
-                    } else {
-                        l.flex_shrink = Some(0.0);
-                    }
+                    opt = opt.icon(ic);
                 }
                 let cb = item.on_select;
-                row.add(view::widget(btn).on_cx::<Activate>(move |_, _, cx| cb(cx)));
+                row.add(
+                    view::widget(opt)
+                        .selected(item.active)
+                        .on_cx::<SegmentedOptionChosen>(move |_, _, cx| cb(cx)),
+                );
             }
         })
         .into_any()
 }
 
-/// High-contrast full-pill filter button (`Primary` Highlight when selected, `Subtle` when idle).
+/// Selectable filter chip backed by NanaUI native `Chip` (restrained `Selected` vs `Subtle`).
 pub(crate) fn filter_pill(
     label: impl Into<String>,
     selected: bool,
-    on_click: impl Fn(&mut ViewContext<'_, Button>) + Send + 'static,
+    on_click: impl Fn(&mut ViewContext<'_, Chip>) + Send + 'static,
 ) -> view::AnyView {
-    let mut btn = Button::new(label.into())
-        .kind(if selected {
-            ButtonKind::Primary
-        } else {
-            ButtonKind::Subtle
-        })
+    let mut chip = Chip::new(label.into())
+        .selected(selected)
         .size(ControlSize::Small);
-    Arc::make_mut(&mut btn.style.layout).flex_shrink = Some(0.0);
-    view::widget(btn)
+    Arc::make_mut(&mut chip.style.layout).flex_shrink = Some(0.0);
+    view::widget(chip)
         .on_cx::<Activate>(move |_, _, cx| on_click(cx))
         .into_any()
 }
 
 /// Reactive state snapshot passed into the collapsible left navigation rail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NavSidebarSnapshot {
     pub route: Route,
     pub previous_route: Route,
@@ -251,11 +229,16 @@ pub(crate) struct NavSidebarSnapshot {
     pub active_dl_count: usize,
     pub today_schedule_count: usize,
     pub expanded: bool,
-    pub appearance: nana_ui::ThemeAppearance,
+    pub appearance: ThemeAppearance,
+    pub bangumi_connected: bool,
+    pub bangumi_assumed_logged_in: bool,
+    pub bangumi_sync_busy: bool,
+    pub bangumi_session_checking: bool,
+    pub bangumi_display_name: Option<String>,
 }
 
 impl NavSidebarSnapshot {
-    fn is_active(self, target: Route) -> bool {
+    fn is_active(&self, target: Route) -> bool {
         let effective = match self.route {
             Route::Watch(_) => match self.previous_route {
                 Route::Detail(_) => self.detail_return_route,
@@ -268,10 +251,11 @@ impl NavSidebarSnapshot {
     }
 }
 
-/// Builds Anineko's collapsible Left Navigation Rail:
-/// - Collapsed (`60px`): centered icon rail (`首页`, `放送日历`, `找番`, `本地库`, `缓存` with crimson
-///   badge, `搜索`) + bottom expand button & `设置`.
-/// - Expanded (`180px`): `SidebarFrame` + `SidebarRow` with full Chinese labels & badges.
+/// Builds Anineko's collapsible Left Navigation Rail inside NanaUI [`SidebarFrame`]:
+/// - Collapsed (`56px`): centered icon rail with brand emblem, routes, Search (`Ctrl+K`),
+///   Bangumi account, theme toggle, expand toggle, and Settings.
+/// - Expanded (`180px`): `SidebarFrame` + `SidebarRow(ControlSize::Small)` (`28px` rows per
+///   NanaUI `look.md`).
 pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
     if !snap.expanded {
         return build_collapsed_rail(snap);
@@ -279,8 +263,37 @@ pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
     build_expanded_sidebar(snap)
 }
 
+fn brand_emblem_thumb() -> view::AnyView {
+    let mut emblem_thumb = Thumbnail::new(APP_BRAND_SLOT)
+        .fit(ContentFit::Contain)
+        .label("Anineko");
+    emblem_thumb.style.background = None;
+    emblem_thumb.style.border = None;
+    emblem_thumb.style.radius = None;
+    let l = Arc::make_mut(&mut emblem_thumb.style.layout);
+    l.width = Some(LengthSpec::Px(24.0));
+    l.height = Some(LengthSpec::Px(24.0));
+    l.min_width = Some(LengthSpec::Px(24.0));
+    l.min_height = Some(LengthSpec::Px(24.0));
+    l.flex_shrink = Some(0.0);
+    view::widget(emblem_thumb).into_any()
+}
+
 fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
-    let top_items = view::widget(
+    let is_dark = snap.appearance == ThemeAppearance::Dark;
+    let top_brand = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Fill)
+            .padding_step(SpacingStep::Xxs, SpacingStep::Xs)
+            .with_layout(|l| {
+                l.justify_content = JustifySpec::Center;
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((brand_emblem_thumb(),));
+
+    let body_items = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Sm)
             .width(LengthSpec::Fill)
@@ -290,30 +303,51 @@ fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
             }),
     )
     .children((
-        rail_route_item("首页", HOME_ICON, Route::Tracking, snap, 0, false),
+        rail_route_item("首页", HOME_ICON, Route::Tracking, &snap, 0, false),
         rail_route_item(
             "放送日历",
             CALENDAR_ICON,
             Route::Schedule,
-            snap,
+            &snap,
             snap.today_schedule_count,
             false,
         ),
-        rail_route_item("找番", DISCOVER_ICON, Route::Discover, snap, 0, false),
-        rail_route_item("本地库", FOLDER_OPEN_ICON, Route::Library, snap, 0, false),
+        rail_route_item("找番", DISCOVER_ICON, Route::Discover, &snap, 0, false),
+        rail_route_item("本地库", FOLDER_OPEN_ICON, Route::Library, &snap, 0, false),
         rail_route_item(
             "缓存",
             DOWNLOAD_ICON,
             Route::Cache,
-            snap,
+            &snap,
             snap.active_dl_count,
             true,
         ),
+        rail_action_item("搜索番剧或指令 (Ctrl+K)", SEARCH_ICON, |cx| {
+            send_action(cx, AppAction::ToggleCommandPalette);
+        }),
     ));
+
+    let bangumi_tip = if snap.bangumi_connected {
+        format!(
+            "Bangumi · {}",
+            snap.bangumi_display_name.as_deref().unwrap_or("已连接")
+        )
+    } else if snap.bangumi_session_checking {
+        "Bangumi 验证凭据中…".into()
+    } else {
+        "登录 Bangumi".into()
+    };
+    let bangumi_dot_color = if snap.bangumi_connected {
+        Some(SemanticColorRole::Success)
+    } else if snap.bangumi_session_checking {
+        Some(SemanticColorRole::Accent)
+    } else {
+        None
+    };
 
     let footer_items = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingStep::Xs)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -322,33 +356,50 @@ fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
     )
     .children((
         view::widget(Divider::horizontal()),
+        rail_status_action_item(bangumi_tip, USERS_ICON, bangumi_dot_color, |cx| {
+            send_action(cx, AppAction::OpenBangumiAccountDialog);
+        }),
+        rail_action_item(
+            if is_dark {
+                "切换至浅色模式"
+            } else {
+                "切换至深色模式"
+            },
+            if is_dark { SUN_ICON } else { MOON_ICON },
+            |cx| {
+                cx.dispatch_program_all(UiMsg::ToggleThemeQuick);
+            },
+        ),
         rail_action_item("展开侧边栏", SIDEBAR_EXPAND_ICON, |cx| {
             send_action(cx, AppAction::ToggleSidebarExpanded);
         }),
-        rail_route_item("设置", SETTINGS_ICON, Route::Settings, snap, 0, false),
+        rail_route_item("设置", SETTINGS_ICON, Route::Settings, &snap, 0, false),
     ));
 
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Px(SIDEBAR_COLLAPSED_WIDTH))
-            .height(LengthSpec::Fill)
-            .padding_step(SpacingStep::Sm, SpacingStep::Md)
-            .with_layout(|l| {
-                l.min_width = Some(LengthSpec::Px(SIDEBAR_COLLAPSED_WIDTH));
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((top_items, footer_items))
-    .into_any()
+    let mut frame = SidebarFrame::new();
+    frame.style = NodeStyle::default()
+        .gap_step(SpacingStep::Md)
+        .padding_step(SpacingStep::Sm, SpacingStep::Md);
+    {
+        let l = Arc::make_mut(&mut frame.style.layout);
+        l.width = Some(LengthSpec::Px(SIDEBAR_COLLAPSED_WIDTH));
+        l.min_width = Some(LengthSpec::Px(SIDEBAR_COLLAPSED_WIDTH));
+        l.height = Some(LengthSpec::Fill);
+        l.flex_shrink = Some(0.0);
+    }
+
+    view::widget(frame)
+        .top(top_brand)
+        .body(body_items)
+        .footer(footer_items)
+        .into_any()
 }
 
 fn rail_route_item(
     label: &'static str,
     icon: Icon,
     target: Route,
-    snap: NavSidebarSnapshot,
+    snap: &NavSidebarSnapshot,
     badge_count: usize,
     crimson_badge: bool,
 ) -> view::AnyView {
@@ -362,51 +413,26 @@ fn rail_route_item(
         .size(ControlSize::Medium)
         .with_tooltip(label)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Md);
+    btn.style.radius = Some(RadiusTier::Sm);
     btn.style.foreground = Some(if active {
         SemanticColorRole::Text
     } else {
         SemanticColorRole::Muted
     });
     btn.style.background = active.then_some(SemanticColorRole::Raised);
-    btn.style.border = active.then_some(SemanticColorRole::BorderSoft);
+    btn.style.border = None;
     btn.style.interaction.hovered.foreground = Some(SemanticColorRole::Text);
     btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
-    {
-        let l = Arc::make_mut(&mut btn.style.layout);
-        l.width = Some(LengthSpec::Px(40.0));
-        l.height = Some(LengthSpec::Px(40.0));
-        l.min_width = Some(LengthSpec::Px(40.0));
-        l.min_height = Some(LengthSpec::Px(40.0));
-        l.border_width = Some(if active { HAIRLINE } else { 0.0 });
-    }
 
     let btn_view = view::widget(btn)
         .on_cx::<Activate>(move |_, _, cx| send_action(cx, AppAction::Navigate(target)));
 
     let mut children: Vec<view::AnyView> = vec![btn_view.into_any()];
 
-    if active {
-        let bar = view::widget(
-            Stack::column(0.0)
-                .width(LengthSpec::Px(3.0))
-                .height(LengthSpec::Px(18.0))
-                .radius(RadiusTier::Full)
-                .surface(SemanticColorRole::Accent)
-                .with_layout(|l| {
-                    l.position = PositionSpec::Absolute;
-                    l.offset_left = Some(LengthSpec::Px(-6.0));
-                    l.offset_top = Some(LengthSpec::Px(11.0));
-                    l.pointer_events = Some(PointerEventsSpec::None);
-                }),
-        );
-        children.push(bar.into_any());
-    }
-
     if badge_count > 0 && crimson_badge {
         let mut badge_num = on_media_text(
             badge_count.to_string(),
-            TypeRole::Meta,
+            TypeRole::Hint,
             TextWeight::Bold,
             Some(1),
         );
@@ -416,12 +442,10 @@ fn rail_route_item(
                 .padding_step(SpacingStep::Xs, SpacingStep::Xxs)
                 .radius(RadiusTier::Full)
                 .surface(SemanticColorRole::Danger)
-                .border(SemanticColorRole::BorderSoft, HAIRLINE)
                 .with_layout(|l| {
                     l.position = PositionSpec::Absolute;
-                    l.offset_right = Some(LengthSpec::Px(-2.0));
-                    l.offset_top = Some(LengthSpec::Px(-2.0));
-                    l.min_width = Some(LengthSpec::Px(17.0));
+                    l.offset_right = Some(LengthSpec::Px(-3.0));
+                    l.offset_top = Some(LengthSpec::Px(-3.0));
                     l.align_items = AlignSpec::Center;
                     l.justify_content = JustifySpec::Center;
                     l.pointer_events = Some(PointerEventsSpec::None);
@@ -431,48 +455,97 @@ fn rail_route_item(
         children.push(badge.into_any());
     }
 
-    view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Px(40.0))
-            .height(LengthSpec::Px(40.0))
-            .with_layout(|l| {
-                l.position = PositionSpec::Relative;
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    view::widget(Stack::row(0.0).with_layout(|l| {
+        l.position = PositionSpec::Relative;
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children(children)
     .into_any()
 }
 
 fn rail_action_item(
-    label: &'static str,
+    label: impl Into<String>,
     icon: Icon,
     on_click: impl Fn(&mut ViewContext<'_, IconButton>) + Send + 'static,
 ) -> view::AnyView {
-    let mut btn = IconButton::new(icon, label)
+    let tip = label.into();
+    let mut btn = IconButton::new(icon, tip.clone())
         .kind(ButtonKind::Ghost)
         .size(ControlSize::Medium)
-        .with_tooltip(label)
+        .with_tooltip(tip)
         .colors_from_style();
-    btn.style.radius = Some(RadiusTier::Md);
+    btn.style.radius = Some(RadiusTier::Sm);
     btn.style.foreground = Some(SemanticColorRole::Muted);
     btn.style.interaction.hovered.foreground = Some(SemanticColorRole::Text);
     btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
-    {
-        let l = Arc::make_mut(&mut btn.style.layout);
-        l.width = Some(LengthSpec::Px(40.0));
-        l.height = Some(LengthSpec::Px(40.0));
-        l.min_width = Some(LengthSpec::Px(40.0));
-        l.min_height = Some(LengthSpec::Px(40.0));
-    }
     view::widget(btn)
         .on_cx::<Activate>(move |_, _, cx| on_click(cx))
         .into_any()
 }
 
+fn rail_status_action_item(
+    label: String,
+    icon: Icon,
+    dot_color: Option<SemanticColorRole>,
+    on_click: impl Fn(&mut ViewContext<'_, IconButton>) + Send + 'static,
+) -> view::AnyView {
+    let btn = rail_action_item(label, icon, on_click);
+    let Some(color) = dot_color else {
+        return btn;
+    };
+    let dot = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(7.0))
+            .height(LengthSpec::Px(7.0))
+            .radius(RadiusTier::Full)
+            .surface(color)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_right = Some(LengthSpec::Px(2.0));
+                l.offset_top = Some(LengthSpec::Px(2.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+            }),
+    );
+    view::widget(Stack::row(0.0).with_layout(|l| {
+        l.position = PositionSpec::Relative;
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((btn, dot))
+    .into_any()
+}
+
 fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
+    let is_dark = snap.appearance == ThemeAppearance::Dark;
+    let mut wordmark = styled_text("Anineko", TypeRole::CardTitle, TextWeight::Bold, None, Some(1));
+    Arc::make_mut(&mut wordmark.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+    let top_brand = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Xs, SpacingStep::Xs)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((brand_emblem_thumb(), view::widget(wordmark)));
+
+    let search_row = view::widget(
+        SidebarRow::new("搜索")
+            .state(SidebarRowState::Idle)
+            .size(ControlSize::Small),
+    )
+    .leading(view::widget(SidebarRowIcon::new(SEARCH_ICON)))
+    .trailing(nana_ui::runtime::view::chord("Ctrl+K"))
+    .on_cx::<Activate>(|_, _, cx| {
+        send_action(cx, AppAction::ToggleCommandPalette);
+    })
+    .into_any();
+
     let top_group = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
@@ -483,30 +556,77 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
             }),
     )
     .children((
-        nav_sidebar_item("首页", HOME_ICON, Route::Tracking, snap, 0, false),
+        nav_sidebar_item("首页", HOME_ICON, Route::Tracking, &snap, 0, false),
         nav_sidebar_item(
             "放送日历",
             CALENDAR_ICON,
             Route::Schedule,
-            snap,
+            &snap,
             snap.today_schedule_count,
             false,
         ),
-        nav_sidebar_item("找番", DISCOVER_ICON, Route::Discover, snap, 0, false),
-        nav_sidebar_item("本地库", FOLDER_OPEN_ICON, Route::Library, snap, 0, false),
+        nav_sidebar_item("找番", DISCOVER_ICON, Route::Discover, &snap, 0, false),
+        nav_sidebar_item("本地库", FOLDER_OPEN_ICON, Route::Library, &snap, 0, false),
         nav_sidebar_item(
             "缓存",
             DOWNLOAD_ICON,
             Route::Cache,
-            snap,
+            &snap,
             snap.active_dl_count,
             true,
         ),
+        search_row,
     ));
+
+    let bangumi_label = if snap.bangumi_connected {
+        snap.bangumi_display_name
+            .clone()
+            .unwrap_or_else(|| "Bangumi".to_owned())
+    } else if snap.bangumi_session_checking {
+        "验证凭据…".to_owned()
+    } else {
+        "登录 Bangumi".to_owned()
+    };
+    let bangumi_row = {
+        let mut r = view::widget(
+            SidebarRow::new(bangumi_label)
+                .state(if snap.bangumi_assumed_logged_in {
+                    SidebarRowState::Active
+                } else {
+                    SidebarRowState::Idle
+                })
+                .size(ControlSize::Small),
+        )
+        .leading(view::widget(SidebarRowIcon::new(USERS_ICON)));
+        if snap.bangumi_connected {
+            r = r.trailing(status_dot(SemanticColorRole::Success));
+        } else if snap.bangumi_session_checking {
+            r = r.trailing(status_dot(SemanticColorRole::Accent));
+        }
+        r.on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::OpenBangumiAccountDialog);
+        })
+        .into_any()
+    };
+
+    let theme_row = view::widget(
+        SidebarRow::new(if is_dark { "浅色主题" } else { "深色主题" })
+            .state(SidebarRowState::Idle)
+            .size(ControlSize::Small),
+    )
+    .leading(view::widget(SidebarRowIcon::new(if is_dark {
+        SUN_ICON
+    } else {
+        MOON_ICON
+    })))
+    .on_cx::<Activate>(|_, _, cx| {
+        cx.dispatch_program_all(UiMsg::ToggleThemeQuick);
+    })
+    .into_any();
 
     let collapse_row = SidebarRow::new("收起侧栏")
         .state(SidebarRowState::Idle)
-        .size(ControlSize::Medium);
+        .size(ControlSize::Small);
     let collapse_item = view::widget(collapse_row)
         .leading(view::widget(SidebarRowIcon::new(SIDEBAR_COLLAPSE_ICON)))
         .on_cx::<Activate>(|_, _, cx| {
@@ -525,14 +645,16 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
     )
     .children((
         view::widget(Divider::horizontal()),
+        bangumi_row,
+        theme_row,
         collapse_item,
-        nav_sidebar_item("设置", SETTINGS_ICON, Route::Settings, snap, 0, false),
+        nav_sidebar_item("设置", SETTINGS_ICON, Route::Settings, &snap, 0, false),
     ));
 
     let mut frame = SidebarFrame::new();
     frame.style = NodeStyle::default()
         .gap_step(SpacingRole::Attach)
-        .padding_step(SpacingStep::Md, SpacingStep::Sm);
+        .padding_step(SpacingStep::Md, SpacingStep::Md);
     {
         let l = Arc::make_mut(&mut frame.style.layout);
         l.width = Some(LengthSpec::Px(SIDEBAR_EXPANDED_WIDTH));
@@ -542,6 +664,7 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
     }
 
     view::widget(frame)
+        .top(top_brand)
         .body(top_group)
         .footer(footer_group)
         .into_any()
@@ -551,7 +674,7 @@ fn nav_sidebar_item(
     label: &'static str,
     icon: Icon,
     target: Route,
-    snap: NavSidebarSnapshot,
+    snap: &NavSidebarSnapshot,
     badge_count: usize,
     crimson_badge: bool,
 ) -> view::AnyView {
@@ -562,8 +685,8 @@ fn nav_sidebar_item(
         } else {
             SidebarRowState::Idle
         })
-        .size(ControlSize::Medium);
-    row.style.radius = Some(RadiusTier::Md);
+        .size(ControlSize::Small);
+    row.style.radius = Some(RadiusTier::Sm);
     if active {
         row.style.foreground = Some(SemanticColorRole::Text);
     }
@@ -584,7 +707,6 @@ fn nav_sidebar_item(
                     .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
                     .radius(RadiusTier::Full)
                     .surface(SemanticColorRole::Raised)
-                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
                     .with_layout(|l| {
                         l.align_items = AlignSpec::Center;
                         l.justify_content = JustifySpec::Center;

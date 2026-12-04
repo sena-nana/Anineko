@@ -31,24 +31,24 @@ use crate::capsule::{
     surface_card,
 };
 use crate::design::{
-    FOLDER_OPEN_ICON, HAIRLINE, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
-    VIDEO_ICON, apply_badge_dark_scrim_style, apply_media_emerald_badge_style,
-    apply_media_scrim_style, meta_text, muted_text, on_media_text, primary_button, quiet_badge,
+    FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
+    VIDEO_ICON, apply_badge_dark_scrim_style, apply_media_emerald_badge_style, meta_text,
+    muted_text, on_media_text, poster_bottom_scrim, primary_button, quiet_badge,
     secondary_button, styled_text,
 };
 use crate::textures::poster_slot;
 use crate::views::{
-    POSTER_GAP_X, POSTER_GAP_Y, POSTER_GRID_COLS, poster_art_frame, poster_hit_button, poster_rows,
-    poster_title_hit_button, send_action,
+    POSTER_GAP_X, POSTER_GAP_Y, page_bottom_padding, poster_art_frame, poster_cols_for_width,
+    poster_hit_button, poster_rows, poster_title_hit_button, send_action, titlebar_clearance,
 };
 
-pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
+pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let top_bar = build_top_bar(app);
     let user_dirs_strip = build_user_dirs_strip(app);
-    let kpi_strip = build_kpi_strip(app);
 
     let groups = app.filtered_local_library_groups();
     let files = app.filtered_local_media_items();
+    let cols = poster_cols_for_width(content_width);
 
     let content: view::AnyView = if groups.is_empty() {
         build_empty_state(app)
@@ -56,7 +56,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         match app.library_view_mode {
             LocalLibraryViewMode::PosterGrid => {
                 let tiles = groups.iter().map(local_poster_tile).collect();
-                poster_rows(tiles, POSTER_GRID_COLS, POSTER_GAP_X, POSTER_GAP_Y)
+                poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
             }
             LocalLibraryViewMode::FileList => build_file_list(&files),
         }
@@ -65,15 +65,15 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let body = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Lg)
-            .padding_step(SpacingStep::Page, SpacingStep::Md)
+            .padding_step(SpacingStep::Page, SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));
-                l.padding_bottom = Some(LengthSpec::Px(28.0));
+                page_bottom_padding(l);
             }),
     )
-    .children((kpi_strip, content));
+    .children((content,));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("本地库列表");
     {
@@ -96,6 +96,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }),
     )
     .with(|root| {
+        root.add(titlebar_clearance());
         root.add(top_bar);
         if let Some(strip) = user_dirs_strip {
             root.add(strip);
@@ -154,6 +155,32 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
         },
     ]);
 
+    let kpi = app.library_kpi_summary();
+    let summary_text = format!(
+        "{} 部 · {} · {} 目录",
+        app.local_library_group_count(LocalLibraryFilter::All),
+        format_bytes(kpi.total_bytes),
+        kpi.watched_dirs_count
+    );
+    let mut kpi_txt = muted_text(summary_text);
+    {
+        let l = Arc::make_mut(&mut kpi_txt.style.layout);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+        l.flex_shrink = Some(0.0);
+    }
+
+    let left_group = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_grow = Some(1.0);
+            }),
+    )
+    .children((filter_tabs, view::widget(kpi_txt)));
+
     let right_controls = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingRole::Cluster)
@@ -183,7 +210,7 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((filter_tabs, right_controls))
+    .children((left_group, right_controls))
     .into_any()
 }
 
@@ -226,56 +253,6 @@ fn build_user_dirs_strip(app: &AninekoApp) -> Option<view::AnyView> {
     Some(strip)
 }
 
-fn build_kpi_strip(app: &AninekoApp) -> view::AnyView {
-    let kpi = app.library_kpi_summary();
-    let metrics = [
-        ("总占用空间", format_bytes(kpi.total_bytes)),
-        ("视频文件", format!("{} 个", kpi.file_count)),
-        ("监听目录", format!("{} 个", kpi.watched_dirs_count)),
-    ];
-
-    let strip = Stack::row(0.0)
-        .gap_step(SpacingStep::Lg)
-        .padding_step(SpacingStep::Md, SpacingStep::Sm)
-        .width(LengthSpec::Fill)
-        .surface(SemanticColorRole::Surface)
-        .border(SemanticColorRole::BorderSoft, HAIRLINE)
-        .radius(RadiusTier::Md)
-        .with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_wrap = FlexWrap::Wrap;
-            l.min_width = Some(LengthSpec::Px(0.0));
-            l.flex_shrink = Some(0.0);
-        });
-
-    view::widget(strip)
-        .with(|row| {
-            for (idx, (label, value)) in metrics.iter().enumerate() {
-                if idx > 0 {
-                    row.add(view::widget(muted_text("·")));
-                }
-                row.add(
-                    view::widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Xs)
-                            .with_layout(|l| l.align_items = AlignSpec::Center),
-                    )
-                    .children((
-                        view::widget(muted_text(*label)),
-                        view::widget(styled_text(
-                            value.clone(),
-                            TypeRole::Body,
-                            TextWeight::Bold,
-                            None,
-                            Some(1),
-                        )),
-                    )),
-                );
-            }
-        })
-        .into_any()
-}
-
 fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     let first_ep = group.episodes.first();
     let play_subject_id = group.subject_id;
@@ -291,10 +268,12 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
             .label(group.title.as_str());
         {
             let layout = Arc::make_mut(&mut thumb.style.layout);
-            layout.width = Some(LengthSpec::Fill);
-            layout.height = Some(LengthSpec::Fill);
-            layout.min_width = Some(LengthSpec::Px(0.0));
-            layout.min_height = Some(LengthSpec::Px(0.0));
+            layout.position = PositionSpec::Absolute;
+            layout.offset_left = Some(LengthSpec::Px(0.0));
+            layout.offset_top = Some(LengthSpec::Px(0.0));
+            layout.width = Some(LengthSpec::Percent(100.0));
+            layout.height = Some(LengthSpec::Percent(100.0));
+            layout.pointer_events = Some(PointerEventsSpec::None);
             thumb.style.radius = Some(RadiusTier::Lg);
         }
         view::widget(thumb).into_any()
@@ -316,10 +295,14 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
             Stack::column(0.0)
                 .gap_step(SpacingStep::Md)
                 .padding_step(SpacingStep::Lg, SpacingStep::Lg)
-                .width(LengthSpec::Fill)
-                .height(LengthSpec::Fill)
                 .surface(SemanticColorRole::Surface)
                 .with_layout(|l| {
+                    l.position = PositionSpec::Absolute;
+                    l.offset_left = Some(LengthSpec::Px(0.0));
+                    l.offset_top = Some(LengthSpec::Px(0.0));
+                    l.width = Some(LengthSpec::Percent(100.0));
+                    l.height = Some(LengthSpec::Percent(100.0));
+                    l.pointer_events = Some(PointerEventsSpec::None);
                     l.align_items = AlignSpec::Center;
                     l.justify_content = JustifySpec::Center;
                 }),
@@ -385,7 +368,7 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         }
     };
 
-    // Bottom-left episode count & total size pill (`N 话 · 1.25 GiB`)
+    // Clean bottom-left text label over poster_bottom_scrim (`N 话 · 1.25 GiB`)
     let mut bottom_text = on_media_text(
         format!(
             "{} 话 · {}",
@@ -397,17 +380,16 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         Some(1),
     );
     Arc::make_mut(&mut bottom_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-    let bottom_stack = Stack::row(0.0)
-        .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
-        .radius(RadiusTier::Full)
-        .with_layout(|l| {
-            l.position = PositionSpec::Absolute;
-            l.offset_bottom = Some(LengthSpec::Px(8.0));
-            l.offset_left = Some(LengthSpec::Px(8.0));
-            l.pointer_events = Some(PointerEventsSpec::None);
-            apply_media_scrim_style(l, 0.80, 0.16);
-        });
-    let bottom_pill = view::widget(bottom_stack).children((view::widget(bottom_text),));
+    let bottom_label = view::widget(
+        Stack::row(0.0)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_bottom = Some(LengthSpec::Px(8.0));
+                l.offset_left = Some(LengthSpec::Px(10.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+            }),
+    )
+    .children((view::widget(bottom_text),));
 
     let poster_hit = poster_hit_button(format!("打开 {}", group.title));
 
@@ -416,8 +398,9 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
 
     let art_box = poster_art_frame(|box_el| {
         box_el.add(art_layer);
+        box_el.add(poster_bottom_scrim());
         box_el.add(origin_badge);
-        box_el.add(bottom_pill);
+        box_el.add(bottom_label);
         box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
             if let Some(sid) = play_subject_id {
                 send_action(cx, AppAction::OpenAnimeDetail(sid));
@@ -612,7 +595,7 @@ fn build_file_list(files: &[&LocalMediaItem]) -> view::AnyView {
                 .children((
                     view::widget(size_text),
                     view::widget(path_text),
-                    view::widget(primary_button("播放", ControlSize::Small).icon(PLAY_ICON))
+                    view::widget(secondary_button("播放", ControlSize::Small).icon(PLAY_ICON))
                         .on_cx::<Activate>(move |_, _, cx| {
                             send_action(
                                 cx,

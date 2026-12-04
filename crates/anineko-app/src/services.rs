@@ -246,6 +246,9 @@ pub trait AppServiceHooks: Send + Sync {
     /// Disconnects the Bangumi account and clears persisted credentials.
     fn on_bangumi_disconnect(&self) {}
 
+    /// Ensures `subject` is seeded into the tracker's offline cache before queuing a mutation.
+    fn ensure_cached_subject(&self, _subject: &BangumiSubject) {}
+
     /// Syncs a Bangumi 5-state collection update.
     fn on_collection_updated(&self, _subject_id: u64, _status: CollectionStatus) {}
 

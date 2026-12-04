@@ -1,75 +1,48 @@
-# NanaDesign v2 — Obsidian Cinema × Halo Capsule Visual Language
+# Anineko NanaDesign v3 Design Specification
 
-> Anineko Desktop visual design system & NanaUI token mapping, iterated referencing Seanime (`https://seanime.app`) while retaining NanaDesign continuous-curvature capsule geometry, Anineko restrained sky-blue identity (`#74BCFF` / `#98D0FF`), and Windows 11 native desktop transparency.
+Anineko combines **NanaUI**'s native semantic token system, crisp geometry, and built-in controls with **Seanime**'s atmospheric full-bleed anime proportions across all 8 desktop views.
 
----
+## 1. Frameless Window Shell & Navigation Rail
 
-## 1. Core Principles
+- **Full-Bleed Workspace (`y = 0`)**: The left navigation rail (`SidebarFrame`) and right main stage start directly at `y = 0` with no permanent `44px` top header bar cutting off Hero banners.
+- **Floating `AppTitleBar`**: A transparent `36px` `AppTitleBar` (`transparent(true)`, `controls_capsule(false)`) floats in an `Absolute` overlay over the top of the right stage:
+  - `.over_media(true)` on Hero routes (`Tracking` when the Hero section is visible at top, `Discover::Featured`, `Detail`), switching window control icons (`—`, `□`, `×`) cleanly to `SemanticColorRole::OnMedia` in both Dark and Light themes.
+  - `.over_media(false)` on non-Hero routes (`Schedule`, `Discover::Seasonal/Index`, `Library`, `Cache`, `Settings`, `Watch`), which reserve top space via `views::titlebar_clearance()` (`36px`).
+  - Only `Detail` and `Watch` populate the leading titlebar slot with a compact `← 返回` button + active anime title.
+- **Collapsible Left `SidebarFrame` (`56px` / `180px`)**: Built directly with NanaUI `SidebarFrame` + `SidebarRow` (`ControlSize::Small`) in both collapsed rail (`56px`) and expanded (`180px`) modes:
+  - Top: App brand mark (`Anineko` in expanded mode) + 5 primary route tabs (`首页`, `放送日历`, `找番`, `本地库`, `缓存` with live transfer badge) + Search trigger (`搜索 · Ctrl+K` opening `CommandPalette`).
+  - Footer: Bangumi account status/sync trigger, Dark/Light appearance toggle, Expand/Collapse rail toggle, and `设置`.
 
-1. **Obsidian Cinema Canvas & Flat Borders**
-   - Dark mode adopts Seanime's deep zinc obsidian scale (`#09090B` canvas, `#111114` flat bordered card surface, `#18181C` raised controls) with crisp `1px` `BorderSoft` outlines (`#202026`).
-   - Light mode adopts matching **Editorial Zinc Light** (`#FAFAFB` canvas, `#FFFFFF` elevated cards, `#F4F4F6` subtle rows, `#E4E4EA` crisp hairlines).
-   - High-contrast active selection pills follow Seanime: `#FAFAFA` pill + `#09090B` ink in Dark mode; `#18181B` pill + `#FAFAFA` ink in Light mode (`SemanticColorRole::Highlight` / `HighlightText`).
-2. **Restrained Brand Accent & Semantic Discipline**
-   - Retained Anineko sky-blue accent (`#74BCFF` in Dark, `#0969C6` in Light) reserved strictly for primary Play / Sync CTAs, buffering/progress indicators, today's schedule focus, and active playback state.
-   - WCAG AA (`>= 4.5:1` text/label on Surface, Subtle, Card, Selection, Header, and `>= 1.5x` hierarchy between Label & Detail) is verified by `theme::tests::palettes_satisfy_wcag_aa_and_nanaui_hierarchy_in_both_modes`.
-3. **Continuous Geometry & Protective Guardrails**
-   - `CurveStyle::Superellipse(1.35)` across cards, posters, thumbnails, and dialogs; `DEFAULT_RADIUS_LG = 14.0`; `RadiusTier::Full` capsules via `ShapeRecipe` on buttons, icon buttons, tags, segmented controls, tabs, and badges.
-   - Poster hit guardrail (`poster_hit_button`): `hovered.background == None` and `hovered.background_mix == None`, surfacing only a crisp `Accent` rim border on hover/focus so cover art is never veiled by solid blue masks.
-   - Zero ad-hoc `paint_rgba` on non-media UI surfaces; all non-media UI chrome uses `SemanticColorRole` tokens (`apply_media_scrim_style` / `apply_badge_dark_scrim_style` / `apply_hero_scrim_style` / `apply_media_poster_border_style` / `apply_media_progress_track_style` are scoped strictly to media overlays).
-4. **Windows 11 Material Chrome**
-   - Supports `WindowMaterialPreference::{Mica, Acrylic, Solid}` (default `Mica` on Windows 11 with transparent `Header` + `AppTitleBar(controls_capsule = false)`).
+## 2. Semantic Palette, Typography & Shape Tokens
 
----
+- **Obsidian Dark (`#09090B`) & Editorial Zinc Light (`#FAFAFB`)**: Defined in `crates/anineko-desktop/src/theme.rs` with WCAG AA verified pairs (`palettes_satisfy_wcag_aa_and_nanaui_hierarchy_in_both_modes`).
+- **Primary Brand CTA Discipline**: `ButtonKind::Primary` renders `AccentText` on `Accent` (`#2563EB` Light / `#38BDF8` Dark), reserved strictly for **1 Primary CTA per screen**; secondary row/toolbar actions use `ButtonKind::Secondary`, `ButtonKind::Subtle`, or `ButtonKind::Selected`.
+- **Steep Editorial Type Scale**: `Display = 34px`, `Title = 24px`, `Heading = 20px`, `Section = 18px`, `CardTitle = 15px`, `Body = 13px`, `Meta = 12px`, `Micro = 11px`.
+- **Refined Geometry (`ShapeRecipe`)**: `RadiusTier::Sm` (`6px`) for `button`, `icon_button`, `field`, `select`, `segmented`, `tab`, `menu_row`, `radio_row`, and `tree_row`; `RadiusTier::Md` (`10px`) for `list_item`; `RadiusTier::Lg` (`12px`) for media cards/thumbnails; `RadiusTier::Full` for badges/tags.
+- **Surface Cards**: `capsule::surface_card` renders borderless `CardKind::Surface` (`ElevationRole::Surface`); `capsule::framed_surface_card` adds a hairline `BorderSoft` frame only for structured tables and inspectors (`Cache` table & bottom inspector).
 
-## 2. Token Palette Summary
+## 3. Native NanaUI Controls & Theme-Aware Media Scrims
 
-| Token Role | Obsidian Dark (`#09090B`) | Editorial Zinc Light (`#FAFAFB`) | Usage |
-| :--- | :--- | :--- | :--- |
-| `Background` | `#09090B` | `#FAFAFB` | Main workspace viewport canvas |
-| `Surface` | `#111114` | `#FFFFFF` | Cards, group containers, inputs |
-| `Subtle` | `#141418` | `#F4F4F6` | Nested rows, secondary pills, KPI strips |
-| `BorderSoft` | `#202026` | `#E4E4EA` | Default `1px` hairline card/separator stroke |
-| `Highlight` / `HighlightText` | `#FAFAFA` / `#09090B` | `#18181B` / `#FAFAFA` | Active capsule tabs, filter pills, Primary CTA |
-| `Selected` / `SelectedHover` | `#1D2736` / `#253245` | `#E6EFFA` / `#D7E7FA` | Selected table/list rows, connected account pill |
-| `Accent` / `AccentOnSoft` | `#74BCFF` / `#B8DFFF` | `#0969C6` / `#074B91` | Progress fills, focus rings, sky-blue emphasis |
-| `Danger` | `#FB7B7B` (badge `Surface`) | `#C81E3A` (badge `Surface`) | Unwatched/download count pill, destructive confirm |
+- **Tabs & Filter Chips**: `capsule::capsule_tab_bar` / `capsule_tab_bar_fill` use NanaUI `SegmentedControl` + `SegmentedOption` (`ControlSize::Small`); `capsule::filter_pill` uses NanaUI `Chip::new(...).selected(...)`; secondary detail actions (`Detail`) consolidate into NanaUI `ActionMenu` + `ActionMenuItem`.
+- **Hero Artwork & `css!` Blending**:
+  - `BannerImageLoader` (`cover_loader.rs`) resolves horizontal AniList `bannerImage` URLs over the configured HTTP proxy with `banner_cache/` disk persistence and 7-day `.miss` negative caching (strictly disabled under `--offline`).
+  - `textures::render_atmospheric_backdrop` produces a crisp `960×540` upper-biased 16:9 crop (`0.84` exposure, zero blur/baked fade) when no separate horizontal banner is loaded.
+  - `design.rs` applies layered NanaUI `css!` overlays: `hero_top_scrim()`, `hero_left_scrim()`, `hero_bottom_fade()` (`30%`-height `mask-image: linear-gradient(...)` over `SemanticColorRole::Background` so Hero edges dissolve seamlessly into both `#09090B` Dark and `#FAFAFB` Light), `poster_bottom_scrim()`, and `calendar_artwork_scrim()`.
 
----
+## 4. Responsive Layouts Across All 8 Views
 
-## 3. Window Chrome & Navigation (`shell.rs` + `capsule.rs`)
+- **`Tracking` (首页 / 我的追番)**: Full-bleed `400px` Hero at `y = 0` (`show_mini_poster = false`, 1 Primary CTA, carousel dots + `‹`/`›` arrows), 3-column (2/3/4 responsive) `16:9` `aspect_ratio` Continue Watching thumbnails (`2px` bottom `Accent` track, zero permanent play circle/corner pills, 2-line clean captions), and responsive `poster_cols_for_width(content_width)` `2:3` `aspect_ratio` poster walls (`16px × 22px` gaps).
+- **`Discover` (找番)**: Full-bleed `380px` Spotlight Hero (`show_mini_poster = true`) fading cleanly into the `SegmentedControl` view switcher, responsive `2:3` poster shelves, `SegmentedControl` quick seasons, and genre `Chip` filters.
+- **`Detail` (番剧详情)**: Full-bleed `340px` Hero at `y = 0` with `2:3` poster, `Display` title, metadata row, 5-state collection pills, single `Primary` play CTA + `批量缓存未看集` + `ActionMenu` (`更多操作`), borderless synopsis card, and full-card clickable `2–3` column episode cards.
+- **`Schedule` (放送日历)**: Header with today pill + `SegmentedControl` (`全部放送` / `仅看在追`), and a 7-column Seanime-style calendar where days with entries fill with `backdrop` + `calendar_artwork_scrim()` and full-width single-line clickable rows (`Today` marked by an `Accent` pill + `3px` top bar).
+- **`Library` (本地库)**: Consolidated single header row merging filter tabs, inline `N 部 · X GiB · M 目录` summary, single `Primary` `+ 添加本地目录`, `重新扫描`, and grid/list switcher; dismissible directory `Chip`s; responsive `2:3` `aspect_ratio` local poster tiles.
+- **`Cache`, `Watch`, `Settings`**: `Cache` pairs `titlebar_clearance()` with `framed_surface_card` table/inspector + single `Primary` CTA; `Watch` removes outer stage borders around the `16:9` cinema stage and uses `ButtonKind::Selected`/`Subtle` in overlay panels; `Settings` adds `titlebar_clearance()` above the centered `900px` `SettingsGroup` rail with a single bottom `Primary` save button.
 
-- **Top Titlebar (`44px` band wrapping `AppTitleBar`)**:
-  - Left: Brand emblem + `"Anineko"` wordmark on primary routes; `← 返回` capsule pill + anime title on `Route::Detail` and `Route::Watch`.
-  - Center: Streamlined `340px` search & command trigger pill (`搜索番剧或指令…  Ctrl+K`) opening `CommandPalette` (replacing the wide persistent text field).
-  - Right: Bangumi account status pill + Dark/Light toggle button + native OS window buttons.
-- **Collapsible Left Sidebar (`AppSettings::sidebar_expanded`)**:
-  - **Default Collapsed Rail (`60px`)**: Compact icon buttons with unread/active badges (watching/schedule badge, active downloads badge) and an expand toggle (`SIDEBAR_EXPAND_ICON`).
-  - **Expanded Mode (`180px`)**: Official NanaUI `SidebarFrame` + `SidebarRow` across `首页` / `新番周历` / `发现找番` / `本地库` / `下载缓存` / `系统设置` plus a collapse toggle (`SIDEBAR_COLLAPSE_ICON`).
+## 5. Theme Hardcoding Audit Baseline
 
----
+Audited via `g:\NanaUI\scripts\audit-theme-hardcoding.py --check docs/design/theme-hardcoding-baseline.json` (total reduced from `328` to `283` across `crates/anineko-desktop/src`):
 
-## 4. Information Architecture & Page Surfaces
-
-1. **Modular Home Dashboard (`Route::Tracking`) + `HomeLayoutDialog`**:
-   - Driven by ordered `AppSettings::home_sections` (`HomeSectionConfig { kind, visible }`) configurable via `首页布局` (`HomeLayoutDialog` with ↑/↓ reordering, visibility switches, and `恢复默认`):
-     - `Hero`: Top spotlight carousel with blurred atmospheric backdrop (`backdrop:{id}`), synopsis, episode progress, Watch/Detail CTAs, Bangumi sync & layout triggers.
-     - `ContinueWatching`: 4-column `16:9` blurred resume cards (`第 N 话 · 进度条`) launching straight into `Route::Watch`.
-     - `TrackingGrid`: Bangumi 5-state pill bar (`想看/在看/看过/搁置/抛弃`), `观看历史` drawer toggle, `海报名墙 / 列表` switcher, and 6-column poster grid.
-     - `TodaySchedule`: Horizontal 6-column preview strip of today's broadcast anime with `"完整周历 →"` shortcut.
-     - `LocalLibraryQuick`: Optional 6-column quick grid of cached/local matched anime.
-2. **6-Column Poster Wall & Local Atmospheric Backdrops (`views/mod.rs` + `textures.rs`)**:
-   - `POSTER_GRID_COLS = 6`, `POSTER_GAP_X = 14.0`, `POSTER_GAP_Y = 18.0`, `POSTER_FRAME_HEIGHT = 256.0`.
-   - Understated dark scrim corner badges (`rgba(9, 9, 11, 0.78)` + subtle white hairline): bottom-left episode progress (`6/12` / `24 话`), bottom-right `★ score`; tracking crimson pill for unwatched catch-up.
-   - Clicking any poster opens `Route::Detail(subject_id)`.
-   - Zero-external-network local `backdrop:{subject_id}` (`320×180`) synthesized in `textures.rs` from decoded Bangumi covers (upper-biased 16:9 crop + 2-pass blur + obsidian edge vignette) under dual VRAM LRU budgeting.
-3. **Standalone Detail Page (`Route::Detail(SubjectId)`)**:
-   - Atmospheric `backdrop:{id}` Hero Header (`280px`), `152×220` overlapping cover, score/rank/metadata pills, primary `"继续观看 / 立即播放"`, Bangumi 5-state collection pills, batch cache / +1 签到 / 转入永久库 / RSS 追更 CTAs, synopsis & clickable genre tags card, plus `选集` (`卡片`/`列表`/`格子`) and `数据源` tabs.
-4. **Pure Cinema Stage (`Route::Watch(SubjectId)`)**:
-   - Maximized 16:9 stage only (zero permanent bottom metadata or side drawer; `GoBack` returns `Watch -> Detail -> Origin`).
-   - Top floating pill displays title, episode, speed & resolution badges; bottom floating transport capsule embeds progress scrubber, play/pause/step, volume, viewport mode (`正常/影院/置顶小窗/全屏`), and floating overlay popovers (`WatchOverlayPanel`: `选集` / `数据源` / `倍速` / `音轨·字幕` / `设置`) pinned cleanly above the control bar.
-5. **7-Column Weekly Calendar (`Route::Schedule`)**:
-   - Promoted to a top-level sidebar route below Home; `Mon`–`Sun` 7-column grid highlighting `今日` with sky-blue accent border, `"全部放送 / 仅看在追"` filter pill, and compact poster cards opening `Route::Detail`.
-6. **Streamlined Discover (`Route::Discover`) & Local Library KPIs (`Route::Library`)**:
-   - `Discover` streamlined to 3 tabs (`精选推荐` with Spotlight Hero + 6-col curated shelves, `按季度`, `分类索引`) plus a `"放送日历 →"` button.
-   - `Library` adds a 6-column KPI summary strip (`本地动画总数 / 总集数 / 文件大小 / 分辨率统计 / 已关联 Bangumi / 监控目录`), 6-column poster grid, understated `已缓存` dark scrim badge, and click-to-Detail navigation for Bangumi-matched groups.
+- `color_literal`: `78` (`66` palette entries in `theme.rs` + `12` RGBA stops across the 5 `css!` media scrim/fade gradients in `design.rs`)
+- `pixel_length`: `154` (down from `206` via `SpacingStep`, `ThemeToken::Space`, `ControlSize`, and `aspect_ratio`)
+- `design_number`: `36` (down from `42`)
+- `motion`: `14`

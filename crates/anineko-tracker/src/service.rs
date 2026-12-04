@@ -25,6 +25,17 @@ use crate::{BangumiTracker, TrackerError};
 /// Schema version for persisted [`TrackerCache`] files.
 pub const TRACKER_CACHE_SCHEMA_VERSION: u32 = 1;
 
+/// Detailed result returned by [`TrackerService::restore_saved_session_status`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionRestoreOutcome {
+    Missing,
+    Verified(BangumiAccountConfig),
+    OfflineCached {
+        account: BangumiAccountConfig,
+        reason: String,
+    },
+}
+
 /// Debounce window for coalescing rapid read-caching disk flushes.
 const CACHE_SAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
 
@@ -196,6 +207,53 @@ impl TrackerService {
     #[must_use]
     pub fn cache_path(&self) -> &Path {
         &self.cache_path
+    }
+
+    /// Returns cached startup catalog, schedule, and optional authenticated Bangumi account so
+    /// both logged-in and logged-out launches can render cached Discover/Schedule data immediately.
+    #[must_use]
+    pub fn cached_startup_state(
+        &self,
+    ) -> Option<(BangumiAccountConfig, Vec<BangumiSubject>, Vec<ScheduleDay>)> {
+        let guard = self.state.read().ok()?;
+        if guard.cache.subjects.is_empty() && guard.cache.calendar.is_empty() {
+            return None;
+        }
+        let authenticated = guard.client.has_token() && guard.cache.account.connected;
+        let account = if authenticated {
+            guard.cache.account.clone()
+        } else {
+            BangumiAccountConfig::default()
+        };
+        let subjects = guard
+            .cache
+            .subjects
+            .values()
+            .cloned()
+            .map(|mut sub| {
+                if !authenticated {
+                    sub.collection = None;
+                }
+                sub
+            })
+            .collect();
+        Some((
+            account,
+            subjects,
+            calendar_to_schedule_days(&guard.cache.calendar),
+        ))
+    }
+
+    /// Inserts `subject` into the local tracker cache if not yet present so offline check-ins
+    /// for items originating from local tracking can enter the pending sync queue cleanly.
+    pub fn cache_subject_if_missing(&self, subject: BangumiSubject) {
+        let Ok(mut guard) = self.state.write() else {
+            return;
+        };
+        if !guard.cache.subjects.contains_key(&subject.id) {
+            guard.cache.subjects.insert(subject.id, subject);
+            guard.cache_dirty = true;
+        }
     }
 
     /// Returns cached authenticated Bangumi account, subjects, and schedule so startup
@@ -427,7 +485,21 @@ impl TrackerService {
     ///   - On `TrackerError::Unauthorized` (revoked/expired token), disconnects cleanly and returns
     ///     `Err(TrackerError::Unauthorized)`.
     ///   - On transient network errors, retains the cached account profile and returns `Ok(Some(_))`.
+    /// Detailed result of restoring a saved Bangumi session.
+    ///
+    /// Distinguishes an online-verified token (`Verified`), a missing credential (`Missing`),
+    /// and a transient network/offline fallback to the locally cached account (`OfflineCached`).
     pub fn restore_saved_session(&self) -> Result<Option<BangumiAccountConfig>, TrackerError> {
+        match self.restore_saved_session_status()? {
+            SessionRestoreOutcome::Missing => Ok(None),
+            SessionRestoreOutcome::Verified(account)
+            | SessionRestoreOutcome::OfflineCached { account, .. } => Ok(Some(account)),
+        }
+    }
+
+    /// Restores a previously saved Bangumi session and reports whether it was verified online
+    /// or loaded from local cache due to offline mode / transient network failure.
+    pub fn restore_saved_session_status(&self) -> Result<SessionRestoreOutcome, TrackerError> {
         let loaded = self.token_store.load()?;
         let Some(mut stored) = loaded.filter(|t| !t.access_token.trim().is_empty()) else {
             let had_connected = {
@@ -443,7 +515,7 @@ impl TrackerService {
             if had_connected {
                 let _ = self.save_cache();
             }
-            return Ok(None);
+            return Ok(SessionRestoreOutcome::Missing);
         };
         stored.access_token = stored.access_token.trim().to_owned();
 
@@ -475,7 +547,10 @@ impl TrackerService {
                 }
                 guard.cache.account.clone()
             };
-            return Ok(Some(account));
+            return Ok(SessionRestoreOutcome::OfflineCached {
+                account,
+                reason: "离线模式".into(),
+            });
         }
 
         match probe_client.fetch_me() {
@@ -496,13 +571,13 @@ impl TrackerService {
                     guard.cache.account = account.clone();
                 }
                 let _ = self.mark_cache_dirty_and_maybe_save();
-                Ok(Some(account))
+                Ok(SessionRestoreOutcome::Verified(account))
             }
             Err(TrackerError::Unauthorized) => {
                 self.disconnect()?;
                 Err(TrackerError::Unauthorized)
             }
-            Err(_) => {
+            Err(err) => {
                 let account = {
                     let mut guard = self
                         .state
@@ -519,7 +594,10 @@ impl TrackerService {
                     }
                     guard.cache.account.clone()
                 };
-                Ok(Some(account))
+                Ok(SessionRestoreOutcome::OfflineCached {
+                    account,
+                    reason: err.to_string(),
+                })
             }
         }
     }
@@ -546,22 +624,30 @@ impl TrackerService {
         }
 
         let mut flushed_collections = Vec::new();
+        let mut network_unreachable = false;
         for (subject_id, status) in pending_collections {
             let req = CollectionUpdateRequest::status(status);
             match client.update_collection(subject_id, &req) {
                 Ok(()) => flushed_collections.push(subject_id),
                 Err(TrackerError::Unauthorized) => return Err(TrackerError::Unauthorized),
+                Err(TrackerError::Network(_)) => {
+                    network_unreachable = true;
+                    break;
+                }
                 Err(_) => {}
             }
         }
 
         let mut flushed_episodes = Vec::new();
-        for (episode_id, ep_status) in pending_episodes {
-            let ep_type = EpisodeCollectionType::from_episode_status(ep_status);
-            match client.update_episode_collection(episode_id, ep_type) {
-                Ok(()) => flushed_episodes.push(episode_id),
-                Err(TrackerError::Unauthorized) => return Err(TrackerError::Unauthorized),
-                Err(_) => {}
+        if !network_unreachable {
+            for (episode_id, ep_status) in pending_episodes {
+                let ep_type = EpisodeCollectionType::from_episode_status(ep_status);
+                match client.update_episode_collection(episode_id, ep_type) {
+                    Ok(()) => flushed_episodes.push(episode_id),
+                    Err(TrackerError::Unauthorized) => return Err(TrackerError::Unauthorized),
+                    Err(TrackerError::Network(_)) => break,
+                    Err(_) => {}
+                }
             }
         }
 
@@ -665,13 +751,49 @@ impl TrackerService {
             for sub in guard.cache.subjects.values_mut() {
                 sub.collection = None;
             }
-            let mut merged = Vec::with_capacity(remote_items.len());
+            let mut synced_ids = std::collections::HashSet::with_capacity(remote_items.len());
             for sub in remote_items {
-                merged.push(upsert_subject_preserving_local(
-                    &mut guard.cache.subjects,
-                    sub,
-                ));
+                synced_ids.insert(sub.id);
+                upsert_subject_preserving_local(&mut guard.cache.subjects, sub);
             }
+
+            // Preserve still-pending offline updates if partial flush failed on non-auth errors.
+            let pending_cols: Vec<(u64, CollectionStatus)> = guard
+                .cache
+                .pending_collection_updates
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            for (sid, status) in &pending_cols {
+                if let Some(sub) = guard.cache.subjects.get_mut(sid) {
+                    sub.collection = Some(*status);
+                }
+            }
+            let pending_eps: Vec<(u64, EpisodeStatus)> = guard
+                .cache
+                .pending_episode_updates
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            for (ep_id, ep_status) in pending_eps {
+                for sub in guard.cache.subjects.values_mut() {
+                    if let Some(ep) = sub.episodes.iter_mut().find(|e| e.id == ep_id) {
+                        ep.status = ep_status;
+                        let eps_clone = sub.episodes.clone();
+                        recalculate_subject_episode_counts(sub, &eps_clone);
+                        break;
+                    }
+                }
+            }
+
+            let mut merged: Vec<BangumiSubject> = guard
+                .cache
+                .subjects
+                .values()
+                .filter(|s| s.collection.is_some() || synced_ids.contains(&s.id))
+                .cloned()
+                .collect();
+            merged.sort_by_key(|s| s.id);
             merged
         };
 
@@ -950,6 +1072,24 @@ impl TrackerService {
         }
         Err(TrackerError::NotFound(subject_id))
     }
+
+    /// Reads cached collections strictly from local tracker state without any network requests.
+    pub fn cached_collections(
+        &self,
+        status: Option<CollectionStatus>,
+    ) -> Result<Vec<BangumiSubject>, TrackerError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+        Ok(guard
+            .cache
+            .subjects
+            .values()
+            .filter(|s| s.collection.is_some() && (status.is_none() || s.collection == status))
+            .cloned()
+            .collect())
+    }
 }
 
 impl BangumiTracker for TrackerService {
@@ -1149,7 +1289,7 @@ impl BangumiTracker for TrackerService {
     ) -> Result<(), TrackerError> {
         self.ensure_subject_in_cache(subject_id)?;
 
-        let (client, offline) = {
+        let (client, offline, auto_promoted_watching) = {
             let mut guard = self
                 .state
                 .write()
@@ -1177,20 +1317,30 @@ impl BangumiTracker for TrackerService {
             recalculate_subject_episode_counts(sub, &eps_clone);
 
             // Auto-promote to Watching if user checks in an episode on a subject not yet in Watching/Done.
-            if status == EpisodeStatus::Watched && sub.collection.is_none() {
+            let auto_promoted = status == EpisodeStatus::Watched && sub.collection.is_none();
+            if auto_promoted {
                 sub.collection = Some(CollectionStatus::Watching);
             }
 
-            (guard.client.clone(), guard.offline_mode)
+            (guard.client.clone(), guard.offline_mode, auto_promoted)
         };
 
         let mut synced = false;
+        let mut promoted_synced = false;
         if !offline && client.has_token() {
             let ep_type = EpisodeCollectionType::from_episode_status(status);
             match client.update_episode_collection(episode_id, ep_type) {
                 Ok(()) => synced = true,
                 Err(TrackerError::Network(_)) => synced = false,
                 Err(err) => return Err(err),
+            }
+            if auto_promoted_watching {
+                let req = CollectionUpdateRequest::status(CollectionStatus::Watching);
+                match client.update_collection(subject_id, &req) {
+                    Ok(()) => promoted_synced = true,
+                    Err(TrackerError::Network(_)) => promoted_synced = false,
+                    Err(err) => return Err(err),
+                }
             }
         }
 
@@ -1206,6 +1356,16 @@ impl BangumiTracker for TrackerService {
                     .cache
                     .pending_episode_updates
                     .insert(episode_id, status);
+            }
+            if auto_promoted_watching {
+                if promoted_synced {
+                    guard.cache.pending_collection_updates.remove(&subject_id);
+                } else {
+                    guard
+                        .cache
+                        .pending_collection_updates
+                        .insert(subject_id, CollectionStatus::Watching);
+                }
             }
         }
 

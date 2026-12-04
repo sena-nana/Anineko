@@ -10,14 +10,14 @@ use std::time::Duration;
 use anineko_core::{BangumiSubject, PieceState};
 use nana_ui::{GpuContext, GpuTexture, HostTexture, HostTextureAlphaMode, HostTextureRegistry};
 
-use crate::cover_loader::CoverImageLoader;
+use crate::cover_loader::{BannerImageLoader, CoverImageLoader, DecodedBanner};
 
 /// Number of shared neutral placeholder textures (`placeholder:0..5`).
 pub(crate) const PLACEHOLDER_POOL_SIZE: usize = 5;
 const PLACEHOLDER_WIDTH: u32 = 180;
 const PLACEHOLDER_HEIGHT: u32 = 270;
-const BACKDROP_WIDTH: u32 = 320;
-const BACKDROP_HEIGHT: u32 = 180;
+const BACKDROP_WIDTH: u32 = 960;
+const BACKDROP_HEIGHT: u32 = 540;
 
 /// Maximum number of real Bangumi cover textures kept resident in GPU VRAM simultaneously.
 pub(crate) const MAX_RESIDENT_COVER_TEXTURES: usize = 240;
@@ -150,6 +150,7 @@ pub(crate) struct TextureStore {
     last_video_gen: u64,
     appearance: nana_ui::ThemeAppearance,
     covers: CoverImageLoader,
+    banners: BannerImageLoader,
 }
 
 impl Default for TextureStore {
@@ -176,6 +177,7 @@ impl TextureStore {
             last_video_gen: 0,
             appearance: nana_ui::ThemeAppearance::Dark,
             covers: CoverImageLoader::new(),
+            banners: BannerImageLoader::new(),
         }
     }
 
@@ -210,14 +212,33 @@ impl TextureStore {
         self.last_piece_sig = 0;
         self.last_video_gen = 0;
         self.covers.reset_for_device_loss();
+        self.banners.reset_for_device_loss();
     }
 
     pub(crate) fn set_cover_wake_callback(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.covers.set_wake_callback(wake);
+        self.covers.set_wake_callback(Arc::clone(&wake));
+        self.banners.set_wake_callback(wake);
     }
 
     pub(crate) fn set_cover_proxy(&mut self, proxy_url: Option<&str>) {
         self.covers.set_proxy(proxy_url);
+        self.banners.set_proxy(proxy_url);
+        self.last_visible_sig = None;
+    }
+
+    #[cfg_attr(not(feature = "visual-capture"), allow(dead_code))]
+    pub(crate) fn set_offline_mode(&mut self, offline: bool) {
+        self.covers.set_offline_mode(offline);
+        self.banners.set_offline_mode(offline);
+        if !offline {
+            self.last_visible_sig = None;
+        }
+    }
+
+    pub(crate) fn clear_failed_cover_cooldowns(&mut self) {
+        self.covers.clear_failed_cooldowns();
+        self.banners.clear_failed_cooldowns();
+        self.last_visible_sig = None;
     }
 
     /// Ensures the active viewport's visible subjects have shared placeholder handles registered
@@ -237,7 +258,7 @@ impl TextureStore {
                 .iter()
                 .copied()
                 .eq(visible_subjects.iter().map(|s| s.id));
-        if unchanged && !self.covers.has_ready() {
+        if unchanged && !self.has_ready_covers() {
             return;
         }
 
@@ -273,6 +294,17 @@ impl TextureStore {
                 {
                     self.covers.enqueue(sid, url);
                 }
+            }
+            if !self.banners.has_real_banner(sid) {
+                let mut titles = Vec::new();
+                if !subject.name.trim().is_empty() {
+                    titles.push(subject.name.clone());
+                }
+                if !subject.name_cn.trim().is_empty() && subject.name_cn != subject.name {
+                    titles.push(subject.name_cn.clone());
+                }
+                self.banners
+                    .enqueue(sid, titles, subject.images.backdrop_url.clone());
             }
         }
         self.last_visible_sig = Some(sig);
@@ -353,21 +385,34 @@ impl TextureStore {
             cover.height,
             &cover.rgba,
         );
-        let backdrop_rgba = render_atmospheric_backdrop(
-            &cover.rgba,
-            cover.width,
-            cover.height,
-            BACKDROP_WIDTH,
-            BACKDROP_HEIGHT,
-        );
+        if !self.banners.has_real_banner(cover.subject_id) {
+            let backdrop_rgba = render_atmospheric_backdrop(
+                &cover.rgba,
+                cover.width,
+                cover.height,
+                BACKDROP_WIDTH,
+                BACKDROP_HEIGHT,
+            );
+            self.upload_rgba(
+                gpu,
+                &backdrop_slot(cover.subject_id),
+                BACKDROP_WIDTH,
+                BACKDROP_HEIGHT,
+                &backdrop_rgba,
+            );
+        }
+        self.cover_lru.mark_resident(cover.subject_id);
+    }
+
+    fn upload_banner(&mut self, gpu: &GpuContext, banner: &DecodedBanner) {
         self.upload_rgba(
             gpu,
-            &backdrop_slot(cover.subject_id),
-            BACKDROP_WIDTH,
-            BACKDROP_HEIGHT,
-            &backdrop_rgba,
+            &backdrop_slot(banner.subject_id),
+            banner.width,
+            banner.height,
+            &banner.rgba,
         );
-        self.cover_lru.mark_resident(cover.subject_id);
+        self.cover_lru.mark_resident(banner.subject_id);
     }
 
     fn poll_cover_uploads_with_protected(
@@ -376,13 +421,17 @@ impl TextureStore {
         protected: &HashSet<u64>,
     ) -> usize {
         let ready = self.covers.drain_ready();
-        let count = ready.len();
+        let ready_banners = self.banners.drain_ready();
+        let count = ready.len() + ready_banners.len();
         if count == 0 {
             return 0;
         }
         self.ensure_placeholder_pool(gpu);
         for cover in ready {
             self.upload_cover_and_backdrop(gpu, &cover);
+        }
+        for banner in ready_banners {
+            self.upload_banner(gpu, &banner);
         }
         self.evict_cover_overflow(protected);
         count
@@ -395,6 +444,7 @@ impl TextureStore {
             self.owned.remove(&backdrop_slot(sid));
             self.bind_placeholder_for_subject(sid);
             self.covers.evict_subject(sid);
+            self.banners.evict_subject(sid);
         }
     }
 
@@ -431,16 +481,16 @@ impl TextureStore {
         count
     }
 
-    /// Returns true if newly decoded covers are queued and ready to upload onto the GPU.
+    /// Returns true if newly decoded covers or banners are queued and ready to upload onto the GPU.
     #[must_use]
     pub(crate) fn has_ready_covers(&self) -> bool {
-        self.covers.has_ready()
+        self.covers.has_ready() || self.banners.has_ready()
     }
 
-    /// Returns true if cover downloads are still in flight (used to keep wake cadence responsive).
+    /// Returns true if cover or banner downloads are still in flight (used to keep wake cadence responsive).
     #[must_use]
     pub(crate) fn has_pending_covers(&self) -> bool {
-        self.covers.pending_count() > 0
+        self.covers.pending_count() > 0 || self.banners.pending_count() > 0
     }
 
     /// Cheap lock-free check whether `slot` has published a video frame newer than the last upload.
@@ -820,12 +870,10 @@ fn render_piece_map(
     (width, height, pixels)
 }
 
-/// Synthesizes a 16:9 cinema atmospheric blurred backdrop directly from an already-decoded
-/// Bangumi poster RGBA buffer:
-/// 1. Upper-biased 16:9 crop (around 35% from top so faces/skylines stay framed)
-/// 2. Bilinear downsample to `(dst_w, dst_h)` (`320×180`)
-/// 3. 2-pass separable box blur (radius `8`) for soft cinema bokeh
-/// 4. Cinema dimming (~48% luminance) + smooth obsidian (`#09090B`) bottom & left gradient fade.
+/// Synthesizes a crisp 16:9 wide backdrop directly from an already-decoded Bangumi poster RGBA buffer:
+/// 1. Upper-biased 16:9 crop (around 30% from top so faces/skylines stay framed)
+/// 2. Smooth bilinear resample to `(dst_w, dst_h)` (`960×540`) without muddy CPU blur
+/// 3. Gentle exposure toning (`0.84`) so GPU `LinearGradient` scrims & bottom fade render cleanly in both Dark and Light themes.
 pub(crate) fn render_atmospheric_backdrop(
     src_rgba: &[u8],
     src_w: u32,
@@ -856,7 +904,7 @@ pub(crate) fn render_atmospheric_backdrop(
         ((sw - cw) * 0.5, 0.0, cw, sh)
     } else {
         let ch = sw / target_aspect;
-        (0.0, (sh - ch) * 0.35, sw, ch)
+        (0.0, (sh - ch) * 0.30, sw, ch)
     };
 
     let sample_src = |fx: f32, fy: f32| -> [f32; 3] {
@@ -882,77 +930,17 @@ pub(crate) fn render_atmospheric_backdrop(
         rgb
     };
 
-    let mut buf = vec![[0.0f32; 3]; dw * dh];
     for y in 0..dh {
         let v = (y as f32 + 0.5) / dh as f32;
         let sy = crop_y + v * crop_h;
         for x in 0..dw {
             let u = (x as f32 + 0.5) / dw as f32;
             let sx = crop_x + u * crop_w;
-            buf[y * dw + x] = sample_src(sx, sy);
-        }
-    }
-
-    // 2-pass separable box blur (radius = 5) preserving atmospheric focal silhouettes on right.
-    let radius: usize = 5;
-    let mut temp = vec![[0.0f32; 3]; dw * dh];
-    for _pass in 0..2 {
-        // Horizontal pass
-        for y in 0..dh {
-            let row_off = y * dw;
-            for x in 0..dw {
-                let x_start = x.saturating_sub(radius);
-                let x_end = (x + radius).min(dw - 1);
-                let count = (x_end - x_start + 1) as f32;
-                let mut acc = [0.0f32; 3];
-                for xx in x_start..=x_end {
-                    let c = buf[row_off + xx];
-                    acc[0] += c[0];
-                    acc[1] += c[1];
-                    acc[2] += c[2];
-                }
-                temp[row_off + x] = [acc[0] / count, acc[1] / count, acc[2] / count];
-            }
-        }
-        // Vertical pass
-        for y in 0..dh {
-            let y_start = y.saturating_sub(radius);
-            let y_end = (y + radius).min(dh - 1);
-            let count = (y_end - y_start + 1) as f32;
-            for x in 0..dw {
-                let mut acc = [0.0f32; 3];
-                for yy in y_start..=y_end {
-                    let c = temp[yy * dw + x];
-                    acc[0] += c[0];
-                    acc[1] += c[1];
-                    acc[2] += c[2];
-                }
-                buf[y * dw + x] = [acc[0] / count, acc[1] / count, acc[2] / count];
-            }
-        }
-    }
-
-    // Cinema dimming + bottom & left obsidian (#09090B) vignette fade.
-    let obsidian = [9.0f32, 9.0, 11.0];
-    for y in 0..dh {
-        let ny = y as f32 / (dh.saturating_sub(1).max(1)) as f32;
-        // Fade strongly toward the bottom edge into #09090B obsidian canvas
-        let bottom_fade = ((ny - 0.25) / 0.70).clamp(0.0, 1.0);
-        let bottom_fade = bottom_fade * bottom_fade;
-        for x in 0..dw {
-            let nx = x as f32 / (dw.saturating_sub(1).max(1)) as f32;
-            // Left gradient guarantees crisp Hero text contrast while keeping right half vivid
-            let left_fade = (1.0 - (nx / 0.56)).clamp(0.0, 1.0);
-            let left_fade = left_fade * left_fade * 0.76;
-            let fade = bottom_fade.max(left_fade).clamp(0.0, 0.98);
-
-            let c = buf[y * dw + x];
-            let dimmed = [c[0] * 0.68, c[1] * 0.68, c[2] * 0.68];
-            let blended = lerp3(dimmed, obsidian, fade);
+            let c = sample_src(sx, sy);
             let off = (y * dw + x) * 4;
-            out[off] = blended[0].round().clamp(0.0, 255.0) as u8;
-            out[off + 1] = blended[1].round().clamp(0.0, 255.0) as u8;
-            out[off + 2] = blended[2].round().clamp(0.0, 255.0) as u8;
+            out[off] = (c[0] * 0.84).round().clamp(0.0, 255.0) as u8;
+            out[off + 1] = (c[1] * 0.84).round().clamp(0.0, 255.0) as u8;
+            out[off + 2] = (c[2] * 0.84).round().clamp(0.0, 255.0) as u8;
             out[off + 3] = 255;
         }
     }
@@ -1144,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn atmospheric_backdrop_synthesizes_16_by_9_opaque_dark_gradient() {
+    fn atmospheric_backdrop_synthesizes_crisp_16_by_9_crop() {
         // 60x90 bright test poster
         let mut src = vec![0u8; 60 * 90 * 4];
         for px in src.as_chunks_mut::<4>().0 {
@@ -1157,12 +1145,33 @@ mod tests {
         assert_eq!(bd.len(), 160 * 90 * 4);
         assert!(bd.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
-        // Upper-right focal pixel should retain dimmed color, while bottom-left fades to obsidian.
-        let top_right = ((10 * 160 + 145) * 4) as usize;
-        let bot_left = ((85 * 160 + 8) * 4) as usize;
-        let luma_tr = u16::from(bd[top_right]) + u16::from(bd[top_right + 1]) + u16::from(bd[top_right + 2]);
-        let luma_bl = u16::from(bd[bot_left]) + u16::from(bd[bot_left + 1]) + u16::from(bd[bot_left + 2]);
-        assert!(luma_tr > luma_bl * 3);
-        assert!(bd[bot_left] <= 20 && bd[bot_left + 1] <= 20 && bd[bot_left + 2] <= 22);
+        let px = &bd[0..4];
+        assert!(px[0] > 160 && px[0] < 200);
+        assert!(px[2] > 180 && px[2] < 215);
+    }
+
+    #[test]
+    fn cover_cooldown_reset_and_proxy_change_invalidate_last_visible_sig() {
+        let mut store = TextureStore::new();
+        store.last_visible_sig = Some(0xDEAD_BEEF);
+        store.clear_failed_cover_cooldowns();
+        assert_eq!(
+            store.last_visible_sig, None,
+            "clearing failed cooldowns must invalidate viewport signature so visible covers retry"
+        );
+
+        store.last_visible_sig = Some(0xCAFE_BABE);
+        store.set_cover_proxy(Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            store.last_visible_sig, None,
+            "proxy change must invalidate viewport signature so visible covers re-enqueue"
+        );
+
+        store.last_visible_sig = Some(0x1234_5678);
+        store.set_offline_mode(false);
+        assert_eq!(
+            store.last_visible_sig, None,
+            "leaving offline mode must invalidate viewport signature"
+        );
     }
 }
