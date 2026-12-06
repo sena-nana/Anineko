@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use anineko_app::{
     AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, DeleteConfirmTarget,
-    DiscoverTab, LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState, Route,
-    SourceDialogTab, ToastSeverity, WatchOverlayPanel, WatchViewportMode, compact_display_path,
-    fetch_bangumi_hydration,
+    DiscoverTab, LiveServiceHooks, NewDownloadDraft, NoopServiceHooks, PlaybackState,
+    RECOMMENDED_ONLINE_SUBSCRIPTIONS, Route, SourceDialogTab, ToastSeverity, WatchOverlayPanel,
+    WatchViewportMode, compact_display_path, fetch_bangumi_hydration,
 };
 use anineko_core::{
     AirDay, AppPaths, BangumiSubject, CollectionStatus, HomeSectionKind, RssRuleAction, RssRuleKind,
@@ -3882,12 +3882,73 @@ fn build_source_dialog_body(
             )
             .children((
                 view::widget(body_text(
-                    "输入遵守 Animeko 协议（schemaVersion: 2 · mediaSources）的远程订阅 JSON 地址：",
+                    "输入遵守 Animeko 协议（schemaVersion: 2 · mediaSources）或 Kazumi 仓库 index.json 的远程订阅地址：",
                 )),
                 view::widget(muted_text(
                     "自动解析 web-selector / json-api / rss / jellyfin / emby / mikan / dmhy 与 Kazumi 规则。",
                 )),
             ));
+
+            let presets_card = view::widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .padding_step(SpacingStep::Md, SpacingStep::Md)
+                    .width(LengthSpec::Fill)
+                    .surface(SemanticColorRole::Subtle)
+                    .radius(RadiusTier::Md)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Stretch;
+                    }),
+            )
+            .with(|col| {
+                col.add(view::widget(styled_text(
+                    "推荐社区在线源（点击立即导入）",
+                    TypeRole::Meta,
+                    TextWeight::Semibold,
+                    None,
+                    Some(1),
+                )));
+                for preset in RECOMMENDED_ONLINE_SUBSCRIPTIONS {
+                    let preset_name = preset.name.to_owned();
+                    let preset_url = preset.url.to_owned();
+                    let row = view::widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .width(LengthSpec::Fill)
+                            .with_layout(|l| {
+                                l.align_items = AlignSpec::Center;
+                                l.justify_content = JustifySpec::SpaceBetween;
+                            }),
+                    )
+                    .children((
+                        view::widget(
+                            Stack::column(0.0)
+                                .gap_step(SpacingStep::Xxs)
+                                .with_layout(|l| {
+                                    l.flex_grow = Some(1.0);
+                                    l.min_width = Some(LengthSpec::Px(0.0));
+                                }),
+                        )
+                        .children((
+                            view::widget(body_text(preset.name)),
+                            view::widget(muted_text(preset.description)),
+                        )),
+                        view::widget(
+                            primary_button("一键导入", ControlSize::Small).icon(LINK_ICON),
+                        )
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(
+                                cx,
+                                AppAction::AddSourceSubscription {
+                                    name: preset_name.clone(),
+                                    url: preset_url.clone(),
+                                },
+                            );
+                        }),
+                    ));
+                    col.add(row);
+                }
+            });
 
             view::widget(
                 Stack::column(0.0)
@@ -3897,6 +3958,7 @@ fn build_source_dialog_body(
             )
             .children((
                 tabs,
+                presets_card,
                 guide,
                 view::widget(muted_text("订阅名称（可选）：")),
                 text_input()
@@ -3963,28 +4025,43 @@ fn build_source_dialog_body(
                     .width(LengthSpec::Fill)
                     .with_layout(|l| l.align_items = AlignSpec::Stretch),
             )
-            .children((
-                tabs,
-                kind_select,
-                view::widget(muted_text("显示名称：")),
-                text_input()
-                    .placeholder("例如：我的 Jellyfin / 自建 Alist / 镜像源")
-                    .model(custom_name_sig),
-                view::widget(muted_text("服务地址 / 接口模板 URL（支持 {keyword} / {episode}）：")),
-                text_input()
-                    .placeholder("https://nas.example:8096 或 https://api.example/search?q={keyword}&ep={episode}")
-                    .model(custom_url_sig),
-                view::widget(muted_text("API Key / Token / 密码（可选）：")),
-                text_input()
-                    .placeholder("Jellyfin/Emby API Key、Alist Token 或 WebDAV 密码")
-                    .model(custom_key_sig),
-                view::widget(muted_text("用户名 / User ID（WebDAV 用户名或 Jellyfin UserId，可选）：")),
-                text_input()
-                    .placeholder("WebDAV 用户名 / Jellyfin UserId")
-                    .model(custom_user_sig),
-                view::widget(muted_text("根目录路径（WebDAV / Alist 可选，默认 /）：")),
-                text_input().placeholder("/Anime").model(custom_root_sig),
-            ))
+            .with(|col| {
+                col.add(tabs);
+                col.add(view::widget(muted_text(
+                    "提示：Animeko Web Selector / JSON API 与 Kazumi 在线番剧规则可在前两个标签页（Animeko 订阅 / 规则 JSON）导入。",
+                )));
+                col.add(kind_select);
+                col.add(view::widget(muted_text("显示名称：")));
+                col.add(
+                    text_input()
+                        .placeholder("例如：我的 Jellyfin / 自建 Alist / 镜像源")
+                        .model(custom_name_sig),
+                );
+                col.add(view::widget(muted_text(
+                    "服务地址 / 接口模板 URL（支持 {keyword} / {episode}）：",
+                )));
+                col.add(
+                    text_input()
+                        .placeholder("https://nas.example:8096 或 https://api.example/search?q={keyword}&ep={episode}")
+                        .model(custom_url_sig),
+                );
+                col.add(view::widget(muted_text("API Key / Token / 密码（可选）：")));
+                col.add(
+                    text_input()
+                        .placeholder("Jellyfin/Emby API Key、Alist Token 或 WebDAV 密码")
+                        .model(custom_key_sig),
+                );
+                col.add(view::widget(muted_text(
+                    "用户名 / User ID（WebDAV 用户名或 Jellyfin UserId，可选）：",
+                )));
+                col.add(
+                    text_input()
+                        .placeholder("WebDAV 用户名 / Jellyfin UserId")
+                        .model(custom_user_sig),
+                );
+                col.add(view::widget(muted_text("根目录路径（WebDAV / Alist 可选，默认 /）：")));
+                col.add(text_input().placeholder("/Anime").model(custom_root_sig));
+            })
             .into_any()
         }
     }

@@ -1603,6 +1603,22 @@ impl StreamingSourceKind {
             Self::Alist { .. } => "alist",
         }
     }
+
+    /// Returns `true` for online streaming / self-hosted HTTP/HLS sources, and `false` for BT/RSS feeds.
+    #[must_use]
+    pub const fn is_online_streaming(&self) -> bool {
+        matches!(
+            self,
+            Self::AnimekoWebSelector { .. }
+                | Self::AnimekoJsonApi { .. }
+                | Self::KazumiRule { .. }
+                | Self::CustomHttpApi { .. }
+                | Self::Jellyfin { .. }
+                | Self::Emby { .. }
+                | Self::WebDav { .. }
+                | Self::Alist { .. }
+        )
+    }
 }
 
 /// Persisted streaming media source entry.
@@ -1636,6 +1652,31 @@ pub struct SourceSubscriptionConfig {
     #[serde(default)]
     pub last_error: Option<String>,
 }
+
+/// Curated community online subscription preset offered in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecommendedSourceSubscription {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub url: &'static str,
+}
+
+/// Recommended online streaming subscription presets compatible with Anineko.
+pub const RECOMMENDED_ONLINE_SUBSCRIPTIONS: &[RecommendedSourceSubscription] = &[
+    RecommendedSourceSubscription {
+        id: "preset-creamycake-css1",
+        name: "Animeko 社区在线源 (Creamycake Web/API)",
+        description: "包含稀饭动漫、girigiri愛動漫、2k动漫等在线直连源（默认启用 T0–T2 无广主力源）",
+        url: "https://sub.creamycake.org/v1/css1.json",
+    },
+    RecommendedSourceSubscription {
+        id: "preset-kazumi-rules",
+        name: "Kazumi 官方规则仓库 (KazumiRules)",
+        description: "自动同步 Kazumi 社区维护的在线动漫规则索引",
+        url: "https://raw.githubusercontent.com/Predidit/KazumiRules/main/index.json",
+    },
+];
 
 /// Default built-in streaming & BitTorrent sources.
 #[must_use]

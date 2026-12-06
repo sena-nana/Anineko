@@ -849,6 +849,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let proxy_group = settings_group(Some("网络代理与连接探测".into()), proxy_rows);
 
     // 4. Streaming & Animeko-Compatible Data Sources Group
+    let online_enabled = app.enabled_online_source_count();
+    let online_total = app.configured_online_source_count();
+    let bt_enabled = app.enabled_bt_source_count();
+    let bt_total = app
+        .settings
+        .streaming_sources
+        .iter()
+        .filter(|s| !s.kind.is_online_streaming())
+        .count();
+
     let source_toolbar = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingRole::Buttons)
@@ -859,40 +869,65 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.row_gap = Some(LengthSpec::Px(8.0));
             }),
     )
-    .children((
-        view::widget(secondary_button("导入 Animeko 订阅", ControlSize::Small).icon(LINK_ICON))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
-                );
-            }),
-        view::widget(secondary_button("导入规则 JSON", ControlSize::Small)).on_cx::<Activate>(
-            |_, _, cx| {
-                send_action(cx, AppAction::OpenSourceDialog(SourceDialogTab::RuleJson));
-            },
-        ),
-        view::widget(secondary_button("本地 .json", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+    .with(|row| {
+        if online_enabled == 0 {
+            row.add(
+                view::widget(primary_button("一键导入在线源", ControlSize::Small).icon(LINK_ICON))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(
+                            cx,
+                            AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                        );
+                    }),
+            );
+        }
+        row.add(
+            view::widget(secondary_button("导入 Animeko 订阅", ControlSize::Small).icon(LINK_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(
+                        cx,
+                        AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                    );
+                }),
+        );
+        row.add(
+            view::widget(secondary_button("导入规则 JSON", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| {
+                    send_action(cx, AppAction::OpenSourceDialog(SourceDialogTab::RuleJson));
+                },
+            ),
+        );
+        row.add(
+            view::widget(
+                secondary_button("本地 .json", ControlSize::Small).icon(FOLDER_OPEN_ICON),
+            )
             .on_cx::<Activate>(|_, _, cx| {
                 cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
             }),
-        view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
-                );
-            }),
-        view::widget(secondary_button("刷新订阅", ControlSize::Small).icon(REFRESH_ICON))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::RefreshAllSourceSubscriptions);
-            }),
-        view::widget(secondary_button("恢复默认", ControlSize::Small)).on_cx::<Activate>(
-            |_, _, cx| {
-                send_action(cx, AppAction::ResetDefaultStreamingSources);
-            },
-        ),
-    ));
+        );
+        row.add(
+            view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(
+                        cx,
+                        AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+                    );
+                }),
+        );
+        row.add(
+            view::widget(secondary_button("刷新订阅", ControlSize::Small).icon(REFRESH_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::RefreshAllSourceSubscriptions);
+                }),
+        );
+        row.add(
+            view::widget(secondary_button("恢复默认", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| {
+                    send_action(cx, AppAction::ResetDefaultStreamingSources);
+                },
+            ),
+        );
+    });
 
     let pref_fansub_sig = signal(app.settings.preferred_fansub_groups.join(", "));
     let pref_sub_sig = signal(app.settings.preferred_subtitle_langs.join(", "));
@@ -930,9 +965,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let mut source_rows = vec![
         group_row_on_line(
             settings_row("导入与添加数据源")
-                .hint(Some(Arc::from(
-                    "兼容 Animeko 订阅（web-selector / json-api / rss）、Kazumi 规则、Jellyfin/Emby/WebDAV/Alist、HTTP API 与 Mikan/DMHY",
-                )))
+                .hint(Some(Arc::from(format!(
+                    "当前已启用 {online_enabled}/{online_total} 个在线源 · {bt_enabled}/{bt_total} 个 BT/RSS 源 · 兼容 Animeko 订阅、Kazumi 规则、Jellyfin/Emby/WebDAV/Alist 与 HTTP API"
+                ))))
                 .stacked(true)
                 .control(source_toolbar),
         ),
@@ -1015,20 +1050,40 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ));
     }
 
-    for src in &app.settings.streaming_sources {
+    let mut sorted_sources: Vec<_> = app.settings.streaming_sources.iter().collect();
+    sorted_sources.sort_by_key(|s| (!s.kind.is_online_streaming(), s.tier));
+
+    for src in sorted_sources {
         let src_id_toggle = src.id.clone();
         let src_id_remove = src.id.clone();
         let src_sig = signal(src.enabled);
-        let kind_badge = accent_pill_badge(src.kind.kind_label_zh(), false);
+        let is_online = src.kind.is_online_streaming();
+        let kind_badge = if is_online {
+            emerald_pill_badge(src.kind.kind_label_zh())
+        } else {
+            accent_pill_badge(src.kind.kind_label_zh(), false)
+        };
+        let has_ads_tag = src
+            .tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("hls-ads"));
         let tier_badge = quiet_badge(
             format!("T{}", src.tier),
             SemanticColorRole::Subtle,
             SemanticColorRole::Muted,
         );
         let hint_text = if src.subscription_url.is_some() {
-            format!("来自 Animeko 订阅 · ID: {}", src.id)
+            format!(
+                "{} · 来自远程订阅 · ID: {}",
+                if is_online { "在线流媒体源" } else { "BT/RSS 源" },
+                src.id
+            )
         } else {
-            format!("本地/自定义配置 · ID: {}", src.id)
+            format!(
+                "{} · 本地/自定义配置 · ID: {}",
+                if is_online { "在线流媒体源" } else { "BT/RSS 源" },
+                src.id
+            )
         };
 
         let controls = view::widget(
@@ -1039,26 +1094,33 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     l.flex_shrink = Some(0.0);
                 }),
         )
-        .children((
-            kind_badge,
-            tier_badge,
-            view::widget(secondary_button("移除", ControlSize::Small)).on_cx::<Activate>(
-                move |_, _, cx| {
-                    send_action(cx, AppAction::RemoveStreamingSource(src_id_remove.clone()));
-                },
-            ),
-            switch("")
-                .model(src_sig)
-                .on_cx::<ToggleChanged>(move |_, ev, cx| {
-                    send_action(
-                        cx,
-                        AppAction::ToggleStreamingSource {
-                            id: src_id_toggle.clone(),
-                            enabled: ev.checked,
-                        },
-                    );
-                }),
-        ));
+        .with(|row| {
+            if has_ads_tag {
+                row.add(warning_pill_badge("含广告"));
+            }
+            row.add(kind_badge);
+            row.add(tier_badge);
+            row.add(
+                view::widget(secondary_button("移除", ControlSize::Small)).on_cx::<Activate>(
+                    move |_, _, cx| {
+                        send_action(cx, AppAction::RemoveStreamingSource(src_id_remove.clone()));
+                    },
+                ),
+            );
+            row.add(
+                switch("")
+                    .model(src_sig)
+                    .on_cx::<ToggleChanged>(move |_, ev, cx| {
+                        send_action(
+                            cx,
+                            AppAction::ToggleStreamingSource {
+                                id: src_id_toggle.clone(),
+                                enabled: ev.checked,
+                            },
+                        );
+                    }),
+            );
+        });
 
         source_rows.push(group_row_on_line(
             settings_row(src.name.clone())

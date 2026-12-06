@@ -1,7 +1,7 @@
 //! Animeko-protocol (`open-ani/animeko`) media source subscription importer and runtime
 //! providers (`web-selector` v2, `json-api` v2, `rss`, plus Kazumi JSON detection).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use anineko_core::{
     MediaSourceItem, SourceProtocol, StreamingSourceConfig, StreamingSourceKind, parse_anime_title,
@@ -36,7 +36,76 @@ pub fn fetch_animeko_subscription_with_proxy(
     }
     let agent = default_source_agent_with_proxy(proxy_url);
     let body = http_get_text(&agent, trimmed, DEFAULT_SOURCE_USER_AGENT, None, &[])?;
-    parse_animeko_sources_json(&body, Some(trimmed))
+    match parse_animeko_sources_json(&body, Some(trimmed)) {
+        Ok(list) => Ok(list),
+        Err(err) => {
+            if let Some(kazumi_list) = try_fetch_kazumi_index(&agent, trimmed, &body)? {
+                Ok(kazumi_list)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn try_fetch_kazumi_index(
+    agent: &ureq::Agent,
+    index_url: &str,
+    raw_body: &str,
+) -> Result<Option<Vec<StreamingSourceConfig>>, SourceError> {
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(raw_body.trim()) else {
+        return Ok(None);
+    };
+    let looks_like_kazumi_index = !entries.is_empty()
+        && entries.iter().all(|item| {
+            let Some(obj) = item.as_object() else {
+                return false;
+            };
+            obj.get("name").and_then(Value::as_str).is_some()
+                && (obj.contains_key("version") || obj.contains_key("useNativePlayer"))
+                && !obj.contains_key("searchURL")
+                && !obj.contains_key("factoryId")
+        });
+    if !looks_like_kazumi_index {
+        return Ok(None);
+    }
+
+    let mut out = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|e| e.get("deprecated").and_then(Value::as_bool) != Some(true))
+        .take(16)
+    {
+        let Some(name) = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let rule_rel = format!("{name}.json");
+        let Some(rule_url) = resolve_relative_url(index_url, &rule_rel) else {
+            continue;
+        };
+        let Ok(rule_body) = http_get_text(agent, &rule_url, DEFAULT_SOURCE_USER_AGENT, None, &[])
+        else {
+            continue;
+        };
+        if let Ok(mut parsed) = parse_animeko_sources_json(&rule_body, Some(index_url)) {
+            for cfg in &mut parsed {
+                cfg.tier = 2;
+            }
+            out.extend(parsed);
+        }
+    }
+
+    if out.is_empty() {
+        return Err(SourceError::Parse(
+            "Kazumi 索引中未解析到有效规则".into(),
+        ));
+    }
+    Ok(Some(out))
 }
 
 /// Parses Animeko `mediaSources` subscription JSON, a single Animeko source entry,
@@ -169,11 +238,10 @@ fn parse_single_entry(
             )
         });
 
-    let enabled = obj
+    let explicit_enabled = obj
         .get("enabled")
         .or_else(|| obj.get("isEnabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .and_then(Value::as_bool);
 
     let tier = args_obj
         .and_then(|a| a.get("tier"))
@@ -193,6 +261,14 @@ fn parse_single_entry(
                 .collect()
         })
         .unwrap_or_default();
+
+    let enabled = explicit_enabled.unwrap_or_else(|| {
+        if subscription_url.is_some() {
+            should_enable_subscription_source(&id, &name, tier, &tags)
+        } else {
+            true
+        }
+    });
 
     let kind = match factory_id.to_ascii_lowercase().as_str() {
         "web-selector" | "selector" => StreamingSourceKind::AnimekoWebSelector { arguments },
@@ -410,6 +486,22 @@ fn parse_single_entry(
         subscription_url: subscription_url.map(str::to_owned),
         kind,
     })
+}
+
+fn should_enable_subscription_source(id: &str, name: &str, tier: u8, tags: &[String]) -> bool {
+    if tier > 2 {
+        return false;
+    }
+    let has_blocked_tag = tags.iter().any(|t| {
+        let lower = t.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "hls-ads" | "r18" | "nsfw")
+    });
+    if has_blocked_tag {
+        return false;
+    }
+    let id_lower = id.to_ascii_lowercase();
+    let name_lower = name.to_ascii_lowercase();
+    !id_lower.contains("hanime") && !name_lower.contains("hanime")
 }
 
 fn slugify_id(raw: &str, fallback_idx: usize) -> String {
@@ -754,11 +846,20 @@ fn extract_web_selector_subjects(
             &json_val,
             jp.get("selectLinks").and_then(Value::as_str).unwrap_or(""),
         );
+        let link_template = jp
+            .get("linkTemplate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         return names
             .into_iter()
             .zip(links)
             .filter_map(|(n, l)| {
-                let resolved = resolve_relative_url(base_url, &l)?;
+                let raw_link = match link_template {
+                    Some(tmpl) => tmpl.replace("{value}", &l),
+                    None => l,
+                };
+                let resolved = resolve_relative_url(base_url, &raw_link)?;
                 Some((n, resolved))
             })
             .collect();
@@ -1067,11 +1168,14 @@ impl MediaSourceProvider for AnimekoJsonApiProvider {
             .arguments
             .get("searchConfig")
             .and_then(Value::as_object)
-            .unwrap_or_else(|| {
-                self.arguments
-                    .as_object()
-                    .expect("json-api arguments must be object")
-            });
+            .or_else(|| self.arguments.as_object())
+            .ok_or_else(|| SourceError::Parse(format!("{}: json-api 缺少配置对象", self.name)))?;
+
+        if let Some(search_obj) = cfg.get("search").and_then(Value::as_object)
+            && search_obj.get("request").and_then(Value::as_object).is_some()
+        {
+            return self.search_nested_v1(cfg, query);
+        }
 
         let search_url_tmpl = cfg
             .get("searchUrl")
@@ -1264,74 +1368,720 @@ impl MediaSourceProvider for AnimekoJsonApiProvider {
     }
 }
 
+impl AnimekoJsonApiProvider {
+    fn search_nested_v1(
+        &self,
+        cfg: &serde_json::Map<String, Value>,
+        query: &SourceQuery,
+    ) -> Result<Vec<MediaSourceItem>, SourceError> {
+        let auto_match = cfg.get("autoMatch").and_then(Value::as_object);
+        if auto_match
+            .and_then(|am| am.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return Ok(Vec::new());
+        }
+
+        let search_obj = cfg
+            .get("search")
+            .and_then(Value::as_object)
+            .ok_or_else(|| SourceError::Parse(format!("{}: missing search object", self.name)))?;
+        let search_req = search_obj
+            .get("request")
+            .and_then(Value::as_object)
+            .ok_or_else(|| SourceError::Parse(format!("{}: missing search.request", self.name)))?;
+
+        let base_headers = parse_header_pairs(cfg.get("headers").or_else(|| cfg.get("apiHeaders")));
+        let video_headers = parse_header_pairs(cfg.get("videoHeaders"));
+        let ua = cfg
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_SOURCE_USER_AGENT);
+        let default_res = cfg
+            .get("defaultResolution")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let default_sub = cfg
+            .get("defaultSubtitleLanguage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let channel_tiers = parse_channel_tiers(&self.arguments);
+
+        let cleaned_kw = clean_search_keyword(&query.keyword, true, false);
+        if cleaned_kw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let page_size = search_obj
+            .get("pageSize")
+            .and_then(Value::as_u64)
+            .unwrap_or(20);
+
+        let search_json = self.execute_json_api_request(
+            search_req,
+            &base_headers,
+            ua,
+            &cleaned_kw,
+            1,
+            page_size,
+            "",
+            query.subject_id,
+            query.episode,
+        )?;
+
+        let select_items = search_obj
+            .get("selectItems")
+            .and_then(Value::as_str)
+            .unwrap_or("$[*]");
+        let select_name = search_obj
+            .get("selectName")
+            .or_else(|| search_obj.get("selectNames"))
+            .and_then(Value::as_str)
+            .unwrap_or("$.title");
+        let select_id = search_obj
+            .get("selectId")
+            .or_else(|| search_obj.get("selectIds"))
+            .and_then(Value::as_str)
+            .unwrap_or("$.id");
+
+        let mut subjects: Vec<(String, String)> = Vec::new();
+        for item_val in eval_json_path_values(&search_json, select_items) {
+            let Some(name) = eval_simple_json_path(item_val, select_name).into_iter().next() else {
+                continue;
+            };
+            let Some(id) = eval_simple_json_path(item_val, select_id).into_iter().next() else {
+                continue;
+            };
+            subjects.push((name, id));
+        }
+        if subjects.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let matched: Vec<_> = subjects
+            .iter()
+            .filter(|(t, _)| title_loosely_matches(t, &query.keyword))
+            .cloned()
+            .collect();
+        let mut chosen = if matched.is_empty() {
+            subjects
+        } else {
+            matched
+        };
+        chosen.sort_by_key(|(title, _)| title.chars().count());
+        let (subj_name, subj_id) = chosen.into_iter().next().unwrap();
+
+        let Some(subject_obj) = cfg.get("subject").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let Some(subject_req) = subject_obj.get("request").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let subject_json = self.execute_json_api_request(
+            subject_req,
+            &base_headers,
+            ua,
+            &cleaned_kw,
+            1,
+            page_size,
+            &subj_id,
+            Some(subj_id.parse::<u64>().unwrap_or(0)),
+            query.episode,
+        )?;
+
+        let channel_scopes: Vec<(Option<String>, &Value)> = if subject_obj
+            .get("channelFormatId")
+            .and_then(Value::as_str)
+            == Some("grouped")
+            && let Some(grouped) = subject_obj
+                .get("channelFormatGrouped")
+                .and_then(Value::as_object)
+        {
+            let sel_ch = grouped
+                .get("selectChannels")
+                .and_then(Value::as_str)
+                .unwrap_or("$.sources[*]");
+            let sel_ch_name = grouped
+                .get("selectChannelName")
+                .and_then(Value::as_str)
+                .unwrap_or("$.name");
+            let chs = eval_json_path_values(&subject_json, sel_ch);
+            if chs.is_empty() {
+                vec![(None, &subject_json)]
+            } else {
+                chs.into_iter()
+                    .map(|ch_val| {
+                        let ch_name = eval_simple_json_path(ch_val, sel_ch_name)
+                            .into_iter()
+                            .next();
+                        (ch_name, ch_val)
+                    })
+                    .collect()
+            }
+        } else {
+            vec![(None, &subject_json)]
+        };
+
+        let Some(ep_cfg) = subject_obj.get("episodes").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let sel_eps = ep_cfg
+            .get("selectEpisodes")
+            .and_then(Value::as_str)
+            .unwrap_or("$.episodes[*]");
+        let sel_ep_name = ep_cfg
+            .get("selectName")
+            .and_then(Value::as_str)
+            .unwrap_or("$.title");
+        let sel_ep_id = ep_cfg
+            .get("selectId")
+            .and_then(Value::as_str)
+            .unwrap_or("$.id");
+        let sel_ep_sort = ep_cfg
+            .get("selectSort")
+            .and_then(Value::as_str)
+            .unwrap_or("$.episode_number");
+        let sel_ep_type = ep_cfg
+            .get("selectType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let type_mapping = parse_type_mapping(
+            ep_cfg
+                .get("typeMapping")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+
+        struct NestedEpisodeTarget {
+            channel: Option<String>,
+            ep_name: String,
+            ep_id: String,
+            ep_num: Option<f32>,
+            is_main_story: bool,
+        }
+
+        let mut ep_targets = Vec::new();
+        for (ch_name, scope_val) in channel_scopes {
+            for ep_val in eval_json_path_values(scope_val, sel_eps) {
+                let Some(ep_id) = eval_simple_json_path(ep_val, sel_ep_id).into_iter().next()
+                else {
+                    continue;
+                };
+                let ep_name = eval_simple_json_path(ep_val, sel_ep_name)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("EP {ep_id}"));
+                let ep_num = eval_simple_json_path(ep_val, sel_ep_sort)
+                    .into_iter()
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .or_else(|| extract_episode_number(&ep_name, None));
+
+                if query
+                    .episode
+                    .is_some_and(|t| ep_num.is_some_and(|n| (n - t).abs() >= 0.05))
+                {
+                    continue;
+                }
+                if query.episode.is_some() && ep_num.is_none() {
+                    continue;
+                }
+
+                let is_main_story = if sel_ep_type.is_empty() {
+                    true
+                } else {
+                    eval_simple_json_path(ep_val, sel_ep_type)
+                        .into_iter()
+                        .next()
+                        .is_none_or(|raw_kind| {
+                            let mapped = type_mapping
+                                .get(&raw_kind.to_ascii_lowercase())
+                                .map(String::as_str)
+                                .unwrap_or(raw_kind.as_str());
+                            mapped.eq_ignore_ascii_case("mainstory")
+                                || mapped.eq_ignore_ascii_case("main")
+                        })
+                };
+
+                ep_targets.push(NestedEpisodeTarget {
+                    channel: ch_name.clone(),
+                    ep_name,
+                    ep_id,
+                    ep_num,
+                    is_main_story,
+                });
+            }
+        }
+        ep_targets.sort_by_key(|t| !t.is_main_story);
+
+        let Some(play_obj) = cfg.get("play").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let Some(play_req) = play_obj.get("request").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let play_referer = play_obj
+            .get("referer")
+            .and_then(Value::as_str)
+            .or_else(|| cfg.get("referer").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sel_candidates = play_obj
+            .get("selectCandidates")
+            .and_then(Value::as_str)
+            .unwrap_or("$.candidates[*]");
+        let sel_cand_channel = play_obj
+            .get("selectCandidateChannel")
+            .and_then(Value::as_str)
+            .unwrap_or("$.source_name");
+        let sel_video_url = play_obj
+            .get("selectVideoUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("$.url");
+
+        let mut items = Vec::new();
+        let subj_id_num = subj_id.parse::<u64>().ok();
+        for target in ep_targets.into_iter().take(MAX_EPISODE_PLAY_FETCHES) {
+            let Ok(play_json) = self.execute_json_api_request(
+                play_req,
+                &base_headers,
+                ua,
+                &cleaned_kw,
+                1,
+                page_size,
+                &target.ep_id,
+                subj_id_num,
+                target.ep_num,
+            ) else {
+                continue;
+            };
+
+            let candidates = eval_json_path_values(&play_json, sel_candidates);
+            let mut resolved_streams: Vec<(Option<String>, String, Option<u64>)> = Vec::new();
+            for cand in candidates {
+                let Some(url) = eval_simple_json_path(cand, sel_video_url).into_iter().next()
+                else {
+                    continue;
+                };
+                let ch = eval_simple_json_path(cand, sel_cand_channel)
+                    .into_iter()
+                    .next()
+                    .or_else(|| target.channel.clone());
+                let size_bytes = cand.get("expected_bytes").and_then(Value::as_u64);
+                resolved_streams.push((ch, url, size_bytes));
+            }
+
+            if resolved_streams.is_empty()
+                && let Some(top_url) = eval_simple_json_path(&play_json, sel_video_url)
+                    .into_iter()
+                    .next()
+            {
+                resolved_streams.push((target.channel.clone(), top_url, None));
+            }
+
+            for (cand_idx, (ch_name, stream_url, size_bytes)) in
+                resolved_streams.into_iter().enumerate()
+            {
+                let effective_tier = ch_name
+                    .as_deref()
+                    .and_then(|ch| channel_tiers.get(ch).copied())
+                    .unwrap_or(self.tier);
+                let protocol = if stream_url.to_ascii_lowercase().contains(".m3u8") {
+                    SourceProtocol::Hls
+                } else {
+                    SourceProtocol::Http
+                };
+                let ep_label = target
+                    .ep_num
+                    .map(|n| {
+                        if (n.fract()).abs() < 0.01 {
+                            format!("{:02}", n as u32)
+                        } else {
+                            format!("{n}")
+                        }
+                    })
+                    .unwrap_or_else(|| target.ep_name.clone());
+                let title = if let Some(ch) = &ch_name {
+                    format!(
+                        "[{}] {} - {} {} [{}]",
+                        self.name, subj_name, ep_label, target.ep_name, ch
+                    )
+                } else {
+                    format!("[{}] {} - {} {}", self.name, subj_name, ep_label, target.ep_name)
+                };
+                let parsed = parse_anime_title(&title);
+                let mut subtitle_tags = parsed.subtitle_tags;
+                if subtitle_tags.is_empty()
+                    && let Some(sub) = &default_sub
+                {
+                    subtitle_tags.push(sub.clone());
+                }
+
+                items.push(MediaSourceItem {
+                    id: format!("{}:{}:{cand_idx}", self.id, target.ep_id),
+                    provider: self.name.clone(),
+                    title,
+                    protocol,
+                    uri: stream_url,
+                    info_hash: None,
+                    fansub_group: ch_name.or_else(|| Some(self.name.clone())),
+                    episode: target.ep_num.or(parsed.episode),
+                    resolution: parsed.resolution.or_else(|| default_res.clone()),
+                    video_codec: parsed.video_codec.or_else(|| Some("AVC".to_owned())),
+                    subtitle_tags,
+                    file_size_bytes: size_bytes,
+                    seeders: None,
+                    leechers: None,
+                    published_at: None,
+                    quality_score: 0,
+                    score_reasons: Vec::new(),
+                    referer: play_referer.clone(),
+                    user_agent: Some(ua.to_owned()),
+                    http_headers: video_headers.clone(),
+                    tier: Some(effective_tier),
+                    tags: self.tags.clone(),
+                });
+            }
+        }
+
+        Ok(items)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_json_api_request(
+        &self,
+        req_obj: &serde_json::Map<String, Value>,
+        base_headers: &[(String, String)],
+        ua: &str,
+        keyword: &str,
+        page: u64,
+        page_size: u64,
+        id: &str,
+        subject_id: Option<u64>,
+        episode: Option<f32>,
+    ) -> Result<Value, SourceError> {
+        let url_tmpl = req_obj
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if url_tmpl.is_empty() {
+            return Err(SourceError::Parse(format!(
+                "{}: request.url 不能为空",
+                self.name
+            )));
+        }
+
+        let mut headers = base_headers.to_vec();
+        headers.extend(parse_header_pairs(req_obj.get("headers")));
+
+        let url = expand_url_template(url_tmpl, keyword, episode, subject_id)
+            .replace("{id}", id)
+            .replace("{page}", &page.to_string())
+            .replace("{pageSize}", &page_size.to_string());
+        let method = req_obj
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+
+        let body_text = if method == "POST" {
+            let body_tmpl = req_obj
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let payload = expand_json_body_template(
+                body_tmpl,
+                keyword,
+                page,
+                page_size,
+                id,
+                subject_id,
+                episode,
+            );
+            http_post_text(
+                &self.agent,
+                &url,
+                ua,
+                "application/json",
+                &payload,
+                &headers,
+            )?
+        } else {
+            http_get_text(&self.agent, &url, ua, None, &headers)?
+        };
+
+        serde_json::from_str(&body_text)
+            .map_err(|err| SourceError::Parse(format!("{}: JSON 解析失败: {err}", self.name)))
+    }
+}
+
+fn expand_json_body_template(
+    template: &str,
+    keyword: &str,
+    page: u64,
+    page_size: u64,
+    id: &str,
+    subject_id: Option<u64>,
+    episode: Option<f32>,
+) -> String {
+    let escaped_kw = keyword
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    let ep_str = episode.map_or_else(String::new, |ep| {
+        if ep.fract().abs() < f32::EPSILON {
+            format!("{}", ep as u32)
+        } else {
+            format!("{ep}")
+        }
+    });
+    let sid_str = subject_id.map_or_else(String::new, |v| v.to_string());
+    template
+        .replace("{keyword}", &escaped_kw)
+        .replace("@keyword", &escaped_kw)
+        .replace("{searchKey}", &escaped_kw)
+        .replace("{page}", &page.to_string())
+        .replace("{pageSize}", &page_size.to_string())
+        .replace("{id}", id)
+        .replace("{subjectId}", &sid_str)
+        .replace("{subject_id}", &sid_str)
+        .replace("{episode}", &ep_str)
+        .replace("{episodeSort}", &ep_str)
+}
+
+fn parse_type_mapping(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
 fn parse_header_pairs(val: Option<&Value>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let Some(obj) = val.and_then(Value::as_object) else {
-        return out;
-    };
-    for (k, v) in obj {
-        if let Some(vs) = v.as_str() {
-            out.push((k.clone(), vs.to_owned()));
+    match val {
+        Some(Value::Object(obj)) => {
+            for (k, v) in obj {
+                if let Some(vs) = v.as_str() {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        out.push((key.to_owned(), vs.trim().to_owned()));
+                    }
+                }
+            }
         }
+        Some(Value::String(raw)) => {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        out.push((key.to_owned(), v.trim().to_owned()));
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     out
 }
 
-/// Evaluates lightweight JSONPath expressions like `$.data.list[*].title`, `$[*].url`, or `data.items.url`.
-pub(crate) fn eval_simple_json_path(root: &Value, path: &str) -> Vec<String> {
+enum JsonPathStep {
+    Field(String),
+    MultiField(Vec<String>),
+    Wildcard,
+    Index(usize),
+}
+
+fn parse_json_path_steps(path: &str) -> Vec<JsonPathStep> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let stripped = trimmed
-        .strip_prefix("$.")
-        .or_else(|| trimmed.strip_prefix('$'))
-        .unwrap_or(trimmed);
+    let rest = trimmed.strip_prefix('$').unwrap_or(trimmed);
+    let chars: Vec<char> = rest.chars().collect();
+    let mut steps = Vec::new();
+    let mut i = 0usize;
 
-    let segments: Vec<&str> = stripped.split('.').filter(|s| !s.is_empty()).collect();
-    let mut current: Vec<&Value> = vec![root];
-
-    for seg in segments {
-        let mut next = Vec::new();
-        let (field, expand_array) = if let Some(prefix) = seg.strip_suffix("[*]") {
-            (prefix, true)
-        } else if seg == "*" {
-            ("", true)
-        } else {
-            (seg, false)
-        };
-
-        for val in current {
-            let target = if field.is_empty() {
-                Some(val)
-            } else {
-                val.get(field)
-            };
-            let Some(t) = target else {
-                continue;
-            };
-            if expand_array {
-                if let Some(arr) = t.as_array() {
-                    next.extend(arr.iter());
+    while i < chars.len() {
+        if chars[i] == '.' {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '[' {
+            i += 1;
+            let start = i;
+            while i < chars.len() && chars[i] != ']' {
+                i += 1;
+            }
+            let inner: String = chars[start..i].iter().collect();
+            if i < chars.len() && chars[i] == ']' {
+                i += 1;
+            }
+            let inner_trimmed = inner.trim();
+            if inner_trimmed == "*" {
+                steps.push(JsonPathStep::Wildcard);
+            } else if let Ok(idx) = inner_trimmed.parse::<usize>() {
+                steps.push(JsonPathStep::Index(idx));
+            } else if !inner_trimmed.is_empty() {
+                let keys: Vec<String> = inner_trimmed
+                    .split(',')
+                    .map(|part| {
+                        part.trim()
+                            .trim_matches(|c| c == '\'' || c == '"')
+                            .trim()
+                            .to_owned()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if keys.len() == 1 {
+                    steps.push(JsonPathStep::Field(keys.into_iter().next().unwrap()));
+                } else if keys.len() > 1 {
+                    steps.push(JsonPathStep::MultiField(keys));
                 }
-            } else {
-                next.push(t);
+            }
+        } else {
+            let start = i;
+            while i < chars.len() && chars[i] != '.' && chars[i] != '[' {
+                i += 1;
+            }
+            let seg: String = chars[start..i].iter().collect();
+            let seg_trimmed = seg.trim();
+            if seg_trimmed == "*" {
+                steps.push(JsonPathStep::Wildcard);
+            } else if !seg_trimmed.is_empty() {
+                steps.push(JsonPathStep::Field(seg_trimmed.to_owned()));
+            }
+        }
+    }
+
+    steps
+}
+
+fn eval_json_path_values<'a>(root: &'a Value, path: &str) -> Vec<&'a Value> {
+    let steps = parse_json_path_steps(path);
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let mut current: Vec<&'a Value> = vec![root];
+
+    for step in steps {
+        let mut next = Vec::new();
+        match step {
+            JsonPathStep::Field(key) => {
+                for val in current {
+                    if let Some(target) = val.get(&key)
+                        && !target.is_null()
+                    {
+                        next.push(target);
+                    }
+                }
+            }
+            JsonPathStep::MultiField(keys) => {
+                for val in current {
+                    for key in &keys {
+                        if let Some(target) = val.get(key)
+                            && !target.is_null()
+                        {
+                            next.push(target);
+                            break;
+                        }
+                    }
+                }
+            }
+            JsonPathStep::Wildcard => {
+                for val in current {
+                    if let Some(arr) = val.as_array() {
+                        next.extend(arr.iter());
+                    } else if let Some(map) = val.as_object() {
+                        next.extend(map.values());
+                    }
+                }
+            }
+            JsonPathStep::Index(idx) => {
+                for val in current {
+                    if let Some(target) = val.as_array().and_then(|arr| arr.get(idx))
+                        && !target.is_null()
+                    {
+                        next.push(target);
+                    }
+                }
             }
         }
         current = next;
     }
 
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for val in current {
-        let s = match val {
-            Value::String(s) => s.trim().to_owned(),
-            Value::Number(n) => n.to_string(),
-            _ => continue,
-        };
-        if !s.is_empty() && seen.insert(s.clone()) {
-            out.push(s);
-        }
+    current
+}
+
+fn json_value_to_string(val: &Value) -> Option<String> {
+    let s = match val {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => return None,
+    };
+    (!s.is_empty()).then_some(s)
+}
+
+/// Evaluates lightweight JSONPath expressions like `$.data.list[*].title`, `$[*].url`,
+/// `$.list[*]['id']`, `$[*]['url', 'link']`, or `data.items.url`.
+pub(crate) fn eval_simple_json_path(root: &Value, path: &str) -> Vec<String> {
+    eval_json_path_values(root, path)
+        .into_iter()
+        .filter_map(json_value_to_string)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eval_simple_json_path;
+
+    #[test]
+    fn json_path_supports_brackets_multi_key_and_preserves_duplicates() {
+        let json = serde_json::json!({
+            "list": [
+                { "id": 101, "name": "Item A", "url": "https://a.invalid/1" },
+                { "id": 102, "name": "Item A", "link": "https://b.invalid/2" }
+            ]
+        });
+
+        assert_eq!(
+            eval_simple_json_path(&json, "$.list[*]['id']"),
+            vec!["101", "102"]
+        );
+        // Preserves duplicates ("Item A", "Item A") for positional zip alignment
+        assert_eq!(
+            eval_simple_json_path(&json, "$.list[*]['name']"),
+            vec!["Item A", "Item A"]
+        );
+        assert_eq!(
+            eval_simple_json_path(&json, "$.list[*]['url', 'link']"),
+            vec!["https://a.invalid/1", "https://b.invalid/2"]
+        );
     }
-    out
 }

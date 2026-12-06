@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 pub use anineko_core::{
     HdrPreference as CoreHdrPreference, HomeSectionConfig, HomeSectionKind, LocalEpisodeFile,
     LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin, LocalLibraryViewMode,
-    LocalMediaItem, SuperResolutionPreference as CoreSuperResolutionPreference,
+    LocalMediaItem, RECOMMENDED_ONLINE_SUBSCRIPTIONS, RecommendedSourceSubscription,
+    SuperResolutionPreference as CoreSuperResolutionPreference,
 };
 pub use anineko_media::{PlaybackState, TrackKind, VideoBackendKind, VideoFrameSlot};
 pub use anineko_tracker::{
@@ -1086,6 +1087,16 @@ impl SourceDialogTab {
     }
 }
 
+/// Protocol filter chips in the Watch / Detail `数据源` panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchSourceProtocolFilter {
+    Online,
+    BitTorrent,
+    Http,
+    Hls,
+}
+
 /// Target queued for the delete confirmation dialog in `缓存`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteConfirmTarget {
@@ -1361,7 +1372,7 @@ pub enum AppAction {
     SetWatchSourceSearchQuery(String),
     TriggerWatchSourceCustomSearch,
     SaveWatchSourceAlias,
-    SetWatchSourceProtocolFilter(Option<SourceProtocol>),
+    SetWatchSourceProtocolFilter(Option<WatchSourceProtocolFilter>),
     SetWatchSourceResolutionFilter(Option<String>),
     SetWatchSourceSubtitleFilter(Option<String>),
     SetWatchSourceFansubFilter(Option<String>),
@@ -1538,7 +1549,7 @@ pub struct AninekoApp {
     pub watch_overlay_panel: WatchOverlayPanel,
     pub source_memory: SourceMemoryStore,
     pub watch_source_search_query: String,
-    pub watch_source_protocol_filter: Option<SourceProtocol>,
+    pub watch_source_protocol_filter: Option<WatchSourceProtocolFilter>,
     pub watch_source_resolution_filter: Option<String>,
     pub watch_source_subtitle_filter: Option<String>,
     pub watch_source_fansub_filter: Option<String>,
@@ -4787,7 +4798,7 @@ impl AninekoApp {
                 self.settings.source_subscriptions.clear();
                 self.apply_streaming_sources_update();
                 self.push_toast(
-                    "已恢复默认流媒体数据源（Mikan / DMHY）",
+                    "已恢复默认内置数据源（BT / RSS）",
                     None,
                     ToastSeverity::Info,
                 );
@@ -6176,6 +6187,36 @@ impl AninekoApp {
         items
     }
 
+    /// Number of currently enabled online streaming / self-hosted HTTP/HLS sources.
+    #[must_use]
+    pub fn enabled_online_source_count(&self) -> usize {
+        self.settings
+            .streaming_sources
+            .iter()
+            .filter(|s| s.enabled && s.kind.is_online_streaming())
+            .count()
+    }
+
+    /// Total number of configured online streaming / self-hosted HTTP/HLS sources.
+    #[must_use]
+    pub fn configured_online_source_count(&self) -> usize {
+        self.settings
+            .streaming_sources
+            .iter()
+            .filter(|s| s.kind.is_online_streaming())
+            .count()
+    }
+
+    /// Number of currently enabled BT / RSS sources.
+    #[must_use]
+    pub fn enabled_bt_source_count(&self) -> usize {
+        self.settings
+            .streaming_sources
+            .iter()
+            .filter(|s| s.enabled && !s.kind.is_online_streaming())
+            .count()
+    }
+
     /// Ranked media sources filtered by the active Watch source filter controls.
     #[must_use]
     pub fn filtered_sources_for_episode(
@@ -6185,7 +6226,14 @@ impl AninekoApp {
     ) -> Vec<&MediaSourceItem> {
         let mut items = self.sources_for_episode(subject_id, episode_number);
         if let Some(proto) = self.watch_source_protocol_filter {
-            items.retain(|s| s.protocol == proto);
+            items.retain(|s| match proto {
+                WatchSourceProtocolFilter::Online => {
+                    matches!(s.protocol, SourceProtocol::Http | SourceProtocol::Hls)
+                }
+                WatchSourceProtocolFilter::BitTorrent => s.protocol == SourceProtocol::BitTorrent,
+                WatchSourceProtocolFilter::Http => s.protocol == SourceProtocol::Http,
+                WatchSourceProtocolFilter::Hls => s.protocol == SourceProtocol::Hls,
+            });
         }
         if let Some(res_filter) = self
             .watch_source_resolution_filter
@@ -7695,6 +7743,12 @@ impl AninekoApp {
         }
 
         self.apply_streaming_sources_update();
+        if self.services.is_live_runtime()
+            && let Route::Detail(sid) | Route::Watch(sid) = self.route
+        {
+            let target_ep = self.sources_episode.or(Some(self.playback.episode_number));
+            let _ = self.request_episode_sources(sid, target_ep);
+        }
         self.push_toast(
             format!("订阅《{sub_name}》同步成功"),
             Some(format!("共更新 {count} 个流媒体源")),
@@ -12742,11 +12796,23 @@ mod tests {
         app.sources_episode = Some(9.0);
         app.catalog.sources = items;
         app.dispatch(AppAction::SetWatchSourceProtocolFilter(Some(
-            SourceProtocol::Http,
+            WatchSourceProtocolFilter::Http,
         )));
         let http_only = app.filtered_sources_for_episode(sid, Some(9.0));
         assert_eq!(http_only.len(), 1);
         assert_eq!(http_only[0].id, "mem-other");
+
+        app.dispatch(AppAction::SetWatchSourceProtocolFilter(Some(
+            WatchSourceProtocolFilter::Online,
+        )));
+        let online_only = app.filtered_sources_for_episode(sid, Some(9.0));
+        assert_eq!(online_only.len(), 1);
+        assert_eq!(online_only[0].id, "mem-other");
+        assert!(
+            online_only
+                .iter()
+                .all(|s| matches!(s.protocol, SourceProtocol::Http | SourceProtocol::Hls))
+        );
 
         app.dispatch(AppAction::ClearWatchSourceFilters);
         app.dispatch(AppAction::SetWatchSourceFansubFilter(Some(

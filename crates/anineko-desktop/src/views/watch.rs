@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, EpisodeDisplayMode, NewDownloadDraft, PLAYBACK_SPEED_PRESETS,
-    PlaybackState, Route, SkipSegmentSource, TrackKind, WatchOverlayPanel, WatchSideTab,
-    WatchViewportMode, format_bytes, format_episode_compact_label, format_episode_heading,
-    format_speed,
+    PlaybackState, Route, SkipSegmentSource, SourceDialogTab, TrackKind, WatchOverlayPanel,
+    WatchSideTab, WatchSourceProtocolFilter, WatchViewportMode, format_bytes,
+    format_episode_compact_label, format_episode_heading, format_speed,
 };
 use anineko_core::{
     Anime4kPreset, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol, StorageIntent,
@@ -35,17 +35,17 @@ use nana_ui::theme::{
 };
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, status_dot, subtle_row,
-    surface_card, warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, filter_pill,
+    status_dot, subtle_row, surface_card, warning_pill_badge,
 };
 use crate::design::{
     ADJUSTMENTS_ICON, ALERT_TRIANGLE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON,
     CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON,
-    FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, LAYOUT_GRID_ICON, LIST_ICON,
-    PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAY_ICON, PLAYLIST_ICON, REFRESH_ICON,
-    SERVER_ICON, SUBTITLES_ICON, VSR_ICON, apply_cinema_canvas_style, apply_media_scrim_style,
-    hairline_divider, muted_text, on_media_text, primary_button, quiet_badge, secondary_button,
-    styled_text, transport_icons,
+    FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, INFO_CIRCLE_ICON, LAYOUT_GRID_ICON,
+    LINK_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAY_ICON,
+    PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, SUBTITLES_ICON, VSR_ICON,
+    apply_cinema_canvas_style, apply_media_scrim_style, hairline_divider, muted_text,
+    on_media_text, primary_button, quiet_badge, secondary_button, styled_text, transport_icons,
 };
 use crate::textures::PLAYER_FRAME_SLOT;
 use crate::views::{UiMsg, send_action};
@@ -2051,12 +2051,37 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
     let ep_num = pb.episode_number;
     let all_sources = app.sources_for_episode(subject_id, Some(ep_num));
     let sources = app.filtered_sources_for_episode(subject_id, Some(ep_num));
+    let online_item_count = all_sources
+        .iter()
+        .filter(|s| matches!(s.protocol, SourceProtocol::Http | SourceProtocol::Hls))
+        .count();
+    let bt_item_count = all_sources
+        .iter()
+        .filter(|s| s.protocol == SourceProtocol::BitTorrent)
+        .count();
+    let enabled_online_count = app.enabled_online_source_count();
 
+    let add_online_btn =
+        view::widget(secondary_button("添加在线源", ControlSize::Small).icon(LINK_ICON)).on_cx::<Activate>(
+            |_, _, cx| {
+                send_action(
+                    cx,
+                    AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                );
+            },
+        );
     let refresh_btn =
         view::widget(secondary_button("重新检索", ControlSize::Small).icon(REFRESH_ICON))
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
             });
+
+    let header_actions = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| l.align_items = AlignSpec::Center),
+    )
+    .children((add_online_btn, refresh_btn));
 
     let header_row = view::widget(
         Stack::row(0.0)
@@ -2069,7 +2094,7 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
     )
     .children((
         view::widget(muted_text("多源流媒体实时检索与评分排序")),
-        refresh_btn,
+        header_actions,
     ));
 
     let query_sig = signal(app.watch_source_search_query.clone());
@@ -2105,6 +2130,17 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
         filter_pill(label, active, move |cx| send_action(cx, action.clone()))
     };
 
+    let online_label = if online_item_count > 0 {
+        format!("在线源 ({online_item_count})")
+    } else {
+        "在线源".into()
+    };
+    let bt_label = if bt_item_count > 0 {
+        format!("BT ({bt_item_count})")
+    } else {
+        "BT".into()
+    };
+
     let proto_pills = vec![
         make_chip(
             "全部".into(),
@@ -2112,19 +2148,24 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
             AppAction::SetWatchSourceProtocolFilter(None),
         ),
         make_chip(
-            "BT".into(),
-            app.watch_source_protocol_filter == Some(SourceProtocol::BitTorrent),
-            AppAction::SetWatchSourceProtocolFilter(Some(SourceProtocol::BitTorrent)),
+            online_label,
+            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Online),
+            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::Online)),
         ),
         make_chip(
-            "HTTP".into(),
-            app.watch_source_protocol_filter == Some(SourceProtocol::Http),
-            AppAction::SetWatchSourceProtocolFilter(Some(SourceProtocol::Http)),
+            bt_label,
+            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::BitTorrent),
+            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::BitTorrent)),
         ),
         make_chip(
             "HLS".into(),
-            app.watch_source_protocol_filter == Some(SourceProtocol::Hls),
-            AppAction::SetWatchSourceProtocolFilter(Some(SourceProtocol::Hls)),
+            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Hls),
+            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::Hls)),
+        ),
+        make_chip(
+            "HTTP".into(),
+            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Http),
+            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::Http)),
         ),
     ];
 
@@ -2227,6 +2268,16 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                 ),
             );
         }
+        if enabled_online_count == 0 && !app.has_pending_sources_queries() {
+            col.add(
+                callout(
+                    INFO_CIRCLE_ICON,
+                    StatusTone::Info,
+                    "当前尚未启用任何在线源（HTTP/HLS），仅使用 BT/RSS 源检索。可点击右上角「添加在线源」导入社区订阅或 Kazumi 规则。",
+                )
+                .into_any(),
+            );
+        }
         if !app.last_source_failures.is_empty() {
             let summary = app
                 .last_source_failures
@@ -2248,6 +2299,35 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
             );
         }
         if sources.is_empty() {
+            let filtering_online = matches!(
+                app.watch_source_protocol_filter,
+                Some(
+                    WatchSourceProtocolFilter::Online
+                        | WatchSourceProtocolFilter::Http
+                        | WatchSourceProtocolFilter::Hls
+                )
+            );
+            if filtering_online && enabled_online_count == 0 && !app.has_pending_sources_queries() {
+                col.add(
+                    empty_state("尚未配置在线流媒体源")
+                        .message("当前仅启用了 BT 数据源，点击下方按钮一键导入社区在线源订阅或规则")
+                        .icon(LINK_ICON)
+                        .action(
+                            view::widget(primary_button("一键添加在线源", ControlSize::Small))
+                                .on_cx::<Activate>(|_, _, cx| {
+                                    send_action(
+                                        cx,
+                                        AppAction::OpenSourceDialog(
+                                            SourceDialogTab::AnimekoSubscription,
+                                        ),
+                                    );
+                                })
+                                .into_any(),
+                        )
+                        .into_any(),
+                );
+                return;
+            }
             let (title, empty_msg) = if app.has_pending_sources_queries() {
                 (
                     "正在检索数据源",
@@ -2321,6 +2401,21 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
                             format!("{} 分", src.quality_score),
                             false,
                         ));
+                        match src.protocol {
+                            SourceProtocol::Hls => {
+                                badge_row.add(emerald_pill_badge("在线 · HLS"));
+                            }
+                            SourceProtocol::Http => {
+                                badge_row.add(emerald_pill_badge("在线 · HTTP"));
+                            }
+                            SourceProtocol::BitTorrent => {
+                                badge_row.add(quiet_badge(
+                                    "BT",
+                                    SemanticColorRole::Subtle,
+                                    SemanticColorRole::Muted,
+                                ));
+                            }
+                        }
                         if let Some(tb) = tier_badge {
                             badge_row.add(tb);
                         }
