@@ -163,10 +163,15 @@ fn build_featured_view(
     top_bar: view::AnyView,
     cols: usize,
 ) -> view::AnyView {
-    let spotlight = build_discover_spotlight_hero(app);
-    let shelf_seasonal = build_featured_seasonal_shelf(app, cols);
+    let mut seasonal = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+    let trending = app.trending_subjects();
+    if seasonal.is_empty() {
+        seasonal = trending.clone();
+    }
+    let spotlight = build_discover_spotlight_hero(app, &seasonal);
+    let shelf_seasonal = build_featured_seasonal_shelf(app, cols, &seasonal);
     let shelf_same_type = build_featured_same_type_shelf(app, cols);
-    let shelf_genre = build_featured_genre_shelf(app, cols);
+    let shelf_genre = build_featured_genre_shelf(app, cols, &trending);
     let shelf_top_ranked = build_featured_top_ranked_shelf(app, cols);
 
     let shelves = view::widget(
@@ -210,11 +215,10 @@ fn build_featured_view(
     .into_any()
 }
 
-fn build_discover_spotlight_hero(app: &AninekoApp) -> Option<view::AnyView> {
-    let mut pool = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
-    if pool.is_empty() {
-        pool = app.trending_subjects();
-    }
+fn build_discover_spotlight_hero(
+    app: &AninekoApp,
+    pool: &[&BangumiSubject],
+) -> Option<view::AnyView> {
     if pool.is_empty() {
         return None;
     }
@@ -302,7 +306,11 @@ fn build_discover_spotlight_hero(app: &AninekoApp) -> Option<view::AnyView> {
 }
 
 /// Shelf 1: 「当季新番」 with SegmentedControl 2026 season selector + `按季度浏览 →`.
-fn build_featured_seasonal_shelf(app: &AninekoApp, cols: usize) -> view::AnyView {
+fn build_featured_seasonal_shelf(
+    app: &AninekoApp,
+    cols: usize,
+    seasonal: &[&BangumiSubject],
+) -> view::AnyView {
     let active_year = app.discover_season_year;
     let active_quarter = app.discover_quarter;
 
@@ -344,14 +352,9 @@ fn build_featured_seasonal_shelf(app: &AninekoApp, cols: usize) -> view::AnyView
 
     let header = shelf_header_row(left.into_any(), action_btn);
 
-    let mut seasonal = app.seasonal_subjects(active_year, active_quarter);
-    if seasonal.is_empty() {
-        // Graceful fallback to live trending if an offline fixture lacks that specific quarter.
-        seasonal = app.trending_subjects();
-    }
-
     let tiles: Vec<view::AnyView> = seasonal
-        .into_iter()
+        .iter()
+        .copied()
         .take(cols)
         .map(|s| poster_tile(s, Some(format_seasonal_subtitle(s)), false))
         .collect();
@@ -422,7 +425,11 @@ fn build_featured_same_type_shelf(app: &AninekoApp, cols: usize) -> view::AnyVie
 }
 
 /// Shelf 3: 「题材探索」 with interactive genre chips + live-switching responsive poster row.
-fn build_featured_genre_shelf(app: &AninekoApp, cols: usize) -> view::AnyView {
+fn build_featured_genre_shelf(
+    app: &AninekoApp,
+    cols: usize,
+    trending: &[&BangumiSubject],
+) -> view::AnyView {
     let active_genre = app.featured_genre.clone();
 
     let left = view::widget(
@@ -453,7 +460,7 @@ fn build_featured_genre_shelf(app: &AninekoApp, cols: usize) -> view::AnyView {
 
     let mut genre_items = app.featured_genre_subjects();
     if genre_items.is_empty() {
-        genre_items = app.trending_subjects();
+        genre_items = trending.to_vec();
     }
     let tiles: Vec<view::AnyView> = genre_items
         .into_iter()

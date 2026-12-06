@@ -34,7 +34,7 @@ use crate::design::{
     REFRESH_ICON, SERVER_ICON, STAR_ICON, apply_badge_dark_scrim_style,
     apply_media_poster_border_style, body_text, hero_bottom_fade, hero_left_scrim, hero_top_scrim,
     media_filter_pill, media_primary_button, media_secondary_button, muted_text, on_media_text,
-    overlay_hit_button, poster_bottom_scrim, quiet_badge, styled_text,
+    overlay_hit_button, poster_bottom_scrim, quiet_badge, secondary_button, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::watch::{
@@ -558,9 +558,12 @@ fn build_episode_cards_grid(
     let subject_id = subject.id;
     let pb = &app.playback;
     let cols = if content_width < 920.0 { 2 } else { 3 };
+    let total = subject.episodes.len();
+    let shown = total.min(app.detail_episode_limit);
+    let visible_episodes = &subject.episodes[..shown];
 
     let mut rows = Vec::new();
-    for chunk in subject.episodes.chunks(cols) {
+    for chunk in visible_episodes.chunks(cols) {
         let missing = cols.saturating_sub(chunk.len());
         let row = view::widget(
             Stack::row(0.0)
@@ -582,6 +585,27 @@ fn build_episode_cards_grid(
             }
         });
         rows.push(row.into_any());
+    }
+
+    if total > shown {
+        let load_more_row = view::widget(
+            Stack::row(0.0)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.padding_top = Some(LengthSpec::Px(8.0));
+                    l.padding_bottom = Some(LengthSpec::Px(8.0));
+                    l.justify_content = JustifySpec::Center;
+                    l.align_items = AlignSpec::Center;
+                }),
+        )
+        .children((view::widget(secondary_button(
+            format!("展开更多剧集（已显示 {shown} / {total} 话）"),
+            ControlSize::Small,
+        ))
+        .on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::LoadMoreDetailEpisodes);
+        }),));
+        rows.push(load_more_row.into_any());
     }
 
     view::widget(

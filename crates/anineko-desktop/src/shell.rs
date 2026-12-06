@@ -57,8 +57,9 @@ use nana_ui_platform::{
 };
 
 use crate::capsule::{
-    CapsuleTabItem, NavSidebarSnapshot, accent_pill_badge, build_nav_sidebar,
-    capsule_tab_bar_fill, emerald_pill_badge, sidebar_width_for, status_dot, subtle_row,
+    CapsuleTabItem, NavSidebarSnapshot, SidebarRouteHandles, accent_pill_badge,
+    capsule_tab_bar_fill, emerald_pill_badge, mount_nav_sidebar, sidebar_width_for, status_dot,
+    subtle_row, sync_nav_sidebar_active_route,
 };
 use crate::design::{
     ALERT_CIRCLE_ICON, ARROW_DOWN_ICON, ARROW_UP_ICON, BACK_ICON, FOLDER_OPEN_ICON,
@@ -99,17 +100,60 @@ fn is_hero_over_media_route(app: &AninekoApp) -> bool {
                 .home_sections
                 .iter()
                 .any(|s| s.kind == HomeSectionKind::Hero && s.visible)
-                && !app.home_hero_subjects().is_empty()
+                && app.has_home_hero_subjects()
         }
         Route::Discover => {
-            app.discover_tab == DiscoverTab::Featured
-                && (!app
-                    .seasonal_subjects(app.discover_season_year, app.discover_quarter)
-                    .is_empty()
-                    || !app.trending_subjects().is_empty())
+            app.discover_tab == DiscoverTab::Featured && app.has_discover_featured_hero()
         }
         _ => false,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CachedPageKey {
+    Tracking,
+    Schedule,
+    Discover,
+    Library,
+    Cache,
+    Settings,
+}
+
+impl CachedPageKey {
+    const ALL: [Self; 6] = [
+        Self::Tracking,
+        Self::Schedule,
+        Self::Discover,
+        Self::Library,
+        Self::Cache,
+        Self::Settings,
+    ];
+
+    const fn from_route(route: Route) -> Option<Self> {
+        match route {
+            Route::Tracking => Some(Self::Tracking),
+            Route::Schedule => Some(Self::Schedule),
+            Route::Discover => Some(Self::Discover),
+            Route::Library => Some(Self::Library),
+            Route::Cache => Some(Self::Cache),
+            Route::Settings => Some(Self::Settings),
+            Route::Detail(_) | Route::Watch(_) => None,
+        }
+    }
+
+    const fn is_responsive_grid(self) -> bool {
+        matches!(self, Self::Tracking | Self::Discover | Self::Library)
+    }
+}
+
+struct CachedPageSlot {
+    #[allow(dead_code)]
+    slot_mounted: MountedView,
+    host_node: StableNodeId,
+    visible_sig: Signal<bool>,
+    content: Option<MountedView>,
+    dirty: bool,
+    grid_bucket: (usize, usize),
 }
 
 impl ChromeSnapshot {
@@ -254,9 +298,12 @@ pub(crate) struct AninekoShell {
     overlay_host: Entity<OverlayHost>,
     mounted_leading: Option<MountedView>,
     mounted_sidebar: Option<MountedView>,
-    active_page_view: Option<MountedView>,
+    sidebar_route_handles: Option<SidebarRouteHandles>,
+    cached_pages: HashMap<CachedPageKey, CachedPageSlot>,
+    transient_page_view: Option<MountedView>,
     last_chrome_snapshot: Option<ChromeSnapshot>,
     last_grid_bucket: (usize, usize),
+    visible_textures_dirty: bool,
     watch_playback_handle: Option<WatchPlaybackHandle>,
     page_remount_count: u64,
     palette_entity: Entity<CommandPalette>,
@@ -809,7 +856,9 @@ impl AninekoShell {
             overlay_host: overlay_entity,
             mounted_leading: None,
             mounted_sidebar: None,
-            active_page_view: None,
+            sidebar_route_handles: None,
+            cached_pages: HashMap::new(),
+            transient_page_view: None,
             watch_playback_handle: None,
             page_remount_count: 0,
             palette_entity,
@@ -866,6 +915,7 @@ impl AninekoShell {
             toast_stack: toast_entity,
             last_chrome_snapshot: None,
             last_grid_bucket: (0, 0),
+            visible_textures_dirty: true,
             last_toast_id: 0,
             file_dialog_req_id: 0,
             pending_file_dialogs: HashMap::new(),
@@ -899,7 +949,7 @@ impl AninekoShell {
             .app
             .set_watch_surface_active(matches!(shell.app.route, Route::Watch(_)));
         shell.remount_chrome()?;
-        shell.remount_active_page()?;
+        shell.activate_route_page()?;
         shell.remount_bangumi_dialog()?;
         shell.remount_delete_dialog()?;
         shell.remount_source_dialog()?;
@@ -924,8 +974,10 @@ impl AninekoShell {
             .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
         let started_restore = self.app.request_bangumi_session_restore();
         if started_restore {
+            self.mark_all_cached_pages_dirty();
+            self.visible_textures_dirty = true;
             let _ = self.remount_chrome();
-            let _ = self.remount_active_page();
+            let _ = self.activate_route_page();
             let _ = self.remount_bangumi_dialog();
             let _ = self.document.context_mut().flush_reactive();
         }
@@ -993,7 +1045,13 @@ impl AninekoShell {
     /// synchronizes overlays & toasts, and installs theme updates immediately.
     pub(crate) fn apply_action(&mut self, action: AppAction) -> Result<(), FrameworkError> {
         let prev_route = self.app.route;
+        if matches!(&action, AppAction::Navigate(target) if *target == prev_route && CachedPageKey::from_route(*target).is_some())
+        {
+            return Ok(());
+        }
         let prev_viewport_mode = self.app.watch_viewport_mode;
+        let prev_special_viewport =
+            matches!(prev_route, Route::Watch(_)) && prev_viewport_mode.is_special();
         let prev_playback_state = self.app.playback.state;
         let prev_theme = self.app.settings.theme;
         let prev_material = self.app.settings.window_material;
@@ -1136,6 +1194,7 @@ impl AninekoShell {
         let is_sync_action = matches!(action, AppAction::SyncBangumiCollections);
         let is_opening_bangumi = matches!(action, AppAction::OpenBangumiAccountDialog);
 
+        self.mark_dirty_for_action(&action);
         self.app.dispatch(action);
         if is_sync_action {
             self.textures.clear_failed_cover_cooldowns();
@@ -1160,12 +1219,14 @@ impl AninekoShell {
             self.reset_watch_overlay_interaction();
         }
         let special_viewport = self.app.is_special_watch_viewport();
-        self.chrome_visible.set(!special_viewport);
-        self.document
-            .context_mut()
-            .update_component(self.primary_workspace, |ws, _| {
-                *ws = apply_workspace_frame_style(ws.clone(), !special_viewport);
-            })?;
+        if special_viewport != prev_special_viewport {
+            self.chrome_visible.set(!special_viewport);
+            self.document
+                .context_mut()
+                .update_component(self.primary_workspace, |ws, _| {
+                    *ws = apply_workspace_frame_style(ws.clone(), !special_viewport);
+                })?;
+        }
 
         let state_crossed_notice_boundary = (prev_playback_state != self.app.playback.state)
             && (matches!(
@@ -1180,6 +1241,13 @@ impl AninekoShell {
             (!is_in_place_watch_control || state_crossed_notice_boundary || auto_next_boundary)
                 && !is_non_page_overlay_action
                 && !is_inline_text_edit;
+
+        if needs_page_remount
+            || self.app.settings.theme != prev_theme
+            || self.app.settings.proxy != prev_proxy
+        {
+            self.visible_textures_dirty = true;
+        }
 
         if clear_bangumi_secrets {
             self.bangumi_token_sig.set(String::new());
@@ -1209,7 +1277,7 @@ impl AninekoShell {
 
         if needs_page_remount {
             self.remount_chrome()?;
-            self.remount_active_page()?;
+            self.activate_route_page()?;
         } else if is_in_place_watch_control {
             if let Some(hovered) = watch_hover_action
                 && self.app.is_special_watch_viewport()
@@ -1314,8 +1382,14 @@ impl AninekoShell {
         self.textures
             .set_appearance(resolve_theme(self.app.settings.theme));
         self.textures.ensure_brand_icon(gpu);
-        let visible = collect_visible_subjects(&self.app);
-        self.textures.ensure_visible_textures(gpu, &visible);
+        if self.visible_textures_dirty {
+            let plan = collect_visible_texture_plan(&self.app);
+            self.textures
+                .ensure_visible_textures(gpu, &plan.posters, &plan.backdrops);
+            self.visible_textures_dirty = false;
+        } else if self.textures.has_ready_covers() {
+            self.textures.poll_ready_uploads_only(gpu);
+        }
         if matches!(self.app.route, Route::Cache)
             && let Some(task) = self.app.selected_download()
         {
@@ -1903,8 +1977,260 @@ impl AninekoShell {
             views::poster_cols_for_width(cw),
             views::continue_watching_cols_for_width(cw),
         );
-        if next_bucket != self.last_grid_bucket && !matches!(self.app.route, Route::Watch(_)) {
-            let _ = self.remount_active_page();
+        if next_bucket != self.last_grid_bucket {
+            self.last_grid_bucket = next_bucket;
+            if CachedPageKey::from_route(self.app.route).is_some_and(CachedPageKey::is_responsive_grid)
+                || matches!(self.app.route, Route::Detail(_))
+            {
+                let _ = self.activate_route_page();
+                let _ = self.document.context_mut().flush_reactive();
+            }
+        }
+    }
+
+    fn mark_cached_page_dirty(&mut self, key: CachedPageKey) {
+        if let Some(slot) = self.cached_pages.get_mut(&key) {
+            slot.dirty = true;
+        }
+    }
+
+    fn mark_all_cached_pages_dirty(&mut self) {
+        for key in CachedPageKey::ALL {
+            self.mark_cached_page_dirty(key);
+        }
+    }
+
+    fn mark_dirty_for_action(&mut self, action: &AppAction) {
+        match action {
+            AppAction::Navigate(_)
+            | AppAction::GoBack
+            | AppAction::OpenAnimeDetail(_)
+            | AppAction::ToggleSidebarExpanded
+            | AppAction::OpenHomeLayoutDialog
+            | AppAction::CloseHomeLayoutDialog
+            | AppAction::TogglePlayback
+            | AppAction::SetPlaybackPlaying(_)
+            | AppAction::StopPlayback
+            | AppAction::SeekPlayback(_)
+            | AppAction::SeekRelative(_)
+            | AppAction::SetVolume(_)
+            | AppAction::AdjustVolume(_)
+            | AppAction::ToggleMute
+            | AppAction::SetPlaybackSpeed(_)
+            | AppAction::CyclePlaybackSpeed(_)
+            | AppAction::SelectAudioTrack(_)
+            | AppAction::SelectSubtitleTrack(_)
+            | AppAction::CycleAudioTrack
+            | AppAction::CycleSubtitleTrack
+            | AppAction::AddExternalSubtitle(_)
+            | AppAction::ToggleWatchOverlayPanel(_)
+            | AppAction::CloseWatchOverlayPanel
+            | AppAction::CancelAutoNext
+            | AppAction::TriggerAutoNextNow
+            | AppAction::PlayNextEpisode
+            | AppAction::PlayPreviousEpisode
+            | AppAction::SelectWatchSideTab(_)
+            | AppAction::SetEpisodeDisplayMode(_)
+            | AppAction::SetDetailEpisodeMode(_)
+            | AppAction::SetWatchViewportMode(_)
+            | AppAction::TogglePageFullscreen
+            | AppAction::ToggleMonitorFullscreen
+            | AppAction::TogglePip
+            | AppAction::ExitSpecialViewportMode
+            | AppAction::ClosePipAndPause
+            | AppAction::SetWatchStageHovered(_)
+            | AppAction::SkipOpEd
+            | AppAction::LoadMoreDetailEpisodes
+            | AppAction::OpenAddLibraryDialog
+            | AppAction::CloseAddLibraryDialog
+            | AppAction::OpenBangumiAccountDialog
+            | AppAction::CloseBangumiAccountDialog
+            | AppAction::SetBangumiAuthMethod(_)
+            | AppAction::SetBangumiTokenInput(_)
+            | AppAction::SetBangumiOAuthClientId(_)
+            | AppAction::SetBangumiOAuthClientSecret(_)
+            | AppAction::ToggleCommandPalette
+            | AppAction::CloseCommandPalette
+            | AppAction::SetCommandQuery(_)
+            | AppAction::OpenNewDownloadDialog(_)
+            | AppAction::CloseNewDownloadDialog
+            | AppAction::DismissToast(_)
+            | AppAction::OpenSourceDialog(_)
+            | AppAction::CloseSourceDialog
+            | AppAction::SetSourceDialogTab(_)
+            | AppAction::OpenDeleteDownloadDialog(_)
+            | AppAction::OpenDeleteLibraryEntryDialog(_)
+            | AppAction::SetDeleteConfirmRemoveFiles(_)
+            | AppAction::CloseDeleteConfirmDialog
+            | AppAction::OpenRssRuleDialog(_)
+            | AppAction::CloseRssRuleDialog
+            | AppAction::DismissLocalBangumiMerge
+            | AppAction::SetWatchSourceSearchQuery(_)
+            | AppAction::TriggerWatchSourceCustomSearch
+            | AppAction::SaveWatchSourceAlias
+            | AppAction::SetWatchSourceProtocolFilter(_)
+            | AppAction::SetWatchSourceResolutionFilter(_)
+            | AppAction::SetWatchSourceSubtitleFilter(_)
+            | AppAction::SetWatchSourceFansubFilter(_)
+            | AppAction::ClearWatchSourceFilters => {}
+
+            AppAction::PlayEpisode { .. }
+            | AppAction::PlayLocalFile { .. }
+            | AppAction::ResumeWatchHistory(_)
+            | AppAction::PlayDownloadTask(_)
+            | AppAction::ToggleHomeSection(_)
+            | AppAction::MoveHomeSection { .. }
+            | AppAction::ReorderHomeSection { .. }
+            | AppAction::ResetHomeSections
+            | AppAction::SetHeroCarouselIndex(_)
+            | AppAction::SetCollectionTab(_)
+            | AppAction::OpenTrackingHistoryTab
+            | AppAction::SetTrackingViewMode(_)
+            | AppAction::RemoveWatchHistoryEntry(_)
+            | AppAction::ClearWatchHistory
+            | AppAction::LoadMoreTracking => {
+                self.mark_cached_page_dirty(CachedPageKey::Tracking);
+            }
+
+            AppAction::SetScheduleWatchingOnly(_) => {
+                self.mark_cached_page_dirty(CachedPageKey::Schedule);
+            }
+
+            AppAction::SetDiscoverHeroIndex(_)
+            | AppAction::SetDiscoverTab(_)
+            | AppAction::SelectScheduleDay(_)
+            | AppAction::SearchBangumi(_)
+            | AppAction::SetDiscoverSeasonYear(_)
+            | AppAction::SetDiscoverQuarter(_)
+            | AppAction::SelectFeaturedSeason { .. }
+            | AppAction::BrowseDiscoverSeason { .. }
+            | AppAction::SetFeaturedGenre(_)
+            | AppAction::BrowseDiscoverGenre(_)
+            | AppAction::BrowseDiscoverTopRanked
+            | AppAction::SetDiscoverGenre(_)
+            | AppAction::SetDiscoverIndexYear(_)
+            | AppAction::SetDiscoverIndexQuarter(_)
+            | AppAction::SetDiscoverSort(_) => {
+                self.mark_cached_page_dirty(CachedPageKey::Discover);
+            }
+
+            AppAction::SetSubjectCollection { .. }
+            | AppAction::SetEpisodeStatus { .. }
+            | AppAction::QuickCheckInNext(_)
+            | AppAction::MarkCurrentEpisodeWatched
+            | AppAction::ConfirmMergeLocalToBangumi => {
+                self.mark_cached_page_dirty(CachedPageKey::Tracking);
+                self.mark_cached_page_dirty(CachedPageKey::Schedule);
+                self.mark_cached_page_dirty(CachedPageKey::Discover);
+            }
+
+            AppAction::SelectDownload(_)
+            | AppAction::SetDownloadFilter(_)
+            | AppAction::SetDownloadSearch(_)
+            | AppAction::SelectDownloadInspectorTab(_)
+            | AppAction::ToggleCacheInspector
+            | AppAction::PauseDownload(_)
+            | AppAction::ResumeDownload(_)
+            | AppAction::PauseAllDownloads
+            | AppAction::ResumeAllDownloads
+            | AppAction::SetFilePriority { .. }
+            | AppAction::SetSpeedLimitMode(_)
+            | AppAction::SetSequentialDownload(_)
+            | AppAction::QuickFollowCurrentAnimeRss
+            | AppAction::SaveRssRule(_)
+            | AppAction::DeleteRssRule(_)
+            | AppAction::ToggleRssRuleEnabled(_)
+            | AppAction::TriggerRssCheckNow
+            | AppAction::SetRssPollIntervalMins(_)
+            | AppAction::SetRssWindowsNotifications(_) => {
+                self.mark_cached_page_dirty(CachedPageKey::Cache);
+            }
+
+            AppAction::RemoveDownload { .. }
+            | AppAction::ConfirmDeleteDialog
+            | AppAction::RemoveLibraryEntry { .. }
+            | AppAction::PromoteDownloadToPermanent(_)
+            | AppAction::EnqueueDownload(_)
+            | AppAction::BatchCacheUnwatched(_)
+            | AppAction::ClearStreamCache
+            | AppAction::HardlinkDownload(_)
+            | AppAction::PromoteActiveStreamToPermanent
+            | AppAction::CacheSingleEpisode { .. } => {
+                self.mark_cached_page_dirty(CachedPageKey::Cache);
+                self.mark_cached_page_dirty(CachedPageKey::Library);
+                self.mark_cached_page_dirty(CachedPageKey::Tracking);
+            }
+
+            AppAction::SetLibraryFilter(_)
+            | AppAction::SetLibraryViewMode(_)
+            | AppAction::AddUserLibraryPath(_)
+            | AppAction::RemoveUserLibraryPath(_)
+            | AppAction::RescanLocalLibrary => {
+                self.mark_cached_page_dirty(CachedPageKey::Library);
+                self.mark_cached_page_dirty(CachedPageKey::Tracking);
+            }
+
+            AppAction::SetStreamCacheQuota(_)
+            | AppAction::SetStreamCacheDir(_)
+            | AppAction::SetPermanentLibraryDir(_)
+            | AppAction::ResetDownloadDirsToDefault
+            | AppAction::SetDhtEnabled(_)
+            | AppAction::SetAutoHardlink(_) => {
+                self.mark_cached_page_dirty(CachedPageKey::Settings);
+                self.mark_cached_page_dirty(CachedPageKey::Cache);
+            }
+
+            AppAction::ToggleStreamingSource { .. }
+            | AppAction::RemoveStreamingSource(_)
+            | AppAction::UpsertStreamingSource(_)
+            | AppAction::ResetDefaultStreamingSources
+            | AppAction::ImportSourcesFromJson(_)
+            | AppAction::AddSourceSubscription { .. }
+            | AppAction::ToggleSourceSubscription { .. }
+            | AppAction::RefreshSourceSubscription(_)
+            | AppAction::RefreshAllSourceSubscriptions
+            | AppAction::RemoveSourceSubscription(_)
+            | AppAction::SetDx12ZeroCopy(_)
+            | AppAction::SetSuperResolution(_)
+            | AppAction::SetVsrQuality(_)
+            | AppAction::SetAnime4kPreset(_)
+            | AppAction::SetHdrMode(_)
+            | AppAction::CycleSuperResolution
+            | AppAction::CycleHdrMode
+            | AppAction::SetDefaultPlaybackSpeed(_)
+            | AppAction::SetAutoPlayNext(_)
+            | AppAction::SetAutoMarkWatched(_)
+            | AppAction::SetAutoMarkThreshold(_)
+            | AppAction::SetProxyMode(_)
+            | AppAction::SetProxyProtocol(_)
+            | AppAction::SetProxyHost(_)
+            | AppAction::SetProxyPort(_)
+            | AppAction::SetProxyUsername(_)
+            | AppAction::SetProxyPassword(_)
+            | AppAction::SetProxyBtSocks5(_)
+            | AppAction::TestProxyConnectivity
+            | AppAction::SaveSettings
+            | AppAction::SetPreferredFansubGroups(_)
+            | AppAction::SetPreferredSubtitleLangs(_)
+            | AppAction::SetAutoSkipOpEd(_)
+            | AppAction::SetFixedSkipSecs(_)
+            | AppAction::ToggleSettingsShowAllSources => {
+                self.mark_cached_page_dirty(CachedPageKey::Settings);
+            }
+
+            AppAction::SetTheme(_)
+            | AppAction::SetColorfulDomains(_)
+            | AppAction::SetWindowMaterial(_)
+            | AppAction::ReloadSettings
+            | AppAction::SubmitBangumiTokenLogin
+            | AppAction::StartBangumiOAuthLogin
+            | AppAction::CancelBangumiOAuthLogin
+            | AppAction::SyncBangumiCollections
+            | AppAction::ConnectBangumiToken { .. }
+            | AppAction::DisconnectBangumi
+            | AppAction::ExecuteCommand(_) => {
+                self.mark_all_cached_pages_dirty();
+            }
         }
     }
 
@@ -1915,46 +2241,150 @@ impl AninekoShell {
             return Ok(());
         }
 
-        let leading_view = build_top_leading(&self.app);
-        let sidebar_snap = snap.sidebar.clone();
-        let over_media = snap.over_media;
+        let prev = self.last_chrome_snapshot.take();
+        let over_media_changed = prev.as_ref().is_none_or(|p| p.over_media != snap.over_media);
+        let leading_changed = prev
+            .as_ref()
+            .is_none_or(|p| p.leading_title != snap.leading_title);
+        let sidebar_needs_remount = prev
+            .as_ref()
+            .is_none_or(|p| !p.sidebar.same_non_route_state(&snap.sidebar))
+            || self.sidebar_route_handles.is_none();
 
-        let cx = self.document.context_mut();
-        cx.update_component(self.title_bar, |tb, _| {
-            *tb = tb.clone().over_media(over_media).transparent(true);
-        })?;
-        if let Some(prev) = self.mounted_leading.take() {
-            prev.unmount(cx)?;
-        }
-        if let Some(prev) = self.mounted_sidebar.take() {
-            prev.unmount(cx)?;
+        if over_media_changed {
+            let over_media = snap.over_media;
+            self.document
+                .context_mut()
+                .update_component(self.title_bar, |tb, _| {
+                    *tb = tb.clone().over_media(over_media).transparent(true);
+                })?;
         }
 
-        self.mounted_leading = Some(cx.mount_view(self.title_leading_host, || leading_view)?);
-        self.mounted_sidebar =
-            Some(cx.mount_view(self.sidebar_host, || build_nav_sidebar(sidebar_snap))?);
+        if leading_changed {
+            let leading_view = build_top_leading(&self.app);
+            let cx = self.document.context_mut();
+            if let Some(prev_leading) = self.mounted_leading.take() {
+                prev_leading.unmount(cx)?;
+            }
+            self.mounted_leading = Some(cx.mount_view(self.title_leading_host, || leading_view)?);
+        }
+
+        if sidebar_needs_remount {
+            let sidebar_snap = snap.sidebar.clone();
+            let cx = self.document.context_mut();
+            if let Some(prev_sidebar) = self.mounted_sidebar.take() {
+                prev_sidebar.unmount(cx)?;
+            }
+            self.sidebar_route_handles = None;
+            let (mounted, handles) = mount_nav_sidebar(cx, self.sidebar_host, sidebar_snap)?;
+            self.mounted_sidebar = Some(mounted);
+            self.sidebar_route_handles = Some(handles);
+        } else if let Some(handles) = self.sidebar_route_handles {
+            let cx = self.document.context_mut();
+            sync_nav_sidebar_active_route(cx, &handles, &snap.sidebar)?;
+        }
+
         self.last_chrome_snapshot = Some(snap);
         Ok(())
     }
 
-    fn remount_active_page(&mut self) -> Result<(), FrameworkError> {
+    /// Activates `self.app.route`, reusing mounted KeepAlive pages for the 6 top-level routes
+    /// unless marked dirty or resized across a responsive grid breakpoint.
+    fn activate_route_page(&mut self) -> Result<(), FrameworkError> {
         self.watch_playback_handle = None;
         self.mounted_watch_panel = None;
         let initial_overlay_visible = self.watch_overlay_visible();
         let content_width = self.workspace_content_width();
-        self.last_grid_bucket = (
+        let current_grid_bucket = (
             views::poster_cols_for_width(content_width),
             views::continue_watching_cols_for_width(content_width),
         );
+        self.last_grid_bucket = current_grid_bucket;
+
+        let target_key = CachedPageKey::from_route(self.app.route);
+        for (&key, slot) in &self.cached_pages {
+            if Some(key) != target_key {
+                slot.visible_sig.set_if_changed(false);
+            }
+        }
+
+        if let Some(key) = target_key {
+            let cx = self.document.context_mut();
+            if let Some(prev) = self.transient_page_view.take() {
+                prev.unmount(cx)?;
+            }
+
+            if !self.cached_pages.contains_key(&key) {
+                let visible_sig = signal(true);
+                let (slot_mounted, host_node) = cx.mount_view(self.primary_host, || {
+                    let host_ref = view::node_ref();
+                    let slot_view = view::widget(
+                        Stack::column(0.0)
+                            .width(LengthSpec::Fill)
+                            .height(LengthSpec::Fill)
+                            .with_layout(|l| {
+                                l.flex_grow = Some(1.0);
+                                l.min_width = Some(LengthSpec::Px(0.0));
+                                l.min_height = Some(LengthSpec::Px(0.0));
+                                l.align_items = AlignSpec::Stretch;
+                            }),
+                    )
+                    .visible(visible_sig)
+                    .node_ref(host_ref);
+                    view::with_refs(slot_view, host_ref)
+                })?;
+                self.cached_pages.insert(
+                    key,
+                    CachedPageSlot {
+                        slot_mounted,
+                        host_node,
+                        visible_sig,
+                        content: None,
+                        dirty: true,
+                        grid_bucket: (0, 0),
+                    },
+                );
+            }
+
+            let needs_rebuild = {
+                let slot = self.cached_pages.get(&key).expect("slot just ensured");
+                slot.visible_sig.set_if_changed(true);
+                slot.content.is_none()
+                    || slot.dirty
+                    || (key.is_responsive_grid() && slot.grid_bucket != current_grid_bucket)
+            };
+
+            if needs_rebuild {
+                let host_node = self.cached_pages.get(&key).expect("slot exists").host_node;
+                if let Some(prev_content) = self
+                    .cached_pages
+                    .get_mut(&key)
+                    .and_then(|s| s.content.take())
+                {
+                    prev_content.unmount(cx)?;
+                }
+                let app_ref = &self.app;
+                let mounted =
+                    cx.mount_view(host_node, || views::build_page(app_ref, content_width))?;
+                if let Some(slot) = self.cached_pages.get_mut(&key) {
+                    slot.content = Some(mounted);
+                    slot.dirty = false;
+                    slot.grid_bucket = current_grid_bucket;
+                }
+                self.page_remount_count = self.page_remount_count.saturating_add(1);
+            }
+            return Ok(());
+        }
+
         let cx = self.document.context_mut();
-        if let Some(prev) = self.active_page_view.take() {
+        if let Some(prev) = self.transient_page_view.take() {
             prev.unmount(cx)?;
         }
         let app_ref = &self.app;
         if matches!(app_ref.route, Route::Watch(_)) {
             let (mounted, handle) =
                 views::watch::mount_watch(cx, self.primary_host, app_ref, initial_overlay_visible)?;
-            self.active_page_view = Some(mounted);
+            self.transient_page_view = Some(mounted);
             self.watch_playback_handle = Some(handle);
             if !initial_overlay_visible {
                 let _ = self.document.context_mut().conceal_overlay(handle.transport);
@@ -1964,7 +2394,7 @@ impl AninekoShell {
         } else {
             let mounted =
                 cx.mount_view(self.primary_host, || views::build_page(app_ref, content_width))?;
-            self.active_page_view = Some(mounted);
+            self.transient_page_view = Some(mounted);
         }
         self.page_remount_count = self.page_remount_count.saturating_add(1);
         Ok(())
@@ -2565,15 +2995,20 @@ impl AninekoShell {
                     self.hydration_rx = None;
                     self.app.bangumi_hydrating = false;
                     let _ = self.app.apply_bangumi_hydration(payload);
+                    self.mark_cached_page_dirty(CachedPageKey::Tracking);
+                    self.mark_cached_page_dirty(CachedPageKey::Schedule);
+                    self.mark_cached_page_dirty(CachedPageKey::Discover);
+                    self.visible_textures_dirty = true;
                     let _ = self.remount_chrome();
-                    let _ = self.remount_active_page();
+                    let _ = self.activate_route_page();
                     let _ = self.document.context_mut().flush_reactive();
                     needs_redraw = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.hydration_rx = None;
                     self.app.bangumi_hydrating = false;
-                    let _ = self.remount_active_page();
+                    self.mark_cached_page_dirty(CachedPageKey::Discover);
+                    let _ = self.activate_route_page();
                     let _ = self.document.context_mut().flush_reactive();
                     needs_redraw = true;
                 }
@@ -2619,13 +3054,39 @@ impl AninekoShell {
                 needs_redraw = true;
             }
 
+            if changes.bangumi_changed {
+                self.mark_cached_page_dirty(CachedPageKey::Tracking);
+                self.mark_cached_page_dirty(CachedPageKey::Schedule);
+                self.mark_cached_page_dirty(CachedPageKey::Discover);
+                self.mark_cached_page_dirty(CachedPageKey::Library);
+                self.mark_cached_page_dirty(CachedPageKey::Settings);
+                self.visible_textures_dirty = true;
+            }
+            if changes.discover_changed {
+                self.mark_cached_page_dirty(CachedPageKey::Discover);
+                self.mark_cached_page_dirty(CachedPageKey::Schedule);
+                self.visible_textures_dirty = true;
+            }
+            if changes.downloads_changed {
+                self.mark_cached_page_dirty(CachedPageKey::Cache);
+                self.mark_cached_page_dirty(CachedPageKey::Library);
+            }
+            if changes.library_changed {
+                self.mark_cached_page_dirty(CachedPageKey::Library);
+                self.mark_cached_page_dirty(CachedPageKey::Tracking);
+                self.visible_textures_dirty = true;
+            }
+            if changes.sources_changed || changes.playback_structural {
+                self.mark_cached_page_dirty(CachedPageKey::Settings);
+            }
+
             if changes.needs_chrome_remount() || bangumi_dialog_changed {
                 let _ = self.remount_chrome();
                 needs_redraw = true;
             }
 
             if changes.needs_page_remount(self.app.route) {
-                let _ = self.remount_active_page();
+                let _ = self.activate_route_page();
                 needs_redraw = true;
             } else if changes.playback_time_only
                 && matches!(self.app.route, Route::Watch(_))
@@ -2941,11 +3402,15 @@ impl RuntimeProgram for AninekoShell {
     ) {
         if id == WindowId::PRIMARY {
             self.sync_textures(context.gpu());
+            if self.textures.has_ready_covers() {
+                context.dispatch(UiMsg::CoversReady);
+            }
         }
     }
 
     fn rebuild_gpu(&mut self, _context: &RuntimeProgramContext<Self::Message>) {
         self.textures.reset_for_device_loss();
+        self.visible_textures_dirty = true;
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
@@ -4672,13 +5137,18 @@ fn build_palette_items(app: &AninekoApp, query: &str) -> Vec<CommandPaletteItem>
         .collect()
 }
 
-/// Collects only the Bangumi subjects whose posters are actually rendered by the active route/tab
-/// so cover downloads and GPU uploads stay viewport-scoped instead of downloading the whole catalog.
-fn collect_visible_subjects(app: &AninekoApp) -> Vec<&BangumiSubject> {
+struct VisibleTexturesPlan<'a> {
+    posters: Vec<&'a BangumiSubject>,
+    backdrops: Vec<&'a BangumiSubject>,
+}
+
+/// Collects viewport-scoped posters and backdrops separately so poster walls do not synthesize
+/// 16:9 backdrops or query AniList banners, and Schedule only loads the 7 day-column headers.
+fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesPlan<'_> {
     fn extend_unique<'a>(
         seen: &mut HashSet<u64>,
         out: &mut Vec<&'a BangumiSubject>,
-        items: Vec<&'a BangumiSubject>,
+        items: impl IntoIterator<Item = &'a BangumiSubject>,
         limit: usize,
     ) {
         for s in items.into_iter().take(limit) {
@@ -4688,120 +5158,162 @@ fn collect_visible_subjects(app: &AninekoApp) -> Vec<&BangumiSubject> {
         }
     }
 
+    let mut posters = Vec::new();
+    let mut backdrops = Vec::new();
+    let mut seen_posters = HashSet::new();
+    let mut seen_backdrops = HashSet::new();
+
     match app.route {
         Route::Tracking => {
-            let mut seen = HashSet::new();
-            let mut out = Vec::with_capacity(32);
             for sec in &app.settings.home_sections {
                 if !sec.visible {
                     continue;
                 }
                 match sec.kind {
                     HomeSectionKind::Hero => {
-                        extend_unique(&mut seen, &mut out, app.home_hero_subjects(), 5);
+                        extend_unique(
+                            &mut seen_backdrops,
+                            &mut backdrops,
+                            app.home_hero_subjects(),
+                            5,
+                        );
                     }
                     HomeSectionKind::ContinueWatching => {
-                        let cw: Vec<&BangumiSubject> = app
+                        let cw = app
                             .continue_watching_items()
                             .into_iter()
-                            .filter_map(|item| app.subject(item.subject_id))
-                            .collect();
-                        extend_unique(&mut seen, &mut out, cw, 8);
+                            .filter_map(|item| app.subject(item.subject_id));
+                        extend_unique(&mut seen_backdrops, &mut backdrops, cw, 8);
                     }
                     HomeSectionKind::TrackingGrid => {
                         if app.settings.bangumi.connected {
                             extend_unique(
-                                &mut seen,
-                                &mut out,
+                                &mut seen_posters,
+                                &mut posters,
                                 app.subjects_in_collection(app.selected_collection_tab),
-                                36,
+                                app.tracking_visible_limit,
                             );
                         }
                     }
                     HomeSectionKind::TodaySchedule => {
-                        let today: Vec<&BangumiSubject> = app
+                        let today = app
                             .schedule_for_day(AninekoApp::today_air_day())
                             .iter()
-                            .filter_map(|entry| app.subject(entry.subject_id))
-                            .collect();
-                        extend_unique(&mut seen, &mut out, today, 12);
+                            .filter_map(|entry| app.subject(entry.subject_id));
+                        extend_unique(&mut seen_posters, &mut posters, today, 12);
                     }
                     HomeSectionKind::LocalLibraryQuick => {
-                        let local: Vec<&BangumiSubject> = app
+                        let local = app
                             .filtered_local_library_groups()
                             .into_iter()
-                            .filter_map(|g| g.subject_id.and_then(|sid| app.subject(sid)))
-                            .collect();
-                        extend_unique(&mut seen, &mut out, local, 12);
+                            .filter_map(|g| g.subject_id.and_then(|sid| app.subject(sid)));
+                        extend_unique(&mut seen_posters, &mut posters, local, 12);
                     }
                 }
             }
-            out
         }
         Route::Schedule => {
-            let mut seen = HashSet::new();
-            let mut out = Vec::with_capacity(48);
             for day in AirDay::all() {
-                let day_items: Vec<&BangumiSubject> = app
+                if let Some(first) = app
                     .schedule_for_day(day)
                     .iter()
                     .filter_map(|entry| app.subject(entry.subject_id))
-                    .filter(|sub| {
+                    .find(|sub| {
                         !app.schedule_watching_only
                             || sub.collection == Some(CollectionStatus::Watching)
                     })
-                    .collect();
-                extend_unique(&mut seen, &mut out, day_items, 24);
+                {
+                    extend_unique(&mut seen_backdrops, &mut backdrops, [first], 1);
+                }
             }
-            out
         }
         Route::Discover => match app.discover_tab {
             DiscoverTab::Featured => {
-                let mut seen = HashSet::new();
-                let mut out = Vec::with_capacity(28);
-
                 let mut seasonal =
                     app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+                let trending = app.trending_subjects();
                 if seasonal.is_empty() {
-                    seasonal = app.trending_subjects();
+                    seasonal = trending.clone();
                 }
-                extend_unique(&mut seen, &mut out, app.trending_subjects(), 6);
-                extend_unique(&mut seen, &mut out, seasonal, 6);
+                extend_unique(&mut seen_backdrops, &mut backdrops, seasonal.iter().copied(), 5);
+                extend_unique(&mut seen_posters, &mut posters, seasonal.iter().copied(), 6);
+                extend_unique(&mut seen_posters, &mut posters, trending.iter().copied(), 6);
 
                 let (_, _, recs) = app.same_type_recommendations_detailed();
-                extend_unique(&mut seen, &mut out, recs, 6);
+                extend_unique(&mut seen_posters, &mut posters, recs, 6);
 
                 let mut genre_items = app.featured_genre_subjects();
                 if genre_items.is_empty() {
-                    genre_items = app.trending_subjects();
+                    genre_items = trending;
                 }
-                extend_unique(&mut seen, &mut out, genre_items, 6);
+                extend_unique(&mut seen_posters, &mut posters, genre_items, 6);
 
-                extend_unique(&mut seen, &mut out, app.top_ranked_subjects(), 6);
-                out
+                extend_unique(&mut seen_posters, &mut posters, app.top_ranked_subjects(), 6);
             }
-            DiscoverTab::Seasonal => app
-                .seasonal_subjects(app.discover_season_year, app.discover_quarter)
-                .into_iter()
-                .take(30)
-                .collect(),
-            DiscoverTab::Index | DiscoverTab::Schedule => {
-                app.filtered_index_subjects().into_iter().take(30).collect()
+            DiscoverTab::Seasonal => {
+                let seasonal = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+                extend_unique(&mut seen_posters, &mut posters, seasonal, 30);
+            }
+            DiscoverTab::Index => {
+                extend_unique(
+                    &mut seen_posters,
+                    &mut posters,
+                    app.filtered_index_subjects(),
+                    30,
+                );
+            }
+            DiscoverTab::Schedule => {
+                for day in AirDay::all() {
+                    if let Some(first) = app
+                        .schedule_for_day(day)
+                        .iter()
+                        .filter_map(|entry| app.subject(entry.subject_id))
+                        .find(|sub| {
+                            !app.schedule_watching_only
+                                || sub.collection == Some(CollectionStatus::Watching)
+                        })
+                    {
+                        extend_unique(&mut seen_backdrops, &mut backdrops, [first], 1);
+                    }
+                }
             }
         },
-        Route::Detail(_) => vec![app.active_detail_subject()],
-        Route::Watch(_) => app.active_watch_subject_opt().into_iter().collect(),
-        Route::Library => {
-            let mut seen = HashSet::new();
-            app.filtered_local_library_groups()
-                .into_iter()
-                .filter_map(|g| g.subject_id)
-                .filter(|sid| seen.insert(*sid))
-                .filter_map(|sid| app.subject(sid))
-                .collect()
+        Route::Detail(_) => {
+            let sub = app.active_detail_subject();
+            posters.push(sub);
+            backdrops.push(sub);
         }
-        Route::Cache | Route::Settings => Vec::new(),
+        Route::Watch(_) => {
+            if let Some(sub) = app.active_watch_subject_opt() {
+                posters.push(sub);
+            }
+        }
+        Route::Library => {
+            let local = app
+                .filtered_local_library_groups()
+                .into_iter()
+                .filter_map(|g| g.subject_id.and_then(|sid| app.subject(sid)));
+            extend_unique(&mut seen_posters, &mut posters, local, usize::MAX);
+        }
+        Route::Cache | Route::Settings => {}
     }
+
+    VisibleTexturesPlan { posters, backdrops }
+}
+
+#[cfg(test)]
+/// Collects only the Bangumi subjects whose posters are actually rendered by the active route/tab
+/// so cover downloads and GPU uploads stay viewport-scoped instead of downloading the whole catalog.
+fn collect_visible_subjects(app: &AninekoApp) -> Vec<&BangumiSubject> {
+    let plan = collect_visible_texture_plan(app);
+    let mut seen = HashSet::with_capacity(plan.posters.len() + plan.backdrops.len());
+    let mut out = Vec::with_capacity(plan.posters.len() + plan.backdrops.len());
+    for s in plan.backdrops.into_iter().chain(plan.posters) {
+        if seen.insert(s.id) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 pub(crate) fn resolve_theme(pref: ThemePreference) -> ThemeAppearance {
@@ -6181,5 +6693,116 @@ mod tests {
             .expect("close watch overlay panel");
         assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::None);
         assert!(!shell.watch_overlay_visible());
+    }
+
+    #[test]
+    fn switching_between_cached_top_level_routes_reuses_mounted_pages_without_remounting() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        assert_eq!(shell.page_remount_count, 1, "initial Tracking mount");
+
+        // Re-navigating to the already-active top-level route is a complete no-op.
+        shell
+            .apply_action(AppAction::Navigate(Route::Tracking))
+            .expect("noop navigate to Tracking");
+        assert_eq!(shell.page_remount_count, 1);
+
+        // First visit to Discover, Schedule, and Settings mounts each slot once.
+        shell
+            .apply_action(AppAction::Navigate(Route::Discover))
+            .expect("visit Discover");
+        assert_eq!(shell.page_remount_count, 2);
+        shell
+            .apply_action(AppAction::Navigate(Route::Schedule))
+            .expect("visit Schedule");
+        assert_eq!(shell.page_remount_count, 3);
+        shell
+            .apply_action(AppAction::Navigate(Route::Settings))
+            .expect("visit Settings");
+        assert_eq!(shell.page_remount_count, 4);
+
+        // Revisiting already-mounted cached routes must reuse them with zero remounts.
+        for route in [
+            Route::Tracking,
+            Route::Discover,
+            Route::Schedule,
+            Route::Settings,
+            Route::Tracking,
+        ] {
+            shell
+                .apply_action(AppAction::Navigate(route))
+                .expect("revisit cached route");
+            assert_eq!(
+                shell.page_remount_count, 4,
+                "revisiting {route:?} must not unmount or remount the page"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_route_rebuilds_lazily_when_invalidated_by_data_change() {
+        let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
+        shell
+            .apply_action(AppAction::Navigate(Route::Discover))
+            .expect("visit Discover");
+        let remounts_after_discover = shell.page_remount_count;
+
+        // Mutating Tracking state while on Discover marks Tracking dirty without remounting Discover.
+        shell
+            .apply_action(AppAction::SetCollectionTab(CollectionStatus::Done))
+            .expect("update collection tab");
+        assert_eq!(
+            shell.page_remount_count, remounts_after_discover,
+            "mutating Tracking state must not remount the active Discover page"
+        );
+
+        // Switching back to Tracking lazily rebuilds it once, then stays cached on subsequent visits.
+        shell
+            .apply_action(AppAction::Navigate(Route::Tracking))
+            .expect("return to invalidated Tracking");
+        assert_eq!(shell.page_remount_count, remounts_after_discover + 1);
+
+        shell
+            .apply_action(AppAction::Navigate(Route::Discover))
+            .expect("return to clean Discover");
+        assert_eq!(
+            shell.page_remount_count,
+            remounts_after_discover + 1,
+            "clean Discover must still be reused without remounting"
+        );
+    }
+
+    #[test]
+    fn visible_texture_plan_limits_schedule_to_day_headers_and_skips_poster_backdrops() {
+        let mut app = AninekoApp::default();
+        app.settings.bangumi.connected = true;
+
+        // Schedule renders backdrop_slot only on the first anime of each weekday column (<= 7).
+        app.route = Route::Schedule;
+        let sched_plan = collect_visible_texture_plan(&app);
+        assert!(
+            sched_plan.posters.is_empty(),
+            "Schedule should not request 2:3 poster textures"
+        );
+        assert!(
+            sched_plan.backdrops.len() <= 7,
+            "Schedule should request at most 7 weekday header backdrops, got {}",
+            sched_plan.backdrops.len()
+        );
+
+        // TrackingGrid posters must populate `posters` only, never triggering backdrop synthesis.
+        app.route = Route::Tracking;
+        app.settings.home_sections = vec![anineko_core::HomeSectionConfig::new(
+            HomeSectionKind::TrackingGrid,
+            true,
+        )];
+        let grid_plan = collect_visible_texture_plan(&app);
+        assert!(
+            !grid_plan.posters.is_empty(),
+            "connected TrackingGrid should request visible posters"
+        );
+        assert!(
+            grid_plan.backdrops.is_empty(),
+            "TrackingGrid poster wall must not trigger backdrop synthesis or AniList lookups"
+        );
     }
 }

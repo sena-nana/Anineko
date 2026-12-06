@@ -24,7 +24,7 @@ use anineko_core::{
     SpeedLimitMode, StorageError, StorageIntent, StreamingSourceConfig, SubjectImages,
     SubjectSourceMemory, SuperResolutionPreference, ThemePreference, WatchHistoryEntry,
     WindowMaterialPreference, default_streaming_sources, format_jellyfin_episode_path,
-    normalize_home_sections, parse_anime_title,
+    normalize_home_sections, parse_anime_title, resolve_system_proxy_url,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot, available_disk_space_bytes};
 use anineko_media::{MediaChapter, MediaPlaybackHeaders, MediaTrack};
@@ -1384,6 +1384,11 @@ pub enum AppAction {
     SkipOpEd,
     SetAutoSkipOpEd(bool),
     SetFixedSkipSecs(u32),
+
+    // Progressive View Pagination / Expansion
+    LoadMoreTracking,
+    LoadMoreDetailEpisodes,
+    ToggleSettingsShowAllSources,
 }
 
 /// Granular change flags returned by [`AninekoApp::tick_live_services_detailed`].
@@ -1534,6 +1539,7 @@ pub struct AninekoApp {
     pub selected_collection_tab: CollectionStatus,
     pub tracking_show_history: bool,
     pub tracking_view_mode: TrackingViewMode,
+    pub tracking_visible_limit: usize,
     pub local_tracking: LocalTrackingState,
     pub watch_history: Vec<WatchHistoryEntry>,
     pub pending_local_bangumi_merge: Option<LocalBangumiMergeSummary>,
@@ -1544,6 +1550,7 @@ pub struct AninekoApp {
     pub watch_side_tab: WatchSideTab,
     pub episode_display_mode: EpisodeDisplayMode,
     pub detail_episode_mode: DetailEpisodeMode,
+    pub detail_episode_limit: usize,
     pub watch_viewport_mode: WatchViewportMode,
     pub watch_stage_hovered: bool,
     pub watch_overlay_panel: WatchOverlayPanel,
@@ -1605,6 +1612,8 @@ pub struct AninekoApp {
     pending_system_notifications: Vec<PendingSystemNotification>,
     pub proxy_test_busy: bool,
     pub proxy_test_result: Option<ProxyTestResult>,
+    pub detected_system_proxy: Option<String>,
+    pub settings_show_all_sources: bool,
     pub toasts: Vec<ToastMessage>,
     next_toast_id: u64,
     next_task_seq: u64,
@@ -1866,6 +1875,7 @@ impl AninekoApp {
             selected_collection_tab: CollectionStatus::Watching,
             tracking_show_history: false,
             tracking_view_mode: TrackingViewMode::PosterGrid,
+            tracking_visible_limit: 36,
             local_tracking: LocalTrackingState::default(),
             watch_history: Vec::new(),
             pending_local_bangumi_merge: None,
@@ -1874,6 +1884,7 @@ impl AninekoApp {
             watch_side_tab: WatchSideTab::Episodes,
             episode_display_mode: EpisodeDisplayMode::List,
             detail_episode_mode: DetailEpisodeMode::Cards,
+            detail_episode_limit: 48,
             watch_viewport_mode: WatchViewportMode::Normal,
             watch_stage_hovered: false,
             watch_overlay_panel: WatchOverlayPanel::None,
@@ -1927,6 +1938,8 @@ impl AninekoApp {
             pending_system_notifications: Vec::new(),
             proxy_test_busy: false,
             proxy_test_result: None,
+            detected_system_proxy: resolve_system_proxy_url(),
+            settings_show_all_sources: false,
             toasts: Vec::new(),
             next_toast_id: 1,
             next_task_seq: 100,
@@ -3424,6 +3437,7 @@ impl AninekoApp {
             AppAction::SetCollectionTab(status) => {
                 self.selected_collection_tab = status;
                 self.tracking_show_history = false;
+                self.tracking_visible_limit = 36;
             }
             AppAction::OpenTrackingHistoryTab => {
                 self.tracking_show_history = true;
@@ -4628,6 +4642,9 @@ impl AninekoApp {
             }
             AppAction::SetProxyMode(mode) => {
                 self.settings.proxy.mode = mode;
+                if mode == ProxyMode::System {
+                    self.detected_system_proxy = resolve_system_proxy_url();
+                }
                 self.apply_proxy_change();
             }
             AppAction::SetProxyProtocol(protocol) => {
@@ -4668,6 +4685,9 @@ impl AninekoApp {
                 );
             }
             AppAction::TestProxyConnectivity => {
+                if self.settings.proxy.mode == ProxyMode::System {
+                    self.detected_system_proxy = resolve_system_proxy_url();
+                }
                 if !self.proxy_test_busy {
                     if self.services.submit_proxy_test(self.settings.proxy.clone()) {
                         self.proxy_test_busy = true;
@@ -5231,6 +5251,15 @@ impl AninekoApp {
                 self.settings.player.fixed_skip_secs = secs.clamp(15, 180);
                 self.recompute_skip_segments();
                 let _ = save_settings(&self.paths, &self.settings);
+            }
+            AppAction::LoadMoreTracking => {
+                self.tracking_visible_limit = self.tracking_visible_limit.saturating_add(36);
+            }
+            AppAction::LoadMoreDetailEpisodes => {
+                self.detail_episode_limit = self.detail_episode_limit.saturating_add(48);
+            }
+            AppAction::ToggleSettingsShowAllSources => {
+                self.settings_show_all_sources = !self.settings_show_all_sources;
             }
         }
 
@@ -5907,11 +5936,46 @@ impl AninekoApp {
             .collect()
     }
 
+    /// Counts all 5 Bangumi collection buckets in a single linear pass over `catalog.subjects`,
+    /// ordered to match [`CollectionStatus::all()`].
+    #[must_use]
+    pub fn collection_counts(&self) -> [usize; 5] {
+        let mut counts = [0usize; 5];
+        for s in &self.catalog.subjects {
+            if let Some(status) = s.collection {
+                let idx = match status {
+                    CollectionStatus::Watching => 0,
+                    CollectionStatus::Wish => 1,
+                    CollectionStatus::Done => 2,
+                    CollectionStatus::OnHold => 3,
+                    CollectionStatus::Dropped => 4,
+                };
+                counts[idx] += 1;
+            }
+        }
+        counts
+    }
+
+    /// Allocation-free check whether `home_hero_subjects()` is non-empty.
+    #[must_use]
+    pub fn has_home_hero_subjects(&self) -> bool {
+        !self.catalog.subjects.is_empty()
+    }
+
+    /// Allocation-free check whether Discover's Featured spotlight hero has subjects.
+    #[must_use]
+    pub fn has_discover_featured_hero(&self) -> bool {
+        !self.catalog.subjects.is_empty()
+    }
+
     /// Opens the standalone Seanime-style Anime Detail page without auto-starting playback.
     pub fn open_anime_detail(&mut self, subject_id: SubjectId) {
         if !matches!(self.route, Route::Detail(_) | Route::Watch(_)) {
             self.detail_return_route = self.route;
             self.previous_route = self.route;
+        }
+        if self.detail_subject_id != subject_id {
+            self.detail_episode_limit = 48;
         }
         self.detail_subject_id = subject_id;
         self.route = Route::Detail(subject_id);
@@ -5929,7 +5993,10 @@ impl AninekoApp {
                 let target_ep = target_ep_obj.map(|ep| ep.number);
                 let target_has_local_file = target_ep_obj
                     .and_then(|ep| ep.local_path.as_deref())
-                    .is_some_and(|p| Path::new(p).is_file());
+                    .is_some_and(|p| {
+                        self.local_media_items.iter().any(|item| item.path == p)
+                            || Path::new(p).is_file()
+                    });
                 let has_cached_detail = !s.episodes.is_empty() && !s.summary.trim().is_empty();
                 (has_cached_detail, target_ep, target_has_local_file)
             })

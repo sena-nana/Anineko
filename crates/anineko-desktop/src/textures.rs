@@ -16,8 +16,10 @@ use crate::cover_loader::{BannerImageLoader, CoverImageLoader, DecodedBanner};
 pub(crate) const PLACEHOLDER_POOL_SIZE: usize = 5;
 const PLACEHOLDER_WIDTH: u32 = 180;
 const PLACEHOLDER_HEIGHT: u32 = 270;
-const BACKDROP_WIDTH: u32 = 960;
-const BACKDROP_HEIGHT: u32 = 540;
+pub(crate) const BACKDROP_WIDTH: u32 = 640;
+pub(crate) const BACKDROP_HEIGHT: u32 = 360;
+const MAX_COVER_UPLOADS_PER_FRAME: usize = 4;
+const MAX_BANNER_UPLOADS_PER_FRAME: usize = 2;
 
 /// Maximum number of real Bangumi cover textures kept resident in GPU VRAM simultaneously.
 pub(crate) const MAX_RESIDENT_COVER_TEXTURES: usize = 240;
@@ -243,21 +245,18 @@ impl TextureStore {
 
     /// Ensures the active viewport's visible subjects have shared placeholder handles registered
     /// immediately, enqueues real Bangumi HTTP cover fetches only for visible subjects, uploads
-    /// newly decoded covers, and enforces the VRAM LRU cap (`MAX_RESIDENT_COVER_TEXTURES`).
+    /// newly decoded covers within a per-frame budget, and enforces the VRAM LRU cap.
+    ///
+    /// Only subjects in `backdrop_subjects` trigger off-thread 16:9 backdrop synthesis and AniList
+    /// banner lookups; poster-grid tiles never synthesize backdrops or query AniList.
     pub(crate) fn ensure_visible_textures(
         &mut self,
         gpu: &GpuContext,
-        visible_subjects: &[&BangumiSubject],
+        poster_subjects: &[&BangumiSubject],
+        backdrop_subjects: &[&BangumiSubject],
     ) {
-        let sig = hash_visible_subjects(visible_subjects);
-        let unchanged = self.placeholder_pool.is_some()
-            && self.last_visible_sig == Some(sig)
-            && self.last_visible_ids.len() == visible_subjects.len()
-            && self
-                .last_visible_ids
-                .iter()
-                .copied()
-                .eq(visible_subjects.iter().map(|s| s.id));
+        let sig = hash_visible_subjects(poster_subjects, backdrop_subjects);
+        let unchanged = self.placeholder_pool.is_some() && self.last_visible_sig == Some(sig);
         if unchanged && !self.has_ready_covers() {
             return;
         }
@@ -265,36 +264,58 @@ impl TextureStore {
         self.ensure_placeholder_pool(gpu);
         let frame = self.cover_lru.advance_frame();
 
+        let backdrop_ids: HashSet<u64> = backdrop_subjects.iter().map(|s| s.id).collect();
+        let mut protected = HashSet::with_capacity(poster_subjects.len() + backdrop_subjects.len());
         self.last_visible_ids.clear();
-        self.last_visible_ids.reserve(visible_subjects.len());
-        let mut protected = HashSet::with_capacity(visible_subjects.len());
-        for subject in visible_subjects {
-            self.last_visible_ids.push(subject.id);
-            protected.insert(subject.id);
+        self.last_visible_ids
+            .reserve(poster_subjects.len() + backdrop_subjects.len());
+        for subject in poster_subjects.iter().chain(backdrop_subjects.iter()) {
+            if protected.insert(subject.id) {
+                self.last_visible_ids.push(subject.id);
+            }
         }
 
         if !unchanged {
             self.covers.prioritize_visible(&protected);
+            self.banners.prioritize_visible(&backdrop_ids);
         }
 
-        for subject in visible_subjects {
+        let mut handled_covers = HashSet::with_capacity(protected.len());
+        for subject in poster_subjects.iter().chain(backdrop_subjects.iter()) {
             let sid = subject.id;
+            if !handled_covers.insert(sid) {
+                continue;
+            }
+            let need_backdrop = backdrop_ids.contains(&sid);
+            let url = subject.cover_url();
+            let has_http_cover = url.starts_with("https://") || url.starts_with("http://");
             if self.cover_lru.contains(sid) {
                 self.cover_lru.touch(sid);
                 if let Some(owned) = self.owned.get_mut(&poster_slot(sid)) {
                     owned.last_used_frame = frame;
                 }
+                if let Some(owned) = self.owned.get_mut(&backdrop_slot(sid)) {
+                    owned.last_used_frame = frame;
+                }
+                if need_backdrop
+                    && has_http_cover
+                    && !self.owned.contains_key(&backdrop_slot(sid))
+                    && !self.banners.has_real_banner(sid)
+                {
+                    self.covers.enqueue(sid, url, true);
+                }
             } else {
                 if !self.registered_placeholders.contains(&sid) {
                     self.bind_placeholder_for_subject(sid);
                 }
-                let url = subject.cover_url();
-                if !self.covers.has_real_cover(sid)
-                    && (url.starts_with("https://") || url.starts_with("http://"))
-                {
-                    self.covers.enqueue(sid, url);
+                if !self.covers.has_real_cover(sid) && has_http_cover {
+                    self.covers.enqueue(sid, url, need_backdrop);
                 }
             }
+        }
+
+        for subject in backdrop_subjects {
+            let sid = subject.id;
             if !self.banners.has_real_banner(sid) {
                 let mut titles = Vec::new();
                 if !subject.name.trim().is_empty() {
@@ -312,6 +333,16 @@ impl TextureStore {
         self.poll_cover_uploads_with_protected(gpu, &protected);
     }
 
+    /// Drains up to the per-frame budget of already-decoded covers/banners without re-scanning
+    /// the catalog when the active route's visible texture plan has not changed.
+    pub(crate) fn poll_ready_uploads_only(&mut self, gpu: &GpuContext) -> usize {
+        if !self.has_ready_covers() {
+            return 0;
+        }
+        let protected: HashSet<u64> = self.last_visible_ids.iter().copied().collect();
+        self.poll_cover_uploads_with_protected(gpu, &protected)
+    }
+
     /// Compatibility helper ensuring textures for an explicit slice of subjects (e.g. visual capture).
     #[allow(dead_code)]
     pub(crate) fn ensure_catalog_textures(
@@ -320,7 +351,7 @@ impl TextureStore {
         subjects: &[BangumiSubject],
     ) {
         let refs: Vec<&BangumiSubject> = subjects.iter().collect();
-        self.ensure_visible_textures(gpu, &refs);
+        self.ensure_visible_textures(gpu, &refs, &refs);
         self.ensure_player_frame(gpu);
     }
 
@@ -385,20 +416,15 @@ impl TextureStore {
             cover.height,
             &cover.rgba,
         );
-        if !self.banners.has_real_banner(cover.subject_id) {
-            let backdrop_rgba = render_atmospheric_backdrop(
-                &cover.rgba,
-                cover.width,
-                cover.height,
-                BACKDROP_WIDTH,
-                BACKDROP_HEIGHT,
-            );
+        if let Some((bw, bh, ref backdrop_rgba)) = cover.backdrop
+            && !self.banners.has_real_banner(cover.subject_id)
+        {
             self.upload_rgba(
                 gpu,
                 &backdrop_slot(cover.subject_id),
-                BACKDROP_WIDTH,
-                BACKDROP_HEIGHT,
-                &backdrop_rgba,
+                bw,
+                bh,
+                backdrop_rgba,
             );
         }
         self.cover_lru.mark_resident(cover.subject_id);
@@ -420,8 +446,8 @@ impl TextureStore {
         gpu: &GpuContext,
         protected: &HashSet<u64>,
     ) -> usize {
-        let ready = self.covers.drain_ready();
-        let ready_banners = self.banners.drain_ready();
+        let ready = self.covers.drain_ready_up_to(MAX_COVER_UPLOADS_PER_FRAME);
+        let ready_banners = self.banners.drain_ready_up_to(MAX_BANNER_UPLOADS_PER_FRAME);
         let count = ready.len() + ready_banners.len();
         if count == 0 {
             return 0;
@@ -469,7 +495,7 @@ impl TextureStore {
             }
             let url = subject.cover_url();
             if url.starts_with("https://") || url.starts_with("http://") {
-                self.covers.enqueue(sid, url);
+                self.covers.enqueue(sid, url, true);
             }
         }
         let decoded = self.covers.wait_until_idle(timeout);
@@ -981,14 +1007,35 @@ fn hash_pieces(pieces: &[PieceState]) -> u64 {
     h
 }
 
-fn hash_visible_subjects(subjects: &[&BangumiSubject]) -> u64 {
+fn hash_visible_subjects(
+    poster_subjects: &[&BangumiSubject],
+    backdrop_subjects: &[&BangumiSubject],
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for s in subjects {
+    for s in poster_subjects {
         h ^= s.id;
         h = h.wrapping_mul(0x0100_0000_01b3);
         for b in s.cover_url().as_bytes() {
             h ^= u64::from(*b);
             h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xfe;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0x55aa_55aa_55aa_55aa;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for s in backdrop_subjects {
+        h ^= s.id;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for b in s.cover_url().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if let Some(bd) = &s.images.backdrop_url {
+            for b in bd.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
         }
         h ^= 0xff;
         h = h.wrapping_mul(0x0100_0000_01b3);

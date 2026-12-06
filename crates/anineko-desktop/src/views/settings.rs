@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anineko_app::{AninekoApp, AppAction, SourceDialogTab};
 use anineko_core::{
     Anime4kPreset, HdrPreference, ProxyMode, ProxyProtocol, SuperResolutionPreference,
-    ThemePreference, WindowMaterialPreference, resolve_system_proxy_url,
+    ThemePreference, WindowMaterialPreference,
 };
 use nana_ui::runtime::view::{
     self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
@@ -707,8 +707,10 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     )];
 
     if proxy.mode == ProxyMode::System {
-        let sys_label =
-            resolve_system_proxy_url().unwrap_or_else(|| "当前系统未启用 HTTP 代理".into());
+        let sys_label = app
+            .detected_system_proxy
+            .clone()
+            .unwrap_or_else(|| "当前系统未启用 HTTP 代理".into());
         proxy_rows.push(group_row_on_line(
             settings_row("检测到的 Windows 系统代理")
                 .hint(Some(Arc::from("修改系统设置后可重新点击「系统代理」刷新")))
@@ -1050,10 +1052,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ));
     }
 
+    const INITIAL_VISIBLE_SOURCES: usize = 8;
     let mut sorted_sources: Vec<_> = app.settings.streaming_sources.iter().collect();
     sorted_sources.sort_by_key(|s| (!s.kind.is_online_streaming(), s.tier));
+    let total_sources = sorted_sources.len();
+    let visible_sources = if !app.settings_show_all_sources && total_sources > INITIAL_VISIBLE_SOURCES {
+        &sorted_sources[..INITIAL_VISIBLE_SOURCES]
+    } else {
+        &sorted_sources[..]
+    };
 
-    for src in sorted_sources {
+    for src in visible_sources.iter().copied() {
         let src_id_toggle = src.id.clone();
         let src_id_remove = src.id.clone();
         let src_sig = signal(src.enabled);
@@ -1126,6 +1135,29 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             settings_row(src.name.clone())
                 .hint(Some(Arc::from(hint_text)))
                 .control(controls),
+        ));
+    }
+
+    if total_sources > INITIAL_VISIBLE_SOURCES {
+        let hidden_count = total_sources - INITIAL_VISIBLE_SOURCES;
+        let toggle_label = if app.settings_show_all_sources {
+            "收起数据源列表".to_owned()
+        } else {
+            format!("展开其余 {hidden_count} 个数据源")
+        };
+        let hint = if app.settings_show_all_sources {
+            format!("当前已展开全部 {total_sources} 个数据源")
+        } else {
+            format!("仅显示前 {INITIAL_VISIBLE_SOURCES} 个常用源以保持设置页流畅（共 {total_sources} 个）")
+        };
+        let toggle_btn = view::widget(secondary_button(toggle_label, ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::ToggleSettingsShowAllSources);
+            });
+        source_rows.push(group_row_on_line(
+            settings_row("更多数据源")
+                .hint(Some(Arc::from(hint)))
+                .control(toggle_btn),
         ));
     }
 

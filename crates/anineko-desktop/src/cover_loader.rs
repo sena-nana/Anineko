@@ -58,12 +58,15 @@ pub(crate) struct DecodedCover {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub backdrop: Option<(u32, u32, Vec<u8>)>,
 }
 
+type CoverJob = (u64, String, bool);
+
 struct SharedQueue {
-    disk_jobs: Mutex<VecDeque<(u64, String)>>,
+    disk_jobs: Mutex<VecDeque<CoverJob>>,
     disk_cv: Condvar,
-    net_jobs: Mutex<VecDeque<(u64, String)>>,
+    net_jobs: Mutex<VecDeque<CoverJob>>,
     net_cv: Condvar,
     shutdown: AtomicBool,
     offline: AtomicBool,
@@ -80,7 +83,9 @@ pub(crate) struct CoverImageLoader {
     failed_rx: mpsc::Receiver<(u64, String)>,
     ready_count: Arc<AtomicUsize>,
     requested: HashSet<(u64, String)>,
+    requested_backdrops: HashSet<u64>,
     loaded_subjects: HashSet<u64>,
+    backdrop_loaded_subjects: HashSet<u64>,
     failed_attempts: HashMap<(u64, String), (u8, Instant)>,
 }
 
@@ -189,7 +194,9 @@ impl CoverImageLoader {
             failed_rx,
             ready_count,
             requested: HashSet::new(),
+            requested_backdrops: HashSet::new(),
             loaded_subjects: HashSet::new(),
+            backdrop_loaded_subjects: HashSet::new(),
             failed_attempts: HashMap::new(),
         }
     }
@@ -223,6 +230,7 @@ impl CoverImageLoader {
     fn drain_failed(&mut self) {
         while let Ok(key) = self.failed_rx.try_recv() {
             self.requested.remove(&key);
+            self.requested_backdrops.remove(&key.0);
             let now = Instant::now();
             let entry = self.failed_attempts.entry(key).or_insert((0, now));
             entry.0 = entry.0.saturating_add(1);
@@ -247,7 +255,7 @@ impl CoverImageLoader {
                 if visible_ids.contains(&item.0) {
                     kept.push_back(item);
                 } else {
-                    removed_keys.push(item);
+                    removed_keys.push((item.0, item.1));
                 }
             }
             *guard = kept;
@@ -258,7 +266,7 @@ impl CoverImageLoader {
                 if visible_ids.contains(&item.0) {
                     kept.push_back(item);
                 } else {
-                    removed_keys.push(item);
+                    removed_keys.push((item.0, item.1));
                 }
             }
             *guard = kept;
@@ -270,16 +278,22 @@ impl CoverImageLoader {
                 .inflight
                 .fetch_sub(removed_count, Ordering::SeqCst);
             for key in removed_keys {
+                self.requested_backdrops.remove(&key.0);
                 self.requested.remove(&key);
             }
         }
     }
 
     /// Enqueues an HTTP(S) cover URL for background download/decode if not yet requested.
-    pub(crate) fn enqueue(&mut self, subject_id: u64, url: &str) {
+    pub(crate) fn enqueue(&mut self, subject_id: u64, url: &str, need_backdrop: bool) {
         self.drain_failed();
         let trimmed = url.trim();
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            return;
+        }
+        if self.loaded_subjects.contains(&subject_id)
+            && (!need_backdrop || self.backdrop_loaded_subjects.contains(&subject_id))
+        {
             return;
         }
         let key = (subject_id, trimmed.to_owned());
@@ -288,31 +302,46 @@ impl CoverImageLoader {
         {
             return;
         }
-        let offline = self.queue.offline.load(Ordering::SeqCst);
-        let is_cached = cache_file_path(&self.cache_dir, subject_id, trimmed).is_file();
-        if offline && !is_cached {
+        if self.requested.contains(&key) {
+            if need_backdrop && self.requested_backdrops.insert(subject_id) {
+                if let Ok(mut guard) = self.queue.disk_jobs.lock() {
+                    for item in guard.iter_mut() {
+                        if item.0 == subject_id && item.1 == key.1 {
+                            item.2 = true;
+                        }
+                    }
+                }
+                if let Ok(mut guard) = self.queue.net_jobs.lock() {
+                    for item in guard.iter_mut() {
+                        if item.0 == subject_id && item.1 == key.1 {
+                            item.2 = true;
+                        }
+                    }
+                }
+            }
             return;
         }
-        if !self.requested.insert(key.clone()) {
+        let offline = self.queue.offline.load(Ordering::SeqCst);
+        if offline && !cache_file_path(&self.cache_dir, subject_id, trimmed).is_file() {
             return;
+        }
+        self.requested.insert(key.clone());
+        if need_backdrop {
+            self.requested_backdrops.insert(subject_id);
         }
         self.queue.inflight.fetch_add(1, Ordering::SeqCst);
-        let pushed = if is_cached {
-            if let Ok(mut guard) = self.queue.disk_jobs.lock() {
-                guard.push_back(key);
-                self.queue.disk_cv.notify_one();
-                true
-            } else {
-                false
-            }
-        } else if let Ok(mut guard) = self.queue.net_jobs.lock() {
-            guard.push_back(key);
-            self.queue.net_cv.notify_one();
+        // Never stat the filesystem on the UI thread in online mode: the disk worker
+        // checks the cache first and forwards misses directly to the network queue.
+        let pushed = if let Ok(mut guard) = self.queue.disk_jobs.lock() {
+            guard.push_back((key.0, key.1.clone(), need_backdrop));
+            self.queue.disk_cv.notify_one();
             true
         } else {
             false
         };
         if !pushed {
+            self.requested.remove(&key);
+            self.requested_backdrops.remove(&subject_id);
             self.queue.inflight.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -320,7 +349,9 @@ impl CoverImageLoader {
     /// Clears in-memory request/loaded state after a GPU device loss (served from disk cache).
     pub(crate) fn reset_for_device_loss(&mut self) {
         self.requested.clear();
+        self.requested_backdrops.clear();
         self.loaded_subjects.clear();
+        self.backdrop_loaded_subjects.clear();
         self.failed_attempts.clear();
     }
 
@@ -328,21 +359,36 @@ impl CoverImageLoader {
     /// back to it reloads cleanly from the pre-resized disk cache.
     pub(crate) fn evict_subject(&mut self, subject_id: u64) {
         self.loaded_subjects.remove(&subject_id);
+        self.backdrop_loaded_subjects.remove(&subject_id);
+        self.requested_backdrops.remove(&subject_id);
         self.requested.retain(|(sid, _)| *sid != subject_id);
     }
 
-    /// Non-blocking drain of all covers decoded since the last frame.
-    pub(crate) fn drain_ready(&mut self) -> Vec<DecodedCover> {
+    /// Non-blocking drain of up to `max_items` decoded covers (or all if `max_items == usize::MAX`).
+    pub(crate) fn drain_ready_up_to(&mut self, max_items: usize) -> Vec<DecodedCover> {
         self.drain_failed();
         let mut out = Vec::new();
-        while let Ok(cover) = self.rx.try_recv() {
+        while out.len() < max_items {
+            let Ok(cover) = self.rx.try_recv() else {
+                break;
+            };
             self.ready_count.fetch_sub(1, Ordering::AcqRel);
             self.loaded_subjects.insert(cover.subject_id);
+            if cover.backdrop.is_some() {
+                self.backdrop_loaded_subjects.insert(cover.subject_id);
+            }
+            self.requested.retain(|(sid, _)| *sid != cover.subject_id);
+            self.requested_backdrops.remove(&cover.subject_id);
             self.failed_attempts
                 .retain(|(sid, _), _| *sid != cover.subject_id);
             out.push(cover);
         }
         out
+    }
+
+    /// Non-blocking drain of all covers decoded since the last frame.
+    pub(crate) fn drain_ready(&mut self) -> Vec<DecodedCover> {
+        self.drain_ready_up_to(usize::MAX)
     }
 
     /// Returns true if at least one newly decoded cover is queued and ready to upload onto the GPU.
@@ -393,6 +439,11 @@ impl CoverImageLoader {
                 Ok(cover) => {
                     self.ready_count.fetch_sub(1, Ordering::AcqRel);
                     self.loaded_subjects.insert(cover.subject_id);
+                    if cover.backdrop.is_some() {
+                        self.backdrop_loaded_subjects.insert(cover.subject_id);
+                    }
+                    self.requested.retain(|(sid, _)| *sid != cover.subject_id);
+                    self.requested_backdrops.remove(&cover.subject_id);
                     out.push(cover);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -411,69 +462,23 @@ impl Drop for CoverImageLoader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn disk_worker_loop(
     queue: Arc<SharedQueue>,
-    agent: Arc<RwLock<ureq::Agent>>,
+    _agent: Arc<RwLock<ureq::Agent>>,
     tx: mpsc::Sender<DecodedCover>,
     failed_tx: mpsc::Sender<(u64, String)>,
     ready_count: Arc<AtomicUsize>,
     cache_dir: PathBuf,
-    worker_idx: usize,
-) {
-    worker_loop_impl(
-        &queue,
-        &queue.disk_jobs,
-        &queue.disk_cv,
-        &agent,
-        &tx,
-        &failed_tx,
-        &ready_count,
-        &cache_dir,
-        worker_idx,
-    );
-}
-
-fn net_worker_loop(
-    queue: Arc<SharedQueue>,
-    agent: Arc<RwLock<ureq::Agent>>,
-    tx: mpsc::Sender<DecodedCover>,
-    failed_tx: mpsc::Sender<(u64, String)>,
-    ready_count: Arc<AtomicUsize>,
-    cache_dir: PathBuf,
-    worker_idx: usize,
-) {
-    worker_loop_impl(
-        &queue,
-        &queue.net_jobs,
-        &queue.net_cv,
-        &agent,
-        &tx,
-        &failed_tx,
-        &ready_count,
-        &cache_dir,
-        worker_idx,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn worker_loop_impl(
-    queue: &SharedQueue,
-    jobs: &Mutex<VecDeque<(u64, String)>>,
-    cv: &Condvar,
-    agent_lock: &RwLock<ureq::Agent>,
-    tx: &mpsc::Sender<DecodedCover>,
-    failed_tx: &mpsc::Sender<(u64, String)>,
-    ready_count: &AtomicUsize,
-    cache_dir: &Path,
     worker_idx: usize,
 ) {
     loop {
         let job = {
-            let Ok(mut guard) = jobs.lock() else {
+            let Ok(mut guard) = queue.disk_jobs.lock() else {
                 return;
             };
             while guard.is_empty() && !queue.shutdown.load(Ordering::SeqCst) {
-                let Ok(next) = cv.wait(guard) else {
+                let Ok(next) = queue.disk_cv.wait(guard) else {
                     return;
                 };
                 guard = next;
@@ -484,7 +489,63 @@ fn worker_loop_impl(
             guard.pop_front()
         };
 
-        let Some((subject_id, url)) = job else {
+        let Some((subject_id, url, need_backdrop)) = job else {
+            continue;
+        };
+
+        if let Some(decoded) =
+            load_cover_from_disk_cache(&cache_dir, worker_idx, subject_id, &url, need_backdrop)
+        {
+            publish_decoded_cover(&queue, &tx, &ready_count, decoded);
+            queue.inflight.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+
+        if queue.offline.load(Ordering::SeqCst) {
+            let _ = failed_tx.send((subject_id, url));
+            queue.inflight.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+
+        // Disk cache miss: forward to network worker without counting as a second inflight job.
+        if let Ok(mut guard) = queue.net_jobs.lock() {
+            guard.push_back((subject_id, url, need_backdrop));
+            queue.net_cv.notify_one();
+        } else {
+            let _ = failed_tx.send((subject_id, url));
+            queue.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_worker_loop(
+    queue: Arc<SharedQueue>,
+    agent_lock: Arc<RwLock<ureq::Agent>>,
+    tx: mpsc::Sender<DecodedCover>,
+    failed_tx: mpsc::Sender<(u64, String)>,
+    ready_count: Arc<AtomicUsize>,
+    cache_dir: PathBuf,
+    worker_idx: usize,
+) {
+    loop {
+        let job = {
+            let Ok(mut guard) = queue.net_jobs.lock() else {
+                return;
+            };
+            while guard.is_empty() && !queue.shutdown.load(Ordering::SeqCst) {
+                let Ok(next) = queue.net_cv.wait(guard) else {
+                    return;
+                };
+                guard = next;
+            }
+            if queue.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            guard.pop_front()
+        };
+
+        let Some((subject_id, url, need_backdrop)) = job else {
             continue;
         };
 
@@ -494,23 +555,56 @@ fn worker_loop_impl(
         };
 
         let offline = queue.offline.load(Ordering::SeqCst);
-        if let Some(decoded) =
-            fetch_or_load_cover(&agent, cache_dir, worker_idx, subject_id, &url, offline)
-        {
-            let prev_ready = ready_count.fetch_add(1, Ordering::AcqRel);
-            if tx.send(decoded).is_err() {
-                ready_count.fetch_sub(1, Ordering::AcqRel);
-            } else if prev_ready == 0
-                && let Ok(guard) = queue.wake_ui.read()
-                && let Some(wake) = guard.as_ref()
-            {
-                wake();
-            }
+        if let Some(decoded) = fetch_or_load_cover(
+            &agent,
+            &cache_dir,
+            worker_idx,
+            subject_id,
+            &url,
+            offline,
+            need_backdrop,
+        ) {
+            publish_decoded_cover(&queue, &tx, &ready_count, decoded);
         } else {
             let _ = failed_tx.send((subject_id, url));
         }
         queue.inflight.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+fn publish_decoded_cover(
+    queue: &SharedQueue,
+    tx: &mpsc::Sender<DecodedCover>,
+    ready_count: &AtomicUsize,
+    decoded: DecodedCover,
+) {
+    let prev_ready = ready_count.fetch_add(1, Ordering::AcqRel);
+    if tx.send(decoded).is_err() {
+        ready_count.fetch_sub(1, Ordering::AcqRel);
+    } else if prev_ready == 0
+        && let Ok(guard) = queue.wake_ui.read()
+        && let Some(wake) = guard.as_ref()
+    {
+        wake();
+    }
+}
+
+fn load_cover_from_disk_cache(
+    cache_dir: &Path,
+    worker_idx: usize,
+    subject_id: u64,
+    url: &str,
+    need_backdrop: bool,
+) -> Option<DecodedCover> {
+    let cache_path = cache_file_path(cache_dir, subject_id, url);
+    let bytes = std::fs::read(&cache_path).ok()?;
+    let (decoded, was_oversized) = decode_cover_bytes(subject_id, &bytes, need_backdrop)?;
+    if was_oversized
+        && let Some(compact) = encode_compact_cover(decoded.width, decoded.height, &decoded.rgba)
+    {
+        write_cache_file_atomic(&cache_path, worker_idx, &compact);
+    }
+    Some(decoded)
 }
 
 fn fetch_or_load_cover(
@@ -520,19 +614,14 @@ fn fetch_or_load_cover(
     subject_id: u64,
     url: &str,
     offline: bool,
+    need_backdrop: bool,
 ) -> Option<DecodedCover> {
     let cache_path = cache_file_path(cache_dir, subject_id, url);
 
     // 1. Try disk cache first (already pre-resized to <= 360x540 on modern saves).
-    if let Ok(bytes) = std::fs::read(&cache_path)
-        && let Some((decoded, was_oversized)) = decode_cover_bytes(subject_id, &bytes)
+    if let Some(decoded) =
+        load_cover_from_disk_cache(cache_dir, worker_idx, subject_id, url, need_backdrop)
     {
-        if was_oversized
-            && let Some(compact) =
-                encode_compact_cover(decoded.width, decoded.height, &decoded.rgba)
-        {
-            write_cache_file_atomic(&cache_path, worker_idx, &compact);
-        }
         return Some(decoded);
     }
 
@@ -546,7 +635,7 @@ fn fetch_or_load_cover(
         return None;
     }
 
-    let (decoded, _) = decode_cover_bytes(subject_id, &bytes)?;
+    let (decoded, _) = decode_cover_bytes(subject_id, &bytes, need_backdrop)?;
 
     // 3. Re-encode the already-resized cover compactly (JPEG q88 or PNG if transparent)
     // and persist atomically using a per-worker temp file name.
@@ -609,7 +698,11 @@ fn download_image_bytes(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     fetch_image_once(agent, url)
 }
 
-fn decode_cover_bytes(subject_id: u64, bytes: &[u8]) -> Option<(DecodedCover, bool)> {
+fn decode_cover_bytes(
+    subject_id: u64,
+    bytes: &[u8],
+    need_backdrop: bool,
+) -> Option<(DecodedCover, bool)> {
     let img = image::load_from_memory(bytes).ok()?;
     let was_oversized = img.width() > MAX_COVER_WIDTH || img.height() > MAX_COVER_HEIGHT;
     let resized = if was_oversized {
@@ -621,17 +714,25 @@ fn decode_cover_bytes(subject_id: u64, bytes: &[u8]) -> Option<(DecodedCover, bo
     } else {
         img
     };
-    let rgba = resized.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    let rgba_img = resized.to_rgba8();
+    let (width, height) = rgba_img.dimensions();
     if width == 0 || height == 0 {
         return None;
     }
+    let rgba = rgba_img.into_raw();
+    let backdrop = need_backdrop.then(|| {
+        let bw = crate::textures::BACKDROP_WIDTH;
+        let bh = crate::textures::BACKDROP_HEIGHT;
+        let bd = crate::textures::render_atmospheric_backdrop(&rgba, width, height, bw, bh);
+        (bw, bh, bd)
+    });
     Some((
         DecodedCover {
             subject_id,
             width,
             height,
-            rgba: rgba.into_raw(),
+            rgba,
+            backdrop,
         },
         was_oversized,
     ))
@@ -884,6 +985,32 @@ impl BannerImageLoader {
         }
     }
 
+    /// Drops queued off-screen banner lookups when switching routes so newly visible
+    /// Hero/backdrop slots are fetched first.
+    pub(crate) fn prioritize_visible(&mut self, visible_ids: &HashSet<u64>) {
+        self.drain_failed();
+        let mut removed_ids = Vec::new();
+        if let Ok(mut guard) = self.queue.jobs.lock() {
+            let mut kept = VecDeque::with_capacity(guard.len());
+            for job in guard.drain(..) {
+                if visible_ids.contains(&job.subject_id) {
+                    kept.push_back(job);
+                } else {
+                    removed_ids.push(job.subject_id);
+                }
+            }
+            *guard = kept;
+        }
+        if !removed_ids.is_empty() {
+            self.queue
+                .inflight
+                .fetch_sub(removed_ids.len(), Ordering::SeqCst);
+            for sid in removed_ids {
+                self.requested.remove(&sid);
+            }
+        }
+    }
+
     pub(crate) fn enqueue(
         &mut self,
         subject_id: u64,
@@ -891,7 +1018,8 @@ impl BannerImageLoader {
         explicit_url: Option<String>,
     ) {
         self.drain_failed();
-        if subject_id == 0 {
+        if subject_id == 0 || self.loaded.contains(&subject_id) || self.requested.contains(&subject_id)
+        {
             return;
         }
         if let Some(&(attempts, retry_after)) = self.failed_attempts.get(&subject_id)
@@ -900,8 +1028,7 @@ impl BannerImageLoader {
             return;
         }
         let offline = self.queue.offline.load(Ordering::SeqCst);
-        let is_cached = banner_cache_path(&self.cache_dir, subject_id).is_file();
-        if offline && !is_cached {
+        if offline && !banner_cache_path(&self.cache_dir, subject_id).is_file() {
             return;
         }
         let filtered_titles: Vec<String> = search_titles
@@ -912,7 +1039,10 @@ impl BannerImageLoader {
         let filtered_url = explicit_url
             .map(|u| u.trim().to_owned())
             .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
-        if !is_cached && filtered_titles.is_empty() && filtered_url.is_none() {
+        if filtered_titles.is_empty()
+            && filtered_url.is_none()
+            && !banner_cache_path(&self.cache_dir, subject_id).is_file()
+        {
             return;
         }
         if !self.requested.insert(subject_id) {
@@ -927,20 +1057,30 @@ impl BannerImageLoader {
             });
             self.queue.cv.notify_one();
         } else {
+            self.requested.remove(&subject_id);
             self.queue.inflight.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    pub(crate) fn drain_ready(&mut self) -> Vec<DecodedBanner> {
+    pub(crate) fn drain_ready_up_to(&mut self, max_items: usize) -> Vec<DecodedBanner> {
         self.drain_failed();
         let mut out = Vec::new();
-        while let Ok(banner) = self.rx.try_recv() {
+        while out.len() < max_items {
+            let Ok(banner) = self.rx.try_recv() else {
+                break;
+            };
             self.ready_count.fetch_sub(1, Ordering::AcqRel);
             self.loaded.insert(banner.subject_id);
+            self.requested.remove(&banner.subject_id);
             self.failed_attempts.remove(&banner.subject_id);
             out.push(banner);
         }
         out
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn drain_ready(&mut self) -> Vec<DecodedBanner> {
+        self.drain_ready_up_to(usize::MAX)
     }
 
     #[must_use]
@@ -1240,7 +1380,7 @@ mod tests {
         let mut loader = CoverImageLoader::with_cache_dir(dir.clone());
         assert!(!loader.has_ready());
 
-        loader.enqueue(400_602, url);
+        loader.enqueue(400_602, url, false);
         let deadline = Instant::now() + Duration::from_secs(3);
         while !loader.has_ready() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -1264,7 +1404,7 @@ mod tests {
         // Evicting allows re-enqueueing and reloading cleanly from disk cache.
         loader.evict_subject(400_602);
         assert!(!loader.has_real_cover(400_602));
-        loader.enqueue(400_602, url);
+        loader.enqueue(400_602, url, false);
         let reloaded = loader.wait_until_idle(Duration::from_secs(3));
         assert_eq!(reloaded.len(), 1);
         assert!(!loader.has_ready());
@@ -1357,8 +1497,8 @@ mod tests {
                 loader.requested.insert((2, u2.to_owned()));
                 loader.requested.insert((3, u3.to_owned()));
                 loader.queue.inflight.fetch_add(2, Ordering::SeqCst);
-                net.push_back((2, u2.to_owned()));
-                net.push_back((3, u3.to_owned()));
+                net.push_back((2, u2.to_owned(), false));
+                net.push_back((3, u3.to_owned(), false));
             }
             loader.prioritize_visible(&HashSet::from([3]));
             assert!(!loader.requested.contains(&(2, u2.to_owned())));
@@ -1366,7 +1506,7 @@ mod tests {
             assert_eq!(loader.queue.inflight.load(Ordering::SeqCst), 1);
             let net = loader.queue.net_jobs.lock().unwrap();
             assert_eq!(net.len(), 1);
-            assert_eq!(net.front().map(|(id, _)| *id), Some(3));
+            assert_eq!(net.front().map(|(id, _, _)| *id), Some(3));
         }
 
         // 2. Verify active disk worker decodes cached cover and fires wake callback on 0 -> 1.
@@ -1377,7 +1517,7 @@ mod tests {
             woke_clone.fetch_add(1, Ordering::SeqCst);
         }));
 
-        loader.enqueue(1, u1);
+        loader.enqueue(1, u1, false);
         let decoded = loader.wait_until_idle(Duration::from_secs(3));
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].subject_id, 1);
@@ -1452,8 +1592,8 @@ mod tests {
 
         let mut loader = CoverImageLoader::with_cache_dir(dir.clone());
         loader.set_offline_mode(true);
-        loader.enqueue(10, cached_url);
-        loader.enqueue(20, uncached_url);
+        loader.enqueue(10, cached_url, false);
+        loader.enqueue(20, uncached_url, false);
 
         assert!(!loader.requested.contains(&(20, uncached_url.to_owned())));
         let decoded = loader.wait_until_idle(Duration::from_secs(3));
@@ -1489,6 +1629,59 @@ mod tests {
         let banners = loader.drain_ready();
         assert_eq!(banners.len(), 1);
         assert_eq!(banners[0].subject_id, 777);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_loader_drain_ready_up_to_caps_per_frame_uploads_and_synthesizes_backdrop_off_thread() {
+        let dir = temp_test_dir("drain_cap_and_backdrop");
+        let png = make_solid_png(120, 180, [72, 144, 224, 255]);
+        let mut urls = Vec::new();
+        for sid in 1..=5u64 {
+            let url = format!("https://example.invalid/cap-cover-{sid}.jpg");
+            std::fs::write(cache_file_path(&dir, sid, &url), &png).expect("seed cached cover");
+            urls.push((sid, url));
+        }
+
+        let mut loader = CoverImageLoader::with_cache_dir(dir.clone());
+        for (sid, url) in &urls {
+            // Request off-thread backdrop synthesis only for subject 1.
+            loader.enqueue(*sid, url, *sid == 1);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while loader.pending_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(loader.pending_count(), 0);
+
+        let first_batch = loader.drain_ready_up_to(2);
+        assert_eq!(first_batch.len(), 2, "must cap drained covers per frame to 2");
+        assert!(
+            loader.has_ready(),
+            "remaining decoded covers must stay queued for the next frame"
+        );
+
+        let rest = loader.drain_ready_up_to(10);
+        assert_eq!(rest.len(), 3);
+        assert!(!loader.has_ready());
+
+        let all: Vec<DecodedCover> = first_batch.into_iter().chain(rest).collect();
+        let with_bd = all.iter().find(|c| c.subject_id == 1).expect("subject 1");
+        let (bw, bh, bd_pixels) = with_bd
+            .backdrop
+            .as_ref()
+            .expect("need_backdrop=true must synthesize backdrop on worker thread");
+        assert_eq!(*bw, crate::textures::BACKDROP_WIDTH);
+        assert_eq!(*bh, crate::textures::BACKDROP_HEIGHT);
+        assert_eq!(bd_pixels.len(), (*bw as usize) * (*bh as usize) * 4);
+
+        let without_bd = all.iter().find(|c| c.subject_id == 2).expect("subject 2");
+        assert!(
+            without_bd.backdrop.is_none(),
+            "need_backdrop=false must skip backdrop synthesis"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -65,9 +65,9 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             HomeSectionKind::Hero => {
                 if !heroes.is_empty() {
                     if top_hero.is_none() && section_views.is_empty() {
-                        top_hero = Some(build_hero_section(app));
+                        top_hero = Some(build_hero_section(app, &heroes));
                     } else {
-                        section_views.push(build_hero_section(app));
+                        section_views.push(build_hero_section(app, &heroes));
                     }
                 }
             }
@@ -190,8 +190,7 @@ fn build_compact_dashboard_header(app: &AninekoApp) -> view::AnyView {
     )
 }
 
-fn build_hero_section(app: &AninekoApp) -> view::AnyView {
-    let heroes = app.home_hero_subjects();
+fn build_hero_section(app: &AninekoApp, heroes: &[&BangumiSubject]) -> view::AnyView {
     if heroes.is_empty() {
         return build_compact_dashboard_header(app);
     }
@@ -533,14 +532,15 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
 }
 
 fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::AnyView {
+    let collection_counts = app.collection_counts();
     let mut tabs: Vec<CapsuleTabItem> = CollectionStatus::all()
         .into_iter()
-        .map(|st| {
+        .enumerate()
+        .map(|(idx, st)| {
             let label = if app.bangumi_session_checking {
                 st.label_zh().to_owned()
             } else {
-                let count = app.subjects_in_collection(st).len();
-                format!("{} ({count})", st.label_zh())
+                format!("{} ({})", st.label_zh(), collection_counts[idx])
             };
             CapsuleTabItem {
                 label,
@@ -652,9 +652,12 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         .action(empty_actions)
         .into_any()
     } else {
-        match app.tracking_view_mode {
+        let total = subjects.len();
+        let shown = total.min(app.tracking_visible_limit);
+        let visible_slice = &subjects[..shown];
+        let list_view = match app.tracking_view_mode {
             TrackingViewMode::PosterGrid => {
-                let tiles = subjects
+                let tiles = visible_slice
                     .iter()
                     .map(|s| {
                         let sub_line = if s.total_episodes > 0 {
@@ -667,7 +670,39 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
                     .collect();
                 poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
             }
-            TrackingViewMode::TrackingRows => build_tracking_rows(&subjects),
+            TrackingViewMode::TrackingRows => build_tracking_rows(visible_slice),
+        };
+        if total > shown {
+            let load_more_bar = view::widget(
+                Stack::row(0.0)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.padding_top = Some(LengthSpec::Px(12.0));
+                        l.padding_bottom = Some(LengthSpec::Px(12.0));
+                        l.justify_content = JustifySpec::Center;
+                        l.align_items = AlignSpec::Center;
+                    }),
+            )
+            .children((view::widget(secondary_button(
+                format!("加载更多（已显示 {shown} / {total} 部）"),
+                ControlSize::Small,
+            ))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::LoadMoreTracking);
+            }),));
+            view::widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Stretch;
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                    }),
+            )
+            .children((list_view, load_more_bar))
+            .into_any()
+        } else {
+            list_view
         }
     };
 

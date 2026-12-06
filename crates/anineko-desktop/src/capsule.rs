@@ -13,13 +13,13 @@
 use std::sync::Arc;
 
 use anineko_app::{AppAction, Route};
-use nana_ui::runtime::view::{self, IntoView};
+use nana_ui::runtime::view::{self, EntityRef, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Card, Chip, ContentFit, ControlSize, Divider, FlexDirection, IconButton,
-    IconGlyph, JustifySpec, LengthSpec, NodeStyle, PointerEventsSpec, PositionSpec, RadiusTier,
-    SegmentedControl, SegmentedOption, SegmentedOptionChosen, SemanticColorRole, SidebarFrame,
-    SidebarRow, SidebarRowIcon, SidebarRowState, Stack, Text, Thumbnail, ViewContext,
-    WhiteSpaceSpec,
+    Activate, AlignSpec, AppContext, Card, Chip, ContentFit, ControlSize, Divider, Entity,
+    FlexDirection, FrameworkError, IconButton, IconGlyph, JustifySpec, LengthSpec, MountedView,
+    NodeStyle, PointerEventsSpec, PositionSpec, RadiusTier, SegmentedControl, SegmentedOption,
+    SegmentedOptionChosen, SemanticColorRole, SidebarFrame, SidebarRow, SidebarRowIcon,
+    SidebarRowState, StableNodeId, Stack, Text, Thumbnail, ViewContext, WhiteSpaceSpec,
 };
 use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole};
 use nana_ui::{ButtonKind, CardKind, Icon, ThemeAppearance};
@@ -238,7 +238,7 @@ pub(crate) struct NavSidebarSnapshot {
 }
 
 impl NavSidebarSnapshot {
-    fn is_active(&self, target: Route) -> bool {
+    pub(crate) fn is_active(&self, target: Route) -> bool {
         let effective = match self.route {
             Route::Watch(_) => match self.previous_route {
                 Route::Detail(_) => self.detail_return_route,
@@ -249,6 +249,110 @@ impl NavSidebarSnapshot {
         };
         effective == target
     }
+
+    pub(crate) fn same_non_route_state(&self, other: &Self) -> bool {
+        self.active_dl_count == other.active_dl_count
+            && self.today_schedule_count == other.today_schedule_count
+            && self.expanded == other.expanded
+            && self.appearance == other.appearance
+            && self.bangumi_connected == other.bangumi_connected
+            && self.bangumi_assumed_logged_in == other.bangumi_assumed_logged_in
+            && self.bangumi_sync_busy == other.bangumi_sync_busy
+            && self.bangumi_session_checking == other.bangumi_session_checking
+            && self.bangumi_display_name == other.bangumi_display_name
+    }
+}
+
+/// Mounted entity handles for the 6 primary sidebar route items so switching routes
+/// updates active highlights in-place without unmounting/remounting the sidebar.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SidebarRouteHandles {
+    Collapsed([(Route, Entity<IconButton>); 6]),
+    Expanded([(Route, Entity<SidebarRow>); 6]),
+}
+
+/// Mounts the left navigation rail/sidebar and returns entity handles for in-place route updates.
+pub(crate) fn mount_nav_sidebar(
+    cx: &mut AppContext,
+    host: StableNodeId,
+    snap: NavSidebarSnapshot,
+) -> Result<(MountedView, SidebarRouteHandles), FrameworkError> {
+    if !snap.expanded {
+        let (mounted, (r0, r1, r2, r3, r4, r5)) = cx.mount_view(host, || {
+            let refs = [
+                view::entity_ref::<IconButton>(),
+                view::entity_ref::<IconButton>(),
+                view::entity_ref::<IconButton>(),
+                view::entity_ref::<IconButton>(),
+                view::entity_ref::<IconButton>(),
+                view::entity_ref::<IconButton>(),
+            ];
+            let root = build_collapsed_rail(snap, Some(refs));
+            view::with_refs(root, (refs[0], refs[1], refs[2], refs[3], refs[4], refs[5]))
+        })?;
+        Ok((
+            mounted,
+            SidebarRouteHandles::Collapsed([
+                (Route::Tracking, r0),
+                (Route::Schedule, r1),
+                (Route::Discover, r2),
+                (Route::Library, r3),
+                (Route::Cache, r4),
+                (Route::Settings, r5),
+            ]),
+        ))
+    } else {
+        let (mounted, (r0, r1, r2, r3, r4, r5)) = cx.mount_view(host, || {
+            let refs = [
+                view::entity_ref::<SidebarRow>(),
+                view::entity_ref::<SidebarRow>(),
+                view::entity_ref::<SidebarRow>(),
+                view::entity_ref::<SidebarRow>(),
+                view::entity_ref::<SidebarRow>(),
+                view::entity_ref::<SidebarRow>(),
+            ];
+            let root = build_expanded_sidebar(snap, Some(refs));
+            view::with_refs(root, (refs[0], refs[1], refs[2], refs[3], refs[4], refs[5]))
+        })?;
+        Ok((
+            mounted,
+            SidebarRouteHandles::Expanded([
+                (Route::Tracking, r0),
+                (Route::Schedule, r1),
+                (Route::Discover, r2),
+                (Route::Library, r3),
+                (Route::Cache, r4),
+                (Route::Settings, r5),
+            ]),
+        ))
+    }
+}
+
+/// Updates active route styling across the 6 mounted sidebar items in-place.
+pub(crate) fn sync_nav_sidebar_active_route(
+    cx: &mut AppContext,
+    handles: &SidebarRouteHandles,
+    snap: &NavSidebarSnapshot,
+) -> Result<(), FrameworkError> {
+    match handles {
+        SidebarRouteHandles::Collapsed(items) => {
+            for &(route, entity) in items {
+                let active = snap.is_active(route);
+                cx.update_component(entity, |btn, _| {
+                    apply_rail_route_active(btn, active);
+                })?;
+            }
+        }
+        SidebarRouteHandles::Expanded(items) => {
+            for &(route, entity) in items {
+                let active = snap.is_active(route);
+                cx.update_component(entity, |row, _| {
+                    apply_sidebar_row_active(row, active);
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Builds Anineko's collapsible Left Navigation Rail inside NanaUI [`SidebarFrame`]:
@@ -256,11 +360,12 @@ impl NavSidebarSnapshot {
 ///   Bangumi account, theme toggle, expand toggle, and Settings.
 /// - Expanded (`180px`): `SidebarFrame` + `SidebarRow(ControlSize::Small)` (`28px` rows per
 ///   NanaUI `look.md`).
+#[allow(dead_code)]
 pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
     if !snap.expanded {
-        return build_collapsed_rail(snap);
+        return build_collapsed_rail(snap, None);
     }
-    build_expanded_sidebar(snap)
+    build_expanded_sidebar(snap, None)
 }
 
 fn brand_emblem_thumb() -> view::AnyView {
@@ -279,7 +384,10 @@ fn brand_emblem_thumb() -> view::AnyView {
     view::widget(emblem_thumb).into_any()
 }
 
-fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
+fn build_collapsed_rail(
+    snap: NavSidebarSnapshot,
+    refs: Option<[EntityRef<IconButton>; 6]>,
+) -> view::AnyView {
     let is_dark = snap.appearance == ThemeAppearance::Dark;
     let top_brand = view::widget(
         Stack::row(0.0)
@@ -303,7 +411,15 @@ fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
             }),
     )
     .children((
-        rail_route_item("首页", HOME_ICON, Route::Tracking, &snap, 0, false),
+        rail_route_item(
+            "首页",
+            HOME_ICON,
+            Route::Tracking,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[0]),
+        ),
         rail_route_item(
             "放送日历",
             CALENDAR_ICON,
@@ -311,9 +427,26 @@ fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
             &snap,
             snap.today_schedule_count,
             false,
+            refs.map(|r| r[1]),
         ),
-        rail_route_item("找番", DISCOVER_ICON, Route::Discover, &snap, 0, false),
-        rail_route_item("本地库", FOLDER_OPEN_ICON, Route::Library, &snap, 0, false),
+        rail_route_item(
+            "找番",
+            DISCOVER_ICON,
+            Route::Discover,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[2]),
+        ),
+        rail_route_item(
+            "本地库",
+            FOLDER_OPEN_ICON,
+            Route::Library,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[3]),
+        ),
         rail_route_item(
             "缓存",
             DOWNLOAD_ICON,
@@ -321,6 +454,7 @@ fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
             &snap,
             snap.active_dl_count,
             true,
+            refs.map(|r| r[4]),
         ),
         rail_action_item("搜索番剧或指令 (Ctrl+K)", SEARCH_ICON, |cx| {
             send_action(cx, AppAction::ToggleCommandPalette);
@@ -373,7 +507,15 @@ fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
         rail_action_item("展开侧边栏", SIDEBAR_EXPAND_ICON, |cx| {
             send_action(cx, AppAction::ToggleSidebarExpanded);
         }),
-        rail_route_item("设置", SETTINGS_ICON, Route::Settings, &snap, 0, false),
+        rail_route_item(
+            "设置",
+            SETTINGS_ICON,
+            Route::Settings,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[5]),
+        ),
     ));
 
     let mut frame = SidebarFrame::new();
@@ -395,6 +537,20 @@ fn build_collapsed_rail(snap: NavSidebarSnapshot) -> view::AnyView {
         .into_any()
 }
 
+fn apply_rail_route_active(btn: &mut IconButton, active: bool) {
+    *btn = btn.clone().kind(if active {
+        ButtonKind::Subtle
+    } else {
+        ButtonKind::Ghost
+    });
+    btn.style.foreground = Some(if active {
+        SemanticColorRole::Text
+    } else {
+        SemanticColorRole::Muted
+    });
+    btn.style.background = active.then_some(SemanticColorRole::Raised);
+}
+
 fn rail_route_item(
     label: &'static str,
     icon: Icon,
@@ -402,30 +558,25 @@ fn rail_route_item(
     snap: &NavSidebarSnapshot,
     badge_count: usize,
     crimson_badge: bool,
+    entity_ref: Option<EntityRef<IconButton>>,
 ) -> view::AnyView {
     let active = snap.is_active(target);
     let mut btn = IconButton::new(icon, label)
-        .kind(if active {
-            ButtonKind::Subtle
-        } else {
-            ButtonKind::Ghost
-        })
         .size(ControlSize::Medium)
         .with_tooltip(label)
         .colors_from_style();
     btn.style.radius = Some(RadiusTier::Sm);
-    btn.style.foreground = Some(if active {
-        SemanticColorRole::Text
-    } else {
-        SemanticColorRole::Muted
-    });
-    btn.style.background = active.then_some(SemanticColorRole::Raised);
     btn.style.border = None;
     btn.style.interaction.hovered.foreground = Some(SemanticColorRole::Text);
     btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
+    apply_rail_route_active(&mut btn, active);
 
-    let btn_view = view::widget(btn)
-        .on_cx::<Activate>(move |_, _, cx| send_action(cx, AppAction::Navigate(target)));
+    let mut btn_el = view::widget(btn);
+    if let Some(r) = entity_ref {
+        btn_el = btn_el.entity_ref(r);
+    }
+    let btn_view =
+        btn_el.on_cx::<Activate>(move |_, _, cx| send_action(cx, AppAction::Navigate(target)));
 
     let mut children: Vec<view::AnyView> = vec![btn_view.into_any()];
 
@@ -518,7 +669,10 @@ fn rail_status_action_item(
     .into_any()
 }
 
-fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
+fn build_expanded_sidebar(
+    snap: NavSidebarSnapshot,
+    refs: Option<[EntityRef<SidebarRow>; 6]>,
+) -> view::AnyView {
     let is_dark = snap.appearance == ThemeAppearance::Dark;
     let mut wordmark = styled_text("Anineko", TypeRole::CardTitle, TextWeight::Bold, None, Some(1));
     Arc::make_mut(&mut wordmark.style.layout).white_space = WhiteSpaceSpec::Nowrap;
@@ -556,7 +710,15 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
             }),
     )
     .children((
-        nav_sidebar_item("首页", HOME_ICON, Route::Tracking, &snap, 0, false),
+        nav_sidebar_item(
+            "首页",
+            HOME_ICON,
+            Route::Tracking,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[0]),
+        ),
         nav_sidebar_item(
             "放送日历",
             CALENDAR_ICON,
@@ -564,9 +726,26 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
             &snap,
             snap.today_schedule_count,
             false,
+            refs.map(|r| r[1]),
         ),
-        nav_sidebar_item("找番", DISCOVER_ICON, Route::Discover, &snap, 0, false),
-        nav_sidebar_item("本地库", FOLDER_OPEN_ICON, Route::Library, &snap, 0, false),
+        nav_sidebar_item(
+            "找番",
+            DISCOVER_ICON,
+            Route::Discover,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[2]),
+        ),
+        nav_sidebar_item(
+            "本地库",
+            FOLDER_OPEN_ICON,
+            Route::Library,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[3]),
+        ),
         nav_sidebar_item(
             "缓存",
             DOWNLOAD_ICON,
@@ -574,6 +753,7 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
             &snap,
             snap.active_dl_count,
             true,
+            refs.map(|r| r[4]),
         ),
         search_row,
     ));
@@ -648,7 +828,15 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
         bangumi_row,
         theme_row,
         collapse_item,
-        nav_sidebar_item("设置", SETTINGS_ICON, Route::Settings, &snap, 0, false),
+        nav_sidebar_item(
+            "设置",
+            SETTINGS_ICON,
+            Route::Settings,
+            &snap,
+            0,
+            false,
+            refs.map(|r| r[5]),
+        ),
     ));
 
     let mut frame = SidebarFrame::new();
@@ -670,6 +858,15 @@ fn build_expanded_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
         .into_any()
 }
 
+fn apply_sidebar_row_active(row: &mut SidebarRow, active: bool) {
+    row.state = if active {
+        SidebarRowState::Active
+    } else {
+        SidebarRowState::Idle
+    };
+    row.style.foreground = active.then_some(SemanticColorRole::Text);
+}
+
 fn nav_sidebar_item(
     label: &'static str,
     icon: Icon,
@@ -677,22 +874,18 @@ fn nav_sidebar_item(
     snap: &NavSidebarSnapshot,
     badge_count: usize,
     crimson_badge: bool,
+    entity_ref: Option<EntityRef<SidebarRow>>,
 ) -> view::AnyView {
     let active = snap.is_active(target);
-    let mut row = SidebarRow::new(label)
-        .state(if active {
-            SidebarRowState::Active
-        } else {
-            SidebarRowState::Idle
-        })
-        .size(ControlSize::Small);
+    let mut row = SidebarRow::new(label).size(ControlSize::Small);
     row.style.radius = Some(RadiusTier::Sm);
-    if active {
-        row.style.foreground = Some(SemanticColorRole::Text);
-    }
+    apply_sidebar_row_active(&mut row, active);
 
     let leading = view::widget(SidebarRowIcon::new(icon));
     let mut row_el = view::widget(row).leading(leading);
+    if let Some(r) = entity_ref {
+        row_el = row_el.entity_ref(r);
+    }
     if badge_count > 0 {
         let badge = if crimson_badge {
             crimson_pill_badge(badge_count.to_string())
