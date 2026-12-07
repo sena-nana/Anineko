@@ -514,23 +514,32 @@ fn aggregator_uses_fallback_keywords_and_unnumbered_episode_flag() {
 }
 
 #[test]
-fn parses_animeko_v2_subscription_and_kazumi_json_preserving_tiers_and_tags() {
+fn parses_animeko_v2_subscription_preserving_tiers_and_tags() {
     let animeko_json = r#"{
         "schemaVersion": 2,
         "mediaSources": [
             {
-                "id": "demo-web",
+                "id": "demo-json-api",
                 "tags": ["hls-ads"],
-                "factoryId": "web-selector",
+                "factoryId": "json-api",
                 "version": 2,
                 "arguments": {
-                    "name": "测试Web源",
+                    "name": "测试JSON源",
                     "tier": 0,
                     "channelTiers": { "直连线": 0, "备用线": 2 },
                     "searchConfig": {
-                        "searchUrl": "https://example.com/search?wd={keyword}",
-                        "selectorSubjectFormatA": { "selectLists": "a.item" }
+                        "searchUrl": "https://example.com/api/search?wd={keyword}"
                     }
+                }
+            },
+            {
+                "id": "demo-web-skipped",
+                "factoryId": "web-selector",
+                "version": 2,
+                "arguments": {
+                    "name": "旧Web源",
+                    "tier": 0,
+                    "searchConfig": { "searchUrl": "https://example.com/search?wd={keyword}" }
                 }
             },
             {
@@ -552,7 +561,7 @@ fn parses_animeko_v2_subscription_and_kazumi_json_preserving_tiers_and_tags() {
     )
     .expect("parse animeko v2");
     assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].id, "demo-web");
+    assert_eq!(parsed[0].id, "demo-json-api");
     assert_eq!(parsed[0].tier, 0);
     assert_eq!(parsed[0].tags, vec!["hls-ads"]);
     assert_eq!(
@@ -571,14 +580,13 @@ fn parses_animeko_v2_subscription_and_kazumi_json_preserving_tiers_and_tags() {
         "chapterRoads": "//div[@class='playlist']",
         "chapterResult": "//a"
     }"#;
-    let kz = anineko_source::parse_animeko_sources_json(kazumi_json, None).expect("parse kazumi");
-    assert_eq!(kz.len(), 1);
-    assert_eq!(kz[0].name, "Kazumi测试站");
-    assert_eq!(kz[0].kind.factory_id(), "kazumi");
+    let kz_err = anineko_source::parse_animeko_sources_json(kazumi_json, None)
+        .expect_err("legacy Kazumi rule JSON should not be imported");
+    assert!(matches!(kz_err, anineko_source::SourceError::Parse(_)));
 }
 
 #[test]
-fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
+fn animeko_json_api_works_over_loopback_http() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -587,7 +595,7 @@ fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
     let base = format!("http://{addr}");
 
     let handle = std::thread::spawn(move || {
-        for _ in 0..8 {
+        for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -600,25 +608,7 @@ fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
                 .and_then(|l| l.split_whitespace().nth(1))
                 .unwrap_or("/");
 
-            let (ctype, body) = if path.starts_with("/search") {
-                (
-                    "text/html; charset=utf-8",
-                    r#"<html><body><div class="res"><a class="item" href="/anime/42">葬送的芙莉莲</a></div></body></html>"#,
-                )
-            } else if path.starts_with("/anime/42") {
-                (
-                    "text/html; charset=utf-8",
-                    r#"<html><body>
-                        <div class="tabs"><span class="tab">直连线</span></div>
-                        <div class="playlist"><a href="/play/42-1">第01集</a><a href="/play/42-2">第02集</a></div>
-                    </body></html>"#,
-                )
-            } else if path.starts_with("/play/42-1") {
-                (
-                    "text/html; charset=utf-8",
-                    r#"<html><body><script>var player_aaaa={"url":"https://cdn.example.net/v/ep01/index.m3u8"};</script></body></html>"#,
-                )
-            } else if path.starts_with("/api/search") {
+            let (ctype, body) = if path.starts_with("/api/search") {
                 (
                     "application/json",
                     r#"{"data":{"list":[{"id":"s1","name":"葬送的芙莉莲"}]}}"#,
@@ -639,34 +629,6 @@ fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
             let _ = stream.write_all(resp.as_bytes());
         }
     });
-
-    let cfg_web = anineko_core::StreamingSourceConfig {
-        id: "ws-1".into(),
-        name: "MockWeb".into(),
-        enabled: true,
-        tier: 2,
-        tags: vec!["hls-ads".into()],
-        subscription_url: None,
-        kind: anineko_core::StreamingSourceKind::AnimekoWebSelector {
-            arguments: serde_json::json!({
-                "name": "MockWeb",
-                "tier": 2,
-                "channelTiers": { "直连线": 0 },
-                "searchConfig": {
-                    "searchUrl": format!("{base}/search?wd={{keyword}}"),
-                    "subjectFormatId": "a",
-                    "selectorSubjectFormatA": { "selectLists": "a.item" },
-                    "channelFormatId": "index-grouped",
-                    "selectorChannelFormatFlattened": {
-                        "selectChannelNames": ".tabs .tab",
-                        "selectEpisodeLists": ".playlist",
-                        "selectEpisodesFromList": "a",
-                        "matchEpisodeSortFromName": "第(?<sort>\\d+)集"
-                    }
-                }
-            }),
-        },
-    };
 
     let cfg_json = anineko_core::StreamingSourceConfig {
         id: "ja-1".into(),
@@ -692,27 +654,14 @@ fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
         },
     };
 
-    let agg = SourceAggregator::from_configs(&[cfg_web, cfg_json]);
+    let agg = SourceAggregator::from_configs(&[cfg_json]);
     let items = agg
         .search(
             &SourceQuery::new("葬送的芙莉莲").with_episode(1.0),
             &SourcePreference::default(),
         )
         .expect("aggregated search");
-    assert_eq!(items.len(), 2);
-
-    let ws = items
-        .iter()
-        .find(|i| i.provider == "MockWeb")
-        .expect("web item");
-    assert_eq!(ws.protocol, SourceProtocol::Hls);
-    assert_eq!(ws.uri, "https://cdn.example.net/v/ep01/index.m3u8");
-    assert_eq!(ws.tier, Some(0)); // channelTiers["直连线"] overrides source tier 2 -> 0
-    assert!(
-        ws.referer
-            .as_deref()
-            .is_some_and(|r| r.contains("/play/42-1"))
-    );
+    assert_eq!(items.len(), 1);
 
     let ja = items
         .iter()
@@ -730,7 +679,7 @@ fn web_selector_and_kazumi_and_json_api_work_over_loopback_http() {
 }
 
 #[test]
-fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
+fn custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -740,7 +689,7 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
     let base_clone = base.clone();
 
     let handle = std::thread::spawn(move || {
-        for _ in 0..20 {
+        for _ in 0..16 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -784,25 +733,7 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
             let method = parts.next().unwrap_or("GET");
             let path = parts.next().unwrap_or("/");
 
-            let (status, ctype, body) = if path.starts_with("/kz/search") {
-                (
-                    "200 OK",
-                    "text/html; charset=utf-8",
-                    r#"<html><body><ul class="kz-list"><li><h2><a href="/kz/detail/1">葬送的芙莉莲</a></h2></li></ul></body></html>"#.to_owned(),
-                )
-            } else if path.starts_with("/kz/detail/1") {
-                (
-                    "200 OK",
-                    "text/html; charset=utf-8",
-                    r#"<html><body><div id="playlist"><a href="/kz/play/1-2">第02话</a></div></body></html>"#.to_owned(),
-                )
-            } else if path.starts_with("/kz/play/1-2") {
-                (
-                    "200 OK",
-                    "text/html; charset=utf-8",
-                    r#"<html><body><video src="https://kz-cdn.example/ep02.m3u8"></video></body></html>"#.to_owned(),
-                )
-            } else if path.starts_with("/custom/api") {
+            let (status, ctype, body) = if path.starts_with("/custom/api") {
                 (
                     "200 OK",
                     "application/json",
@@ -855,26 +786,6 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
     });
 
     let configs = vec![
-        anineko_core::StreamingSourceConfig {
-            id: "kz-1".into(),
-            name: "KazumiMock".into(),
-            enabled: true,
-            tier: 1,
-            tags: Vec::new(),
-            subscription_url: None,
-            kind: anineko_core::StreamingSourceKind::KazumiRule {
-                rule: serde_json::json!({
-                    "name": "KazumiMock",
-                    "baseURL": base,
-                    "searchURL": format!("{base}/kz/search?wd=@keyword"),
-                    "searchList": "//ul[@class='kz-list']//li",
-                    "searchName": "//h2/a/text()",
-                    "searchResult": "//h2/a",
-                    "chapterRoads": "//div[@id='playlist']",
-                    "chapterResult": "//a"
-                }),
-            },
-        },
         anineko_core::StreamingSourceConfig {
             id: "api-1".into(),
             name: "CustomApiMock".into(),
@@ -940,7 +851,7 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
         "failures: {:?}",
         report.failures
     );
-    assert_eq!(report.items.len(), 5);
+    assert_eq!(report.items.len(), 4);
 
     let dav_item = report
         .items
@@ -964,13 +875,6 @@ fn kazumi_custom_api_jellyfin_webdav_and_alist_work_over_loopback_http() {
             .uri
             .contains("/jf/Videos/ep-2/stream?static=true&api_key=jf-key")
     );
-
-    let kz_item = report
-        .items
-        .iter()
-        .find(|i| i.provider == "KazumiMock")
-        .expect("kazumi item");
-    assert_eq!(kz_item.uri, "https://kz-cdn.example/ep02.m3u8");
 
     drop(handle);
 }
@@ -1270,16 +1174,16 @@ fn parses_animeko_media_source_saves_instances_and_nested_rss_config() {
                 }
             },
             {
-                "instanceId": "inst-ws-1",
-                "mediaSourceId": "ws-src-1",
-                "factoryId": "web-selector",
+                "instanceId": "inst-ja-1",
+                "mediaSourceId": "ja-src-1",
+                "factoryId": "json-api",
                 "isEnabled": true,
                 "config": {
                     "serializedArguments": {
-                        "name": "MockWebSelector",
+                        "name": "MockJsonApi",
                         "tier": 1,
                         "searchConfig": {
-                            "searchUrl": "https://example.invalid/search?wd={keyword}"
+                            "searchUrl": "https://example.invalid/api/search?wd={keyword}"
                         }
                     },
                     "subscriptionId": "sub-css"
@@ -1306,140 +1210,14 @@ fn parses_animeko_media_source_saves_instances_and_nested_rss_config() {
             if feed_url.contains("filter=[{\"type\":\"动画\"")
     ));
 
-    assert_eq!(parsed[1].id, "ws-src-1");
-    assert_eq!(parsed[1].name, "MockWebSelector");
+    assert_eq!(parsed[1].id, "ja-src-1");
+    assert_eq!(parsed[1].name, "MockJsonApi");
     assert!(parsed[1].enabled);
     assert_eq!(parsed[1].tier, 1);
     assert!(matches!(
         &parsed[1].kind,
-        anineko_core::StreamingSourceKind::AnimekoWebSelector { .. }
+        anineko_core::StreamingSourceKind::AnimekoJsonApi { .. }
     ));
-}
-
-#[test]
-fn web_selector_supports_ep_and_ch_named_groups_cookies_and_video_headers() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let addr = listener.local_addr().expect("addr");
-    let base = format!("http://{addr}");
-
-    let (tx_req, rx_req) = std::sync::mpsc::channel::<String>();
-    let handle = thread::spawn(move || {
-        for _ in 0..3 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-            let _ = tx_req.send(req.clone());
-
-            let body = if path.starts_with("/search") {
-                r#"<html><body>
-                    <div class="card"><a href="/detail/1" title="Frieren">Frieren</a></div>
-                </body></html>"#
-                    .to_owned()
-            } else if path.starts_with("/detail/1") {
-                r#"<html><body>
-                    <div class="tabs"><span class="tab">LineA1</span></div>
-                    <div class="ep-list">
-                        <a href="/play/1-4">第 4 话</a>
-                        <a href="/play/1-5">5</a>
-                    </div>
-                </body></html>"#
-                    .to_owned()
-            } else if path.starts_with("/play/1-5") {
-                r#"<html><body>
-                    <script>var player_aaaa={"url":"https:\/\/mock.local\/ep05.m3u8"};</script>
-                </body></html>"#
-                    .to_owned()
-            } else {
-                "not found".to_owned()
-            };
-
-            let status = if body == "not found" {
-                "404 Not Found"
-            } else {
-                "200 OK"
-            };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-
-    let args = serde_json::json!({
-        "name": "NamedGroupMock",
-        "tier": 1,
-        "searchConfig": {
-            "searchUrl": format!("{base}/search?wd={{keyword}}"),
-            "subjectFormatId": "a",
-            "selectorSubjectFormatA": {
-                "selectLists": ".card a",
-                "preferShorterName": true
-            },
-            "channelFormatId": "index-grouped",
-            "selectorChannelFormatFlattened": {
-                "selectChannelNames": ".tabs .tab",
-                "matchChannelName": "^(?<ch>.+?)(\\d+)?$",
-                "selectEpisodeLists": ".ep-list",
-                "selectEpisodesFromList": "a",
-                "matchEpisodeSortFromName": "(第\\s*(?<ep>.+)\\s*[话集])|(\\d+)"
-            },
-            "defaultResolution": "1080P",
-            "defaultSubtitleLanguage": "CHS",
-            "matchVideo": {
-                "cookies": "quality=1080",
-                "addHeadersToVideo": {
-                    "referer": "https://cdn.example.invalid/",
-                    "userAgent": "MockAgent/2.0"
-                }
-            }
-        }
-    });
-
-    let provider = anineko_source::AnimekoWebSelectorProvider::new(
-        "ws-named",
-        "NamedGroupMock",
-        1,
-        vec![],
-        args,
-    );
-    let items = provider
-        .search(&SourceQuery::new("Frieren").with_episode(5.0))
-        .expect("search named group web selector");
-    assert_eq!(items.len(), 1);
-    let item = &items[0];
-    assert_eq!(item.episode, Some(5.0));
-    assert_eq!(item.fansub_group.as_deref(), Some("LineA"));
-    assert_eq!(item.uri, "https://mock.local/ep05.m3u8");
-    assert_eq!(
-        item.referer.as_deref(),
-        Some("https://cdn.example.invalid/")
-    );
-    assert_eq!(item.user_agent.as_deref(), Some("MockAgent/2.0"));
-
-    let mut reqs = Vec::new();
-    while let Ok(r) = rx_req.try_recv() {
-        reqs.push(r);
-    }
-    assert_eq!(reqs.len(), 3);
-    for r in &reqs {
-        let lower = r.to_ascii_lowercase();
-        assert!(
-            lower.contains("cookie: quality=1080"),
-            "missing cookie in {r}"
-        );
-        assert!(
-            lower.contains("user-agent: mockagent/2.0"),
-            "missing UA in {r}"
-        );
-    }
-
-    drop(handle);
 }
 
 #[test]
@@ -1626,98 +1404,15 @@ fn animeko_json_api_v1_nested_schema_and_header_isolation() {
 }
 
 #[test]
-fn web_selector_json_path_indexed_supports_link_template() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let addr = listener.local_addr().expect("addr");
-    let base = format!("http://{addr}");
-
-    let handle = std::thread::spawn(move || {
-        for _ in 0..3 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-
-            let (ctype, body) = if path.starts_with("/ajax/suggest") {
-                (
-                    "application/json",
-                    r#"{"list":[{"id":88,"name":"葬送的芙莉莲"}]}"#,
-                )
-            } else if path == "/voddetail/88.html" {
-                (
-                    "text/html; charset=utf-8",
-                    r#"<html><body>
-                        <div class="tabs"><span class="tab">直连</span></div>
-                        <div class="eps"><a href="/play/88-1.html">第01集</a></div>
-                    </body></html>"#,
-                )
-            } else {
-                (
-                    "text/html; charset=utf-8",
-                    r#"<html><body><video src="https://cdn.example.invalid/88-1.m3u8"></video></body></html>"#,
-                )
-            };
-
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-
-    let args = serde_json::json!({
-        "name": "TemplateMock",
-        "tier": 1,
-        "searchConfig": {
-            "searchUrl": format!("{base}/ajax/suggest?wd={{keyword}}"),
-            "subjectFormatId": "json-path-indexed",
-            "selectorSubjectFormatJsonPathIndexed": {
-                "selectLinks": "$.list[*]['id']",
-                "selectNames": "$.list[*]['name']",
-                "linkTemplate": "/voddetail/{value}.html"
-            },
-            "channelFormatId": "index-grouped",
-            "selectorChannelFormatFlattened": {
-                "selectChannelNames": ".tabs .tab",
-                "selectEpisodeLists": ".eps",
-                "selectEpisodesFromList": "a"
-            }
-        }
-    });
-
-    let provider =
-        anineko_source::AnimekoWebSelectorProvider::new("ws-tmpl", "TemplateMock", 1, vec![], args);
-    let items = provider
-        .search(&SourceQuery::new("芙莉莲").with_episode(1.0))
-        .expect("search linkTemplate");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].uri, "https://cdn.example.invalid/88-1.m3u8");
-    assert_eq!(items[0].protocol, SourceProtocol::Hls);
-
-    let _ = handle.join();
-}
-
-#[test]
 fn subscription_default_enable_policy_filters_low_tier_ads_and_adult() {
     let raw = serde_json::json!({
         "schemaVersion": 2,
         "mediaSources": [
-            { "id": "t0-clean", "factoryId": "web-selector", "arguments": { "name": "T0源", "tier": 0, "searchConfig": {} } },
-            { "id": "t2-clean", "factoryId": "web-selector", "arguments": { "name": "T2源", "tier": 2, "searchConfig": {} } },
-            { "id": "t2-ads", "factoryId": "web-selector", "tags": ["hls-ads"], "arguments": { "name": "T2广告", "tier": 2, "searchConfig": {} } },
-            { "id": "t3-clean", "factoryId": "web-selector", "arguments": { "name": "T3源", "tier": 3, "searchConfig": {} } },
-            { "id": "hanime1-1080p", "factoryId": "web-selector", "arguments": { "name": "hanime1", "tier": 1, "searchConfig": {} } }
+            { "id": "t0-clean", "factoryId": "json-api", "arguments": { "name": "T0源", "tier": 0, "searchConfig": {} } },
+            { "id": "t2-clean", "factoryId": "json-api", "arguments": { "name": "T2源", "tier": 2, "searchConfig": {} } },
+            { "id": "t2-ads", "factoryId": "json-api", "tags": ["hls-ads"], "arguments": { "name": "T2广告", "tier": 2, "searchConfig": {} } },
+            { "id": "t3-clean", "factoryId": "json-api", "arguments": { "name": "T3源", "tier": 3, "searchConfig": {} } },
+            { "id": "hanime1-1080p", "factoryId": "json-api", "arguments": { "name": "hanime1", "tier": 1, "searchConfig": {} } }
         ]
     })
     .to_string();
@@ -1739,74 +1434,4 @@ fn subscription_default_enable_policy_filters_low_tier_ads_and_adult() {
     let manual_parsed =
         anineko_source::parse_animeko_sources_json(&raw, None).expect("parse manual");
     assert!(manual_parsed.iter().all(|s| s.enabled));
-}
-
-#[test]
-fn fetch_subscription_resolves_kazumi_index_json() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let addr = listener.local_addr().expect("addr");
-    let base = format!("http://{addr}");
-
-    let handle = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-
-            let body = if path == "/index.json" {
-                r#"[
-                    {"name": "AGE", "version": "1.6", "useNativePlayer": true},
-                    {"name": "OldSite", "version": "1.0", "useNativePlayer": true, "deprecated": true}
-                ]"#
-            } else if path == "/AGE.json" {
-                r#"{
-                    "api": "5",
-                    "type": "anime",
-                    "name": "AGE",
-                    "version": "1.6",
-                    "baseURL": "https://www.agedm.io/",
-                    "searchURL": "https://www.agedm.io/search?query=@keyword",
-                    "searchList": "//div",
-                    "searchName": "//a",
-                    "searchResult": "//a"
-                }"#
-            } else {
-                "[]"
-            };
-
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-
-    let index_url = format!("{base}/index.json");
-    let parsed =
-        anineko_source::fetch_animeko_subscription(&index_url).expect("fetch kazumi index");
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].name, "AGE");
-    assert_eq!(parsed[0].tier, 2);
-    assert_eq!(
-        parsed[0].subscription_url.as_deref(),
-        Some(index_url.as_str())
-    );
-    assert!(matches!(
-        parsed[0].kind,
-        anineko_core::StreamingSourceKind::KazumiRule { .. }
-    ));
-
-    let _ = handle.join();
 }

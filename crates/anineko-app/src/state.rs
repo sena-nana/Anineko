@@ -231,7 +231,14 @@ impl std::fmt::Debug for AninekoApp {
 
 impl Default for AninekoApp {
     fn default() -> Self {
-        Self::new(AppPaths::resolve(), Arc::new(NoopServiceHooks))
+        static DEFAULT_APP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = DEFAULT_APP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let paths = AppPaths::from_root(std::env::temp_dir().join(format!(
+            "anineko-default-app-{}-{seq}",
+            std::process::id()
+        )));
+        Self::new(paths, Arc::new(NoopServiceHooks))
     }
 }
 
@@ -564,7 +571,7 @@ impl AninekoApp {
             last_source_failures: Vec::new(),
             pending_subscription_syncs: 0,
             source_dialog_open: false,
-            source_dialog_tab: SourceDialogTab::AnimekoSubscription,
+            source_dialog_tab: SourceDialogTab::CustomServer,
             pending_download_ops: 0,
             pending_stream_target: None,
             command_palette_open: false,

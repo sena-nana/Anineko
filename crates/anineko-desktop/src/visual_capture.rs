@@ -121,15 +121,25 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         std::fs::create_dir_all(dir)?;
     }
 
-    let (paths, _temp_guard) = if use_live_profile {
-        (AppPaths::resolve(), TempWorkspaceGuard { root: None })
+    let temp_root =
+        std::env::temp_dir().join(format!("anineko-visual-capture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let paths = AppPaths::from_root(temp_root.clone());
+    paths.ensure_dirs()?;
+    let _temp_guard = TempWorkspaceGuard::new(temp_root);
+
+    let settings = if use_live_profile {
+        let live_paths = AppPaths::resolve();
+        let live_tracker_cache = live_paths.cache_dir.join("tracker_cache.json");
+        if live_tracker_cache.is_file() {
+            let _ = std::fs::copy(
+                &live_tracker_cache,
+                paths.cache_dir.join("tracker_cache.json"),
+            );
+        }
+        anineko_app::load_settings(&live_paths).unwrap_or_default()
     } else {
-        let temp_root =
-            std::env::temp_dir().join(format!("anineko-visual-capture-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_root);
-        let paths = AppPaths::from_root(temp_root.clone());
-        paths.ensure_dirs()?;
-        (paths, TempWorkspaceGuard::new(temp_root))
+        AppSettings::default()
     };
 
     let default_size = Size {
@@ -152,13 +162,12 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let mut shaper = NanaTextShaper::default();
     let mut gpu = OffscreenSnapshots::new()?;
 
-    let settings = AppSettings::default();
     let live_hooks = if offline {
         None
     } else {
         LiveServiceHooks::start(LiveRuntimeConfig {
             paths: paths.clone(),
-            settings,
+            settings: settings.clone(),
             offline_mode: false,
             enable_librqbit: false,
             force_simulated_player: true,
@@ -172,6 +181,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     };
 
     let mut app = AninekoApp::new(paths, services);
+    app.settings = settings;
     if !offline {
         let hydrated = app.hydrate_from_live_bangumi();
         println!(

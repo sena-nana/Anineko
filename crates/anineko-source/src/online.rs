@@ -20,7 +20,7 @@ pub struct OnlineStreamCandidate {
 
 /// Pluggable adapter contract for online anime streaming sites exposing HLS/HTTP streams.
 pub trait OnlineSourceAdapter: Send + Sync {
-    /// Machine-readable identifier (e.g. `"mock-hls"`, `"kazumi-rule-x"`).
+    /// Machine-readable identifier (e.g. `"mock-hls"`, `"custom-hls-x"`).
     fn adapter_id(&self) -> &'static str;
 
     /// Human-readable display name shown in the source selector.

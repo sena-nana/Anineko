@@ -1168,27 +1168,27 @@ impl PlaybackSession {
 #[serde(rename_all = "snake_case")]
 pub enum SourceDialogTab {
     #[default]
+    CustomServer,
     AnimekoSubscription,
     RuleJson,
-    CustomServer,
 }
 
 impl SourceDialogTab {
     #[must_use]
     pub const fn all() -> [Self; 3] {
         [
+            Self::CustomServer,
             Self::AnimekoSubscription,
             Self::RuleJson,
-            Self::CustomServer,
         ]
     }
 
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::AnimekoSubscription => "Animeko 订阅",
-            Self::RuleJson => "规则 JSON",
             Self::CustomServer => "自建库 / API",
+            Self::AnimekoSubscription => "远程订阅",
+            Self::RuleJson => "JSON API / RSS",
         }
     }
 }

@@ -2607,7 +2607,7 @@ pub(crate) fn build_sources_tab(
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
                 );
             });
     let refresh_btn =
@@ -2857,7 +2857,7 @@ pub(crate) fn build_sources_tab(
                 callout(
                     INFO_CIRCLE_ICON,
                     StatusTone::Info,
-                    "当前仅启用 BT/RSS 源，可点击右上角「添加在线源」导入 HTTP/HLS 规则。",
+                    "当前仅启用 BT/RSS 源，可点击右上角「添加在线源」接入 Jellyfin/Emby/Alist/WebDAV 或 JSON API。",
                 )
                 .into_any(),
             );
@@ -2893,16 +2893,16 @@ pub(crate) fn build_sources_tab(
             );
             if filtering_online && enabled_online_count == 0 && !app.has_pending_sources_queries() {
                 col.add(
-                    empty_state("尚未配置在线流媒体源")
-                        .message("当前仅启用了 BT 数据源，点击下方按钮一键导入社区在线源订阅或规则")
+                    empty_state("尚未配置在线直连源")
+                        .message("当前仅启用了 BT/RSS 源，可添加 Jellyfin / Emby / Alist / WebDAV 或 JSON API 实现在线直连播放")
                         .icon(LINK_ICON)
                         .action(
-                            view::widget(primary_button("一键添加在线源", ControlSize::Small))
+                            view::widget(primary_button("添加自建库 / API", ControlSize::Small))
                                 .on_cx::<Activate>(|_, _, cx| {
                                     send_action(
                                         cx,
                                         AppAction::OpenSourceDialog(
-                                            SourceDialogTab::AnimekoSubscription,
+                                            SourceDialogTab::CustomServer,
                                         ),
                                     );
                                 })

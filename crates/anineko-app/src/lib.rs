@@ -20,8 +20,8 @@ pub use actions::AppAction;
 pub use anineko_core::{
     AspectRatioMode, HdrPreference as CoreHdrPreference, HomeSectionConfig, HomeSectionKind,
     LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
-    LocalLibraryViewMode, LocalMediaItem, RECOMMENDED_ONLINE_SUBSCRIPTIONS,
-    RecommendedSourceSubscription, SuperResolutionPreference as CoreSuperResolutionPreference,
+    LocalLibraryViewMode, LocalMediaItem,
+    SuperResolutionPreference as CoreSuperResolutionPreference,
 };
 pub use anineko_media::{
     PlaybackState, TrackKind, VideoBackendKind, VideoFrameSlot, managed_runtime_dir,
@@ -2698,12 +2698,12 @@ mod tests {
             "schemaVersion": 2,
             "mediaSources": [{
                 "id": "anm-test",
-                "factoryId": "web-selector",
+                "factoryId": "json-api",
                 "version": 2,
                 "arguments": {
-                    "name": "测试Web源",
+                    "name": "测试JSON API源",
                     "tier": 0,
-                    "searchConfig": { "searchUrl": "https://example.com/s?q={keyword}" }
+                    "searchConfig": { "searchUrl": "https://example.com/api/search?q={keyword}" }
                 }
             }]
         }"#;

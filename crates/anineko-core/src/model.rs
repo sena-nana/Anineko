@@ -1730,12 +1730,8 @@ pub enum StreamingSourceKind {
     Kisssub { base_url: String },
     /// Generic RSS / Atom source (Animeko `factoryId: "rss"`).
     GenericRss { feed_url: String },
-    /// Animeko `factoryId: "web-selector"` v2 arguments JSON.
-    AnimekoWebSelector { arguments: serde_json::Value },
-    /// Animeko `factoryId: "json-api"` v2 arguments JSON.
+    /// Animeko `factoryId: "json-api"` v2 / v1 arguments JSON.
     AnimekoJsonApi { arguments: serde_json::Value },
-    /// Kazumi JSON rule object.
-    KazumiRule { rule: serde_json::Value },
     /// Custom HTTP JSON aggregation/resolution API endpoint.
     CustomHttpApi {
         endpoint_url: String,
@@ -1790,9 +1786,7 @@ impl StreamingSourceKind {
             Self::AnimesGarden { .. } => "Animes.Garden",
             Self::Kisssub { .. } => "爱恋/漫猫",
             Self::GenericRss { .. } => "RSS",
-            Self::AnimekoWebSelector { .. } => "Web Selector",
             Self::AnimekoJsonApi { .. } => "JSON API",
-            Self::KazumiRule { .. } => "Kazumi",
             Self::CustomHttpApi { .. } => "HTTP API",
             Self::Jellyfin { .. } => "Jellyfin",
             Self::Emby { .. } => "Emby",
@@ -1812,9 +1806,7 @@ impl StreamingSourceKind {
             Self::AnimesGarden { .. } => "animes.garden",
             Self::Kisssub { .. } => "kisssub",
             Self::GenericRss { .. } => "rss",
-            Self::AnimekoWebSelector { .. } => "web-selector",
             Self::AnimekoJsonApi { .. } => "json-api",
-            Self::KazumiRule { .. } => "kazumi",
             Self::CustomHttpApi { .. } => "custom-http-api",
             Self::Jellyfin { .. } => "jellyfin",
             Self::Emby { .. } => "emby",
@@ -1828,9 +1820,7 @@ impl StreamingSourceKind {
     pub const fn is_online_streaming(&self) -> bool {
         matches!(
             self,
-            Self::AnimekoWebSelector { .. }
-                | Self::AnimekoJsonApi { .. }
-                | Self::KazumiRule { .. }
+            Self::AnimekoJsonApi { .. }
                 | Self::CustomHttpApi { .. }
                 | Self::Jellyfin { .. }
                 | Self::Emby { .. }
@@ -1856,22 +1846,29 @@ impl StreamingSourceKind {
             Self::Jellyfin { server_url, .. }
             | Self::Emby { server_url, .. }
             | Self::Alist { server_url, .. } => Some(server_url.as_str()),
-            Self::AnimekoWebSelector { arguments } => arguments
-                .get("searchConfig")
-                .and_then(|s| s.get("searchUrl"))
+            Self::AnimekoJsonApi { arguments } => arguments
+                .get("searchUrl")
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| {
                     arguments
-                        .get("searchUrl")
+                        .get("searchConfig")
+                        .and_then(|sc| sc.get("baseUrl"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    arguments
+                        .get("searchConfig")
+                        .and_then(|sc| sc.get("search"))
+                        .and_then(|s| s.get("request"))
+                        .and_then(|r| r.get("url"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    arguments
+                        .get("searchConfig")
+                        .and_then(|sc| sc.get("searchUrl"))
                         .and_then(serde_json::Value::as_str)
                 }),
-            Self::AnimekoJsonApi { arguments } => arguments
-                .get("searchUrl")
-                .and_then(serde_json::Value::as_str),
-            Self::KazumiRule { rule } => rule
-                .get("baseUrl")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| rule.get("searchURL").and_then(serde_json::Value::as_str)),
         }
     }
 }
@@ -1908,30 +1905,21 @@ pub struct SourceSubscriptionConfig {
     pub last_error: Option<String>,
 }
 
-/// Curated community online subscription preset offered in Settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecommendedSourceSubscription {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub url: &'static str,
+fn deserialize_streaming_sources<'de, D>(
+    deserializer: D,
+) -> Result<Vec<StreamingSourceConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        if let Ok(cfg) = serde_json::from_value::<StreamingSourceConfig>(item) {
+            out.push(cfg);
+        }
+    }
+    Ok(out)
 }
-
-/// Recommended online streaming subscription presets compatible with Anineko.
-pub const RECOMMENDED_ONLINE_SUBSCRIPTIONS: &[RecommendedSourceSubscription] = &[
-    RecommendedSourceSubscription {
-        id: "preset-creamycake-css1",
-        name: "Animeko 社区在线源 (Creamycake Web/API)",
-        description: "包含稀饭动漫、girigiri愛動漫、2k动漫等在线直连源（默认启用 T0–T2 无广主力源）",
-        url: "https://sub.creamycake.org/v1/css1.json",
-    },
-    RecommendedSourceSubscription {
-        id: "preset-kazumi-rules",
-        name: "Kazumi 官方规则仓库 (KazumiRules)",
-        description: "自动同步 Kazumi 社区维护的在线动漫规则索引",
-        url: "https://raw.githubusercontent.com/Predidit/KazumiRules/main/index.json",
-    },
-];
 
 /// Default built-in streaming & BitTorrent sources.
 #[must_use]
@@ -2164,8 +2152,11 @@ pub struct AppSettings {
     /// User-added local anime folders or video file paths indexed by `本地库`.
     #[serde(default)]
     pub user_library_dirs: Vec<String>,
-    /// Configured streaming & media sources (Animeko, Kazumi, Jellyfin/Emby/WebDAV/Alist, HTTP API, RSS).
-    #[serde(default = "default_streaming_sources")]
+    /// Configured streaming & media sources (Jellyfin/Emby/WebDAV/Alist, JSON API, HTTP API, BT/RSS).
+    #[serde(
+        default = "default_streaming_sources",
+        deserialize_with = "deserialize_streaming_sources"
+    )]
     pub streaming_sources: Vec<StreamingSourceConfig>,
     /// Subscribed remote Animeko source list URLs.
     #[serde(default)]
@@ -2934,5 +2925,74 @@ mod tests {
         assert!(is_loopback_or_local_uri("http://localhost:8096/Items"));
         assert!(is_loopback_or_local_uri("C:\\Anime\\ep01.mkv"));
         assert!(!is_loopback_or_local_uri("https://api.bgm.tv/v0/me"));
+    }
+
+    #[test]
+    fn settings_deserialize_skips_removed_web_selector_and_kazumi_sources() {
+        let mut settings = AppSettings::default();
+        let json = serde_json::to_value(&settings).expect("serialize settings");
+        let mut obj = json.as_object().expect("settings object").clone();
+        obj.insert(
+            "streaming_sources".into(),
+            serde_json::json!([
+                {
+                    "id": "builtin-mikan",
+                    "name": "蜜柑计划 (Mikan)",
+                    "enabled": true,
+                    "tier": 2,
+                    "tags": [],
+                    "subscription_url": null,
+                    "kind": { "type": "mikan", "base_url": "https://mikanani.me" }
+                },
+                {
+                    "id": "legacy-ws",
+                    "name": "Legacy WebSelector",
+                    "enabled": true,
+                    "tier": 1,
+                    "tags": [],
+                    "subscription_url": null,
+                    "kind": { "type": "animeko_web_selector", "arguments": {} }
+                },
+                {
+                    "id": "legacy-kz",
+                    "name": "Legacy Kazumi",
+                    "enabled": true,
+                    "tier": 2,
+                    "tags": [],
+                    "subscription_url": null,
+                    "kind": { "type": "kazumi_rule", "rule": {} }
+                },
+                {
+                    "id": "custom-jf",
+                    "name": "My Jellyfin",
+                    "enabled": true,
+                    "tier": 0,
+                    "tags": [],
+                    "subscription_url": null,
+                    "kind": { "type": "jellyfin", "server_url": "http://127.0.0.1:8096", "api_key": "k", "user_id": null }
+                },
+                {
+                    "id": "json-api-src",
+                    "name": "My JSON API",
+                    "enabled": true,
+                    "tier": 0,
+                    "tags": [],
+                    "subscription_url": null,
+                    "kind": { "type": "animeko_json_api", "arguments": { "searchConfig": { "baseUrl": "https://api.example.invalid" } } }
+                }
+            ]),
+        );
+
+        let decoded: AppSettings =
+            serde_json::from_value(serde_json::Value::Object(obj)).expect("deserialize settings");
+        settings.streaming_sources = decoded.streaming_sources.clone();
+        assert_eq!(settings.streaming_sources.len(), 3);
+        assert_eq!(settings.streaming_sources[0].id, "builtin-mikan");
+        assert_eq!(settings.streaming_sources[1].id, "custom-jf");
+        assert_eq!(settings.streaming_sources[2].id, "json-api-src");
+        assert_eq!(
+            settings.streaming_sources[2].kind.probe_url(),
+            Some("https://api.example.invalid")
+        );
     }
 }

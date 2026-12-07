@@ -6,9 +6,7 @@ pub mod animeko;
 pub mod bt_sites;
 pub mod custom_api;
 pub mod dmhy;
-pub mod html_dom;
 pub mod http;
-pub mod kazumi;
 pub mod media_server;
 pub mod mikan;
 pub mod online;
@@ -22,8 +20,8 @@ use thiserror::Error;
 
 pub use aggregator::{AggregatedSources, ProviderFailure, SourceAggregator};
 pub use animeko::{
-    AnimekoJsonApiProvider, AnimekoWebSelectorProvider, fetch_animeko_subscription,
-    fetch_animeko_subscription_with_proxy, parse_animeko_sources_json,
+    AnimekoJsonApiProvider, fetch_animeko_subscription, fetch_animeko_subscription_with_proxy,
+    parse_animeko_sources_json,
 };
 pub use bt_sites::{
     AcgRipProvider, AnimesGardenProvider, BangumiMoeProvider, DEFAULT_ACGRIP_BASE,
@@ -34,7 +32,6 @@ pub use bt_sites::{
 pub use custom_api::{CustomHttpApiProvider, parse_custom_api_json};
 pub use dmhy::{DEFAULT_DMHY_BASE, DmhyProvider, parse_dmhy_rss};
 pub use http::default_source_agent_with_proxy;
-pub use kazumi::{KazumiRuleProvider, xpath_to_css};
 pub use media_server::{AlistProvider, JellyfinEmbyProvider, WebDavProvider};
 pub use mikan::{DEFAULT_MIKAN_BASE, MikanProvider, parse_mikan_rss};
 pub use online::{
@@ -116,7 +113,7 @@ impl SourceQuery {
     }
 }
 
-/// Pluggable media source provider contract (Mikan, DMHY, Animeko, Kazumi, media servers, online streams).
+/// Pluggable media source provider contract (Mikan, DMHY, Animeko JSON API, media servers, online streams).
 pub trait MediaSourceProvider: Send + Sync {
     fn provider_id(&self) -> &str;
     fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError>;

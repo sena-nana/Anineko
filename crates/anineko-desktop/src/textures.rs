@@ -1205,7 +1205,11 @@ mod tests {
         let empty_slot = anineko_app::VideoFrameSlot::new();
         assert!(!store.has_new_video_frame(&empty_slot));
 
-        let paths = anineko_core::AppPaths::resolve();
+        let temp_root = std::env::temp_dir()
+            .join(format!("anineko-textures-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let paths = anineko_core::AppPaths::from_root(temp_root.clone());
+        let _ = paths.ensure_dirs();
         let live = anineko_app::LiveServiceHooks::start(anineko_app::LiveRuntimeConfig {
             paths: paths.clone(),
             settings: anineko_core::AppSettings::default(),
@@ -1234,6 +1238,7 @@ mod tests {
             "published video frame generation must be detected via lock-free atomic check"
         );
         live.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 
     #[test]

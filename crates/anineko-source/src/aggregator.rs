@@ -7,13 +7,12 @@ use anineko_core::{
     MediaSourceItem, StreamingSourceConfig, StreamingSourceKind, parse_anime_title,
 };
 
-use crate::animeko::{AnimekoJsonApiProvider, AnimekoWebSelectorProvider};
+use crate::animeko::AnimekoJsonApiProvider;
 use crate::bt_sites::{
     AcgRipProvider, AnimesGardenProvider, BangumiMoeProvider, KisssubProvider, NyaaProvider,
 };
 use crate::custom_api::CustomHttpApiProvider;
 use crate::dmhy::DmhyProvider;
-use crate::kazumi::KazumiRuleProvider;
 use crate::media_server::{AlistProvider, JellyfinEmbyProvider, WebDavProvider};
 use crate::mikan::MikanProvider;
 use crate::rss::GenericRssProvider;
@@ -152,16 +151,6 @@ impl SourceAggregator {
                     )
                     .with_agent(shared_agent.clone()),
                 ),
-                StreamingSourceKind::AnimekoWebSelector { arguments } => Box::new(
-                    AnimekoWebSelectorProvider::new(
-                        &cfg.id,
-                        &cfg.name,
-                        cfg.tier,
-                        cfg.tags.clone(),
-                        arguments.clone(),
-                    )
-                    .with_agent(shared_agent.clone()),
-                ),
                 StreamingSourceKind::AnimekoJsonApi { arguments } => Box::new(
                     AnimekoJsonApiProvider::new(
                         &cfg.id,
@@ -171,10 +160,6 @@ impl SourceAggregator {
                         arguments.clone(),
                     )
                     .with_agent(shared_agent.clone()),
-                ),
-                StreamingSourceKind::KazumiRule { rule } => Box::new(
-                    KazumiRuleProvider::new(&cfg.id, &cfg.name, cfg.tier, rule.clone())
-                        .with_agent(shared_agent.clone()),
                 ),
                 StreamingSourceKind::CustomHttpApi {
                     endpoint_url,

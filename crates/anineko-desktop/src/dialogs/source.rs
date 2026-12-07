@@ -4,7 +4,7 @@ use crate::design::{
     styled_text,
 };
 use crate::views::{UiMsg, send_action};
-use anineko_app::{AninekoApp, AppAction, RECOMMENDED_ONLINE_SUBSCRIPTIONS, SourceDialogTab};
+use anineko_app::{AninekoApp, AppAction, SourceDialogTab};
 use anineko_core::{StreamingSourceConfig, StreamingSourceKind};
 use nana_ui::runtime::view::{self, IntoView, Signal, footer_bar, signal, text_input};
 use nana_ui::runtime::{
@@ -57,71 +57,12 @@ pub(crate) fn build_source_dialog_body(
             )
             .children((
                 view::widget(body_text(
-                    "输入遵守 Animeko 协议（schemaVersion: 2 · mediaSources）或 Kazumi 仓库 index.json 的远程订阅地址：",
+                    "输入兼容 Animeko 协议（schemaVersion: 2 · mediaSources）的远程订阅地址：",
                 )),
                 view::widget(muted_text(
-                    "自动解析 web-selector / json-api / rss / jellyfin / emby / mikan / dmhy 与 Kazumi 规则。",
+                    "自动解析 json-api / rss / jellyfin / emby / webdav / alist / mikan / dmhy 等标准接口源。",
                 )),
             ));
-
-            let presets_card = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .padding_step(SpacingStep::Md, SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .surface(SemanticColorRole::Subtle)
-                    .radius(RadiusTier::Md)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Stretch;
-                    }),
-            )
-            .with(|col| {
-                col.add(view::widget(styled_text(
-                    "推荐社区在线源（点击立即导入）",
-                    TypeRole::Meta,
-                    TextWeight::Semibold,
-                    None,
-                    Some(1),
-                )));
-                for preset in RECOMMENDED_ONLINE_SUBSCRIPTIONS {
-                    let preset_name = preset.name.to_owned();
-                    let preset_url = preset.url.to_owned();
-                    let row = view::widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Sm)
-                            .width(LengthSpec::Fill)
-                            .with_layout(|l| {
-                                l.align_items = AlignSpec::Center;
-                                l.justify_content = JustifySpec::SpaceBetween;
-                            }),
-                    )
-                    .children((
-                        view::widget(Stack::column(0.0).gap_step(SpacingStep::Xxs).with_layout(
-                            |l| {
-                                l.flex_grow = Some(1.0);
-                                l.min_width = Some(LengthSpec::Px(0.0));
-                            },
-                        ))
-                        .children((
-                            view::widget(body_text(preset.name)),
-                            view::widget(muted_text(preset.description)),
-                        )),
-                        view::widget(
-                            secondary_button("一键导入", ControlSize::Small).icon(LINK_ICON),
-                        )
-                        .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(
-                                cx,
-                                AppAction::AddSourceSubscription {
-                                    name: preset_name.clone(),
-                                    url: preset_url.clone(),
-                                },
-                            );
-                        }),
-                    ));
-                    col.add(row);
-                }
-            });
 
             let sub_url_input = text_input()
                 .placeholder("https://raw.githubusercontent.com/.../sources.json")
@@ -148,11 +89,10 @@ pub(crate) fn build_source_dialog_body(
             )
             .children((
                 tabs,
-                presets_card,
                 guide,
                 view::widget(muted_text("订阅名称（可选）：")),
                 text_input()
-                    .placeholder("例如：Animeko 社区精选源")
+                    .placeholder("例如：自建在线源订阅")
                     .model(sub_name_sig),
                 view::widget(muted_text("订阅 JSON URL（必填）：")),
                 sub_url_input,
@@ -178,11 +118,11 @@ pub(crate) fn build_source_dialog_body(
             .children((
                 tabs,
                 view::widget(muted_text(
-                    "粘贴 Animeko mediaSources JSON、单条数据源 JSON 或 Kazumi 规则 JSON，或直接选择本地文件：",
+                    "粘贴 Animeko json-api / rss / mediaSources JSON 或单条数据源配置，或直接选择本地文件：",
                 )),
                 file_btn,
                 text_input()
-                    .placeholder(r#"{"schemaVersion":2,"mediaSources":[...]} 或 Kazumi JSON"#)
+                    .placeholder(r#"{"schemaVersion":2,"mediaSources":[...]}"#)
                     .model(json_sig),
             ))
             .into_any()
@@ -319,7 +259,7 @@ pub(crate) fn build_source_dialog_body(
                 col.add(tabs);
                 if app.source_editing_id.is_none() {
                     col.add(view::widget(muted_text(
-                        "提示：Animeko 规则与 Kazumi 订阅可在前两个标签页导入；以下配置仅展示当前协议所需字段。",
+                        "提示：Jellyfin、Emby、Alist、WebDAV、自定义 HTTP API 与 BT/RSS 源均可在下方直接配置；远程订阅与 JSON API 可在右侧标签页导入。",
                     )));
                 }
                 col.add(kind_select);

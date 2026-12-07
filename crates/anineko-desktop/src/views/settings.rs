@@ -1037,17 +1037,28 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .with(|row| {
         if online_enabled == 0 {
             row.add(
-                view::widget(primary_button("一键导入在线源", ControlSize::Small).icon(LINK_ICON))
-                    .on_cx::<Activate>(|_, _, cx| {
+                view::widget(
+                    primary_button("添加自建库 / 在线源", ControlSize::Small).icon(SERVER_ICON),
+                )
+                .on_cx::<Activate>(|_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                        AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
                     );
                 }),
             );
         }
         row.add(
-            view::widget(secondary_button("导入 Animeko 订阅", ControlSize::Small).icon(LINK_ICON))
+            view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                send_action(
+                    cx,
+                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+                );
+            }),
+        );
+        row.add(
+            view::widget(secondary_button("远程订阅", ControlSize::Small).icon(LINK_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
                     send_action(
                         cx,
@@ -1056,7 +1067,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }),
         );
         row.add(
-            view::widget(secondary_button("导入规则 JSON", ControlSize::Small)).on_cx::<Activate>(
+            view::widget(secondary_button("导入 JSON API", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| {
                     send_action(cx, AppAction::OpenSourceDialog(SourceDialogTab::RuleJson));
                 },
@@ -1067,15 +1078,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<Activate>(|_, _, cx| {
                     cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
                 }),
-        );
-        row.add(
-            view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
-                .on_cx::<Activate>(|_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
-                );
-            }),
         );
         row.add(
             view::widget(secondary_button("刷新订阅", ControlSize::Small).icon(REFRESH_ICON))
@@ -1129,7 +1131,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         group_row_on_line(
             settings_row("导入与添加数据源")
                 .hint(Some(Arc::from(format!(
-                    "当前已启用 {online_enabled}/{online_total} 个在线源 · {bt_enabled}/{bt_total} 个 BT/RSS 源 · 兼容 Animeko 订阅、Kazumi 规则、Jellyfin/Emby/WebDAV/Alist 与 HTTP API"
+                    "当前已启用 {online_enabled}/{online_total} 个在线源 · {bt_enabled}/{bt_total} 个 BT/RSS 源 · 支持 Jellyfin/Emby/WebDAV/Alist、JSON API 与自定义 HTTP 接口"
                 ))))
                 .stacked(true)
                 .control(source_toolbar),
@@ -1380,7 +1382,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     }
 
     let sources_group = settings_group(
-        Some("流媒体数据源管理（Animeko 协议 · Kazumi · 自建库 · RSS）".into()),
+        Some("流媒体数据源管理（自建库 · 网盘 · JSON API · BT/RSS）".into()),
         source_rows,
     );
 

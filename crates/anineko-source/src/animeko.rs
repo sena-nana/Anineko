@@ -1,5 +1,5 @@
 //! Animeko-protocol (`open-ani/animeko`) media source subscription importer and runtime
-//! providers (`web-selector` v2, `json-api` v2, `rss`, plus Kazumi JSON detection).
+//! providers (`json-api` v2/v1, `rss`, `jellyfin`, `emby`, `webdav`, `alist`, `mikan`, `dmhy`).
 
 use std::collections::HashMap;
 
@@ -9,18 +9,16 @@ use anineko_core::{
 use regex::Regex;
 use serde_json::Value;
 
-use crate::html_dom::{HtmlDoc, extract_playable_urls_from_html};
 use crate::http::{
     clean_search_keyword, default_source_agent, default_source_agent_with_proxy,
-    expand_url_template, http_get_text, http_post_text, resolve_relative_url,
-    title_loosely_matches,
+    expand_url_template, http_get_text, http_post_text, title_loosely_matches,
 };
 use crate::{DEFAULT_SOURCE_USER_AGENT, MediaSourceProvider, SourceError, SourceQuery};
 
 const MAX_EPISODE_PLAY_FETCHES: usize = 4;
 
 /// Fetches and parses an Animeko subscription URL (`schemaVersion: 2`, `mediaSources: [...]`)
-/// or Kazumi rule JSON into [`StreamingSourceConfig`] items.
+/// into [`StreamingSourceConfig`] items.
 pub fn fetch_animeko_subscription(url: &str) -> Result<Vec<StreamingSourceConfig>, SourceError> {
     fetch_animeko_subscription_with_proxy(url, None)
 }
@@ -36,78 +34,11 @@ pub fn fetch_animeko_subscription_with_proxy(
     }
     let agent = default_source_agent_with_proxy(proxy_url);
     let body = http_get_text(&agent, trimmed, DEFAULT_SOURCE_USER_AGENT, None, &[])?;
-    match parse_animeko_sources_json(&body, Some(trimmed)) {
-        Ok(list) => Ok(list),
-        Err(err) => {
-            if let Some(kazumi_list) = try_fetch_kazumi_index(&agent, trimmed, &body)? {
-                Ok(kazumi_list)
-            } else {
-                Err(err)
-            }
-        }
-    }
+    parse_animeko_sources_json(&body, Some(trimmed))
 }
 
-fn try_fetch_kazumi_index(
-    agent: &ureq::Agent,
-    index_url: &str,
-    raw_body: &str,
-) -> Result<Option<Vec<StreamingSourceConfig>>, SourceError> {
-    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(raw_body.trim()) else {
-        return Ok(None);
-    };
-    let looks_like_kazumi_index = !entries.is_empty()
-        && entries.iter().all(|item| {
-            let Some(obj) = item.as_object() else {
-                return false;
-            };
-            obj.get("name").and_then(Value::as_str).is_some()
-                && (obj.contains_key("version") || obj.contains_key("useNativePlayer"))
-                && !obj.contains_key("searchURL")
-                && !obj.contains_key("factoryId")
-        });
-    if !looks_like_kazumi_index {
-        return Ok(None);
-    }
-
-    let mut out = Vec::new();
-    for entry in entries
-        .iter()
-        .filter(|e| e.get("deprecated").and_then(Value::as_bool) != Some(true))
-        .take(16)
-    {
-        let Some(name) = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let rule_rel = format!("{name}.json");
-        let Some(rule_url) = resolve_relative_url(index_url, &rule_rel) else {
-            continue;
-        };
-        let Ok(rule_body) = http_get_text(agent, &rule_url, DEFAULT_SOURCE_USER_AGENT, None, &[])
-        else {
-            continue;
-        };
-        if let Ok(mut parsed) = parse_animeko_sources_json(&rule_body, Some(index_url)) {
-            for cfg in &mut parsed {
-                cfg.tier = 2;
-            }
-            out.extend(parsed);
-        }
-    }
-
-    if out.is_empty() {
-        return Err(SourceError::Parse("Kazumi 索引中未解析到有效规则".into()));
-    }
-    Ok(Some(out))
-}
-
-/// Parses Animeko `mediaSources` subscription JSON, a single Animeko source entry,
-/// or a Kazumi rule JSON (single object or array) into [`StreamingSourceConfig`] entries.
+/// Parses Animeko `mediaSources` subscription JSON or a single Animeko source entry
+/// into [`StreamingSourceConfig`] entries.
 pub fn parse_animeko_sources_json(
     raw: &str,
     subscription_url: Option<&str>,
@@ -149,7 +80,7 @@ pub fn parse_animeko_sources_json(
 
     if out.is_empty() {
         return Err(SourceError::Parse(
-            "未识别到受支持的数据源条目（支持 Animeko web-selector/json-api/rss/jellyfin/emby/mikan/dmhy 与 Kazumi 规则）".into(),
+            "未识别到受支持的数据源条目（支持 Animeko json-api/rss/jellyfin/emby/webdav/alist/mikan/dmhy 等标准接口源）".into(),
         ));
     }
 
@@ -163,38 +94,7 @@ fn parse_single_entry(
 ) -> Option<StreamingSourceConfig> {
     let obj = entry.as_object()?;
 
-    // 1. Detect Kazumi rule JSON (`searchURL` + `searchList` / `chapterRoads`)
-    if obj.contains_key("searchURL")
-        && (obj.contains_key("searchList") || obj.contains_key("chapterRoads"))
-    {
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Kazumi 规则")
-            .to_owned();
-        let id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("kazumi-{}", slugify_id(&name, idx)));
-        return Some(StreamingSourceConfig {
-            id,
-            name,
-            enabled: true,
-            tier: 1,
-            tags: Vec::new(),
-            subscription_url: subscription_url.map(str::to_owned),
-            kind: StreamingSourceKind::KazumiRule {
-                rule: entry.clone(),
-            },
-        });
-    }
-
-    // 2. Animeko `MediaSourceConfig` entry (`factoryId`, `arguments`, `tags`, `id`)
+    // Animeko `MediaSourceConfig` entry (`factoryId`, `arguments`, `tags`, `id`)
     let factory_id = obj
         .get("factoryId")
         .and_then(Value::as_str)
@@ -269,7 +169,6 @@ fn parse_single_entry(
     });
 
     let kind = match factory_id.to_ascii_lowercase().as_str() {
-        "web-selector" | "selector" => StreamingSourceKind::AnimekoWebSelector { arguments },
         "json-api" | "jsonapi" => StreamingSourceKind::AnimekoJsonApi { arguments },
         "rss" => {
             let feed_url = args_obj
@@ -515,298 +414,6 @@ fn slugify_id(raw: &str, fallback_idx: usize) -> String {
     }
 }
 
-/// Runtime provider implementing Animeko `factoryId: "web-selector"` (v2).
-#[derive(Clone)]
-pub struct AnimekoWebSelectorProvider {
-    id: String,
-    name: String,
-    tier: u8,
-    tags: Vec<String>,
-    arguments: Value,
-    agent: ureq::Agent,
-}
-
-impl std::fmt::Debug for AnimekoWebSelectorProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AnimekoWebSelectorProvider")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("tier", &self.tier)
-            .finish()
-    }
-}
-
-impl AnimekoWebSelectorProvider {
-    #[must_use]
-    pub fn new(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        tier: u8,
-        tags: Vec<String>,
-        arguments: Value,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            name: name.into(),
-            tier,
-            tags,
-            arguments,
-            agent: default_source_agent(),
-        }
-    }
-
-    #[must_use]
-    pub fn with_agent(mut self, agent: ureq::Agent) -> Self {
-        self.agent = agent;
-        self
-    }
-}
-
-impl MediaSourceProvider for AnimekoWebSelectorProvider {
-    fn provider_id(&self) -> &str {
-        &self.id
-    }
-
-    fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
-        let Some(search_cfg) = self
-            .arguments
-            .get("searchConfig")
-            .and_then(Value::as_object)
-        else {
-            return Err(SourceError::Parse(format!(
-                "{}: missing searchConfig",
-                self.name
-            )));
-        };
-
-        // Respect Animeko v6.2 browse-only flag (`searchConfig.autoMatch.enabled == false`).
-        let auto_match = search_cfg.get("autoMatch").and_then(Value::as_object);
-        if auto_match
-            .and_then(|am| am.get("enabled"))
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
-            return Ok(Vec::new());
-        }
-
-        let search_url_tmpl = search_cfg
-            .get("searchUrl")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if search_url_tmpl.is_empty() {
-            return Err(SourceError::Parse(format!(
-                "{}: missing searchConfig.searchUrl",
-                self.name
-            )));
-        }
-
-        let remove_special = auto_match
-            .and_then(|am| am.get("searchRemoveSpecial"))
-            .or_else(|| search_cfg.get("searchRemoveSpecial"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let only_first_word = auto_match
-            .and_then(|am| am.get("searchUseOnlyFirstWord"))
-            .or_else(|| search_cfg.get("searchUseOnlyFirstWord"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let cleaned_kw = clean_search_keyword(&query.keyword, remove_special, only_first_word);
-        if cleaned_kw.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let search_url = expand_url_template(
-            search_url_tmpl,
-            &cleaned_kw,
-            query.episode,
-            query.subject_id,
-        );
-        let base_override = search_cfg
-            .get("rawBaseUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let base_for_resolve = base_override.unwrap_or(&search_url);
-
-        let match_video = search_cfg.get("matchVideo").and_then(Value::as_object);
-        let add_headers_to_video = match_video
-            .and_then(|mv| mv.get("addHeadersToVideo"))
-            .and_then(Value::as_object);
-
-        let ua = search_cfg
-            .get("userAgent")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                add_headers_to_video
-                    .and_then(|h| h.get("userAgent"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or(DEFAULT_SOURCE_USER_AGENT);
-
-        let mut extra_headers = Vec::new();
-        if let Some(cookies) = match_video
-            .and_then(|mv| mv.get("cookies"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            extra_headers.push(("Cookie".to_owned(), cookies.to_owned()));
-        }
-
-        let custom_video_referer = add_headers_to_video
-            .and_then(|h| h.get("referer"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let search_body = http_get_text(&self.agent, &search_url, ua, None, &extra_headers)?;
-        let mut subject_links =
-            extract_web_selector_subjects(search_cfg, auto_match, &search_body, base_for_resolve);
-
-        if subject_links.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let filter_by_name = search_cfg
-            .get("filterBySubjectName")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if filter_by_name {
-            let matched: Vec<_> = subject_links
-                .iter()
-                .filter(|(title, _)| title_loosely_matches(title, &query.keyword))
-                .cloned()
-                .collect();
-            if !matched.is_empty() {
-                subject_links = matched;
-            }
-        }
-
-        let prefer_shorter = auto_match
-            .and_then(|am| am.get("preferShorterName"))
-            .or_else(|| {
-                search_cfg
-                    .get("selectorSubjectFormatA")
-                    .and_then(|s| s.get("preferShorterName"))
-            })
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if prefer_shorter {
-            subject_links.sort_by_key(|(title, _)| title.chars().count());
-        }
-
-        let (subject_title, subject_url) = subject_links.into_iter().next().unwrap();
-        let detail_html = http_get_text(
-            &self.agent,
-            &subject_url,
-            ua,
-            Some(&search_url),
-            &extra_headers,
-        )?;
-        let detail_doc = HtmlDoc::parse(&detail_html);
-
-        let channel_tiers = parse_channel_tiers(&self.arguments);
-        let default_res = search_cfg
-            .get("defaultResolution")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let default_sub = search_cfg
-            .get("defaultSubtitleLanguage")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let candidates =
-            extract_web_selector_episodes(search_cfg, &detail_doc, &subject_url, query.episode);
-
-        let mut items = Vec::new();
-        for (idx, ep_cand) in candidates
-            .into_iter()
-            .take(MAX_EPISODE_PLAY_FETCHES)
-            .enumerate()
-        {
-            let ep_html = match http_get_text(
-                &self.agent,
-                &ep_cand.url,
-                ua,
-                Some(&subject_url),
-                &extra_headers,
-            ) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            let stream_urls = extract_playable_urls_from_html(&ep_html, &ep_cand.url);
-            let Some(stream_url) = stream_urls.into_iter().next() else {
-                continue;
-            };
-
-            let effective_tier = ep_cand
-                .channel
-                .as_deref()
-                .and_then(|ch| channel_tiers.get(ch).copied())
-                .unwrap_or(self.tier);
-
-            let protocol = if stream_url.to_ascii_lowercase().contains(".m3u8") {
-                SourceProtocol::Hls
-            } else {
-                SourceProtocol::Http
-            };
-            let title = if let Some(ch) = &ep_cand.channel {
-                format!(
-                    "[{}] {} - {} [{}]",
-                    self.name, subject_title, ep_cand.ep_label, ch
-                )
-            } else {
-                format!("[{}] {} - {}", self.name, subject_title, ep_cand.ep_label)
-            };
-            let parsed = parse_anime_title(&title);
-            let mut subtitle_tags = parsed.subtitle_tags;
-            if subtitle_tags.is_empty()
-                && let Some(sub) = &default_sub
-            {
-                subtitle_tags.push(sub.clone());
-            }
-
-            items.push(MediaSourceItem {
-                id: format!("{}:{}", self.id, idx),
-                provider: self.name.clone(),
-                title,
-                protocol,
-                uri: stream_url,
-                info_hash: None,
-                fansub_group: ep_cand.channel.or_else(|| Some(self.name.clone())),
-                episode: ep_cand.episode.or(parsed.episode),
-                resolution: parsed.resolution.or_else(|| default_res.clone()),
-                video_codec: parsed.video_codec.or_else(|| Some("AVC".to_owned())),
-                subtitle_tags,
-                file_size_bytes: None,
-                seeders: None,
-                leechers: None,
-                published_at: None,
-                quality_score: 0,
-                score_reasons: Vec::new(),
-                referer: Some(custom_video_referer.clone().unwrap_or(ep_cand.url)),
-                user_agent: Some(ua.to_owned()),
-                http_headers: Vec::new(),
-                tier: Some(effective_tier),
-                tags: self.tags.clone(),
-            });
-        }
-
-        Ok(items)
-    }
-}
-
 fn parse_channel_tiers(arguments: &Value) -> HashMap<String, u8> {
     let mut map = HashMap::new();
     if let Some(obj) = arguments.get("channelTiers").and_then(Value::as_object) {
@@ -819,281 +426,7 @@ fn parse_channel_tiers(arguments: &Value) -> HashMap<String, u8> {
     map
 }
 
-fn extract_web_selector_subjects(
-    search_cfg: &serde_json::Map<String, Value>,
-    _auto_match: Option<&serde_json::Map<String, Value>>,
-    body: &str,
-    base_url: &str,
-) -> Vec<(String, String)> {
-    let format_id = search_cfg
-        .get("subjectFormatId")
-        .and_then(Value::as_str)
-        .unwrap_or("a");
-
-    if format_id == "json-path-indexed"
-        && let Some(jp) = search_cfg
-            .get("selectorSubjectFormatJsonPathIndexed")
-            .and_then(Value::as_object)
-        && let Ok(json_val) = serde_json::from_str::<Value>(body)
-    {
-        let names = eval_simple_json_path(
-            &json_val,
-            jp.get("selectNames").and_then(Value::as_str).unwrap_or(""),
-        );
-        let links = eval_simple_json_path(
-            &json_val,
-            jp.get("selectLinks").and_then(Value::as_str).unwrap_or(""),
-        );
-        let link_template = jp
-            .get("linkTemplate")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        return names
-            .into_iter()
-            .zip(links)
-            .filter_map(|(n, l)| {
-                let raw_link = match link_template {
-                    Some(tmpl) => tmpl.replace("{value}", &l),
-                    None => l,
-                };
-                let resolved = resolve_relative_url(base_url, &raw_link)?;
-                Some((n, resolved))
-            })
-            .collect();
-    }
-
-    let doc = HtmlDoc::parse(body);
-
-    if format_id == "indexed"
-        && let Some(idx_cfg) = search_cfg
-            .get("selectorSubjectFormatIndexed")
-            .and_then(Value::as_object)
-    {
-        let sel_names = idx_cfg
-            .get("selectNames")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let sel_links = idx_cfg
-            .get("selectLinks")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let names = doc.select(sel_names);
-        let links = doc.select(sel_links);
-        return names
-            .into_iter()
-            .zip(links)
-            .filter_map(|(n, l)| {
-                let title = n.text();
-                let href = l.attr("href")?;
-                let resolved = resolve_relative_url(base_url, href)?;
-                (!title.is_empty()).then_some((title, resolved))
-            })
-            .collect();
-    }
-
-    let sel_a = search_cfg
-        .get("selectorSubjectFormatA")
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("selectLists"))
-        .and_then(Value::as_str)
-        .unwrap_or("a");
-
-    doc.select(sel_a)
-        .into_iter()
-        .filter_map(|el| {
-            let href = el.attr("href")?;
-            let resolved = resolve_relative_url(base_url, href)?;
-            let title = el
-                .attr("title")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| el.text());
-            (!title.is_empty()).then_some((title, resolved))
-        })
-        .collect()
-}
-
-struct WebEpisodeCandidate {
-    channel: Option<String>,
-    ep_label: String,
-    episode: Option<f32>,
-    url: String,
-}
-
-fn extract_web_selector_episodes(
-    search_cfg: &serde_json::Map<String, Value>,
-    doc: &HtmlDoc,
-    subject_url: &str,
-    target_episode: Option<f32>,
-) -> Vec<WebEpisodeCandidate> {
-    let channel_fmt = search_cfg
-        .get("channelFormatId")
-        .and_then(Value::as_str)
-        .unwrap_or("index-grouped");
-
-    let mut out = Vec::new();
-
-    if channel_fmt == "no-channel"
-        && let Some(nc) = search_cfg
-            .get("selectorChannelFormatNoChannel")
-            .and_then(Value::as_object)
-    {
-        let sel_eps = nc
-            .get("selectEpisodes")
-            .and_then(Value::as_str)
-            .unwrap_or("a");
-        let sel_links = nc
-            .get("selectEpisodeLinks")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let ep_regex =
-            compile_named_regex(nc.get("matchEpisodeSortFromName").and_then(Value::as_str));
-        let ep_els = doc.select(sel_eps);
-        let link_els = if sel_links.trim().is_empty() {
-            Vec::new()
-        } else {
-            doc.select(sel_links)
-        };
-        for (i, ep_el) in ep_els.into_iter().enumerate() {
-            let label = ep_el.text();
-            let href = link_els
-                .get(i)
-                .and_then(|l| l.attr("href"))
-                .or_else(|| ep_el.attr("href"));
-            let Some(url) = href.and_then(|h| resolve_relative_url(subject_url, h)) else {
-                continue;
-            };
-            let ep_num = extract_episode_number(&label, ep_regex.as_ref());
-            if target_episode.is_some_and(|t| ep_num.is_some_and(|n| (n - t).abs() >= 0.05)) {
-                continue;
-            }
-            if target_episode.is_some() && ep_num.is_none() {
-                continue;
-            }
-            out.push(WebEpisodeCandidate {
-                channel: None,
-                ep_label: label,
-                episode: ep_num,
-                url,
-            });
-        }
-        return out;
-    }
-
-    if let Some(flat) = search_cfg
-        .get("selectorChannelFormatFlattened")
-        .and_then(Value::as_object)
-    {
-        let sel_ch_names = flat
-            .get("selectChannelNames")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let match_ch = compile_named_regex(flat.get("matchChannelName").and_then(Value::as_str));
-        let sel_ep_lists = flat
-            .get("selectEpisodeLists")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let sel_eps_in_list = flat
-            .get("selectEpisodesFromList")
-            .and_then(Value::as_str)
-            .unwrap_or("a");
-        let sel_links_in_list = flat
-            .get("selectEpisodeLinksFromList")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let ep_regex =
-            compile_named_regex(flat.get("matchEpisodeSortFromName").and_then(Value::as_str));
-
-        let channel_names: Vec<String> = if sel_ch_names.trim().is_empty() {
-            Vec::new()
-        } else {
-            doc.select(sel_ch_names)
-                .into_iter()
-                .map(|el| {
-                    let raw = el.text();
-                    if let Some(re) = &match_ch
-                        && let Some(caps) = re.captures(&raw)
-                        && let Some(m) = caps
-                            .name("ch")
-                            .or_else(|| caps.get(1))
-                            .or_else(|| caps.get(0))
-                    {
-                        return m.as_str().trim().to_owned();
-                    }
-                    raw
-                })
-                .collect()
-        };
-
-        let lists = if sel_ep_lists.trim().is_empty() {
-            vec![doc.root()]
-        } else {
-            doc.select(sel_ep_lists)
-        };
-
-        for (ch_idx, list_el) in lists.into_iter().enumerate() {
-            let channel = channel_names.get(ch_idx).cloned().filter(|s| !s.is_empty());
-            let ep_els = list_el.select(sel_eps_in_list);
-            let link_els = if sel_links_in_list.trim().is_empty() {
-                Vec::new()
-            } else {
-                list_el.select(sel_links_in_list)
-            };
-
-            for (i, ep_el) in ep_els.into_iter().enumerate() {
-                let label = ep_el.text();
-                let href = link_els
-                    .get(i)
-                    .and_then(|l| l.attr("href"))
-                    .or_else(|| ep_el.attr("href"));
-                let Some(url) = href.and_then(|h| resolve_relative_url(subject_url, h)) else {
-                    continue;
-                };
-                let ep_num = extract_episode_number(&label, ep_regex.as_ref());
-                if target_episode.is_some_and(|t| ep_num.is_some_and(|n| (n - t).abs() >= 0.05)) {
-                    continue;
-                }
-                if target_episode.is_some() && ep_num.is_none() {
-                    continue;
-                }
-                out.push(WebEpisodeCandidate {
-                    channel: channel.clone(),
-                    ep_label: label,
-                    episode: ep_num,
-                    url,
-                });
-            }
-        }
-    }
-
-    out
-}
-
-fn compile_named_regex(pattern: Option<&str>) -> Option<Regex> {
-    let raw = pattern?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    // Convert JS/Kotlin `(?<name>...)` named group into standard Rust `(?P<name>...)` if needed
-    let normalized = raw.replace("(?<", "(?P<");
-    Regex::new(&normalized).ok()
-}
-
-pub(crate) fn extract_episode_number(label: &str, custom_regex: Option<&Regex>) -> Option<f32> {
-    if let Some(re) = custom_regex
-        && let Some(caps) = re.captures(label)
-        && let Some(m) = caps
-            .name("ep")
-            .or_else(|| caps.name("sort"))
-            .or_else(|| caps.get(1))
-            .or_else(|| caps.get(0))
-        && let Ok(num) = m.as_str().trim().parse::<f32>()
-    {
-        return Some(num);
-    }
-
+pub(crate) fn extract_episode_number(label: &str) -> Option<f32> {
     if let Some(ep) = parse_anime_title(label).episode {
         return Some(ep);
     }
@@ -1328,7 +661,7 @@ impl MediaSourceProvider for AnimekoJsonApiProvider {
 
         let mut items = Vec::new();
         for (idx, (ep_name, stream_url)) in ep_names.into_iter().zip(ep_urls).enumerate() {
-            let ep_num = extract_episode_number(&ep_name, None);
+            let ep_num = extract_episode_number(&ep_name);
             if query
                 .episode
                 .is_some_and(|t| ep_num.is_some_and(|n| (n - t).abs() >= 0.05))
@@ -1414,6 +747,11 @@ impl AnimekoJsonApiProvider {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let channel_tiers = parse_channel_tiers(&self.arguments);
+        let request_interval_ms = cfg
+            .get("requestInterval")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(3000);
 
         let cleaned_kw = clean_search_keyword(&query.keyword, true, false);
         if cleaned_kw.is_empty() {
@@ -1435,6 +773,9 @@ impl AnimekoJsonApiProvider {
             query.subject_id,
             query.episode,
         )?;
+        if request_interval_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(request_interval_ms));
+        }
 
         let select_items = search_obj
             .get("selectItems")
@@ -1586,7 +927,7 @@ impl AnimekoJsonApiProvider {
                     .into_iter()
                     .next()
                     .and_then(|s| s.parse::<f32>().ok())
-                    .or_else(|| extract_episode_number(&ep_name, None));
+                    .or_else(|| extract_episode_number(&ep_name));
 
                 if query
                     .episode
@@ -1654,6 +995,9 @@ impl AnimekoJsonApiProvider {
         let mut items = Vec::new();
         let subj_id_num = subj_id.parse::<u64>().ok();
         for target in ep_targets.into_iter().take(MAX_EPISODE_PLAY_FETCHES) {
+            if request_interval_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(request_interval_ms));
+            }
             let Ok(play_json) = self.execute_json_api_request(
                 play_req,
                 &base_headers,

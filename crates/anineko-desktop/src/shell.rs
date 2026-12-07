@@ -3711,8 +3711,8 @@ impl AninekoShell {
                 self.pending_file_dialogs
                     .insert(req_id, FileDialogPurpose::SourceJsonFile);
                 let request = FileDialogRequest::new(req_id, FileDialogKind::OpenFile)
-                    .title("选择 Animeko / Kazumi 规则 JSON 文件")
-                    .filters([FileFilter::new("JSON 规则文件", ["json"])]);
+                    .title("选择数据源 JSON 文件")
+                    .filters([FileFilter::new("JSON 配置文件", ["json"])]);
                 return RuntimeProgramUpdate {
                     window_commands: vec![WindowCommand::OpenFileDialog {
                         id: WindowId::PRIMARY,
@@ -4946,7 +4946,10 @@ mod tests {
         let stub = Arc::new(StartupRestoreStub {
             events: Mutex::new(Vec::new()),
         });
-        let paths = AppPaths::resolve();
+        let temp_root =
+            std::env::temp_dir().join(format!("anineko-shell-restore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let paths = AppPaths::from_root(temp_root);
         let mut app = AninekoApp::new(paths, stub.clone());
         assert!(app.request_bangumi_session_restore());
 

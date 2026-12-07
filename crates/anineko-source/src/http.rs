@@ -133,7 +133,7 @@ pub fn encode_url_component(raw: &str) -> String {
     url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
 }
 
-/// Expands common Animeko / Kazumi / custom API placeholders inside a URL or string template.
+/// Expands common Animeko / custom API placeholders inside a URL or string template.
 #[must_use]
 pub fn expand_url_template(
     template: &str,
