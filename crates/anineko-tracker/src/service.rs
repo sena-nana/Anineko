@@ -250,8 +250,10 @@ impl TrackerService {
         let Ok(mut guard) = self.state.write() else {
             return;
         };
-        if !guard.cache.subjects.contains_key(&subject.id) {
-            guard.cache.subjects.insert(subject.id, subject);
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            guard.cache.subjects.entry(subject.id)
+        {
+            entry.insert(subject);
             guard.cache_dirty = true;
         }
     }
@@ -449,7 +451,13 @@ impl TrackerService {
         client_secret: &str,
         code: &str,
     ) -> Result<BangumiAccountConfig, TrackerError> {
-        let token = self.exchange_oauth_code(oauth, client_secret, code)?;
+        let mut token = self.exchange_oauth_code(oauth, client_secret, code)?;
+        token.oauth_client_id =
+            (!oauth.client_id.trim().is_empty()).then(|| oauth.client_id.trim().to_owned());
+        token.oauth_client_secret =
+            (!client_secret.trim().is_empty()).then(|| client_secret.trim().to_owned());
+        token.oauth_redirect_uri =
+            (!oauth.redirect_uri.trim().is_empty()).then(|| oauth.redirect_uri.trim().to_owned());
         self.connect_with_token(token)
     }
 
@@ -473,8 +481,51 @@ impl TrackerService {
                 "cannot refresh OAuth token while in offline mode".into(),
             ));
         }
-        let fresh = client.refresh_oauth_token(oauth, client_secret, refresh)?;
+        let mut fresh = client.refresh_oauth_token(oauth, client_secret, refresh)?;
+        fresh.oauth_client_id = Some(oauth.client_id.trim().to_owned());
+        fresh.oauth_client_secret = Some(client_secret.trim().to_owned());
+        fresh.oauth_redirect_uri = Some(oauth.redirect_uri.trim().to_owned());
         self.connect_with_token(fresh)
+    }
+
+    fn try_auto_refresh_stored_token(
+        &self,
+        client: &BangumiClient,
+        stored: &StoredToken,
+    ) -> Option<Result<BangumiAccountConfig, TrackerError>> {
+        let refresh = stored
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let client_id = stored
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let client_secret = stored
+            .oauth_client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let redirect_uri = stored
+            .oauth_redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("http://127.0.0.1:43821/callback");
+        let oauth = OAuthConfig::new(client_id, redirect_uri);
+        Some(
+            match client.refresh_oauth_token(&oauth, client_secret, refresh) {
+                Ok(mut fresh) => {
+                    fresh.oauth_client_id = Some(client_id.to_owned());
+                    fresh.oauth_client_secret = Some(client_secret.to_owned());
+                    fresh.oauth_redirect_uri = Some(redirect_uri.to_owned());
+                    self.connect_with_token(fresh)
+                }
+                Err(err) => Err(err),
+            },
+        )
     }
 
     /// Restores a previously saved Bangumi session from [`TokenStore`].
@@ -485,6 +536,7 @@ impl TrackerService {
     ///   - On `TrackerError::Unauthorized` (revoked/expired token), disconnects cleanly and returns
     ///     `Err(TrackerError::Unauthorized)`.
     ///   - On transient network errors, retains the cached account profile and returns `Ok(Some(_))`.
+    ///
     /// Detailed result of restoring a saved Bangumi session.
     ///
     /// Distinguishes an online-verified token (`Verified`), a missing credential (`Missing`),
@@ -553,6 +605,18 @@ impl TrackerService {
             });
         }
 
+        if let Some(exp) = stored.expires_at_unix {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if exp <= now_unix.saturating_add(300)
+                && let Some(Ok(account)) =
+                    self.try_auto_refresh_stored_token(&probe_client, &stored)
+            {
+                return Ok(SessionRestoreOutcome::Verified(account));
+            }
+        }
+
         match probe_client.fetch_me() {
             Ok(profile) => {
                 if stored.username.as_deref() != Some(profile.username.as_str()) {
@@ -574,6 +638,11 @@ impl TrackerService {
                 Ok(SessionRestoreOutcome::Verified(account))
             }
             Err(TrackerError::Unauthorized) => {
+                if let Some(Ok(account)) =
+                    self.try_auto_refresh_stored_token(&probe_client, &stored)
+                {
+                    return Ok(SessionRestoreOutcome::Verified(account));
+                }
                 self.disconnect()?;
                 Err(TrackerError::Unauthorized)
             }
@@ -945,7 +1014,8 @@ impl TrackerService {
         offset: usize,
     ) -> Result<SearchResult, TrackerError> {
         let (client, offline) = self.client_and_mode()?;
-        if !offline && let Ok(result) = client.search_subjects(request, limit, offset) {
+        if !offline {
+            let result = client.search_subjects(request, limit, offset)?;
             {
                 let mut guard = self
                     .state
@@ -1089,6 +1159,59 @@ impl TrackerService {
             .filter(|s| s.collection.is_some() && (status.is_none() || s.collection == status))
             .cloned()
             .collect())
+    }
+
+    /// Updates a subject's collection status, 1-10 rating (`None` or `Some(0)` clears),
+    /// short comment, and user tags cleanly in both local cache and remote Bangumi v0 API.
+    pub fn update_subject_review(
+        &self,
+        subject_id: u64,
+        status: CollectionStatus,
+        rate: Option<u8>,
+        comment: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<bool, TrackerError> {
+        self.ensure_subject_in_cache(subject_id)?;
+        let clean_rate = rate.filter(|&r| (1..=10).contains(&r));
+        let clean_comment = comment
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty());
+        let clean_tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let (client, offline) = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| TrackerError::Storage("tracker state lock poisoned".into()))?;
+            if let Some(sub) = guard.cache.subjects.get_mut(&subject_id) {
+                sub.collection = Some(status);
+                sub.user_rate = clean_rate;
+                sub.user_comment = clean_comment.clone();
+                sub.user_tags = clean_tags.clone();
+            }
+            (guard.client.clone(), guard.offline_mode)
+        };
+
+        let mut synced = false;
+        if !offline && client.has_token() {
+            let req = CollectionUpdateRequest::review(
+                status,
+                Some(clean_rate.unwrap_or(0)),
+                Some(clean_comment.unwrap_or_default()),
+                Some(clean_tags),
+            );
+            match client.update_collection(subject_id, &req) {
+                Ok(()) => synced = true,
+                Err(TrackerError::Network(_)) => synced = false,
+                Err(err) => return Err(err),
+            }
+        }
+        self.save_cache()?;
+        Ok(synced)
     }
 }
 
@@ -1380,6 +1503,15 @@ fn upsert_subject_preserving_local(
     if let Some(existing) = map.get(&incoming.id) {
         if incoming.collection.is_none() {
             incoming.collection = existing.collection;
+        }
+        if incoming.user_rate.is_none() {
+            incoming.user_rate = existing.user_rate;
+        }
+        if incoming.user_comment.is_none() {
+            incoming.user_comment = existing.user_comment.clone();
+        }
+        if incoming.user_tags.is_empty() && !existing.user_tags.is_empty() {
+            incoming.user_tags = existing.user_tags.clone();
         }
         if incoming.summary.trim().is_empty() && !existing.summary.trim().is_empty() {
             incoming.summary = existing.summary.clone();

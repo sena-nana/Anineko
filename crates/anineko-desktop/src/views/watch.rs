@@ -12,24 +12,24 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, EpisodeDisplayMode, NewDownloadDraft, PLAYBACK_SPEED_PRESETS,
-    PlaybackState, Route, SkipSegmentSource, SourceDialogTab, TrackKind, WatchOverlayPanel,
-    WatchSideTab, WatchSourceProtocolFilter, WatchViewportMode, format_bytes,
+    PlaybackState, Route, SkipSegmentKind, SkipSegmentSource, SourceDialogTab, TrackKind,
+    WatchOverlayPanel, WatchSourceProtocolFilter, WatchViewportMode, format_bytes,
     format_episode_compact_label, format_episode_heading, format_speed,
 };
 use anineko_core::{
     Anime4kPreset, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol, StorageIntent,
     SuperResolutionPreference,
 };
+use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, Signal, callout, empty_state, signal};
 use nana_ui::runtime::{
-    Activate, AlignSpec, AppContext, Button, ControlSize, Entity, FlexWrap,
-    FrameworkError, GpuTextureView, IconButton, JustifySpec, LengthSpec, ListItem,
-    MediaTransportBar, MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement,
-    MountedView, OverflowSpec, OverlayVisibilityChanged, PointerEventsSpec, PointerHoverChanged,
-    PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, StableNodeId, Stack,
-    StatusTone, TextChanged, TextInput, WhiteSpaceSpec,
+    Activate, AlignSpec, AppContext, Button, ControlSize, Entity, FlexWrap, FrameworkError,
+    GpuTextureView, IconButton, JustifySpec, LengthSpec, ListItem, MediaTransportBar,
+    MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement, MountedView, OverflowSpec,
+    OverlayVisibilityChanged, PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier,
+    RangeMarker, ScrollAxes, ScrollView, SemanticColorRole, StableNodeId, Stack, StatusTone, Text,
+    TextChanged, TextInput, WhiteSpaceSpec,
 };
-use nana_ui::ButtonKind;
 use nana_ui::theme::{
     ElevationRole, SemanticColorMix, SpacingRole, SpacingStep, TextWeight, TypeRole,
 };
@@ -41,11 +41,12 @@ use crate::capsule::{
 use crate::design::{
     ADJUSTMENTS_ICON, ALERT_TRIANGLE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON,
     CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON,
-    FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, INFO_CIRCLE_ICON, LAYOUT_GRID_ICON,
-    LINK_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAY_ICON,
-    PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, SUBTITLES_ICON, VSR_ICON,
-    apply_cinema_canvas_style, apply_media_scrim_style, hairline_divider, muted_text,
-    on_media_text, primary_button, quiet_badge, secondary_button, styled_text, transport_icons,
+    FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, INFO_CIRCLE_ICON, LAYOUT_GRID_ICON, LINK_ICON,
+    LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAY_ICON, PLAYLIST_ICON,
+    REFRESH_ICON, SERVER_ICON, SUBTITLES_ICON, VSR_ICON, apply_cinema_canvas_style,
+    apply_media_progress_track_style, apply_media_scrim_style, hairline_divider,
+    media_secondary_button, muted_text, on_media_text, primary_button, quiet_badge,
+    secondary_button, styled_text, transport_icons,
 };
 use crate::textures::PLAYER_FRAME_SLOT;
 use crate::views::{UiMsg, send_action};
@@ -58,6 +59,7 @@ pub(crate) struct WatchPanelTriggerRefs {
     pub sources: Entity<Button>,
     pub speed: Entity<Button>,
     pub tracks: Entity<Button>,
+    pub danmaku: Entity<Button>,
     pub enhancement: Entity<Button>,
 }
 
@@ -66,6 +68,7 @@ struct WatchPanelTriggerEntityRefs {
     sources: view::EntityRef<Button>,
     speed: view::EntityRef<Button>,
     tracks: view::EntityRef<Button>,
+    danmaku: view::EntityRef<Button>,
     enhancement: view::EntityRef<Button>,
 }
 
@@ -76,6 +79,7 @@ impl WatchPanelTriggerEntityRefs {
             sources: view::entity_ref::<Button>(),
             speed: view::entity_ref::<Button>(),
             tracks: view::entity_ref::<Button>(),
+            danmaku: view::entity_ref::<Button>(),
             enhancement: view::entity_ref::<Button>(),
         }
     }
@@ -88,11 +92,30 @@ impl WatchPanelTriggerEntityRefs {
 pub(crate) struct WatchPlaybackHandle {
     pub transport: Entity<MediaTransportBar>,
     pub pip_edge_progress: Option<Entity<Stack>>,
+    pub buffer_fill: Option<Entity<Stack>>,
+    pub osd_visible: Option<Signal<bool>>,
+    pub osd_label: Option<Entity<Text>>,
     pub stage_node: StableNodeId,
     pub overlay_visible: Signal<bool>,
     pub edge_progress_visible: Option<Signal<bool>>,
     pub panel_content_host: Option<StableNodeId>,
     pub panel_triggers: Option<WatchPanelTriggerRefs>,
+}
+
+/// Builds `RangeMarker` annotations on `MediaTransportBar` from active OP/ED skip intervals.
+pub(crate) fn build_skip_markers(app: &AninekoApp) -> Arc<[RangeMarker]> {
+    let mut markers = Vec::new();
+    for seg in &app.playback.skip_segments {
+        let (start_label, end_label) = match seg.kind {
+            SkipSegmentKind::Op => ("OP", "OP结束"),
+            SkipSegmentKind::Ed => ("ED", "ED结束"),
+        };
+        if seg.start_secs >= 0.0 && seg.end_secs > seg.start_secs {
+            markers.push(RangeMarker::new(seg.start_secs, start_label));
+            markers.push(RangeMarker::new(seg.end_secs, end_label));
+        }
+    }
+    markers.into()
 }
 
 /// Mounts the active Watch page and returns the mounted view together with handles for in-place
@@ -126,6 +149,9 @@ pub(crate) fn mount_watch(
             WatchPlaybackHandle {
                 transport: bar_entity,
                 pip_edge_progress: Some(fill_entity),
+                buffer_fill: None,
+                osd_visible: None,
+                osd_label: None,
                 stage_node,
                 overlay_visible,
                 edge_progress_visible: Some(edge_progress_visible),
@@ -135,14 +161,19 @@ pub(crate) fn mount_watch(
         ));
     }
 
+    let osd_visible = signal(app.active_watch_osd_text().is_some());
+    let initial_osd_text = app.active_watch_osd_text().unwrap_or_default().to_owned();
+
     let (
         mounted,
         (
-            (bar_entity, stage_node, panel_content_host),
-            [ep_btn, src_btn, spd_btn, trk_btn, enh_btn],
+            (bar_entity, buffer_entity, osd_label_entity, stage_node, panel_content_host),
+            [ep_btn, src_btn, spd_btn, trk_btn, dmk_btn, enh_btn],
         ),
     ) = cx.mount_view(host, || {
         let bar_ref = view::entity_ref::<MediaTransportBar>();
+        let buf_ref = view::entity_ref::<Stack>();
+        let osd_label_ref = view::entity_ref::<Text>();
         let stage_ref = view::node_ref();
         let panel_content_ref = view::node_ref();
         let trigger_refs = WatchPanelTriggerEntityRefs::new();
@@ -150,7 +181,11 @@ pub(crate) fn mount_watch(
             WatchViewportMode::Normal => build_normal_watch_view(
                 app,
                 overlay_visible,
+                osd_visible,
+                &initial_osd_text,
+                Some(osd_label_ref),
                 Some(bar_ref),
+                Some(buf_ref),
                 Some(stage_ref),
                 Some(panel_content_ref),
                 Some(&trigger_refs),
@@ -159,7 +194,11 @@ pub(crate) fn mount_watch(
                 build_fullscreen_cinema_view(
                     app,
                     overlay_visible,
+                    osd_visible,
+                    &initial_osd_text,
+                    Some(osd_label_ref),
                     Some(bar_ref),
+                    Some(buf_ref),
                     Some(stage_ref),
                     Some(panel_content_ref),
                     Some(&trigger_refs),
@@ -170,12 +209,19 @@ pub(crate) fn mount_watch(
         view::with_refs(
             root,
             (
-                (bar_ref, stage_ref, panel_content_ref),
+                (
+                    bar_ref,
+                    buf_ref,
+                    osd_label_ref,
+                    stage_ref,
+                    panel_content_ref,
+                ),
                 [
                     trigger_refs.episodes,
                     trigger_refs.sources,
                     trigger_refs.speed,
                     trigger_refs.tracks,
+                    trigger_refs.danmaku,
                     trigger_refs.enhancement,
                 ],
             ),
@@ -186,6 +232,9 @@ pub(crate) fn mount_watch(
         WatchPlaybackHandle {
             transport: bar_entity,
             pip_edge_progress: None,
+            buffer_fill: Some(buffer_entity),
+            osd_visible: Some(osd_visible),
+            osd_label: Some(osd_label_entity),
             stage_node,
             overlay_visible,
             edge_progress_visible: None,
@@ -195,6 +244,7 @@ pub(crate) fn mount_watch(
                 sources: src_btn,
                 speed: spd_btn,
                 tracks: trk_btn,
+                danmaku: dmk_btn,
                 enhancement: enh_btn,
             }),
         },
@@ -205,12 +255,34 @@ pub(crate) fn mount_watch(
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let initial_visible = app.should_show_watch_overlay();
     let overlay_visible = signal(initial_visible);
+    let osd_visible = signal(app.active_watch_osd_text().is_some());
+    let initial_osd_text = app.active_watch_osd_text().unwrap_or_default().to_owned();
     match app.watch_viewport_mode {
-        WatchViewportMode::Normal => {
-            build_normal_watch_view(app, overlay_visible, None, None, None, None)
-        }
+        WatchViewportMode::Normal => build_normal_watch_view(
+            app,
+            overlay_visible,
+            osd_visible,
+            &initial_osd_text,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
         WatchViewportMode::PageFullscreen | WatchViewportMode::MonitorFullscreen => {
-            build_fullscreen_cinema_view(app, overlay_visible, None, None, None, None)
+            build_fullscreen_cinema_view(
+                app,
+                overlay_visible,
+                osd_visible,
+                &initial_osd_text,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
         }
         WatchViewportMode::Pip => {
             let edge_progress_visible = signal(!initial_visible);
@@ -224,6 +296,78 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             )
         }
     }
+}
+
+fn build_stage_buffer_strip(
+    app: &AninekoApp,
+    buf_ref: Option<view::EntityRef<Stack>>,
+) -> view::AnyView {
+    let pb = &app.playback;
+    let buf_pct = if pb.duration_secs > 0.0 && pb.buffered_until_secs > 0.0 {
+        ((pb.buffered_until_secs / pb.duration_secs) * 100.0).clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    };
+    let mut fill = view::widget(
+        Stack::row(0.0)
+            .height(LengthSpec::Percent(100.0))
+            .with_layout(move |l| {
+                l.width = Some(LengthSpec::Percent(buf_pct));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+                apply_media_progress_track_style(l);
+            }),
+    );
+    if let Some(r) = buf_ref {
+        fill = fill.entity_ref(r);
+    }
+    view::widget(
+        Stack::row(0.0)
+            .height(LengthSpec::Px(2.0))
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_left = Some(LengthSpec::Px(0.0));
+                l.offset_right = Some(LengthSpec::Px(0.0));
+                l.offset_bottom = Some(LengthSpec::Px(0.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+                l.z_index = Some(18);
+            }),
+    )
+    .children((fill,))
+    .into_any()
+}
+
+fn build_watch_osd_pill(
+    osd_visible: Signal<bool>,
+    initial_osd_text: &str,
+    osd_label_ref: Option<view::EntityRef<Text>>,
+) -> view::AnyView {
+    let mut label = view::widget(on_media_text(
+        initial_osd_text,
+        TypeRole::Body,
+        TextWeight::Semibold,
+        Some(1),
+    ));
+    if let Some(r) = osd_label_ref {
+        label = label.entity_ref(r);
+    }
+    view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(SpacingStep::Md, SpacingStep::Xs)
+            .radius(RadiusTier::Full)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_top = Some(LengthSpec::Px(14.0));
+                l.offset_right = Some(LengthSpec::Px(16.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+                l.z_index = Some(30);
+                apply_media_scrim_style(l, 0.78, 0.14);
+            }),
+    )
+    .children((label,))
+    .visible(osd_visible)
+    .into_any()
 }
 
 fn build_watch_panel_host(
@@ -248,7 +392,11 @@ fn build_watch_panel_host(
 fn build_normal_watch_view(
     app: &AninekoApp,
     overlay_visible: Signal<bool>,
+    osd_visible: Signal<bool>,
+    initial_osd_text: &str,
+    osd_label_ref: Option<view::EntityRef<Text>>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+    buf_ref: Option<view::EntityRef<Stack>>,
     stage_ref: Option<view::NodeRef>,
     panel_content_ref: Option<view::NodeRef>,
     trigger_refs: Option<&WatchPanelTriggerEntityRefs>,
@@ -318,30 +466,22 @@ fn build_normal_watch_view(
         )),
     ));
 
-    let left_header = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(1.0);
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
+    let left_header = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(1.0);
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
     .children((left_badge,));
 
-    let top_header = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .with_layout(|l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_top = Some(LengthSpec::Px(12.0));
-                l.offset_left = Some(LengthSpec::Px(12.0));
-                l.offset_right = Some(LengthSpec::Px(12.0));
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::Start;
-                l.z_index = Some(25);
-            }),
-    )
+    let top_header = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_top = Some(LengthSpec::Px(12.0));
+        l.offset_left = Some(LengthSpec::Px(12.0));
+        l.offset_right = Some(LengthSpec::Px(12.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::Start;
+        l.z_index = Some(25);
+    }))
     .children((left_header,))
     .visible(overlay_visible);
 
@@ -350,12 +490,14 @@ fn build_normal_watch_view(
         .placement(MediaTransportPlacement::Overlay)
         .max_width(4096.0)
         .icons(transport_icons())
+        .auto_hide(true)
         .show_play(true)
         .show_fullscreen(true);
     bar.playing = pb.state == PlaybackState::Playing;
     bar.fullscreen = false;
     bar.position = pb.position_secs;
     bar.duration = pb.duration_secs;
+    bar.markers = build_skip_markers(app);
     bar.volume = f64::from(pb.volume) * 100.0;
     bar.muted = pb.muted;
     bar.seekable = true;
@@ -378,30 +520,19 @@ fn build_normal_watch_view(
         transport = transport.entity_ref(r);
     }
 
-    let mut stage_children = vec![view::widget(video_tex).into_any()];
-    if let Some(_reason) = &app.player_unavailable_reason
-        && pb.state != PlaybackState::Idle
-    {
-        stage_children.push(stage_center_notice(
-            "未检测到 libmpv 解码引擎，请将 libmpv-2.dll 放入 %LOCALAPPDATA%\\Anineko\\runtime\\ 或设置 LIBMPV_PATH"
-                .to_owned(),
-        ));
-    } else if pb.state == PlaybackState::Buffering {
-        let buffering_msg = if app.has_pending_sources_queries() {
-            "正在自动检索最佳数据源并准备播放…"
-        } else {
-            "正在连接数据源并缓冲视频，请稍候…"
-        };
-        stage_children.push(stage_center_notice(buffering_msg.to_owned()));
-    } else if pb.state == PlaybackState::Idle {
-        let idle_msg = if app.has_pending_sources_queries() {
-            "正在自动检索最佳数据源并准备播放…"
-        } else {
-            "暂未找到可用播放源，点击底部控制栏「数据源」选择片源，或在「本地库」打开本地文件"
-        };
-        stage_children.push(stage_center_notice(idle_msg.to_owned()));
+    let mut stage_children = vec![
+        view::widget(video_tex).into_any(),
+        build_stage_buffer_strip(app, buf_ref),
+    ];
+    if let Some(overlay) = build_stage_center_overlay(app, false) {
+        stage_children.push(overlay);
     }
     stage_children.push(top_header.into_any());
+    stage_children.push(build_watch_osd_pill(
+        osd_visible,
+        initial_osd_text,
+        osd_label_ref,
+    ));
     stage_children.push(transport.into_any());
     stage_children.push(build_watch_panel_host(overlay_visible, panel_content_ref));
     if let Some(skip_pill) = build_skip_op_ed_banner(app) {
@@ -459,7 +590,11 @@ fn build_normal_watch_view(
 fn build_fullscreen_cinema_view(
     app: &AninekoApp,
     overlay_visible: Signal<bool>,
+    osd_visible: Signal<bool>,
+    initial_osd_text: &str,
+    osd_label_ref: Option<view::EntityRef<Text>>,
     bar_ref: Option<view::EntityRef<MediaTransportBar>>,
+    buf_ref: Option<view::EntityRef<Stack>>,
     stage_ref: Option<view::NodeRef>,
     panel_content_ref: Option<view::NodeRef>,
     trigger_refs: Option<&WatchPanelTriggerEntityRefs>,
@@ -488,8 +623,7 @@ fn build_fullscreen_cinema_view(
             l.align_items = AlignSpec::Center;
             apply_media_scrim_style(l, 0.80, 0.12);
         });
-    let left_badge = view::widget(left_badge_stack)
-    .children((
+    let left_badge = view::widget(left_badge_stack).children((
         accent_pill_badge(mode_label, true),
         view::widget(on_media_text(
             format!(
@@ -533,29 +667,21 @@ fn build_fullscreen_cinema_view(
         send_action(cx, AppAction::ExitSpecialViewportMode);
     });
 
-    let right_controls = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children((pip_btn, alt_fs_btn, exit_btn));
 
-    let top_header = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .with_layout(|l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_top = Some(LengthSpec::Px(12.0));
-                l.offset_left = Some(LengthSpec::Px(12.0));
-                l.offset_right = Some(LengthSpec::Px(12.0));
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.z_index = Some(25);
-            }),
-    )
+    let top_header = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_top = Some(LengthSpec::Px(12.0));
+        l.offset_left = Some(LengthSpec::Px(12.0));
+        l.offset_right = Some(LengthSpec::Px(12.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.z_index = Some(25);
+    }))
     .children((left_badge, right_controls));
 
     let mut bar = MediaTransportBar::new()
@@ -563,12 +689,14 @@ fn build_fullscreen_cinema_view(
         .placement(MediaTransportPlacement::Overlay)
         .max_width(4096.0)
         .icons(transport_icons())
+        .auto_hide(true)
         .show_play(true)
         .show_fullscreen(true);
     bar.playing = pb.state == PlaybackState::Playing;
     bar.fullscreen = is_monitor_fs;
     bar.position = pb.position_secs;
     bar.duration = pb.duration_secs;
+    bar.markers = build_skip_markers(app);
     bar.volume = f64::from(pb.volume) * 100.0;
     bar.muted = pb.muted;
     bar.seekable = true;
@@ -593,10 +721,17 @@ fn build_fullscreen_cinema_view(
 
     let mut stage_children = vec![
         view::widget(video_tex).into_any(),
+        build_stage_buffer_strip(app, buf_ref),
+    ];
+    if let Some(overlay) = build_stage_center_overlay(app, false) {
+        stage_children.push(overlay);
+    }
+    stage_children.extend([
         top_header.visible(overlay_visible).into_any(),
+        build_watch_osd_pill(osd_visible, initial_osd_text, osd_label_ref),
         transport.into_any(),
         build_watch_panel_host(overlay_visible, panel_content_ref),
-    ];
+    ]);
     if let Some(skip_pill) = build_skip_op_ed_banner(app) {
         stage_children.push(skip_pill);
     }
@@ -616,10 +751,10 @@ fn build_fullscreen_cinema_view(
             apply_cinema_canvas_style(l);
         });
     let mut stage = view::widget(stage_stack)
-    .on_cx::<PointerHoverChanged>(|_, ev, cx| {
-        send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
-    })
-    .children(stage_children);
+        .on_cx::<PointerHoverChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+        })
+        .children(stage_children);
     if let Some(r) = stage_ref {
         stage = stage.node_ref(r);
     }
@@ -676,8 +811,7 @@ fn build_pip_mini_view(
             l.pointer_events = Some(PointerEventsSpec::None);
             apply_media_scrim_style(l, 0.78, 0.0);
         });
-    let drag_badge = view::widget(drag_badge_stack)
-    .children((
+    let drag_badge = view::widget(drag_badge_stack).children((
         status_dot(SemanticColorRole::Accent),
         view::widget(pip_title),
     ));
@@ -689,29 +823,21 @@ fn build_pip_mini_view(
         send_action(cx, AppAction::ClosePipAndPause);
     });
 
-    let top_actions = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let top_actions = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children((restore_btn, close_btn));
 
-    let top_strip = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_top = Some(LengthSpec::Px(8.0));
-                l.offset_left = Some(LengthSpec::Px(10.0));
-                l.offset_right = Some(LengthSpec::Px(10.0));
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.z_index = Some(25);
-            }),
-    )
+    let top_strip = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_top = Some(LengthSpec::Px(8.0));
+        l.offset_left = Some(LengthSpec::Px(10.0));
+        l.offset_right = Some(LengthSpec::Px(10.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::SpaceBetween;
+        l.z_index = Some(25);
+    }))
     .children((drag_badge, top_actions))
     .visible(overlay_visible);
 
@@ -757,25 +883,30 @@ fn build_pip_mini_view(
     if let Some(r) = fill_ref {
         fill = fill.entity_ref(r);
     }
-    let edge_track = Stack::row(0.0).height(LengthSpec::Px(3.0)).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_right = Some(LengthSpec::Px(0.0));
-        l.offset_bottom = Some(LengthSpec::Px(0.0));
-        l.pointer_events = Some(PointerEventsSpec::None);
-        l.z_index = Some(20);
-        apply_media_scrim_style(l, 0.45, 0.0);
-    });
+    let edge_track = Stack::row(0.0)
+        .height(LengthSpec::Px(3.0))
+        .with_layout(|l| {
+            l.position = PositionSpec::Absolute;
+            l.offset_left = Some(LengthSpec::Px(0.0));
+            l.offset_right = Some(LengthSpec::Px(0.0));
+            l.offset_bottom = Some(LengthSpec::Px(0.0));
+            l.pointer_events = Some(PointerEventsSpec::None);
+            l.z_index = Some(20);
+            apply_media_scrim_style(l, 0.45, 0.0);
+        });
     let edge_progress = view::widget(edge_track)
         .children((fill,))
         .visible(edge_progress_visible);
 
-    let pip_children = vec![
-        view::widget(video_tex).into_any(),
+    let mut pip_children = vec![view::widget(video_tex).into_any()];
+    if let Some(overlay) = build_stage_center_overlay(app, true) {
+        pip_children.push(overlay);
+    }
+    pip_children.extend([
         top_strip.into_any(),
         transport.into_any(),
         edge_progress.into_any(),
-    ];
+    ]);
 
     let stage_stack = Stack::column(0.0)
         .width(LengthSpec::Fill)
@@ -789,10 +920,10 @@ fn build_pip_mini_view(
             apply_cinema_canvas_style(l);
         });
     let mut stage = view::widget(stage_stack)
-    .on_cx::<PointerHoverChanged>(|_, ev, cx| {
-        send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
-    })
-    .children(pip_children);
+        .on_cx::<PointerHoverChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+        })
+        .children(pip_children);
     if let Some(r) = stage_ref {
         stage = stage.node_ref(r);
     }
@@ -1010,6 +1141,13 @@ pub(crate) fn sync_transport_panel_triggers(
             false,
         );
     })?;
+    cx.update_component(triggers.danmaku, |btn, _| {
+        apply_transport_status_pill_style(
+            btn,
+            app.watch_overlay_panel == WatchOverlayPanel::Danmaku || app.settings.danmaku.enabled,
+            app.danmaku_error.is_some(),
+        );
+    })?;
     cx.update_component(triggers.enhancement, |btn, _| {
         apply_transport_status_pill_style(
             btn,
@@ -1117,6 +1255,29 @@ fn build_transport_trailing_controls(
         },
     );
 
+    let danmaku_active =
+        app.watch_overlay_panel == WatchOverlayPanel::Danmaku || app.settings.danmaku.enabled;
+    let danmaku_label = if !app.danmaku_comments.is_empty() && app.settings.danmaku.enabled {
+        format!("弹幕 ({})", app.danmaku_comments.len())
+    } else if app.settings.danmaku.enabled {
+        "弹幕".to_owned()
+    } else {
+        "弹幕 关".to_owned()
+    };
+    let danmaku_pill = transport_status_pill(
+        danmaku_label,
+        LIST_ICON,
+        danmaku_active,
+        app.danmaku_error.is_some(),
+        trigger_refs.map(|r| r.danmaku),
+        |cx| {
+            send_action(
+                cx,
+                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Danmaku),
+            )
+        },
+    );
+
     let enh_warning = (vsr_pref == SuperResolutionPreference::NvidiaVsr
         && enh.fallback_reason.is_some())
         || (hdr_pref == HdrPreference::Passthrough && !enh.display_hdr_supported);
@@ -1160,19 +1321,16 @@ fn build_transport_trailing_controls(
         |cx| send_action(cx, AppAction::TogglePageFullscreen),
     );
 
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children((
         ep_pill,
         sources_pill,
         speed_pill,
         tracks_pill,
+        danmaku_pill,
         enh_pill,
         pip_btn,
         page_fs_btn,
@@ -1302,7 +1460,12 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
             (
                 "切换数据源",
                 view::widget(scroll)
-                    .children((build_sources_tab(app),))
+                    .children((build_sources_tab(
+                        app,
+                        app.active_watch_subject().id,
+                        app.playback.episode_id,
+                        app.playback.episode_number,
+                    ),))
                     .into_any(),
             )
         }
@@ -1327,13 +1490,9 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                         .into_any(),
                 );
             }
-            let row = view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Center;
-                    }),
-            )
+            let row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+            }))
             .children(pills);
             let hint = muted_text("快捷键：[ / ] 步进变速，Backspace 恢复 1.0x");
             (
@@ -1468,6 +1627,224 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     .into_any(),
             )
         }
+        WatchOverlayPanel::Danmaku => {
+            let dmk = &app.settings.danmaku;
+            let toggle_btn = view::widget(if dmk.enabled {
+                primary_button("弹幕：开启 (D)", ControlSize::Small).icon(CHECK_ICON)
+            } else {
+                secondary_button("弹幕：关闭 (D)", ControlSize::Small).icon(CLOSE_ICON)
+            })
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleDanmaku));
+
+            let reload_btn = view::widget(
+                secondary_button(
+                    if app.danmaku_loading {
+                        "匹配中…"
+                    } else {
+                        "重新匹配弹幕"
+                    },
+                    ControlSize::Small,
+                )
+                .icon(REFRESH_ICON),
+            )
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ReloadDanmaku));
+
+            let import_btn = view::widget(
+                secondary_button("导入本地 XML / JSON", ControlSize::Small).icon(FOLDER_OPEN_ICON),
+            )
+            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickLocalDanmakuFile));
+
+            let status_text = if app.danmaku_loading {
+                "正在向弹幕源检索匹配剧集…".to_owned()
+            } else if let Some(err) = &app.danmaku_error {
+                format!("弹幕加载提示：{err}")
+            } else if app.danmaku_comments.is_empty() {
+                "暂无弹幕，可点击「重新匹配」或导入本地 XML / JSON 文件".to_owned()
+            } else {
+                let src = if app.danmaku_source_label.is_empty() {
+                    "已就绪"
+                } else {
+                    app.danmaku_source_label.as_str()
+                };
+                format!("{src} · 共 {} 条弹幕", app.danmaku_comments.len())
+            };
+
+            let mut opacity_pills = Vec::new();
+            for (label, val) in [
+                ("30%", 0.30_f32),
+                ("60%", 0.60),
+                ("85%", 0.85),
+                ("100%", 1.0),
+            ] {
+                let active = (dmk.opacity - val).abs() < 0.08;
+                let btn = if active {
+                    Button::new(label)
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                } else {
+                    secondary_button(label, ControlSize::Small)
+                };
+                opacity_pills.push(
+                    view::widget(btn)
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::SetDanmakuOpacity(val))
+                        })
+                        .into_any(),
+                );
+            }
+
+            let mut density_pills = Vec::new();
+            for (label, val) in [("精简", 0.35_f32), ("适中", 0.70), ("密集", 1.0)] {
+                let active = (dmk.density - val).abs() < 0.12;
+                let btn = if active {
+                    Button::new(label)
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                } else {
+                    secondary_button(label, ControlSize::Small)
+                };
+                density_pills.push(
+                    view::widget(btn)
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::SetDanmakuDensity(val))
+                        })
+                        .into_any(),
+                );
+            }
+
+            let mut size_pills = Vec::new();
+            for (label, val) in [("小 (20)", 20_u16), ("中 (26)", 26), ("大 (32)", 32)] {
+                let active = dmk.font_size == val;
+                let btn = if active {
+                    Button::new(label)
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                } else {
+                    secondary_button(label, ControlSize::Small)
+                };
+                size_pills.push(
+                    view::widget(btn)
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::SetDanmakuFontSize(val))
+                        })
+                        .into_any(),
+                );
+            }
+
+            let show_scroll = dmk.show_scroll;
+            let show_top = dmk.show_top;
+            let show_bottom = dmk.show_bottom;
+            let mode_pills = vec![
+                view::widget(if show_scroll {
+                    Button::new("滚动弹幕")
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                        .icon(CHECK_ICON)
+                } else {
+                    secondary_button("滚动弹幕", ControlSize::Small)
+                })
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(
+                        cx,
+                        AppAction::SetDanmakuModeFilter {
+                            scroll: Some(!show_scroll),
+                            top: None,
+                            bottom: None,
+                        },
+                    )
+                })
+                .into_any(),
+                view::widget(if show_top {
+                    Button::new("顶部固定")
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                        .icon(CHECK_ICON)
+                } else {
+                    secondary_button("顶部固定", ControlSize::Small)
+                })
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(
+                        cx,
+                        AppAction::SetDanmakuModeFilter {
+                            scroll: None,
+                            top: Some(!show_top),
+                            bottom: None,
+                        },
+                    )
+                })
+                .into_any(),
+                view::widget(if show_bottom {
+                    Button::new("底部固定")
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                        .icon(CHECK_ICON)
+                } else {
+                    secondary_button("底部固定", ControlSize::Small)
+                })
+                .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(
+                        cx,
+                        AppAction::SetDanmakuModeFilter {
+                            scroll: None,
+                            top: None,
+                            bottom: Some(!show_bottom),
+                        },
+                    )
+                })
+                .into_any(),
+            ];
+
+            let send_sig = signal(String::new());
+            let send_input = view::widget(
+                TextInput::new("")
+                    .placeholder("发条本地弹幕试试…")
+                    .size(ControlSize::Small),
+            )
+            .model(send_sig);
+            let send_btn = view::widget(primary_button("发送", ControlSize::Small))
+                .on_cx::<Activate>(move |_, _, cx| {
+                    let txt = send_sig.get();
+                    if !txt.trim().is_empty() {
+                        send_sig.set(String::new());
+                        send_action(cx, AppAction::SendLocalDanmaku(txt));
+                    }
+                });
+
+            (
+                "弹幕设置",
+                view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm))
+                    .children((
+                        view::widget(
+                            Stack::row(0.0)
+                                .gap_step(SpacingStep::Xs)
+                                .with_layout(|l| l.flex_wrap = FlexWrap::Wrap),
+                        )
+                        .children((toggle_btn, reload_btn, import_btn)),
+                        view::widget(muted_text(status_text)),
+                        view::widget(styled_text(
+                            "透明度与密度",
+                            TypeRole::Meta,
+                            TextWeight::Semibold,
+                            None,
+                            None,
+                        )),
+                        pill_rows(opacity_pills),
+                        pill_rows(density_pills),
+                        view::widget(styled_text(
+                            "字号与位置过滤",
+                            TypeRole::Meta,
+                            TextWeight::Semibold,
+                            None,
+                            None,
+                        )),
+                        pill_rows(size_pills),
+                        pill_rows(mode_pills),
+                        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs))
+                            .children((send_input, send_btn)),
+                    ))
+                    .into_any(),
+            )
+        }
         WatchOverlayPanel::Enhancement => {
             let enh = &app.playback.enhancement;
             let vsr_pref = app.settings.player.super_resolution;
@@ -1592,12 +1969,205 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
     overlay_card.style = overlay_card
         .style
         .padding_step(SpacingStep::Md, SpacingStep::Sm);
-    overlay_card.style.set_elevation(Some(ElevationRole::Overlay));
+    overlay_card
+        .style
+        .set_elevation(Some(ElevationRole::Overlay));
     Some(
         view::widget(overlay_card)
             .children((header, hairline_divider(), body))
             .into_any(),
     )
+}
+
+fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<view::AnyView> {
+    let pb = &app.playback;
+    if app.player_unavailable_reason.is_some() {
+        let install_busy = app.libmpv_install_state.is_busy();
+        let install_label = if install_busy {
+            app.libmpv_install_state.status_label_zh()
+        } else {
+            "一键下载并安装播放内核".to_owned()
+        };
+        let mut install_btn = primary_button(install_label, ControlSize::Small).icon(DOWNLOAD_ICON);
+        install_btn.disabled = install_busy;
+        let install_widget = view::widget(install_btn).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::InstallLibmpvRuntime);
+        });
+
+        let actions_row = Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.justify_content = JustifySpec::Center;
+            l.flex_wrap = FlexWrap::Wrap;
+        });
+        let actions: view::AnyView = if compact_pip {
+            view::widget(actions_row)
+                .children((
+                    install_widget,
+                    view::widget(secondary_button("恢复主窗口", ControlSize::Small))
+                        .on_cx::<Activate>(|_, _, cx| {
+                            send_action(cx, AppAction::ExitSpecialViewportMode);
+                        }),
+                ))
+                .into_any()
+        } else {
+            view::widget(actions_row)
+                .children((
+                    install_widget,
+                    view::widget(secondary_button("选择本地 DLL…", ControlSize::Small))
+                        .on_cx::<Activate>(|_, _, cx| {
+                            cx.dispatch_program_all(UiMsg::PickCustomLibmpvDll);
+                        }),
+                    view::widget(
+                        media_secondary_button("打开运行目录", ControlSize::Small)
+                            .icon(FOLDER_OPEN_ICON),
+                    )
+                    .on_cx::<Activate>(|_, _, cx| {
+                        cx.dispatch_program_all(UiMsg::OpenLibmpvRuntimeDir);
+                    }),
+                ))
+                .into_any()
+        };
+
+        let card_stack = Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Lg, SpacingStep::Md)
+            .radius(RadiusTier::Lg)
+            .with_layout(|l| {
+                l.max_width = Some(LengthSpec::Px(if compact_pip { 380.0 } else { 540.0 }));
+                l.align_items = AlignSpec::Center;
+                l.pointer_events = Some(PointerEventsSpec::Auto);
+                apply_media_scrim_style(l, 0.90, 0.16);
+            });
+        let detail_text = if install_busy {
+            app.libmpv_install_state.status_label_zh()
+        } else if let anineko_app::LibmpvInstallState::Failed(err) = &app.libmpv_install_state {
+            format!("安装失败：{err}（可在「设置 -> 网络代理」检查代理后重试）")
+        } else {
+            "未检测到 libmpv 解码引擎，点击下方即可自动下载安装并热加载（无需重启）".to_owned()
+        };
+        let card = view::widget(card_stack).children((
+            view::widget(on_media_text(
+                "播放引擎未就绪",
+                TypeRole::Body,
+                TextWeight::Semibold,
+                Some(1),
+            )),
+            view::widget(on_media_text(
+                detail_text,
+                TypeRole::Meta,
+                TextWeight::Regular,
+                Some(3),
+            )),
+            actions,
+        ));
+        return Some(center_overlay_wrapper(card.into_any()));
+    }
+
+    if let Some(err) = &pb.last_playback_error {
+        let retry_btn = view::widget(
+            primary_button("重试当前线路", ControlSize::Small).icon(REFRESH_ICON),
+        )
+        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryCurrentPlaybackSource));
+        let actions_row = Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.justify_content = JustifySpec::Center;
+            l.flex_wrap = FlexWrap::Wrap;
+        });
+        let actions: view::AnyView = if compact_pip {
+            view::widget(actions_row)
+                .children((
+                    retry_btn,
+                    view::widget(media_secondary_button("恢复主窗口", ControlSize::Small))
+                        .on_cx::<Activate>(|_, _, cx| {
+                            send_action(cx, AppAction::ExitSpecialViewportMode);
+                        }),
+                ))
+                .into_any()
+        } else {
+            view::widget(actions_row)
+                .children((
+                    retry_btn,
+                    view::widget(
+                        secondary_button("切换数据源", ControlSize::Small).icon(SERVER_ICON),
+                    )
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(
+                            cx,
+                            AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
+                        );
+                    }),
+                    view::widget(
+                        media_secondary_button("播放设置", ControlSize::Small)
+                            .icon(ADJUSTMENTS_ICON),
+                    )
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::Navigate(Route::Settings));
+                    }),
+                ))
+                .into_any()
+        };
+        let card_stack = Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Lg, SpacingStep::Md)
+            .radius(RadiusTier::Lg)
+            .with_layout(|l| {
+                l.max_width = Some(LengthSpec::Px(if compact_pip { 380.0 } else { 520.0 }));
+                l.align_items = AlignSpec::Center;
+                l.pointer_events = Some(PointerEventsSpec::Auto);
+                apply_media_scrim_style(l, 0.90, 0.16);
+            });
+        let card = view::widget(card_stack).children((
+            view::widget(on_media_text(
+                "当前视频未能正常加载",
+                TypeRole::Body,
+                TextWeight::Semibold,
+                Some(1),
+            )),
+            view::widget(on_media_text(
+                err.clone(),
+                TypeRole::Meta,
+                TextWeight::Regular,
+                Some(3),
+            )),
+            actions,
+        ));
+        return Some(center_overlay_wrapper(card.into_any()));
+    }
+
+    if pb.state == PlaybackState::Buffering {
+        let buffering_msg = if app.has_pending_sources_queries() {
+            "正在自动检索最佳数据源并准备播放…"
+        } else {
+            "正在连接数据源并缓冲视频，请稍候…"
+        };
+        return Some(stage_center_notice(buffering_msg.to_owned()));
+    }
+
+    if !compact_pip && pb.state == PlaybackState::Idle {
+        let idle_msg = if app.has_pending_sources_queries() {
+            "正在自动检索最佳数据源并准备播放…"
+        } else {
+            "暂未找到可用播放源，点击底部控制栏「数据源」选择片源，或在「本地库」打开本地文件"
+        };
+        return Some(stage_center_notice(idle_msg.to_owned()));
+    }
+    None
+}
+
+fn center_overlay_wrapper(child: view::AnyView) -> view::AnyView {
+    view::widget(Stack::column(0.0).with_layout(|l| {
+        l.position = PositionSpec::Absolute;
+        l.offset_left = Some(LengthSpec::Px(24.0));
+        l.offset_right = Some(LengthSpec::Px(24.0));
+        l.offset_top = Some(LengthSpec::Px(0.0));
+        l.offset_bottom = Some(LengthSpec::Px(0.0));
+        l.align_items = AlignSpec::Center;
+        l.justify_content = JustifySpec::Center;
+        l.pointer_events = Some(PointerEventsSpec::None);
+        l.z_index = Some(22);
+    }))
+    .children((child,))
+    .into_any()
 }
 
 fn stage_center_notice(message: String) -> view::AnyView {
@@ -1616,18 +2186,7 @@ fn stage_center_notice(message: String) -> view::AnyView {
         Some(2),
     )),));
 
-    view::widget(Stack::column(0.0).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(24.0));
-        l.offset_right = Some(LengthSpec::Px(24.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.offset_bottom = Some(LengthSpec::Px(0.0));
-        l.align_items = AlignSpec::Center;
-        l.justify_content = JustifySpec::Center;
-        l.pointer_events = Some(PointerEventsSpec::None);
-    }))
-    .children((badge,))
-    .into_any()
+    center_overlay_wrapper(badge.into_any())
 }
 
 fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
@@ -1690,7 +2249,10 @@ fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
             icon: Some(LIST_ICON),
             active: mode == EpisodeDisplayMode::List,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::List));
+                send_action(
+                    cx,
+                    AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::List),
+                );
             }),
         },
         CapsuleTabItem {
@@ -1698,7 +2260,10 @@ fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
             icon: Some(LAYOUT_GRID_ICON),
             active: mode == EpisodeDisplayMode::Grid,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::Grid));
+                send_action(
+                    cx,
+                    AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::Grid),
+                );
             }),
         },
     ])
@@ -1745,8 +2310,7 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
                 subject_id,
                 ep,
                 subject_id == pb.subject_id
-                    && (ep.id == pb.episode_id
-                        || (ep.number - pb.episode_number).abs() < 0.05),
+                    && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05),
             ));
         }
     });
@@ -1905,15 +2469,12 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
         EpisodeStatus::Unaired => {}
     });
 
-    let trailing_actions = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((checkin_btn, cache_btn));
+    let trailing_actions =
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xxs).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        }))
+        .children((checkin_btn, cache_btn));
 
     let item = ListItem::new(label_str)
         .selected(active)
@@ -2044,13 +2605,18 @@ fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::A
         .into_any()
 }
 
-pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
+pub(crate) fn build_sources_tab(
+    app: &AninekoApp,
+    target_subject_id: anineko_app::SubjectId,
+    target_ep_id: u64,
+    target_ep_num: f32,
+) -> view::AnyView {
     let pb = &app.playback;
-    let subject_id = app.active_watch_subject().id;
-    let ep_id = pb.episode_id;
-    let ep_num = pb.episode_number;
-    let all_sources = app.sources_for_episode(subject_id, Some(ep_num));
-    let sources = app.filtered_sources_for_episode(subject_id, Some(ep_num));
+    let subject_id = target_subject_id;
+    let ep_id = target_ep_id;
+    let ep_num = target_ep_num;
+    let all_sources = app.sources_for_episode(subject_id, (ep_num > 0.0).then_some(ep_num));
+    let sources = app.filtered_sources_for_episode(subject_id, (ep_num > 0.0).then_some(ep_num));
     let online_item_count = all_sources
         .iter()
         .filter(|s| matches!(s.protocol, SourceProtocol::Http | SourceProtocol::Hls))
@@ -2062,18 +2628,23 @@ pub(crate) fn build_sources_tab(app: &AninekoApp) -> view::AnyView {
     let enabled_online_count = app.enabled_online_source_count();
 
     let add_online_btn =
-        view::widget(secondary_button("添加在线源", ControlSize::Small).icon(LINK_ICON)).on_cx::<Activate>(
-            |_, _, cx| {
+        view::widget(secondary_button("添加在线源", ControlSize::Small).icon(LINK_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
                 send_action(
                     cx,
                     AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
                 );
-            },
-        );
+            });
     let refresh_btn =
         view::widget(secondary_button("重新检索", ControlSize::Small).icon(REFRESH_ICON))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+            .on_cx::<Activate>(move |_, _, cx| {
+                send_action(
+                    cx,
+                    AppAction::RefreshEpisodeSources {
+                        subject_id,
+                        episode_number: (ep_num > 0.0).then_some(ep_num),
+                    },
+                );
             });
 
     let header_actions = view::widget(

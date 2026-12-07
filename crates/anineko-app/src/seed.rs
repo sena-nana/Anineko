@@ -54,6 +54,9 @@ pub fn rich_demo_catalog() -> DemoCatalog {
                 thumbnail_url: Some("thumb://425998".into()),
             },
             collection: Some(CollectionStatus::Watching),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: build_episodes(425_998, 24, 16, 20, Some(17), "药屋少女的呢喃"),
         },
         BangumiSubject {
@@ -78,6 +81,9 @@ pub fn rich_demo_catalog() -> DemoCatalog {
                 thumbnail_url: Some("thumb://328609".into()),
             },
             collection: Some(CollectionStatus::Watching),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: build_episodes(328_609, 12, 9, 12, Some(10), "孤独摇滚！"),
         },
         BangumiSubject {
@@ -102,6 +108,9 @@ pub fn rich_demo_catalog() -> DemoCatalog {
                 thumbnail_url: Some("thumb://431767".into()),
             },
             collection: Some(CollectionStatus::OnHold),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: build_episodes(431_767, 13, 4, 13, None, "哭泣少女乐队"),
         },
         BangumiSubject {
@@ -126,6 +135,9 @@ pub fn rich_demo_catalog() -> DemoCatalog {
                 thumbnail_url: Some("thumb://454684".into()),
             },
             collection: Some(CollectionStatus::Wish),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: build_episodes(454_684, 25, 0, 14, None, "关于地球的运动"),
         },
     ];

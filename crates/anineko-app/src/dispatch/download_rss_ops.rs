@@ -1,0 +1,729 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anineko_core::storage::{load_json_versioned, save_json_atomic};
+use anineko_core::{
+    DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
+    EpisodeInfo, EpisodeStatus, FilePriority, PieceState, RssRuleAction, RssRuleKind,
+    RssSeenEpisodeRecord, RssSubscriptionRule, RssSubscriptionStore, SourceMemoryStore,
+    StorageIntent, StreamingSourceConfig, ThemePreference, format_jellyfin_episode_path,
+};
+use anineko_download::{AddDownloadRequest, available_disk_space_bytes};
+use anineko_source::RssMatchDecision;
+
+use crate::actions::AppAction;
+use crate::formatters::*;
+use crate::persistence::save_settings;
+use crate::services::{PendingSystemNotification, RssPollResult};
+use crate::state::AninekoApp;
+use crate::types::*;
+
+impl AninekoApp {
+    pub(crate) fn apply_streaming_sources_update(&mut self) {
+        self.services
+            .on_streaming_sources_changed(&self.settings.streaming_sources);
+        let _ = save_settings(&self.paths, &self.settings);
+    }
+
+    pub(crate) fn apply_subscription_sync_success(
+        &mut self,
+        subscription_id: &str,
+        mut incoming_sources: Vec<StreamingSourceConfig>,
+        synced_at_unix: u64,
+    ) {
+        let Some((sub_url, sub_enabled, sub_name)) = self
+            .settings
+            .source_subscriptions
+            .iter()
+            .find(|s| s.id == subscription_id)
+            .map(|s| (s.url.clone(), s.enabled, s.name.clone()))
+        else {
+            return;
+        };
+
+        let prev_overrides: HashMap<String, bool> = self
+            .settings
+            .streaming_sources
+            .iter()
+            .filter(|s| s.subscription_url.as_deref() == Some(sub_url.as_str()))
+            .map(|s| (s.id.clone(), s.enabled))
+            .collect();
+
+        for src in &mut incoming_sources {
+            src.subscription_url = Some(sub_url.clone());
+            src.enabled = if !sub_enabled {
+                false
+            } else {
+                prev_overrides.get(&src.id).copied().unwrap_or(src.enabled)
+            };
+        }
+
+        let count = incoming_sources.len();
+        self.settings
+            .streaming_sources
+            .retain(|s| s.subscription_url.as_deref() != Some(sub_url.as_str()));
+        self.settings.streaming_sources.extend(incoming_sources);
+
+        if let Some(sub) = self
+            .settings
+            .source_subscriptions
+            .iter_mut()
+            .find(|s| s.id == subscription_id)
+        {
+            sub.last_updated_unix = Some(synced_at_unix);
+            sub.source_count = count;
+            sub.last_error = None;
+        }
+
+        self.apply_streaming_sources_update();
+        if self.services.is_live_runtime()
+            && let Route::Detail(sid) | Route::Watch(sid) = self.route
+        {
+            let target_ep = self.sources_episode.or(Some(self.playback.episode_number));
+            let _ = self.request_episode_sources(sid, target_ep);
+        }
+        self.push_toast(
+            format!("订阅《{sub_name}》同步成功"),
+            Some(format!("共更新 {count} 个流媒体源")),
+            ToastSeverity::Success,
+        );
+    }
+
+    pub(crate) fn enqueue_download(&mut self, draft: NewDownloadDraft) {
+        let uri = draft.uri.trim();
+        if uri.is_empty() {
+            self.push_toast(
+                "请输入磁力链接、HTTP 或 HLS 地址",
+                None,
+                ToastSeverity::Warning,
+            );
+            return;
+        }
+        let save_dir = match draft.intent {
+            StorageIntent::StreamCache => self.settings.download.stream_cache_dir.clone(),
+            StorageIntent::PermanentLibrary => self.settings.download.permanent_library_dir.clone(),
+        };
+        let mut http_headers = Vec::new();
+        if let Some(src) = self.catalog.sources.iter().find(|s| s.uri.trim() == uri) {
+            http_headers.extend(src.http_headers.iter().cloned());
+            if let Some(ref r) = src.referer
+                && !r.trim().is_empty()
+            {
+                http_headers.push(("Referer".to_owned(), r.clone()));
+            }
+            if let Some(ref ua) = src.user_agent
+                && !ua.trim().is_empty()
+            {
+                http_headers.push(("User-Agent".to_owned(), ua.clone()));
+            }
+        }
+        let req = AddDownloadRequest {
+            uri: uri.to_owned(),
+            save_dir: save_dir.clone().into(),
+            intent: draft.intent,
+            subject_id: draft.subject_id,
+            episode_number: draft.episode_number.map(|n| n as f32),
+            start_paused: draft.start_paused,
+            http_headers,
+            proxy_url: self.settings.proxy.effective_http_proxy_url(),
+        };
+
+        if self.services.submit_download_enqueue(&req) {
+            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+            self.new_download_dialog_open = false;
+            self.new_download_draft.uri.clear();
+            self.new_download_draft.title_hint.clear();
+            self.push_toast(
+                "正在加入纯 Rust 缓存队列",
+                Some(if !draft.title_hint.trim().is_empty() {
+                    draft.title_hint.trim().to_owned()
+                } else {
+                    compact_display_path(uri, 48)
+                }),
+                ToastSeverity::Info,
+            );
+            return;
+        }
+
+        let snapshot = if let Some(live) = self.services.on_download_enqueued(&req) {
+            live
+        } else {
+            self.next_task_seq += 1;
+            let seq = self.next_task_seq;
+            let backend = if uri.starts_with("magnet:") || uri.ends_with(".torrent") {
+                DownloadBackendKind::Librqbit
+            } else if uri.contains(".m3u8") {
+                DownloadBackendKind::Hls
+            } else {
+                DownloadBackendKind::HttpSegmented
+            };
+            let title = if !draft.title_hint.trim().is_empty() {
+                draft.title_hint.trim().to_owned()
+            } else if let Some(sid) = draft.subject_id
+                && let Some(sub) = self.subject(sid)
+            {
+                let ep = draft.episode_number.unwrap_or(1);
+                format!(
+                    "[LoliHouse] {} - {:02} [1080p HEVC]",
+                    sub.display_title(),
+                    ep
+                )
+            } else {
+                format!("缓存任务 #{seq}")
+            };
+            let hardlink_target = draft.subject_id.and_then(|sid| {
+                let sub = self.subject(sid)?;
+                Some(
+                    format_jellyfin_episode_path(
+                        Path::new(&self.settings.download.permanent_library_dir),
+                        sub.display_title(),
+                        sub.season_number,
+                        draft.episode_number.unwrap_or(1) as f32,
+                        Some("LoliHouse"),
+                        "mkv",
+                    )
+                    .to_string_lossy()
+                    .into_owned(),
+                )
+            });
+            let state = if draft.start_paused {
+                DownloadState::Paused
+            } else {
+                DownloadState::Downloading
+            };
+            let dl_bps = if draft.start_paused { 0 } else { 6_400_000 };
+            let ul_bps = if draft.start_paused { 0 } else { 320_000 };
+            DownloadTaskSnapshot {
+                id: DownloadId::new(format!("dl-user-{seq}")),
+                name: title.clone(),
+                backend,
+                intent: draft.intent,
+                state,
+                subject_id: draft.subject_id,
+                episode_number: draft.episode_number.map(|n| n as f32),
+                info_hash: (backend == DownloadBackendKind::Librqbit)
+                    .then(|| format!("{seq:040x}")),
+                source_uri: uri.to_owned(),
+                save_dir,
+                hardlink_target,
+                total_bytes: 524_288_000,
+                downloaded_bytes: 26_214_400,
+                uploaded_bytes: 0,
+                download_bps: dl_bps,
+                upload_bps: ul_bps,
+                progress: 0.05,
+                eta_secs: (!draft.start_paused).then_some(78),
+                ratio: 0.0,
+                connected_peers: if draft.start_paused { 0 } else { 18 },
+                connected_seeds: if draft.start_paused { 0 } else { 11 },
+                total_pieces: 500,
+                piece_length: 1_048_576,
+                piece_states: vec![PieceState::Requested; 160],
+                files: vec![DownloadFileEntry {
+                    index: 0,
+                    relative_path: format!("{title}.mkv"),
+                    size_bytes: 524_288_000,
+                    downloaded_bytes: 26_214_400,
+                    priority: FilePriority::High,
+                    is_video: true,
+                    parsed_episode: draft.episode_number.map(|n| n as f32),
+                }],
+                trackers: Vec::new(),
+                peers: Vec::new(),
+                speed_history: Vec::new(),
+                stream_url: None,
+                error_message: None,
+                created_at_unix: 1_760_900_000 + seq,
+            }
+        };
+
+        let task_id = snapshot.id.clone();
+        let task_name = snapshot.name.clone();
+        self.catalog.downloads.insert(0, snapshot);
+        self.selected_download_id = Some(task_id);
+        self.new_download_dialog_open = false;
+        self.new_download_draft.uri.clear();
+        self.new_download_draft.title_hint.clear();
+        self.push_toast(
+            "已加入纯 Rust 缓存队列",
+            Some(task_name),
+            ToastSeverity::Success,
+        );
+    }
+
+    pub(crate) fn batch_cache_unwatched(&mut self, subject_id: SubjectId) {
+        let Some(subject) = self.subject(subject_id).cloned() else {
+            return;
+        };
+        let unwatched: Vec<EpisodeInfo> = subject
+            .episodes
+            .iter()
+            .filter(|e| e.status == EpisodeStatus::Unwatched)
+            .cloned()
+            .collect();
+        if unwatched.is_empty() {
+            self.push_toast(
+                format!("《{}》没有待缓存的未看集", subject.display_title()),
+                None,
+                ToastSeverity::Info,
+            );
+            return;
+        }
+        let count = unwatched.len();
+        if self.services.is_live_runtime() {
+            let episodes: Vec<(u64, f32)> = unwatched.iter().map(|e| (e.id, e.number)).collect();
+            if self.services.submit_cache_episodes(
+                subject.id,
+                subject.display_title().to_owned(),
+                episodes,
+                StorageIntent::PermanentLibrary,
+                PathBuf::from(&self.settings.download.permanent_library_dir),
+            ) {
+                self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                self.push_toast(
+                    format!(
+                        "正在为《{}》检索真实资源（{count} 集）",
+                        subject.display_title()
+                    ),
+                    Some("将自动从 Mikan / DMHY 匹配并加入缓存队列".into()),
+                    ToastSeverity::Info,
+                );
+            } else {
+                self.push_toast(
+                    "无法发起批量缓存",
+                    Some("当前无可用后台下载服务".into()),
+                    ToastSeverity::Warning,
+                );
+            }
+            return;
+        }
+        for ep in &unwatched {
+            let ep_num = ep.number.round() as u32;
+            self.enqueue_download(NewDownloadDraft {
+                uri: format!("magnet:?xt=urn:btih:{:016x}{:024x}", subject.id, ep.id),
+                title_hint: format!(
+                    "[LoliHouse] {} - {:02} [1080p HEVC]",
+                    subject.display_title(),
+                    ep_num
+                ),
+                subject_id: Some(subject.id),
+                episode_number: Some(ep_num),
+                intent: StorageIntent::PermanentLibrary,
+                start_paused: false,
+            });
+            let _ = self.mutate_episode_status(subject_id, ep.id, EpisodeStatus::Downloading);
+        }
+        self.push_toast(
+            format!(
+                "已为《{}》批量加入 {count} 集缓存任务",
+                subject.display_title()
+            ),
+            Some("完成后将自动创建 Windows NTFS 硬链接".into()),
+            ToastSeverity::Success,
+        );
+    }
+
+    pub(crate) fn execute_command(&mut self, cmd_id: &str) {
+        if let Some(id_str) = cmd_id.strip_prefix("subject:")
+            && let Ok(subject_id) = id_str.parse::<SubjectId>()
+        {
+            self.dispatch(AppAction::OpenAnimeDetail(subject_id));
+            return;
+        }
+        if let Some(query) = cmd_id.strip_prefix("search_bangumi:") {
+            self.dispatch(AppAction::SearchBangumi(query.to_owned()));
+            return;
+        }
+        match cmd_id {
+            "route:tracking" => self.dispatch(AppAction::Navigate(Route::Tracking)),
+            "route:schedule" => self.dispatch(AppAction::Navigate(Route::Schedule)),
+            "route:discover" => self.dispatch(AppAction::Navigate(Route::Discover)),
+            "route:cache" => self.dispatch(AppAction::Navigate(Route::Cache)),
+            "route:library" => self.dispatch(AppAction::Navigate(Route::Library)),
+            "route:settings" => self.dispatch(AppAction::Navigate(Route::Settings)),
+            "action:bangumi_account" => self.dispatch(AppAction::OpenBangumiAccountDialog),
+            "action:sync_bangumi" => self.dispatch(AppAction::SyncBangumiCollections),
+            "action:new_download" => self.dispatch(AppAction::OpenNewDownloadDialog(None)),
+            "action:add_library_dir" => {
+                self.dispatch(AppAction::Navigate(Route::Library));
+                self.dispatch(AppAction::OpenAddLibraryDialog);
+            }
+            "action:pause_all" => self.dispatch(AppAction::PauseAllDownloads),
+            "action:resume_all" => self.dispatch(AppAction::ResumeAllDownloads),
+            "action:toggle_theme" => {
+                let next = match self.settings.theme {
+                    ThemePreference::Light => ThemePreference::Dark,
+                    ThemePreference::Dark | ThemePreference::System => ThemePreference::Light,
+                };
+                self.dispatch(AppAction::SetTheme(next));
+            }
+            "action:mark_watched" => self.dispatch(AppAction::MarkCurrentEpisodeWatched),
+            "action:toggle_page_fullscreen" => self.dispatch(AppAction::TogglePageFullscreen),
+            "action:toggle_monitor_fullscreen" => self.dispatch(AppAction::ToggleMonitorFullscreen),
+            "action:toggle_pip" => self.dispatch(AppAction::TogglePip),
+            "action:cycle_vsr" => self.dispatch(AppAction::CycleSuperResolution),
+            "action:cycle_hdr" => self.dispatch(AppAction::CycleHdrMode),
+            _ => {}
+        }
+    }
+
+    /// Appends a transient toast notification (retaining the latest 6 entries).
+    pub fn push_toast(
+        &mut self,
+        title: impl Into<String>,
+        detail: Option<String>,
+        severity: ToastSeverity,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(ToastMessage {
+            id,
+            title: title.into(),
+            detail,
+            severity,
+        });
+        if self.toasts.len() > 6 {
+            let overflow = self.toasts.len() - 6;
+            self.toasts.drain(0..overflow);
+        }
+    }
+
+    pub(crate) fn update_download_dir(&mut self, is_stream_cache: bool, raw_path: &str) {
+        let trimmed = raw_path.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            self.push_toast("目录路径不能为空", None, ToastSeverity::Warning);
+            return;
+        }
+        let target = PathBuf::from(trimmed);
+        if let Err(err) = std::fs::create_dir_all(&target) {
+            self.push_toast(
+                "无法创建或访问所选目录",
+                Some(format!("{trimmed}（{err}）")),
+                ToastSeverity::Error,
+            );
+            return;
+        }
+        let normalized = target.to_string_lossy().into_owned();
+        if is_stream_cache {
+            self.settings.download.stream_cache_dir = normalized.clone();
+            self.apply_storage_domain_change("已更新临时流缓存目录", normalized);
+        } else {
+            self.settings.download.permanent_library_dir = normalized.clone();
+            self.apply_storage_domain_change("已更新永久媒体库目录", normalized);
+        }
+    }
+
+    pub(crate) fn apply_storage_domain_change(&mut self, toast_title: &str, detail: String) {
+        self.services.on_storage_domains_changed(
+            &self.settings.download.stream_cache_dir,
+            &self.settings.download.permanent_library_dir,
+            self.settings.download.stream_cache_quota_gib,
+        );
+        if self.services.is_live_runtime() {
+            self.free_disk_bytes = available_disk_space_bytes(Path::new(
+                &self.settings.download.permanent_library_dir,
+            ))
+            .or_else(|| {
+                available_disk_space_bytes(Path::new(&self.settings.download.stream_cache_dir))
+            })
+            .unwrap_or(0);
+            self.free_disk_gib = self.free_disk_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+        }
+        match save_settings(&self.paths, &self.settings) {
+            Ok(()) => {
+                self.push_toast(toast_title, Some(detail), ToastSeverity::Success);
+            }
+            Err(err) => {
+                self.push_toast(
+                    "已更新当前运行目录，但保存设置失败",
+                    Some(err.to_string()),
+                    ToastSeverity::Warning,
+                );
+            }
+        }
+        self.request_local_library_rescan(false);
+    }
+
+    pub(crate) fn apply_proxy_change(&mut self) {
+        let _ = save_settings(&self.paths, &self.settings);
+        self.services.on_proxy_changed(&self.settings.proxy);
+        if self.services.is_live_runtime() && !self.bangumi_hydrated && !self.bangumi_hydrating {
+            self.bangumi_hydration_error = None;
+            self.hydration_retry_requested = true;
+            self.cover_retry_requested = true;
+        }
+    }
+
+    pub fn take_pending_system_notifications(&mut self) -> Vec<PendingSystemNotification> {
+        std::mem::take(&mut self.pending_system_notifications)
+    }
+
+    /// Returns `true` when an RSS auto-follow rule exists for `subject_id`.
+    #[must_use]
+    pub fn has_rss_rule_for_subject(&self, subject_id: SubjectId) -> bool {
+        self.rss_store.rules.iter().any(|r| {
+            matches!(
+                r.kind,
+                RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id
+            )
+        })
+    }
+
+    pub(crate) fn load_rss_store(&mut self) {
+        if let Ok(Some(env)) = load_json_versioned::<RssSubscriptionStore>(
+            &self.paths.rss_state_file(),
+            RSS_STORE_SCHEMA_VERSION,
+        ) {
+            self.rss_store = env.payload;
+        }
+    }
+
+    pub(crate) fn save_rss_store(&self) {
+        if self.paths.ensure_dirs().is_ok() {
+            let _ = save_json_atomic(
+                &self.paths.rss_state_file(),
+                RSS_STORE_SCHEMA_VERSION,
+                &self.rss_store,
+            );
+        }
+    }
+
+    pub(crate) fn push_system_notification_with_context(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        subject_id: Option<SubjectId>,
+        target_route: Option<Route>,
+    ) {
+        if self.rss_store.windows_notifications_enabled {
+            self.pending_system_notifications
+                .push(PendingSystemNotification {
+                    title: title.into(),
+                    body: body.into(),
+                    subject_id,
+                    target_route,
+                    cover_path: None,
+                });
+        }
+    }
+
+    pub(crate) fn notify_completed_rss_downloads(&mut self) {
+        let mut newly_completed: Vec<(String, String, bool, Option<SubjectId>)> = Vec::new();
+        for task in &self.catalog.downloads {
+            if !matches!(
+                task.state,
+                DownloadState::Completed | DownloadState::Seeding
+            ) {
+                continue;
+            }
+            if task.source_uri.is_empty()
+                || self.notified_rss_complete_uris.contains(&task.source_uri)
+            {
+                continue;
+            }
+            if self
+                .rss_store
+                .seen_episodes
+                .iter()
+                .any(|s| s.magnet_or_url == task.source_uri)
+            {
+                newly_completed.push((
+                    task.source_uri.clone(),
+                    task.name.clone(),
+                    task.hardlink_target.is_some(),
+                    task.subject_id,
+                ));
+            }
+        }
+        for (uri, name, hardlinked, subject_id) in newly_completed {
+            self.notified_rss_complete_uris.insert(uri);
+            let detail = if hardlinked {
+                format!("{name} 已完成下载并硬链接入永久媒体库")
+            } else {
+                format!("{name} 已完成下载")
+            };
+            self.push_toast(
+                "RSS 新番下载完成",
+                Some(detail.clone()),
+                ToastSeverity::Success,
+            );
+            let route = subject_id.map(Route::Detail).or(Some(Route::Cache));
+            self.push_system_notification_with_context(
+                "Anineko · 新番下载完成",
+                detail,
+                subject_id,
+                route,
+            );
+        }
+    }
+
+    pub(crate) fn trigger_rss_poll_now(&mut self, notify_if_unavailable: bool) {
+        let enabled_rules: Vec<RssSubscriptionRule> = self
+            .rss_store
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .cloned()
+            .collect();
+        if enabled_rules.is_empty() {
+            if notify_if_unavailable {
+                self.push_toast("暂无启用的 RSS 追新规则", None, ToastSeverity::Info);
+            }
+            return;
+        }
+        self.last_rss_poll_at = Some(Instant::now());
+        if self.services.submit_rss_poll(
+            enabled_rules,
+            self.rss_store.seen_episodes.clone(),
+            self.settings.clone(),
+        ) {
+            self.rss_poll_busy = true;
+            self.rss_poll_manual = notify_if_unavailable;
+            if notify_if_unavailable {
+                self.push_toast("正在后台检查 RSS 更新…", None, ToastSeverity::Info);
+            }
+        } else if notify_if_unavailable {
+            self.push_toast(
+                "当前运行于离线预览模式",
+                Some("后台 RSS 轮询仅在在线模式发起网络请求".into()),
+                ToastSeverity::Info,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_rss_poll_results(&mut self, results: Vec<RssPollResult>) -> bool {
+        self.apply_rss_poll_results_with_mode(results, true)
+    }
+
+    pub(crate) fn apply_rss_poll_results_with_mode(
+        &mut self,
+        results: Vec<RssPollResult>,
+        notify_on_error: bool,
+    ) -> bool {
+        let mut any_changed = false;
+        let mut total_hits = 0usize;
+
+        for res in results {
+            let Some(rule) = self
+                .rss_store
+                .rules
+                .iter_mut()
+                .find(|r| r.id == res.rule_id)
+            else {
+                continue;
+            };
+            rule.last_checked_unix = Some(res.checked_at_unix);
+            let rule_name = rule.name.clone();
+            let rule_action = rule.action;
+            any_changed = true;
+
+            if let Some(err) = res.error
+                && res.matched.is_empty()
+            {
+                if notify_on_error {
+                    self.push_toast(
+                        format!("RSS 检查失败：{rule_name}"),
+                        Some(err),
+                        ToastSeverity::Warning,
+                    );
+                }
+                continue;
+            }
+
+            for hit in res.matched {
+                total_hits += 1;
+                let washout = matches!(hit.decision, RssMatchDecision::UpgradeWashout { .. });
+                let ep_text = hit
+                    .episode_number
+                    .map(|e| format!("第 {} 话", format_ep(e)))
+                    .unwrap_or_else(|| hit.item.title.clone());
+                let action_suffix = match (rule_action, washout) {
+                    (RssRuleAction::AutoDownload, true) => "（发现洗版升级，已自动入库下载）",
+                    (RssRuleAction::AutoDownload, false) => "（已自动加入下载队列）",
+                    (RssRuleAction::NotifyOnly, true) => "（发现更佳洗版资源）",
+                    (RssRuleAction::NotifyOnly, false) => "（新番更新提醒）",
+                };
+                let toast_title = format!("RSS 追新 · {rule_name}");
+                let toast_body = format!("{ep_text} · {}{action_suffix}", hit.item.title);
+                self.push_toast(
+                    toast_title.clone(),
+                    Some(toast_body.clone()),
+                    ToastSeverity::Success,
+                );
+                self.push_system_notification_with_context(
+                    toast_title,
+                    toast_body,
+                    hit.subject_id,
+                    hit.subject_id.map(Route::Detail).or(Some(Route::Cache)),
+                );
+
+                let mut dl_id_str = None;
+                if rule_action == RssRuleAction::AutoDownload
+                    && !self
+                        .catalog
+                        .downloads
+                        .iter()
+                        .any(|t| t.source_uri == hit.item.uri)
+                {
+                    let draft = NewDownloadDraft {
+                        uri: hit.item.uri.clone(),
+                        title_hint: hit.item.title.clone(),
+                        subject_id: hit.subject_id,
+                        episode_number: hit.episode_number.map(|e| e.max(0.0).round() as u32),
+                        intent: StorageIntent::PermanentLibrary,
+                        start_paused: false,
+                    };
+                    self.enqueue_download(draft);
+                    dl_id_str = self
+                        .catalog
+                        .downloads
+                        .iter()
+                        .find(|t| t.source_uri == hit.item.uri)
+                        .map(|t| t.id.as_str().to_owned());
+                }
+
+                self.rss_store.seen_episodes.insert(
+                    0,
+                    RssSeenEpisodeRecord {
+                        rule_id: hit.rule_id,
+                        subject_id: hit.subject_id,
+                        episode_key: hit.episode_key,
+                        title: hit.item.title,
+                        magnet_or_url: hit.item.uri,
+                        revision: hit.revision,
+                        score: hit.score,
+                        matched_at_unix: res.checked_at_unix,
+                        download_id: dl_id_str,
+                    },
+                );
+            }
+        }
+
+        if any_changed {
+            self.rss_store.seen_episodes.truncate(MAX_RSS_SEEN_ITEMS);
+            self.save_rss_store();
+        }
+        total_hits > 0 || any_changed
+    }
+
+    pub(crate) fn load_source_memory(&mut self) {
+        let path = self.paths.source_memory_file();
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<SourceMemoryStore>(&raw)
+        {
+            self.source_memory = parsed;
+        }
+    }
+
+    pub(crate) fn save_source_memory(&self) {
+        let path = self.paths.source_memory_file();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.source_memory) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+}

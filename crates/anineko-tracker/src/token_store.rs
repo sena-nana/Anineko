@@ -26,6 +26,12 @@ pub struct StoredToken {
     pub refresh_token: Option<String>,
     pub expires_at_unix: Option<u64>,
     pub username: Option<String>,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
+    #[serde(default)]
+    pub oauth_redirect_uri: Option<String>,
 }
 
 impl StoredToken {
@@ -37,6 +43,9 @@ impl StoredToken {
             refresh_token: None,
             expires_at_unix: None,
             username: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
         }
     }
 

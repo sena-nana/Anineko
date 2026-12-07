@@ -10,8 +10,8 @@ use crate::enhancement::{
     push_sdr_tonemap_options,
 };
 use crate::ffi::{
-    self, MpvEventEndFile, MpvNode, MpvOpenGlFbo, MpvOpenGlInitParams, MpvRenderFrameInfo,
-    MpvRenderParam, end_file_reason, event_id, format, render_param,
+    self, MpvEventEndFile, MpvNode, MpvNodeList, MpvNodeValue, MpvOpenGlFbo, MpvOpenGlInitParams,
+    MpvRenderFrameInfo, MpvRenderParam, end_file_reason, event_id, format, render_param,
 };
 use crate::{MediaChapter, MediaError, MediaTrack, TrackKind};
 
@@ -415,6 +415,148 @@ impl MpvSession {
             .unwrap_or_default();
         set_mpv_property_string(api, self.mpv, "http-proxy", &sanitized)
             .map_err(MediaError::CommandFailed)
+    }
+
+    pub fn set_subtitle_delay(&mut self, secs: f64) -> Result<(), MediaError> {
+        if !secs.is_finite() {
+            return Err(MediaError::CommandFailed(
+                "subtitle delay must be finite".into(),
+            ));
+        }
+        self.set_double("sub-delay", secs.clamp(-60.0, 60.0))
+    }
+
+    pub fn set_subtitle_scale(&mut self, scale: f64) -> Result<(), MediaError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(MediaError::CommandFailed(
+                "subtitle scale must be positive".into(),
+            ));
+        }
+        self.set_double("sub-scale", scale.clamp(0.3, 3.0))
+    }
+
+    pub fn set_aspect_ratio(
+        &mut self,
+        aspect_override: &str,
+        keepaspect: bool,
+    ) -> Result<(), MediaError> {
+        if let Some(api) = self.api()
+            && !self.dead
+        {
+            set_mpv_property_string(api, self.mpv, "video-aspect-override", aspect_override)
+                .map_err(MediaError::CommandFailed)?;
+        }
+        self.set_flag("keepaspect", keepaspect)
+    }
+
+    pub fn take_screenshot(&mut self, output_path: &std::path::Path) -> Result<(), MediaError> {
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let path_str = output_path.to_string_lossy();
+        self.command(&["screenshot-to-file", path_str.as_ref(), "subtitles"])
+    }
+
+    pub fn set_ass_overlay(
+        &mut self,
+        id: i64,
+        res_x: i64,
+        res_y: i64,
+        ass_events: &str,
+    ) -> Result<(), MediaError> {
+        self.send_osd_overlay(id, "ass-events", ass_events, Some((res_x, res_y)))
+    }
+
+    pub fn clear_ass_overlay(&mut self, id: i64) -> Result<(), MediaError> {
+        self.send_osd_overlay(id, "none", "", None)
+    }
+
+    fn send_osd_overlay(
+        &mut self,
+        id: i64,
+        fmt_name: &str,
+        data: &str,
+        res: Option<(i64, i64)>,
+    ) -> Result<(), MediaError> {
+        if self.dead {
+            return Ok(());
+        }
+        let Some(api) = self.api() else {
+            return Err(MediaError::BackendUnavailable("libmpv unavailable".into()));
+        };
+        let sanitized_data = data.replace('\0', " ");
+        let c_fmt_val = CString::new(fmt_name)
+            .map_err(|_| MediaError::CommandFailed("format contains NUL".into()))?;
+        let c_data_val = CString::new(sanitized_data)
+            .map_err(|_| MediaError::CommandFailed("overlay data contains NUL".into()))?;
+
+        let mut key_ptrs: Vec<*mut c_char> = vec![
+            c"name".as_ptr().cast_mut(),
+            c"id".as_ptr().cast_mut(),
+            c"format".as_ptr().cast_mut(),
+            c"data".as_ptr().cast_mut(),
+        ];
+        let mut values: Vec<MpvNode> = vec![
+            MpvNode {
+                u: MpvNodeValue {
+                    string: c"osd-overlay".as_ptr().cast_mut(),
+                },
+                format: format::STRING,
+            },
+            MpvNode {
+                u: MpvNodeValue { int64: id },
+                format: format::INT64,
+            },
+            MpvNode {
+                u: MpvNodeValue {
+                    string: c_fmt_val.as_ptr().cast_mut(),
+                },
+                format: format::STRING,
+            },
+            MpvNode {
+                u: MpvNodeValue {
+                    string: c_data_val.as_ptr().cast_mut(),
+                },
+                format: format::STRING,
+            },
+        ];
+        if let Some((rx, ry)) = res {
+            key_ptrs.push(c"res_x".as_ptr().cast_mut());
+            values.push(MpvNode {
+                u: MpvNodeValue { int64: rx.max(320) },
+                format: format::INT64,
+            });
+            key_ptrs.push(c"res_y".as_ptr().cast_mut());
+            values.push(MpvNode {
+                u: MpvNodeValue { int64: ry.max(180) },
+                format: format::INT64,
+            });
+        }
+
+        let mut map_list = MpvNodeList {
+            num: values.len() as c_int,
+            values: values.as_mut_ptr(),
+            keys: key_ptrs.as_mut_ptr(),
+        };
+        let mut args = MpvNode {
+            u: MpvNodeValue {
+                list: &mut map_list as *mut MpvNodeList,
+            },
+            format: format::NODE_MAP,
+        };
+        let mut result = OwnedMpvNode::new(api);
+        // SAFETY: all keys, values, CStrings, and `map_list` outlive the synchronous FFI call.
+        let code = unsafe { (api.command_node)(self.mpv, &mut args, &mut result.node) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(MediaError::CommandFailed(format!(
+                "osd-overlay failed: {}",
+                ffi::error_message(code)
+            )))
+        }
     }
 
     pub fn add_external_subtitle(&mut self, path_or_url: &str) -> Result<i64, MediaError> {

@@ -94,11 +94,15 @@ pub(crate) enum UiMsg {
     PickPermanentLibraryDir,
     PickSourceJsonFile,
     PickExternalSubtitle,
+    PickLocalDanmakuFile,
+    PickCustomLibmpvDll,
+    OpenLibmpvRuntimeDir,
     OpenLocalPath(String),
     OpenExternalUrl(String),
     RemoveToast { id: u64, entity: Entity<Toast> },
     CoversReady,
     SyncWatchOverlay,
+    ProcessSystemEvents,
 }
 
 use nana_ui::runtime::Entity;
@@ -149,9 +153,7 @@ pub(crate) fn poster_title_hit_button(accessible_name: impl Into<String>) -> But
 
 /// Builds the shared 2:3 poster art frame (`aspect_ratio(2 / 3)`, `Lg` Superellipse corners)
 /// with GPU compositor hover scale (`1.03×`), elevated shadow, and z-lift.
-pub(crate) fn poster_art_frame(
-    build_children: impl FnOnce(&mut view::Children),
-) -> view::AnyView {
+pub(crate) fn poster_art_frame(build_children: impl FnOnce(&mut view::Children)) -> view::AnyView {
     view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
@@ -239,7 +241,10 @@ pub(crate) fn poster_tile(
 
     let corner_left_label = if show_tracking_badge {
         if subject.total_episodes > 0 {
-            Some(format!("{}/{}", subject.watched_episodes, subject.total_episodes))
+            Some(format!(
+                "{}/{}",
+                subject.watched_episodes, subject.total_episodes
+            ))
         } else if subject.watched_episodes > 0 {
             Some(format!("{} 话", subject.watched_episodes))
         } else {
@@ -285,15 +290,13 @@ pub(crate) fn poster_tile(
                 Some(1),
             );
             Arc::make_mut(&mut score_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-            let score_stack = Stack::row(0.0)
-                .gap_step(SpacingStep::Xxs)
-                .with_layout(|l| {
-                    l.position = PositionSpec::Absolute;
-                    l.offset_bottom = Some(LengthSpec::Px(8.0));
-                    l.offset_right = Some(LengthSpec::Px(10.0));
-                    l.align_items = AlignSpec::Center;
-                    l.pointer_events = Some(PointerEventsSpec::None);
-                });
+            let score_stack = Stack::row(0.0).gap_step(SpacingStep::Xxs).with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_bottom = Some(LengthSpec::Px(8.0));
+                l.offset_right = Some(LengthSpec::Px(10.0));
+                l.align_items = AlignSpec::Center;
+                l.pointer_events = Some(PointerEventsSpec::None);
+            });
             box_el.add(
                 view::widget(score_stack)
                     .children((view::widget(star_icon), view::widget(score_text))),
@@ -480,14 +483,10 @@ pub(crate) fn hero_banner_card(
     }
     let meta_str = meta_parts.join(" · ");
 
-    let top_meta_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
+    let top_meta_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
     .with(|r| {
         r.add(eyebrow_pill);
         if !meta_str.is_empty() {
@@ -519,14 +518,10 @@ pub(crate) fn hero_banner_card(
         Some(2),
     ));
 
-    let cta_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = nana_ui::runtime::FlexWrap::Wrap;
-            }),
-    )
+    let cta_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = nana_ui::runtime::FlexWrap::Wrap;
+    }))
     .children(actions);
 
     let info_col = view::widget(
@@ -583,24 +578,19 @@ pub(crate) fn hero_banner_card(
         .children((poster_box, info_col))
         .into_any()
     } else {
-        view::widget(
-            Stack::row(0.0)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::End;
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.flex_grow = Some(1.0);
-                }),
-        )
+        view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
+            l.align_items = AlignSpec::End;
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.flex_grow = Some(1.0);
+        }))
         .children((info_col,))
         .into_any()
     };
 
     let mut header_bar = Vec::new();
     let has_top_right = top_right.is_some();
-    header_bar.push(
-        view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))).into_any(),
-    );
+    header_bar
+        .push(view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))).into_any());
     if let Some(tr) = top_right {
         header_bar.push(tr);
     }
@@ -623,15 +613,11 @@ pub(crate) fn hero_banner_card(
         let mut top_slot_children: Vec<view::AnyView> = vec![titlebar_clearance()];
         if has_top_right {
             top_slot_children.push(
-                view::widget(
-                    Stack::row(0.0)
-                        .width(LengthSpec::Fill)
-                        .with_layout(|l| {
-                            l.align_items = AlignSpec::Center;
-                            l.justify_content = JustifySpec::End;
-                            l.flex_shrink = Some(0.0);
-                        }),
-                )
+                view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::End;
+                    l.flex_shrink = Some(0.0);
+                }))
                 .children(header_bar)
                 .into_any(),
             );
@@ -682,31 +668,31 @@ pub(crate) fn hero_carousel_dots(
     active_idx: usize,
     make_action: impl Fn(usize) -> AppAction + Copy + Send + 'static,
 ) -> view::AnyView {
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-            }),
-    )
+    view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+    }))
     .with(|r| {
         for i in 0..len {
             let active = i == active_idx;
             let w = if active { 22.0 } else { 7.0 };
-            let hit = overlay_hit_button(format!("切换到第 {} 项", i + 1), Some(RadiusTier::Full), move |s| {
-                s.interaction.hovered.background = Some(SemanticColorRole::OnMedia);
-                let l = Arc::make_mut(&mut s.layout);
-                l.width = Some(LengthSpec::Px(w));
-                l.height = Some(LengthSpec::Px(6.0));
-                l.min_width = Some(LengthSpec::Px(w));
-                l.min_height = Some(LengthSpec::Px(6.0));
-                l.max_height = Some(LengthSpec::Px(6.0));
-                l.padding_top = Some(LengthSpec::Px(0.0));
-                l.padding_bottom = Some(LengthSpec::Px(0.0));
-                l.padding_left = Some(LengthSpec::Px(0.0));
-                l.padding_right = Some(LengthSpec::Px(0.0));
-                l.theme.min_height = None;
-            });
+            let hit = overlay_hit_button(
+                format!("切换到第 {} 项", i + 1),
+                Some(RadiusTier::Full),
+                move |s| {
+                    s.interaction.hovered.background = Some(SemanticColorRole::OnMedia);
+                    let l = Arc::make_mut(&mut s.layout);
+                    l.width = Some(LengthSpec::Px(w));
+                    l.height = Some(LengthSpec::Px(6.0));
+                    l.min_width = Some(LengthSpec::Px(w));
+                    l.min_height = Some(LengthSpec::Px(6.0));
+                    l.max_height = Some(LengthSpec::Px(6.0));
+                    l.padding_top = Some(LengthSpec::Px(0.0));
+                    l.padding_bottom = Some(LengthSpec::Px(0.0));
+                    l.padding_left = Some(LengthSpec::Px(0.0));
+                    l.padding_right = Some(LengthSpec::Px(0.0));
+                    l.theme.min_height = None;
+                },
+            );
             let dot = view::widget(
                 Stack::row(0.0)
                     .radius(RadiusTier::Full)

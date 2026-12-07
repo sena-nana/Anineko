@@ -359,6 +359,9 @@ impl OAuthTokenResponse {
             refresh_token,
             expires_at_unix,
             username: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
         })
     }
 }
@@ -374,6 +377,8 @@ pub struct CollectionUpdateRequest {
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub private: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 
 impl CollectionUpdateRequest {
@@ -384,6 +389,23 @@ impl CollectionUpdateRequest {
             rate: None,
             comment: None,
             private: None,
+            tags: None,
+        }
+    }
+
+    #[must_use]
+    pub fn review(
+        status: CollectionStatus,
+        rate: Option<u8>,
+        comment: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            collection_type: status.bangumi_type_id(),
+            rate: rate.map(|r| r.clamp(0, 10)),
+            comment,
+            private: None,
+            tags,
         }
     }
 }
@@ -1646,6 +1668,9 @@ impl RawSubject {
             tags: tag_names,
             images,
             collection: None,
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: Vec::new(),
         }
     }
@@ -1719,6 +1744,12 @@ struct RawUserCollection {
     #[serde(default)]
     ep_status: u32,
     #[serde(default)]
+    rate: u8,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
     subject: Option<RawSubject>,
 }
 
@@ -1745,12 +1776,18 @@ impl RawUserCollection {
                 tags: Vec::new(),
                 images: SubjectImages::default(),
                 collection: Some(status),
+                user_rate: None,
+                user_comment: None,
+                user_tags: Vec::new(),
                 episodes: Vec::new(),
             },
         };
         subject.id = self.subject_id;
         subject.collection = Some(status);
         subject.watched_episodes = self.ep_status;
+        subject.user_rate = (self.rate > 0).then_some(self.rate);
+        subject.user_comment = self.comment.filter(|c| !c.trim().is_empty());
+        subject.user_tags = self.tags;
         if subject.aired_episodes < self.ep_status {
             subject.aired_episodes = self.ep_status;
         }

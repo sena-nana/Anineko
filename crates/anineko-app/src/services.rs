@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anineko_core::{
-    AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
-    DownloadTaskSnapshot, EpisodeStatus, FilePriority, LibraryEntry, LocalMediaItem,
-    MediaSourceItem, NetworkProxySettings, PlayerSettings, RssSeenEpisodeRecord,
+    AppSettings, AspectRatioMode, BangumiAccountConfig, BangumiSubject, CollectionStatus,
+    DanmakuComment, DownloadId, DownloadTaskSnapshot, EpisodeStatus, FilePriority, LibraryEntry,
+    LocalMediaItem, MediaSourceItem, NetworkProxySettings, PlayerSettings, RssSeenEpisodeRecord,
     RssSubscriptionRule, ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
@@ -28,6 +28,7 @@ pub enum DiscoverQueryTarget {
     Season,
     Index,
     FeaturedGenre,
+    CommandPaletteSearch,
 }
 
 /// Asynchronous Bangumi catalog query dispatched off the UI thread.
@@ -37,6 +38,7 @@ pub struct DiscoverQueryRequest {
     pub target: DiscoverQueryTarget,
     pub request: SearchSubjectsRequest,
     pub limit: usize,
+    pub offset: usize,
 }
 
 /// Completed asynchronous Bangumi catalog query returned to [`crate::AninekoApp`].
@@ -44,12 +46,16 @@ pub struct DiscoverQueryRequest {
 pub struct DiscoverQueryResponse {
     pub request_id: u64,
     pub target: DiscoverQueryTarget,
+    pub offset: usize,
     pub items: Vec<BangumiSubject>,
+    pub has_more: bool,
+    pub error: Option<String>,
 }
 
 /// Asynchronous Bangumi account authentication and collection sync event delivered
 /// off the UI thread and polled via [`AppServiceHooks::poll_bangumi_events`].
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum BangumiAsyncEvent {
     /// Startup check found no saved token in the OS credential store.
     SessionMissing,
@@ -77,6 +83,11 @@ pub enum BangumiAsyncEvent {
     },
     /// Full subject detail (including real per-episode watched state) was refreshed.
     SubjectDetailRefreshed(BangumiSubject),
+    /// Subject detail refresh failed over the network.
+    SubjectDetailFailed {
+        subject_id: SubjectId,
+        message: String,
+    },
     /// A live Bangumi write or sync operation failed.
     SyncError { operation: String, message: String },
 }
@@ -157,6 +168,19 @@ pub struct RssPollResult {
 pub struct PendingSystemNotification {
     pub title: String,
     pub body: String,
+    pub subject_id: Option<SubjectId>,
+    pub target_route: Option<crate::Route>,
+    pub cover_path: Option<String>,
+}
+
+/// Runtime availability and active backend metadata for the `libmpv` player engine.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayerRuntimeInfo {
+    pub initialized: bool,
+    pub available: bool,
+    pub dll_path: Option<String>,
+    pub backend_label: String,
+    pub unavailable_reason: Option<String>,
 }
 
 /// Asynchronous OP/ED skip segment query result returned off the UI thread.
@@ -165,6 +189,31 @@ pub struct SkipSegmentsResponse {
     pub subject_id: SubjectId,
     pub episode_number: f32,
     pub segments: Vec<SkipSegment>,
+}
+
+/// Request parameters for fetching episode danmaku (DandanPlay API / local hash).
+#[derive(Debug, Clone)]
+pub struct DanmakuFetchRequest {
+    pub subject_id: SubjectId,
+    pub episode_id: u64,
+    pub anime_title: String,
+    pub episode_title: String,
+    pub episode_number: f32,
+    pub file_path: Option<PathBuf>,
+    pub base_url: String,
+    pub app_id: Option<String>,
+    pub app_secret: Option<String>,
+    pub with_related: bool,
+}
+
+/// Asynchronous danmaku fetch result returned off the UI thread.
+#[derive(Debug, Clone)]
+pub struct DanmakuFetchResult {
+    pub subject_id: SubjectId,
+    pub episode_id: u64,
+    pub comments: Vec<DanmakuComment>,
+    pub source_label: String,
+    pub error: Option<String>,
 }
 
 /// Cached Bangumi account, subject catalog, and airing schedule loaded from disk at startup.
@@ -251,6 +300,17 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Syncs a Bangumi 5-state collection update.
     fn on_collection_updated(&self, _subject_id: u64, _status: CollectionStatus) {}
+
+    /// Syncs Bangumi 1-10 rating, short comment, and user tags.
+    fn on_subject_review_updated(
+        &self,
+        _subject_id: u64,
+        _status: CollectionStatus,
+        _rate: Option<u8>,
+        _comment: Option<String>,
+        _tags: Vec<String>,
+    ) {
+    }
 
     /// Syncs a Bangumi episode check-in mutation.
     fn on_episode_status_updated(
@@ -436,6 +496,9 @@ pub trait AppServiceHooks: Send + Sync {
         false
     }
 
+    /// Stops any active local HTTP Byte-Range stream pump associated with `id`.
+    fn on_stop_streaming(&self, _id: &DownloadId) {}
+
     /// Non-blocking drain of completed asynchronous download enqueue & stream-start events.
     fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
         Vec::new()
@@ -480,6 +543,19 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Updates global download speed limit mode.
     fn on_speed_limit_changed(&self, _mode: SpeedLimitMode) {}
+
+    /// Updates complete download speed limit mode, manual rates, and scheduled window.
+    fn on_download_speed_settings_changed(&self, settings: &anineko_core::DownloadSettings) {
+        self.on_speed_limit_changed(settings.speed_limit_mode);
+    }
+
+    /// Updates runtime download options (sequential mode, auto hardlink, DHT preference).
+    fn on_download_runtime_options_changed(
+        &self,
+        _settings: &anineko_core::DownloadSettings,
+        _sequential: bool,
+    ) {
+    }
 
     /// Updates runtime download storage domain folders and/or stream cache quota.
     fn on_storage_domains_changed(
@@ -555,6 +631,21 @@ pub trait AppServiceHooks: Send + Sync {
         None
     }
 
+    /// Submits a non-blocking HTTP reachability probe for a configured streaming source.
+    fn submit_source_connectivity_test(
+        &self,
+        _source_id: &str,
+        _url: &str,
+        _proxy: &NetworkProxySettings,
+    ) -> bool {
+        false
+    }
+
+    /// Polls completed per-source connectivity probe results as `(source_id, result)`.
+    fn poll_source_test_results(&self) -> Vec<(String, ProxyTestResult)> {
+        Vec::new()
+    }
+
     /// Updates runtime source ranking preferences (preferred fansub groups / subtitle languages).
     fn on_source_preferences_changed(&self, _settings: &anineko_core::AppSettings) {}
 
@@ -594,6 +685,50 @@ pub trait AppServiceHooks: Send + Sync {
     /// Returns a human-readable reason if the native media player backend (e.g. `libmpv`) is unavailable.
     fn query_player_unavailable_reason(&self) -> Option<String> {
         None
+    }
+
+    /// Queries the live `libmpv` initialization/runtime status snapshot.
+    fn query_player_runtime_info(&self) -> Option<PlayerRuntimeInfo> {
+        None
+    }
+
+    /// Re-probes `libmpv` (using an optional custom DLL path) and reloads the playback backend.
+    fn on_reload_player_runtime(&self, _custom_path: Option<String>) {}
+
+    /// Updates the desired Watch render target pixel dimensions (`width`, `height`).
+    fn on_playback_set_viewport_size(&self, _width: u32, _height: u32) {}
+
+    /// Applies an explicit aspect ratio override / fill mode.
+    fn on_playback_set_aspect_ratio(&self, _mode: AspectRatioMode) {}
+
+    /// Captures a frame screenshot (with subtitles) to `output_path`.
+    fn on_playback_take_screenshot(&self, _output_path: &std::path::Path) -> Result<(), String> {
+        Err("当前模式暂不支持播放器截图".into())
+    }
+
+    /// Adjusts `sub-delay` in seconds.
+    fn on_playback_set_subtitle_delay(&self, _secs: f64) {}
+
+    /// Adjusts `sub-scale` multiplier.
+    fn on_playback_set_subtitle_scale(&self, _scale: f64) {}
+
+    /// Updates the DX12/ANGLE zero-copy backend preference on the media player.
+    fn on_playback_set_dx12_zero_copy(&self, _enabled: bool) {}
+
+    /// Pushes formatted ASS danmaku overlay events to the media player (`osd-overlay`).
+    fn on_playback_set_danmaku_overlay(&self, _res_x: u32, _res_y: u32, _ass_events: String) {}
+
+    /// Clears any active ASS danmaku overlay on the media player.
+    fn on_playback_clear_danmaku_overlay(&self) {}
+
+    /// Submits a non-blocking episode danmaku fetch off the UI thread.
+    fn submit_danmaku_fetch(&self, _request: DanmakuFetchRequest) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed episode danmaku fetch results.
+    fn poll_danmaku_results(&self) -> Vec<DanmakuFetchResult> {
+        Vec::new()
     }
 
     /// Notifies the media playback pump whether the `Route::Watch(_)` video surface is active.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, ContinueWatchingItem, LocalLibraryFilter, Route, TrackingViewMode,
-    format_ep, format_mm_ss,
+    format_ep, format_mm_ss, is_synthetic_local_subject_id,
 };
 use anineko_core::{
     BangumiSubject, CollectionStatus, EpisodeStatus, HomeSectionKind, WatchHistoryEntry,
@@ -25,13 +25,11 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
-use crate::capsule::{
-    CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_card,
-};
+use crate::capsule::{CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_card};
 use crate::design::{
-    ADJUSTMENTS_ICON, CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, CLOCK_ICON,
-    CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON,
-    TRASH_ICON, apply_badge_dark_scrim_style, apply_media_progress_track_style,
+    ADJUSTMENTS_ICON, CALENDAR_ICON, CHECK_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, CLOCK_ICON,
+    CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, TRASH_ICON,
+    apply_badge_dark_scrim_style, apply_media_progress_track_style, ghost_button,
     media_primary_button, media_secondary_button, meta_text, muted_text, overlay_hit_button,
     poster_bottom_scrim, primary_button, secondary_button, section_header, styled_text,
 };
@@ -55,6 +53,10 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
 
     if !hero_visible || heroes.is_empty() {
         section_views.push(build_compact_dashboard_header(app));
+    }
+
+    if let Some(onboarding) = build_onboarding_welcome_card(app) {
+        section_views.push(onboarding);
     }
 
     for sec in &app.settings.home_sections {
@@ -190,6 +192,170 @@ fn build_compact_dashboard_header(app: &AninekoApp) -> view::AnyView {
     )
 }
 
+fn build_onboarding_welcome_card(app: &AninekoApp) -> Option<view::AnyView> {
+    if app.settings.onboarding_completed {
+        return None;
+    }
+
+    let dir_done = !app.settings.user_library_dirs.is_empty();
+    let bangumi_done = app.settings.bangumi.connected;
+    let engine_done = app.player_runtime_info.available || app.enabled_online_source_count() > 0;
+
+    let step_card = |num: &str,
+                     title: &str,
+                     desc: &str,
+                     done: bool,
+                     cta: &str,
+                     action: AppAction|
+     -> view::AnyView {
+        let badge_stack = Stack::row(0.0)
+            .width(LengthSpec::Px(24.0))
+            .height(LengthSpec::Px(24.0))
+            .radius(RadiusTier::Full)
+            .surface(if done {
+                SemanticColorRole::Success
+            } else {
+                SemanticColorRole::Selected
+            })
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::Center;
+                l.flex_shrink = Some(0.0);
+            });
+
+        let badge: view::AnyView = if done {
+            view::widget(badge_stack)
+                .children((view::widget(
+                    nana_ui::runtime::IconGlyph::new(CHECK_ICON)
+                        .size(14.0)
+                        .style(nana_ui::runtime::NodeStyle {
+                            foreground: Some(SemanticColorRole::AccentOnSoft),
+                            ..Default::default()
+                        }),
+                ),))
+                .into_any()
+        } else {
+            view::widget(badge_stack)
+                .children((view::widget(styled_text(
+                    num,
+                    TypeRole::Meta,
+                    TextWeight::Bold,
+                    Some(SemanticColorRole::AccentOnSoft),
+                    Some(1),
+                )),))
+                .into_any()
+        };
+
+        let btn = if done {
+            view::widget(secondary_button("已完成", ControlSize::Small))
+                .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
+        } else {
+            view::widget(primary_button(cta, ControlSize::Small))
+                .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
+        };
+
+        view::widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Sm)
+                .padding_step(SpacingStep::Md, SpacingStep::Md)
+                .radius(RadiusTier::Md)
+                .surface(SemanticColorRole::Surface)
+                .with_layout(|l| {
+                    l.flex_grow = Some(1.0);
+                    l.flex_basis = Some(LengthSpec::Px(0.0));
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                    l.justify_content = JustifySpec::SpaceBetween;
+                }),
+        )
+        .children((
+            view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+            }))
+            .children((
+                badge,
+                view::widget(styled_text(
+                    title,
+                    TypeRole::Body,
+                    TextWeight::Semibold,
+                    None,
+                    Some(1),
+                )),
+            )),
+            view::widget(muted_text(desc)),
+            btn,
+        ))
+        .into_any()
+    };
+
+    let s1 = step_card(
+        "1",
+        "添加本地番剧目录",
+        "扫描电脑上的番剧文件夹，建立只读索引即可离线播放",
+        dir_done,
+        "选择文件夹",
+        AppAction::OpenAddLibraryDialog,
+    );
+    let s2 = step_card(
+        "2",
+        "登录 Bangumi 同步",
+        "可选登录 Bangumi 账号，多端同步追番列表与观看进度",
+        bangumi_done,
+        "连接账号",
+        AppAction::OpenBangumiAccountDialog,
+    );
+    let s3 = step_card(
+        "3",
+        "确认播放内核与源",
+        "查看播放引擎状态，按需添加或订阅在线追番数据源",
+        engine_done,
+        "前往设置",
+        AppAction::Navigate(Route::Settings),
+    );
+
+    let header = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::SpaceBetween;
+            }),
+    )
+    .children((
+        view::widget(Stack::column(0.0).gap_step(SpacingStep::Xxs)).children((
+            view::widget(styled_text(
+                "欢迎使用 Anineko · 快速上手指南",
+                TypeRole::Section,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            view::widget(muted_text(
+                "三步完成初始化配置，所有步骤均可跳过并在设置中随时修改",
+            )),
+        )),
+        view::widget(ghost_button("暂不显示", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AppAction::DismissOnboarding);
+        }),
+    ));
+
+    let steps_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+            }),
+    )
+    .children((s1, s2, s3));
+
+    Some(
+        view::widget(surface_card(SpacingStep::Lg))
+            .children((header, steps_row))
+            .into_any(),
+    )
+}
+
 fn build_hero_section(app: &AninekoApp, heroes: &[&BangumiSubject]) -> view::AnyView {
     if heroes.is_empty() {
         return build_compact_dashboard_header(app);
@@ -211,17 +377,18 @@ fn build_hero_section(app: &AninekoApp, heroes: &[&BangumiSubject]) -> view::Any
         Some(ep) => format!("继续观看 第 {} 话", format_ep(ep.number)),
         None => "立即观看".to_owned(),
     };
-    let play_cta = view::widget(media_primary_button(play_label, ControlSize::Medium).icon(PLAY_ICON))
-        .on_cx::<Activate>(move |_, _, cx| {
-            send_action(
-                cx,
-                AppAction::PlayEpisode {
-                    subject_id,
-                    episode_id: next_ep_id,
-                    source_id: None,
-                },
-            );
-        });
+    let play_cta =
+        view::widget(media_primary_button(play_label, ControlSize::Medium).icon(PLAY_ICON))
+            .on_cx::<Activate>(move |_, _, cx| {
+                send_action(
+                    cx,
+                    AppAction::PlayEpisode {
+                        subject_id,
+                        episode_id: next_ep_id,
+                        source_id: None,
+                    },
+                );
+            });
     let detail_cta = view::widget(media_secondary_button("查看详情", ControlSize::Medium))
         .on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::OpenAnimeDetail(subject_id));
@@ -249,14 +416,10 @@ fn build_hero_section(app: &AninekoApp, heroes: &[&BangumiSubject]) -> view::Any
             })
             .into_any(),
     );
-    let top_right = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let top_right = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children(top_right_items)
     .into_any();
 
@@ -345,7 +508,11 @@ fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Opti
     }
 
     let cols = continue_watching_cols_for_width(content_width);
-    let cards: Vec<view::AnyView> = items.iter().take(cols).map(continue_watching_card).collect();
+    let cards: Vec<view::AnyView> = items
+        .iter()
+        .take(cols)
+        .map(continue_watching_card)
+        .collect();
     let missing = cols.saturating_sub(cards.len());
     let row = view::widget(
         Stack::row(0.0)
@@ -365,10 +532,8 @@ fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Opti
         }
     });
 
-    let history_btn =
-        view::widget(secondary_button("观看历史 →", ControlSize::Small)).on_cx::<Activate>(
-            |_, _, cx| send_action(cx, AppAction::OpenTrackingHistoryTab),
-        );
+    let history_btn = view::widget(secondary_button("观看历史 →", ControlSize::Small))
+        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::OpenTrackingHistoryTab));
 
     Some(
         view::widget(
@@ -385,6 +550,9 @@ fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Opti
 fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     let subject_id = item.subject_id;
     let ep_id = item.episode_id;
+    let local_path = item.file_path.clone();
+    let play_title = item.title.clone();
+    let ep_num = item.episode_number;
 
     let mut bd = Thumbnail::new(backdrop_slot(subject_id))
         .fit(ContentFit::Cover)
@@ -426,7 +594,11 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     .children((progress_fill,));
 
     let hit = overlay_hit_button(
-        format!("继续观看 {} 第 {} 话", item.title, format_ep(item.episode_number)),
+        format!(
+            "继续观看 {} 第 {} 话",
+            item.title,
+            format_ep(item.episode_number)
+        ),
         Some(RadiusTier::Lg),
         |s| {
             s.interaction.hovered.border_mix = Some(nana_ui::theme::SemanticColorMix::alpha(
@@ -455,7 +627,19 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
         poster_bottom_scrim(),
         progress_track,
         view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
-            if subject_id > 0 {
+            if let Some(path) = local_path.as_ref().filter(|p| !p.trim().is_empty())
+                && (subject_id == 0 || is_synthetic_local_subject_id(subject_id))
+            {
+                send_action(
+                    cx,
+                    AppAction::PlayLocalFile {
+                        subject_id: (subject_id > 0).then_some(subject_id),
+                        title: play_title.clone(),
+                        episode_number: ep_num,
+                        path: path.clone(),
+                    },
+                );
+            } else if subject_id > 0 {
                 send_action(
                     cx,
                     AppAction::PlayEpisode {
@@ -484,7 +668,8 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
         )
     });
 
-    let mut meta_children: Vec<view::AnyView> = vec![view::widget(muted_text(left_meta)).into_any()];
+    let mut meta_children: Vec<view::AnyView> =
+        vec![view::widget(muted_text(left_meta)).into_any()];
     if let Some(dur) = right_meta {
         let mut dur_txt = muted_text(dur);
         {
@@ -624,17 +809,15 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
     } else if app.bangumi_session_checking || (app.bangumi_sync_busy && subjects.is_empty()) {
         build_loading_placeholder(app.tracking_view_mode, cols)
     } else if subjects.is_empty() {
-        let discover_btn =
-            view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small)).on_cx::<Activate>(
-                |_, _, cx| send_action(cx, AppAction::Navigate(Route::Discover)),
-            );
+        let discover_btn = view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Discover)));
         let empty_actions = if app.is_bangumi_assumed_logged_in() {
             discover_btn.into_any()
         } else {
             let login_btn = view::widget(secondary_button("登录 Bangumi", ControlSize::Small))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::OpenBangumiAccountDialog)
-                });
+                send_action(cx, AppAction::OpenBangumiAccountDialog)
+            });
             view::widget(
                 Stack::row(0.0)
                     .gap_step(SpacingRole::Buttons)
@@ -673,23 +856,20 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
             TrackingViewMode::TrackingRows => build_tracking_rows(visible_slice),
         };
         if total > shown {
-            let load_more_bar = view::widget(
-                Stack::row(0.0)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| {
-                        l.padding_top = Some(LengthSpec::Px(12.0));
-                        l.padding_bottom = Some(LengthSpec::Px(12.0));
-                        l.justify_content = JustifySpec::Center;
-                        l.align_items = AlignSpec::Center;
-                    }),
-            )
-            .children((view::widget(secondary_button(
-                format!("加载更多（已显示 {shown} / {total} 部）"),
-                ControlSize::Small,
-            ))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::LoadMoreTracking);
-            }),));
+            let load_more_bar =
+                view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
+                    l.padding_top = Some(LengthSpec::Px(12.0));
+                    l.padding_bottom = Some(LengthSpec::Px(12.0));
+                    l.justify_content = JustifySpec::Center;
+                    l.align_items = AlignSpec::Center;
+                }))
+                .children((view::widget(secondary_button(
+                    format!("加载更多（已显示 {shown} / {total} 部）"),
+                    ControlSize::Small,
+                ))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::LoadMoreTracking);
+                }),));
             view::widget(
                 Stack::column(0.0)
                     .gap_step(SpacingStep::Md)
@@ -748,9 +928,8 @@ fn build_today_schedule_section(app: &AninekoApp, content_width: f32) -> Option<
     }
 
     let full_cal_btn =
-        view::widget(secondary_button("完整 7 日日历 →", ControlSize::Small)).on_cx::<Activate>(
-            |_, _, cx| send_action(cx, AppAction::Navigate(Route::Schedule)),
-        );
+        view::widget(secondary_button("完整 7 日日历 →", ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Schedule)));
 
     Some(
         view::widget(
@@ -771,7 +950,10 @@ fn build_today_schedule_section(app: &AninekoApp, content_width: f32) -> Option<
     )
 }
 
-fn build_local_library_quick_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
+fn build_local_library_quick_section(
+    app: &AninekoApp,
+    content_width: f32,
+) -> Option<view::AnyView> {
     let groups = app.local_library_groups_for_filter(LocalLibraryFilter::All);
     if groups.is_empty() {
         return None;
@@ -783,13 +965,8 @@ fn build_local_library_quick_section(app: &AninekoApp, content_width: f32) -> Op
         .take(cols)
         .filter_map(|g| {
             g.subject_id.and_then(|sid| {
-                app.subject(sid).map(|sub| {
-                    poster_tile(
-                        sub,
-                        Some(format!("{} 话本地", g.episode_count)),
-                        false,
-                    )
-                })
+                app.subject(sid)
+                    .map(|sub| poster_tile(sub, Some(format!("{} 话本地", g.episode_count)), false))
             })
         })
         .collect();
@@ -797,10 +974,9 @@ fn build_local_library_quick_section(app: &AninekoApp, content_width: f32) -> Op
         return None;
     }
 
-    let open_lib_btn = view::widget(
-        secondary_button("管理本地库 →", ControlSize::Small).icon(FOLDER_OPEN_ICON),
-    )
-    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Library)));
+    let open_lib_btn =
+        view::widget(secondary_button("管理本地库 →", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Library)));
 
     Some(
         view::widget(
@@ -871,14 +1047,12 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 .track(SemanticColorRole::Hover)
                 .fill(SemanticColorRole::Accent);
 
-            let info_col = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .with_layout(|l| {
-                        l.flex_grow = Some(1.0);
-                        l.min_width = Some(LengthSpec::Px(0.0));
-                    }),
-            )
+            let info_col = view::widget(Stack::column(0.0).gap_step(SpacingStep::Xs).with_layout(
+                |l| {
+                    l.flex_grow = Some(1.0);
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                },
+            ))
             .children((
                 view::widget(styled_text(
                     entry.title.clone(),
@@ -891,26 +1065,27 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 bar,
             ));
 
-            let actions = view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Center;
-                        l.flex_shrink = Some(0.0);
+            let actions =
+                view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.flex_shrink = Some(0.0);
+                }))
+                .children((
+                    view::widget(secondary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                        send_action(cx, AppAction::ResumeWatchHistory(resume_id.clone()));
                     }),
-            )
-            .children((
-                view::widget(secondary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
-                    .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::ResumeWatchHistory(resume_id.clone()));
-                }),
-                view::widget(secondary_button("移除", ControlSize::Small).icon(CLOSE_ICON))
-                    .on_cx::<Activate>(move |_, _, cx| {
+                    view::widget(secondary_button("移除", ControlSize::Small).icon(CLOSE_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
                         send_action(cx, AppAction::RemoveWatchHistoryEntry(remove_id.clone()));
                     }),
-            ));
+                ));
 
-            let row = view::widget(subtle_row(SpacingStep::Lg, SpacingStep::Lg, SpacingStep::Md));
+            let row = view::widget(subtle_row(
+                SpacingStep::Lg,
+                SpacingStep::Lg,
+                SpacingStep::Md,
+            ));
             match thumb {
                 Some(t) => row.children((t, info_col, actions)).into_any(),
                 None => row.children((info_col, actions)).into_any(),
@@ -960,7 +1135,7 @@ fn skeleton_bar(width: LengthSpec, height: f32) -> view::AnyView {
     view::widget(skel).into_any()
 }
 
-fn placeholder_poster_tile() -> view::AnyView {
+pub(crate) fn placeholder_poster_tile() -> view::AnyView {
     let mut art_skel = Skeleton::new(LengthSpec::Percent(100.0), 0.0);
     art_skel.style.radius = Some(RadiusTier::Lg);
     {
@@ -1024,15 +1199,13 @@ fn build_placeholder_rows() -> view::AnyView {
                 Arc::make_mut(&mut thumb_skel.style.layout).flex_shrink = Some(0.0);
                 let thumb = view::widget(thumb_skel);
 
-                let mid = view::widget(
-                    Stack::column(0.0)
-                        .gap_step(SpacingStep::Sm)
-                        .with_layout(|l| {
-                            l.flex_grow = Some(1.0);
-                            l.min_width = Some(LengthSpec::Px(0.0));
-                            l.align_items = AlignSpec::Start;
-                        }),
-                )
+                let mid = view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm).with_layout(
+                    |l| {
+                        l.flex_grow = Some(1.0);
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                        l.align_items = AlignSpec::Start;
+                    },
+                ))
                 .children((
                     skeleton_bar(LengthSpec::Percent(42.0), 14.0),
                     skeleton_bar(LengthSpec::Percent(60.0), 11.0),
@@ -1053,8 +1226,12 @@ fn build_placeholder_rows() -> view::AnyView {
                 ));
 
                 list.add(
-                    view::widget(subtle_row(SpacingStep::Lg, SpacingStep::Md, SpacingStep::Md))
-                        .children((thumb, mid, right)),
+                    view::widget(subtle_row(
+                        SpacingStep::Lg,
+                        SpacingStep::Md,
+                        SpacingStep::Md,
+                    ))
+                    .children((thumb, mid, right)),
                 );
             }
         })
@@ -1066,10 +1243,9 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
         .with(|list| {
             for subject in subjects {
                 let sid = subject.id;
-                let next_ep = subject
-                    .episodes
-                    .iter()
-                    .find(|e| e.status != EpisodeStatus::Watched && e.status != EpisodeStatus::Unaired);
+                let next_ep = subject.episodes.iter().find(|e| {
+                    e.status != EpisodeStatus::Watched && e.status != EpisodeStatus::Unaired
+                });
                 let next_ep_id = next_ep.map(|e| e.id);
                 let next_str = next_ep.map_or_else(
                     || "立即观看".into(),
@@ -1087,15 +1263,13 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                     thumb.style.radius = Some(RadiusTier::Sm);
                 }
 
-                let mid = view::widget(
-                    Stack::column(0.0)
-                        .gap_step(SpacingStep::Sm)
-                        .with_layout(|l| {
-                            l.flex_grow = Some(1.0);
-                            l.min_width = Some(LengthSpec::Px(0.0));
-                            l.align_items = AlignSpec::Stretch;
-                        }),
-                )
+                let mid = view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm).with_layout(
+                    |l| {
+                        l.flex_grow = Some(1.0);
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                        l.align_items = AlignSpec::Stretch;
+                    },
+                ))
                 .children((
                     view::widget(
                         Stack::row(0.0)
@@ -1132,30 +1306,35 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                         .fill(SemanticColorRole::Accent),
                 ));
 
-                let row = view::widget(subtle_row(SpacingStep::Lg, SpacingStep::Md, SpacingStep::Md))
+                let row =
+                    view::widget(subtle_row(
+                        SpacingStep::Lg,
+                        SpacingStep::Md,
+                        SpacingStep::Md,
+                    ))
                     .children((
                         view::widget(thumb),
                         mid,
-                        view::widget(
-                            Stack::row(0.0)
-                                .gap_step(SpacingRole::Buttons)
-                                .with_layout(|l| {
-                                    l.align_items = AlignSpec::Center;
-                                    l.flex_shrink = Some(0.0);
-                                }),
-                        )
+                        view::widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).with_layout(
+                            |l| {
+                                l.align_items = AlignSpec::Center;
+                                l.flex_shrink = Some(0.0);
+                            },
+                        ))
                         .children((
-                            view::widget(secondary_button(next_str, ControlSize::Small).icon(PLAY_ICON))
-                                .on_cx::<Activate>(move |_, _, cx| {
-                                    send_action(
-                                        cx,
-                                        AppAction::PlayEpisode {
-                                            subject_id: sid,
-                                            episode_id: next_ep_id,
-                                            source_id: None,
-                                        },
-                                    );
-                                }),
+                            view::widget(
+                                secondary_button(next_str, ControlSize::Small).icon(PLAY_ICON),
+                            )
+                            .on_cx::<Activate>(move |_, _, cx| {
+                                send_action(
+                                    cx,
+                                    AppAction::PlayEpisode {
+                                        subject_id: sid,
+                                        episode_id: next_ep_id,
+                                        source_id: None,
+                                    },
+                                );
+                            }),
                             view::widget(secondary_button("详情", ControlSize::Small))
                                 .on_cx::<Activate>(move |_, _, cx| {
                                     send_action(cx, AppAction::OpenAnimeDetail(sid));

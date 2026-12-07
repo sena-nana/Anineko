@@ -1500,13 +1500,10 @@ fn online_service_with_empty_cache_never_leaks_demo_catalog() {
     assert!(service.fetch_calendar().expect("calendar").is_empty());
     assert!(service.fetch_schedule().expect("schedule").is_empty());
     assert!(service.fetch_trending(10).expect("trending").is_empty());
-    assert!(
-        service
-            .search_subjects("芙莉莲", 10, 0)
-            .expect("search")
-            .items
-            .is_empty()
-    );
+    assert!(matches!(
+        service.search_subjects("芙莉莲", 10, 0),
+        Err(TrackerError::Network(_))
+    ));
     assert!(matches!(
         service.fetch_subject(400_602),
         Err(TrackerError::NotFound(400_602))
@@ -1537,6 +1534,9 @@ fn offline_episode_checkin_promotes_watching_and_sync_preserves_pending_updates(
             refresh_token: None,
             expires_at_unix: None,
             username: Some("demo_user".into()),
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
         })
         .expect("save token");
 
@@ -1645,6 +1645,9 @@ fn restore_saved_session_status_returns_offline_cached_and_cached_collections_is
             refresh_token: None,
             expires_at_unix: None,
             username: Some("demo_user".into()),
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
         })
         .expect("save token");
 
@@ -1697,6 +1700,9 @@ fn flush_pending_updates_stops_on_first_network_error_and_keeps_remaining_queue(
             refresh_token: None,
             expires_at_unix: None,
             username: Some("demo_user".into()),
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
         })
         .expect("save token");
 

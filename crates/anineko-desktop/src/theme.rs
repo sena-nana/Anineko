@@ -68,14 +68,14 @@ pub(crate) const LIGHT_PALETTE: SemanticPalette = SemanticPalette {
     selected: SemanticColor::rgb8(230, 239, 250),   // #E6EFFA
     selected_hover: SemanticColor::rgb8(215, 231, 250),
     selected_pressed: SemanticColor::rgb8(199, 221, 247),
-    border: SemanticColor::rgb8(212, 212, 220),      // #D4D4DC
+    border: SemanticColor::rgb8(212, 212, 220), // #D4D4DC
     border_soft: SemanticColor::rgb8(228, 228, 234), // #E4E4EA
     border_strong: SemanticColor::rgb8(158, 158, 170),
-    text: SemanticColor::rgb8(9, 9, 11),             // #09090B
-    muted: SemanticColor::rgb8(82, 82, 91),          // #52525B
-    faint: SemanticColor::rgb8(104, 104, 114),       // #686872
-    accent: SemanticColor::rgb8(9, 105, 198),        // #0969C6
-    accent_strong: SemanticColor::rgb8(6, 86, 168),  // #0656A8
+    text: SemanticColor::rgb8(9, 9, 11),            // #09090B
+    muted: SemanticColor::rgb8(82, 82, 91),         // #52525B
+    faint: SemanticColor::rgb8(104, 104, 114),      // #686872
+    accent: SemanticColor::rgb8(9, 105, 198),       // #0969C6
+    accent_strong: SemanticColor::rgb8(6, 86, 168), // #0656A8
     accent_soft: SemanticColor::rgba8(SKY_BLUE_LIGHT.0, SKY_BLUE_LIGHT.1, SKY_BLUE_LIGHT.2, 0.12),
     accent_soft_hover: SemanticColor::rgba8(
         SKY_BLUE_LIGHT.0,
@@ -94,7 +94,7 @@ pub(crate) const LIGHT_PALETTE: SemanticPalette = SemanticPalette {
     focus_surface: SemanticColor::rgba8(6, 86, 168, 0.94),
     focus_border: SemanticColor::rgb8(6, 86, 168),
     focus_text: SemanticColor::rgb8(255, 255, 255),
-    highlight: SemanticColor::rgb8(24, 24, 27),       // #18181B (Seanime high-contrast pill)
+    highlight: SemanticColor::rgb8(24, 24, 27), // #18181B (Seanime high-contrast pill)
     highlight_hover: SemanticColor::rgb8(39, 39, 42), // #27272A
     highlight_pressed: SemanticColor::rgb8(63, 63, 70),
     highlight_text: SemanticColor::rgb8(250, 250, 250), // #FAFAFA
@@ -115,39 +115,29 @@ pub(crate) const DARK_PALETTE: SemanticPalette = SemanticPalette {
     selected: SemanticColor::rgb8(29, 39, 54),       // #1D2736
     selected_hover: SemanticColor::rgb8(37, 50, 69), // #253245
     selected_pressed: SemanticColor::rgb8(24, 33, 46),
-    border: SemanticColor::rgb8(46, 46, 54),         // #2E2E36
-    border_soft: SemanticColor::rgb8(32, 32, 38),    // #202026
-    border_strong: SemanticColor::rgb8(69, 69, 82),  // #454552
-    text: SemanticColor::rgb8(250, 250, 250),        // #FAFAFA
-    muted: SemanticColor::rgb8(161, 161, 170),       // #A1A1AA
-    faint: SemanticColor::rgb8(130, 130, 142),       // #82828E
-    accent: SemanticColor::rgb8(116, 188, 255),      // #74BCFF
+    border: SemanticColor::rgb8(46, 46, 54),        // #2E2E36
+    border_soft: SemanticColor::rgb8(32, 32, 38),   // #202026
+    border_strong: SemanticColor::rgb8(69, 69, 82), // #454552
+    text: SemanticColor::rgb8(250, 250, 250),       // #FAFAFA
+    muted: SemanticColor::rgb8(161, 161, 170),      // #A1A1AA
+    faint: SemanticColor::rgb8(130, 130, 142),      // #82828E
+    accent: SemanticColor::rgb8(116, 188, 255),     // #74BCFF
     accent_strong: SemanticColor::rgb8(152, 208, 255), // #98D0FF
     accent_soft: SemanticColor::rgba8(ICE_SKY_DARK.0, ICE_SKY_DARK.1, ICE_SKY_DARK.2, 0.10),
-    accent_soft_hover: SemanticColor::rgba8(
-        ICE_SKY_DARK.0,
-        ICE_SKY_DARK.1,
-        ICE_SKY_DARK.2,
-        0.16,
-    ),
-    accent_soft_pressed: SemanticColor::rgba8(
-        ICE_SKY_DARK.0,
-        ICE_SKY_DARK.1,
-        ICE_SKY_DARK.2,
-        0.22,
-    ),
+    accent_soft_hover: SemanticColor::rgba8(ICE_SKY_DARK.0, ICE_SKY_DARK.1, ICE_SKY_DARK.2, 0.16),
+    accent_soft_pressed: SemanticColor::rgba8(ICE_SKY_DARK.0, ICE_SKY_DARK.1, ICE_SKY_DARK.2, 0.22),
     accent_on_soft: SemanticColor::rgb8(184, 223, 255), // #B8DFFF
     accent_text: SemanticColor::rgb8(9, 9, 11),         // #09090B
     focus_surface: SemanticColor::rgba8(116, 188, 255, 0.85),
     focus_border: SemanticColor::rgb8(116, 188, 255),
     focus_text: SemanticColor::rgb8(9, 9, 11),
-    highlight: SemanticColor::rgb8(250, 250, 250),      // #FAFAFA (Seanime high-contrast white pill)
+    highlight: SemanticColor::rgb8(250, 250, 250), // #FAFAFA (Seanime high-contrast white pill)
     highlight_hover: SemanticColor::rgb8(228, 228, 231), // #E4E4E7
     highlight_pressed: SemanticColor::rgb8(212, 212, 216),
-    highlight_text: SemanticColor::rgb8(9, 9, 11),      // #09090B
-    success: SemanticColor::rgb8(52, 211, 153),         // #34D399
-    warning: SemanticColor::rgb8(251, 191, 36),         // #FBBF24
-    danger: SemanticColor::rgb8(251, 123, 123),         // #FB7B7B
+    highlight_text: SemanticColor::rgb8(9, 9, 11), // #09090B
+    success: SemanticColor::rgb8(52, 211, 153),    // #34D399
+    warning: SemanticColor::rgb8(251, 191, 36),    // #FBBF24
+    danger: SemanticColor::rgb8(251, 123, 123),    // #FB7B7B
 };
 
 /// NanaDesign v3 shape recipe: crisp `RadiusTier::Sm` (`6px`) across controls, segmented strips,
@@ -355,7 +345,10 @@ fn apply_scrollbar(mode: ThemeAppearance, definition: ThemeDefinition) -> ThemeD
 }
 
 fn apply_dialogs(definition: &mut ThemeDefinition) {
-    let built_in = definition.components.dialog.unwrap_or(DialogRecipe::DEFAULT);
+    let built_in = definition
+        .components
+        .dialog
+        .unwrap_or(DialogRecipe::DEFAULT);
     definition.components.dialog = Some(DialogRecipe {
         radius: RadiusTier::Xl,
         motion: DialogMotion {
@@ -425,7 +418,9 @@ fn apply_toasts(definition: &mut ThemeDefinition) {
 pub(crate) fn theme_id_for(mode: ThemeAppearance) -> ThemeId {
     match mode {
         ThemeAppearance::Dark => ThemeId::new("anineko.nanadesign.dark"),
-        ThemeAppearance::Light | ThemeAppearance::Custom => ThemeId::new("anineko.nanadesign.light"),
+        ThemeAppearance::Light | ThemeAppearance::Custom => {
+            ThemeId::new("anineko.nanadesign.light")
+        }
     }
 }
 
@@ -477,10 +472,8 @@ pub(crate) fn build_theme_registry() -> nana_ui::theme::ThemeRegistry {
         anineko_definition(ThemeAppearance::Light),
         "NanaDesign 浅色",
     );
-    let _ = registry.register_with_label(
-        anineko_definition(ThemeAppearance::Dark),
-        "NanaDesign 深色",
-    );
+    let _ =
+        registry.register_with_label(anineko_definition(ThemeAppearance::Dark), "NanaDesign 深色");
     registry
 }
 
@@ -535,10 +528,7 @@ mod tests {
             assert_eq!(compiled.recipes().shape(), SHAPE);
             assert_eq!(compiled.style_model().metrics.radius_md, DEFAULT_RADIUS_MD);
             assert_eq!(compiled.style_model().metrics.radius_lg, DEFAULT_RADIUS_LG);
-            assert_eq!(
-                compiled.style_model().metrics.corner_shape,
-                CORNER_SHAPE
-            );
+            assert_eq!(compiled.style_model().metrics.corner_shape, CORNER_SHAPE);
             let registered = registry
                 .get(&theme_id_for(mode))
                 .expect("theme registered in ThemeRegistry");
@@ -553,7 +543,10 @@ mod tests {
         assert!(light.background.r > 0.5);
         assert!(dark.background.r <= 0.5);
 
-        for (mode, p) in [(ThemeAppearance::Light, light), (ThemeAppearance::Dark, dark)] {
+        for (mode, p) in [
+            (ThemeAppearance::Light, light),
+            (ThemeAppearance::Dark, dark),
+        ] {
             let compiled = anineko_definition(mode)
                 .compile()
                 .expect("anineko theme compiles");
@@ -561,10 +554,7 @@ mod tests {
 
             // Primary & secondary text on all container roles >= 4.5:1
             for bg in [p.background, p.surface, p.subtle, p.raised, p.selected] {
-                assert!(
-                    contrast(p.text, bg) >= 4.5,
-                    "{mode:?} text contrast < 4.5"
-                );
+                assert!(contrast(p.text, bg) >= 4.5, "{mode:?} text contrast < 4.5");
                 assert!(
                     contrast(p.muted, bg) >= 4.5,
                     "{mode:?} muted contrast < 4.5"
@@ -640,7 +630,8 @@ mod tests {
                 ("selected", linear_rgb(p.selected)),
             ] {
                 let label_cr = contrast_linear(linear_rgb(p.text), fill);
-                let detail_cr = contrast_linear(over_linear(p.text, opacity.secondary_text, fill), fill);
+                let detail_cr =
+                    contrast_linear(over_linear(p.text, opacity.secondary_text, fill), fill);
                 assert!(
                     detail_cr >= 4.5,
                     "{mode:?} {state} detail is {detail_cr:.2}:1 (< 4.5)"

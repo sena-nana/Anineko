@@ -101,9 +101,7 @@ fn try_fetch_kazumi_index(
     }
 
     if out.is_empty() {
-        return Err(SourceError::Parse(
-            "Kazumi 索引中未解析到有效规则".into(),
-        ));
+        return Err(SourceError::Parse("Kazumi 索引中未解析到有效规则".into()));
     }
     Ok(Some(out))
 }
@@ -1172,7 +1170,10 @@ impl MediaSourceProvider for AnimekoJsonApiProvider {
             .ok_or_else(|| SourceError::Parse(format!("{}: json-api 缺少配置对象", self.name)))?;
 
         if let Some(search_obj) = cfg.get("search").and_then(Value::as_object)
-            && search_obj.get("request").and_then(Value::as_object).is_some()
+            && search_obj
+                .get("request")
+                .and_then(Value::as_object)
+                .is_some()
         {
             return self.search_nested_v1(cfg, query);
         }
@@ -1452,10 +1453,16 @@ impl AnimekoJsonApiProvider {
 
         let mut subjects: Vec<(String, String)> = Vec::new();
         for item_val in eval_json_path_values(&search_json, select_items) {
-            let Some(name) = eval_simple_json_path(item_val, select_name).into_iter().next() else {
+            let Some(name) = eval_simple_json_path(item_val, select_name)
+                .into_iter()
+                .next()
+            else {
                 continue;
             };
-            let Some(id) = eval_simple_json_path(item_val, select_id).into_iter().next() else {
+            let Some(id) = eval_simple_json_path(item_val, select_id)
+                .into_iter()
+                .next()
+            else {
                 continue;
             };
             subjects.push((name, id));
@@ -1495,38 +1502,36 @@ impl AnimekoJsonApiProvider {
             query.episode,
         )?;
 
-        let channel_scopes: Vec<(Option<String>, &Value)> = if subject_obj
-            .get("channelFormatId")
-            .and_then(Value::as_str)
-            == Some("grouped")
-            && let Some(grouped) = subject_obj
-                .get("channelFormatGrouped")
-                .and_then(Value::as_object)
-        {
-            let sel_ch = grouped
-                .get("selectChannels")
-                .and_then(Value::as_str)
-                .unwrap_or("$.sources[*]");
-            let sel_ch_name = grouped
-                .get("selectChannelName")
-                .and_then(Value::as_str)
-                .unwrap_or("$.name");
-            let chs = eval_json_path_values(&subject_json, sel_ch);
-            if chs.is_empty() {
-                vec![(None, &subject_json)]
+        let channel_scopes: Vec<(Option<String>, &Value)> =
+            if subject_obj.get("channelFormatId").and_then(Value::as_str) == Some("grouped")
+                && let Some(grouped) = subject_obj
+                    .get("channelFormatGrouped")
+                    .and_then(Value::as_object)
+            {
+                let sel_ch = grouped
+                    .get("selectChannels")
+                    .and_then(Value::as_str)
+                    .unwrap_or("$.sources[*]");
+                let sel_ch_name = grouped
+                    .get("selectChannelName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("$.name");
+                let chs = eval_json_path_values(&subject_json, sel_ch);
+                if chs.is_empty() {
+                    vec![(None, &subject_json)]
+                } else {
+                    chs.into_iter()
+                        .map(|ch_val| {
+                            let ch_name = eval_simple_json_path(ch_val, sel_ch_name)
+                                .into_iter()
+                                .next();
+                            (ch_name, ch_val)
+                        })
+                        .collect()
+                }
             } else {
-                chs.into_iter()
-                    .map(|ch_val| {
-                        let ch_name = eval_simple_json_path(ch_val, sel_ch_name)
-                            .into_iter()
-                            .next();
-                        (ch_name, ch_val)
-                    })
-                    .collect()
-            }
-        } else {
-            vec![(None, &subject_json)]
-        };
+                vec![(None, &subject_json)]
+            };
 
         let Some(ep_cfg) = subject_obj.get("episodes").and_then(Value::as_object) else {
             return Ok(Vec::new());
@@ -1666,7 +1671,9 @@ impl AnimekoJsonApiProvider {
             let candidates = eval_json_path_values(&play_json, sel_candidates);
             let mut resolved_streams: Vec<(Option<String>, String, Option<u64>)> = Vec::new();
             for cand in candidates {
-                let Some(url) = eval_simple_json_path(cand, sel_video_url).into_iter().next()
+                let Some(url) = eval_simple_json_path(cand, sel_video_url)
+                    .into_iter()
+                    .next()
                 else {
                     continue;
                 };
@@ -1714,7 +1721,10 @@ impl AnimekoJsonApiProvider {
                         self.name, subj_name, ep_label, target.ep_name, ch
                     )
                 } else {
-                    format!("[{}] {} - {} {}", self.name, subj_name, ep_label, target.ep_name)
+                    format!(
+                        "[{}] {} - {} {}",
+                        self.name, subj_name, ep_label, target.ep_name
+                    )
                 };
                 let parsed = parse_anime_title(&title);
                 let mut subtitle_tags = parsed.subtitle_tags;
@@ -1794,18 +1804,9 @@ impl AnimekoJsonApiProvider {
             .to_ascii_uppercase();
 
         let body_text = if method == "POST" {
-            let body_tmpl = req_obj
-                .get("body")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
+            let body_tmpl = req_obj.get("body").and_then(Value::as_str).unwrap_or("{}");
             let payload = expand_json_body_template(
-                body_tmpl,
-                keyword,
-                page,
-                page_size,
-                id,
-                subject_id,
-                episode,
+                body_tmpl, keyword, page, page_size, id, subject_id, episode,
             );
             http_post_text(
                 &self.agent,

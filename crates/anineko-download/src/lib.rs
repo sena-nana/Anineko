@@ -58,6 +58,23 @@ pub struct AddDownloadRequest {
     pub subject_id: Option<u64>,
     pub episode_number: Option<f32>,
     pub start_paused: bool,
+    pub http_headers: Vec<(String, String)>,
+    pub proxy_url: Option<String>,
+}
+
+impl Default for AddDownloadRequest {
+    fn default() -> Self {
+        Self {
+            uri: String::new(),
+            save_dir: PathBuf::new(),
+            intent: StorageIntent::StreamCache,
+            subject_id: None,
+            episode_number: None,
+            start_paused: false,
+            http_headers: Vec::new(),
+            proxy_url: None,
+        }
+    }
 }
 
 /// Engine-agnostic BitTorrent backend boundary isolating `librqbit` (and future adapters).

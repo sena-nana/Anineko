@@ -92,8 +92,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     if !app.schedule_watching_only {
                         return true;
                     }
-                    app.subject(entry.subject_id)
-                        .and_then(|s| s.collection)
+                    app.subject(entry.subject_id).and_then(|s| s.collection)
                         == Some(CollectionStatus::Watching)
                 })
                 .collect();
@@ -180,12 +179,7 @@ fn build_day_column(
     }
 
     let mut day_title = if has_art {
-        on_media_text(
-            day.label_zh(),
-            TypeRole::Body,
-            TextWeight::Bold,
-            Some(1),
-        )
+        on_media_text(day.label_zh(), TypeRole::Body, TextWeight::Bold, Some(1))
     } else {
         styled_text(
             day.label_zh(),
@@ -301,10 +295,8 @@ fn build_day_column(
 
 fn schedule_compact_row(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyView {
     let subject_id = entry.subject_id;
-    let is_watching = app
-        .subject(subject_id)
-        .and_then(|s| s.collection)
-        == Some(CollectionStatus::Watching);
+    let is_watching =
+        app.subject(subject_id).and_then(|s| s.collection) == Some(CollectionStatus::Watching);
 
     let display_name = app
         .subject(subject_id)
@@ -315,12 +307,7 @@ fn schedule_compact_row(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyVie
         })
         .unwrap_or(entry.title.as_str());
 
-    let mut title_txt = on_media_text(
-        display_name,
-        TypeRole::Meta,
-        TextWeight::Semibold,
-        Some(1),
-    );
+    let mut title_txt = on_media_text(display_name, TypeRole::Meta, TextWeight::Semibold, Some(1));
     {
         let l = Arc::make_mut(&mut title_txt.style.layout);
         l.flex_grow = Some(1.0);

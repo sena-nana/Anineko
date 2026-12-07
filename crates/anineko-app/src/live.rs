@@ -6,17 +6,21 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
-    AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadId,
-    DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
+    AppPaths, AppSettings, AspectRatioMode, BangumiAccountConfig, BangumiSubject, CollectionStatus,
+    DownloadId, DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
     MediaSourceItem, NetworkProxySettings, PlayerSettings, RssRuleKind, RssSeenEpisodeRecord,
     RssSubscriptionRule, ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
     StreamingSourceKind, SuperResolutionPreference, parse_anime_title,
+};
+use anineko_danmaku::{
+    DandanplayClient, DandanplayConfig, DanmakuMatchQuery, DanmakuProvider, DemoDanmakuProvider,
+    compute_dandanplay_hash,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
@@ -25,7 +29,7 @@ use anineko_download::{
 use anineko_media::{
     DisplayCapabilities, EnhancementStatus, HdrMode, MediaPlaybackHeaders, MediaPlayer,
     MediaPlayerConfig, PlaybackSnapshot, PlayerBackendState, SuperResolutionMode,
-    VideoEnhancementConfig, VideoFrameSlot,
+    VideoEnhancementConfig, VideoFrameSlot, loaded_libmpv_info,
 };
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
@@ -39,14 +43,16 @@ use anineko_tracker::{
 };
 
 use crate::SubjectId;
+use crate::is_synthetic_local_subject_id;
 use crate::services::{
-    AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DiscoverQueryRequest,
-    DiscoverQueryResponse, DownloadAsyncEvent, LocalLibraryScanResult, ProxyTestResult,
-    RssPollResult, SkipSegmentsResponse, SourcesQueryResponse, SubscriptionAsyncEvent,
+    AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DanmakuFetchRequest,
+    DanmakuFetchResult, DiscoverQueryRequest, DiscoverQueryResponse, DownloadAsyncEvent,
+    LocalLibraryScanResult, PlayerRuntimeInfo, ProxyTestResult, RssPollResult,
+    SkipSegmentsResponse, SourcesQueryResponse, SubscriptionAsyncEvent,
 };
 
-/// Target cadence for the dedicated background video playback pump (~30 FPS).
-const PLAYER_PUMP_CADENCE: Duration = Duration::from_millis(33);
+/// Target cadence for the dedicated background video playback pump (~60 FPS).
+const PLAYER_PUMP_CADENCE: Duration = Duration::from_millis(16);
 
 #[derive(Debug)]
 enum PlayerCommand {
@@ -63,6 +69,21 @@ enum PlayerCommand {
     SetSubtitleTrack(Option<i64>),
     AddExternalSubtitle(String),
     SetEnhancement(VideoEnhancementConfig),
+    SetAspectRatio(AspectRatioMode),
+    TakeScreenshot {
+        path: PathBuf,
+        ack: mpsc::SyncSender<Result<(), String>>,
+    },
+    SetSubtitleDelay(f64),
+    SetSubtitleScale(f64),
+    SetDx12ZeroCopy(bool),
+    SetAssOverlay {
+        res_x: u32,
+        res_y: u32,
+        ass_events: String,
+    },
+    ClearAssOverlay,
+    ReloadRuntime(Option<String>),
     Shutdown,
 }
 
@@ -132,6 +153,8 @@ pub struct LiveServiceHooks {
     latest_playback_snapshot: Arc<RwLock<Option<PlaybackSnapshot>>>,
     latest_enhancement: Arc<RwLock<crate::EnhancementTelemetry>>,
     player_unavailable_reason: Arc<RwLock<Option<String>>>,
+    player_runtime_info: Arc<RwLock<PlayerRuntimeInfo>>,
+    render_target: Arc<(AtomicU32, AtomicU32)>,
     frame_slot: Arc<VideoFrameSlot>,
     discover_tx: mpsc::Sender<DiscoverQueryResponse>,
     discover_rx: Mutex<mpsc::Receiver<DiscoverQueryResponse>>,
@@ -149,12 +172,16 @@ pub struct LiveServiceHooks {
     library_scan_full_rx: Mutex<mpsc::Receiver<LocalLibraryScanResult>>,
     proxy_test_tx: mpsc::Sender<ProxyTestResult>,
     proxy_test_rx: Mutex<mpsc::Receiver<ProxyTestResult>>,
+    source_test_tx: mpsc::Sender<(String, ProxyTestResult)>,
+    source_test_rx: Mutex<mpsc::Receiver<(String, ProxyTestResult)>>,
     rss_tx: mpsc::Sender<Vec<RssPollResult>>,
     rss_rx: Mutex<mpsc::Receiver<Vec<RssPollResult>>>,
     aniskip_cache_path: PathBuf,
     aniskip_cache: Arc<Mutex<AniSkipCacheStore>>,
     aniskip_tx: mpsc::Sender<SkipSegmentsResponse>,
     aniskip_rx: Mutex<mpsc::Receiver<SkipSegmentsResponse>>,
+    danmaku_tx: mpsc::Sender<DanmakuFetchResult>,
+    danmaku_rx: Mutex<mpsc::Receiver<DanmakuFetchResult>>,
     oauth_cancel: Mutex<Option<Arc<AtomicBool>>>,
     shut_down: AtomicBool,
 }
@@ -225,6 +252,7 @@ impl LiveServiceHooks {
         dl_cfg.enable_torrent_engine = config.enable_librqbit;
         dl_cfg.enable_stream_bridge = true;
         dl_cfg.snapshot_interval = Duration::from_millis(250);
+        dl_cfg.http_proxy_url = http_proxy.clone();
         dl_cfg.socks5_proxy_url = if config.offline_mode {
             None
         } else {
@@ -247,52 +275,65 @@ impl LiveServiceHooks {
             audio_output: config.offline_mode.then(|| "null".into()),
             enhancement: player_settings_to_enhancement_config(&config.settings.player),
             display_capabilities_override: None,
+            custom_libmpv_path: config.settings.player.custom_libmpv_path.clone(),
         };
+        let initial_aspect = config.settings.player.aspect_ratio;
         let frame_slot = Arc::new(VideoFrameSlot::new());
-        let (prebuilt_player, initial_enhancement, initial_unavailable) =
+        let (prebuilt_player, initial_enhancement, initial_unavailable, initial_runtime_info) =
             if config.force_simulated_player {
-                let player = MediaPlayer::with_simulated_preview_and_slot(
+                let mut player = MediaPlayer::with_simulated_preview_and_slot(
                     player_cfg.clone(),
                     Arc::clone(&frame_slot),
+                );
+                let _ = player.set_aspect_ratio(
+                    initial_aspect.mpv_aspect_override(),
+                    initial_aspect.keepaspect(),
                 );
                 let enhancement = enhancement_telemetry_from_media(
                     player.display_capabilities(),
                     player.enhancement_status(),
                 );
-                let unavailable = match player.backend_state() {
-                    PlayerBackendState::Unavailable { reason } => Some(reason.clone()),
-                    _ => None,
-                };
-                (Some(player), enhancement, unavailable)
+                let info = runtime_info_from_player(&player);
+                let unavailable = info.unavailable_reason.clone();
+                (Some(player), enhancement, unavailable, info)
             } else {
                 (
                     None,
                     crate::EnhancementTelemetry::from_settings(&config.settings.player),
                     None,
+                    PlayerRuntimeInfo::default(),
                 )
             };
 
         let latest_playback_snapshot = Arc::new(RwLock::new(None));
         let latest_enhancement = Arc::new(RwLock::new(initial_enhancement));
         let player_unavailable_reason = Arc::new(RwLock::new(initial_unavailable));
+        let player_runtime_info = Arc::new(RwLock::new(initial_runtime_info));
+        let render_target = Arc::new((AtomicU32::new(1280), AtomicU32::new(720)));
         let player_pump = Arc::new((Mutex::new(PlayerPumpQueue::default()), Condvar::new()));
 
         let pump_queue = Arc::clone(&player_pump);
         let pump_snapshot = Arc::clone(&latest_playback_snapshot);
         let pump_enhancement = Arc::clone(&latest_enhancement);
         let pump_unavailable = Arc::clone(&player_unavailable_reason);
+        let pump_runtime_info = Arc::clone(&player_runtime_info);
+        let pump_target = Arc::clone(&render_target);
         let pump_slot = Arc::clone(&frame_slot);
         let player_thread = std::thread::Builder::new()
             .name("anineko-player-pump".into())
             .spawn(move || {
-                let player = prebuilt_player
+                let mut player = prebuilt_player
                     .unwrap_or_else(|| MediaPlayer::with_frame_slot(player_cfg, pump_slot));
-                let unavailable = match player.backend_state() {
-                    PlayerBackendState::Unavailable { reason } => Some(reason.clone()),
-                    _ => None,
-                };
+                let _ = player.set_aspect_ratio(
+                    initial_aspect.mpv_aspect_override(),
+                    initial_aspect.keepaspect(),
+                );
+                let info = runtime_info_from_player(&player);
                 if let Ok(mut guard) = pump_unavailable.write() {
-                    *guard = unavailable;
+                    *guard = info.unavailable_reason.clone();
+                }
+                if let Ok(mut guard) = pump_runtime_info.write() {
+                    *guard = info;
                 }
                 let enhancement = enhancement_telemetry_from_media(
                     player.display_capabilities(),
@@ -301,7 +342,15 @@ impl LiveServiceHooks {
                 if let Ok(mut guard) = pump_enhancement.write() {
                     *guard = enhancement;
                 }
-                run_player_pump_loop(player, pump_queue, pump_snapshot, pump_enhancement);
+                run_player_pump_loop(
+                    player,
+                    pump_queue,
+                    pump_snapshot,
+                    pump_enhancement,
+                    pump_unavailable,
+                    pump_runtime_info,
+                    pump_target,
+                );
             })
             .map_err(|err| format!("failed to spawn anineko-player-pump thread: {err}"))?;
 
@@ -313,8 +362,10 @@ impl LiveServiceHooks {
         let (library_scan_tx, library_scan_rx) = mpsc::channel();
         let (library_scan_full_tx, library_scan_full_rx) = mpsc::channel();
         let (proxy_test_tx, proxy_test_rx) = mpsc::channel();
+        let (source_test_tx, source_test_rx) = mpsc::channel();
         let (rss_tx, rss_rx) = mpsc::channel();
         let (aniskip_tx, aniskip_rx) = mpsc::channel();
+        let (danmaku_tx, danmaku_rx) = mpsc::channel();
         let aniskip_cache_path = config.paths.aniskip_cache_file();
         let initial_aniskip_cache =
             anineko_core::storage::load_json_versioned::<AniSkipCacheStore>(&aniskip_cache_path, 1)
@@ -339,6 +390,8 @@ impl LiveServiceHooks {
             latest_playback_snapshot,
             latest_enhancement,
             player_unavailable_reason,
+            player_runtime_info,
+            render_target,
             frame_slot,
             discover_tx,
             discover_rx: Mutex::new(discover_rx),
@@ -356,12 +409,16 @@ impl LiveServiceHooks {
             library_scan_full_rx: Mutex::new(library_scan_full_rx),
             proxy_test_tx,
             proxy_test_rx: Mutex::new(proxy_test_rx),
+            source_test_tx,
+            source_test_rx: Mutex::new(source_test_rx),
             rss_tx,
             rss_rx: Mutex::new(rss_rx),
             aniskip_cache_path,
             aniskip_cache,
             aniskip_tx,
             aniskip_rx: Mutex::new(aniskip_rx),
+            danmaku_tx,
+            danmaku_rx: Mutex::new(danmaku_rx),
             oauth_cancel: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         }))
@@ -395,7 +452,21 @@ impl LiveServiceHooks {
                 | PlayerCommand::SetAudioTrack(_)
                 | PlayerCommand::SetSubtitleTrack(_)
                 | PlayerCommand::AddExternalSubtitle(_)
-                | PlayerCommand::SetEnhancement(_) => {}
+                | PlayerCommand::SetEnhancement(_)
+                | PlayerCommand::SetAspectRatio(_)
+                | PlayerCommand::TakeScreenshot { .. }
+                | PlayerCommand::SetSubtitleDelay(_)
+                | PlayerCommand::SetSubtitleScale(_)
+                | PlayerCommand::SetDx12ZeroCopy(_)
+                | PlayerCommand::ReloadRuntime(_) => {}
+                PlayerCommand::SetAssOverlay { .. } | PlayerCommand::ClearAssOverlay => {
+                    while matches!(
+                        queue.commands.back(),
+                        Some(PlayerCommand::SetAssOverlay { .. } | PlayerCommand::ClearAssOverlay)
+                    ) {
+                        queue.commands.pop_back();
+                    }
+                }
             }
             queue.commands.push_back(cmd);
             cvar.notify_one();
@@ -507,6 +578,9 @@ impl AppServiceHooks for LiveServiceHooks {
             refresh_token: None,
             expires_at_unix: None,
             username: username.map(ToOwned::to_owned),
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
         };
         self.tracker.connect_with_token(token).ok()
     }
@@ -594,6 +668,9 @@ impl AppServiceHooks for LiveServiceHooks {
                 refresh_token: None,
                 expires_at_unix: None,
                 username: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_redirect_uri: None,
             };
             match tracker.connect_with_token(token) {
                 Ok(account) => match tracker.sync_user_collections() {
@@ -743,16 +820,23 @@ impl AppServiceHooks for LiveServiceHooks {
     }
 
     fn request_refresh_subject_detail(&self, subject_id: u64) -> bool {
-        if self.offline_mode {
+        if self.offline_mode || subject_id == 0 || is_synthetic_local_subject_id(subject_id) {
             return false;
         }
         let tracker = Arc::clone(&self.tracker);
         let tx = self.bangumi_tx.clone();
-        self.tokio_rt.spawn_blocking(move || {
-            if let Ok(subject) = tracker.fetch_subject(subject_id) {
-                let _ = tx.send(BangumiAsyncEvent::SubjectDetailRefreshed(subject));
-            }
-        });
+        self.tokio_rt
+            .spawn_blocking(move || match tracker.fetch_subject(subject_id) {
+                Ok(subject) => {
+                    let _ = tx.send(BangumiAsyncEvent::SubjectDetailRefreshed(subject));
+                }
+                Err(err) => {
+                    let _ = tx.send(BangumiAsyncEvent::SubjectDetailFailed {
+                        subject_id,
+                        message: tracker_error_zh(&err),
+                    });
+                }
+            });
         true
     }
 
@@ -773,6 +857,9 @@ impl AppServiceHooks for LiveServiceHooks {
     }
 
     fn on_collection_updated(&self, subject_id: u64, status: CollectionStatus) {
+        if subject_id == 0 || is_synthetic_local_subject_id(subject_id) {
+            return;
+        }
         let tracker = Arc::clone(&self.tracker);
         let tx = self.bangumi_tx.clone();
         let offline = self.offline_mode;
@@ -788,7 +875,36 @@ impl AppServiceHooks for LiveServiceHooks {
         });
     }
 
+    fn on_subject_review_updated(
+        &self,
+        subject_id: u64,
+        status: CollectionStatus,
+        rate: Option<u8>,
+        comment: Option<String>,
+        tags: Vec<String>,
+    ) {
+        if subject_id == 0 || is_synthetic_local_subject_id(subject_id) {
+            return;
+        }
+        let tracker = Arc::clone(&self.tracker);
+        let tx = self.bangumi_tx.clone();
+        let offline = self.offline_mode;
+        self.tokio_rt.spawn_blocking(move || {
+            if let Err(err) = tracker.update_subject_review(subject_id, status, rate, comment, tags)
+                && !offline
+            {
+                let _ = tx.send(BangumiAsyncEvent::SyncError {
+                    operation: "评分与短评同步".into(),
+                    message: tracker_error_zh(&err),
+                });
+            }
+        });
+    }
+
     fn on_episode_status_updated(&self, subject_id: u64, episode_id: u64, status: EpisodeStatus) {
+        if subject_id == 0 || is_synthetic_local_subject_id(subject_id) {
+            return;
+        }
         let tracker = Arc::clone(&self.tracker);
         let tx = self.bangumi_tx.clone();
         let offline = self.offline_mode;
@@ -870,12 +986,29 @@ impl AppServiceHooks for LiveServiceHooks {
         let tracker = Arc::clone(&self.tracker);
         let tx = self.discover_tx.clone();
         self.tokio_rt.spawn_blocking(move || {
-            if let Ok(result) = tracker.search_subjects_request(&query.request, query.limit, 0) {
-                let _ = tx.send(DiscoverQueryResponse {
-                    request_id: query.request_id,
-                    target: query.target,
-                    items: result.items,
-                });
+            match tracker.search_subjects_request(&query.request, query.limit, query.offset) {
+                Ok(result) => {
+                    let loaded_end = query.offset + result.items.len();
+                    let has_more = !result.items.is_empty() && loaded_end < result.total as usize;
+                    let _ = tx.send(DiscoverQueryResponse {
+                        request_id: query.request_id,
+                        target: query.target,
+                        offset: query.offset,
+                        items: result.items,
+                        has_more,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(DiscoverQueryResponse {
+                        request_id: query.request_id,
+                        target: query.target,
+                        offset: query.offset,
+                        items: Vec::new(),
+                        has_more: false,
+                        error: Some(tracker_error_zh(&err)),
+                    });
+                }
             }
         });
         true
@@ -1158,6 +1291,14 @@ impl AppServiceHooks for LiveServiceHooks {
         let handle = self.downloads.clone();
         let tx = self.download_events_tx.clone();
         let rt_handle = self.tokio_rt.handle().clone();
+        let batch_proxy = if self.offline_mode {
+            None
+        } else {
+            self.proxy
+                .read()
+                .ok()
+                .and_then(|p| p.effective_http_proxy_url())
+        };
 
         self.tokio_rt.spawn(async move {
             let query_title = subject_title.clone();
@@ -1192,6 +1333,17 @@ impl AppServiceHooks for LiveServiceHooks {
                 if let Some(src) = matched {
                     let uri_key = src.uri.trim().to_owned();
                     if queued_uris.insert(uri_key.clone()) {
+                        let mut hdrs = src.http_headers.clone();
+                        if let Some(ref r) = src.referer
+                            && !r.trim().is_empty()
+                        {
+                            hdrs.push(("Referer".to_owned(), r.clone()));
+                        }
+                        if let Some(ref ua) = src.user_agent
+                            && !ua.trim().is_empty()
+                        {
+                            hdrs.push(("User-Agent".to_owned(), ua.clone()));
+                        }
                         matched_requests.push(AddDownloadRequest {
                             uri: uri_key,
                             save_dir: save_dir.clone(),
@@ -1199,6 +1351,8 @@ impl AppServiceHooks for LiveServiceHooks {
                             subject_id: Some(subject_id),
                             episode_number: Some(*ep_num),
                             start_paused: false,
+                            http_headers: hdrs,
+                            proxy_url: batch_proxy.clone(),
                         });
                     }
                 }
@@ -1289,6 +1443,14 @@ impl AppServiceHooks for LiveServiceHooks {
         true
     }
 
+    fn on_stop_streaming(&self, id: &DownloadId) {
+        let handle = self.downloads.clone();
+        let id = id.clone();
+        self.tokio_rt.spawn(async move {
+            let _ = handle.stop_streaming(id).await;
+        });
+    }
+
     fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
         let Ok(rx) = self.download_events_rx.lock() else {
             return Vec::new();
@@ -1373,6 +1535,32 @@ impl AppServiceHooks for LiveServiceHooks {
         self.tokio_rt.spawn(async move {
             let _ = handle
                 .set_speed_mode(mode, manual_dl, manual_ul, None)
+                .await;
+        });
+    }
+
+    fn on_download_speed_settings_changed(&self, settings: &anineko_core::DownloadSettings) {
+        let handle = self.downloads.clone();
+        let mode = settings.speed_limit_mode;
+        let dl = Some(settings.manual_max_download_kib_s);
+        let ul = Some(settings.manual_max_upload_kib_s);
+        let sched = Some(settings.schedule.clone());
+        self.tokio_rt.spawn(async move {
+            let _ = handle.set_speed_mode(mode, dl, ul, sched).await;
+        });
+    }
+
+    fn on_download_runtime_options_changed(
+        &self,
+        settings: &anineko_core::DownloadSettings,
+        sequential: bool,
+    ) {
+        let handle = self.downloads.clone();
+        let auto_hl = settings.auto_hardlink_on_complete;
+        let dht = settings.enable_dht;
+        self.tokio_rt.spawn(async move {
+            let _ = handle
+                .set_runtime_options(Some(sequential), Some(auto_hl), Some(dht))
                 .await;
         });
     }
@@ -1478,6 +1666,7 @@ impl AppServiceHooks for LiveServiceHooks {
             return;
         }
         let http_proxy = proxy.effective_http_proxy_url();
+        let socks5_proxy = proxy.effective_bt_socks5_url();
         self.tracker.set_proxy(http_proxy.clone());
         if let Ok(configs) = self.streaming_sources_cache.read() {
             let updated = Arc::new(SourceAggregator::from_configs_with_proxy(
@@ -1488,6 +1677,10 @@ impl AppServiceHooks for LiveServiceHooks {
                 *guard = updated;
             }
         }
+        let dl_handle = self.downloads.clone();
+        self.tokio_rt.spawn(async move {
+            let _ = dl_handle.update_proxy(http_proxy, socks5_proxy).await;
+        });
     }
 
     fn submit_proxy_test(&self, proxy: NetworkProxySettings) -> bool {
@@ -1526,6 +1719,87 @@ impl AppServiceHooks for LiveServiceHooks {
 
     fn poll_proxy_test_result(&self) -> Option<ProxyTestResult> {
         self.proxy_test_rx.lock().ok()?.try_recv().ok()
+    }
+
+    fn submit_source_connectivity_test(
+        &self,
+        source_id: &str,
+        url: &str,
+        proxy: &NetworkProxySettings,
+    ) -> bool {
+        let trimmed = url.trim().to_owned();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let sid = source_id.to_owned();
+        let proxy_url = proxy.effective_http_proxy_url();
+        let tx = self.source_test_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let proxy_cfg = proxy_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| ureq::Proxy::new(raw).ok());
+            let agent = ureq::Agent::config_builder()
+                .timeout_connect(Some(std::time::Duration::from_secs(5)))
+                .timeout_global(Some(std::time::Duration::from_secs(8)))
+                .http_status_as_error(false)
+                .proxy(proxy_cfg)
+                .build()
+                .new_agent();
+            let start = std::time::Instant::now();
+            let result = match agent.head(&trimmed).call() {
+                Ok(resp) => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let code = resp.status().as_u16();
+                    if code < 500 {
+                        ProxyTestResult {
+                            success: true,
+                            latency_ms: Some(ms),
+                            message: format!("可用 · {ms} ms (HTTP {code})"),
+                        }
+                    } else {
+                        ProxyTestResult {
+                            success: false,
+                            latency_ms: Some(ms),
+                            message: format!("服务端返回异常状态 ({code})"),
+                        }
+                    }
+                }
+                Err(_) => match agent.get(&trimmed).call() {
+                    Ok(resp) => {
+                        let ms = start.elapsed().as_millis() as u64;
+                        let code = resp.status().as_u16();
+                        ProxyTestResult {
+                            success: code < 500,
+                            latency_ms: Some(ms),
+                            message: if code < 500 {
+                                format!("可用 · {ms} ms (HTTP {code})")
+                            } else {
+                                format!("服务端返回异常状态 ({code})")
+                            },
+                        }
+                    }
+                    Err(err) => ProxyTestResult {
+                        success: false,
+                        latency_ms: None,
+                        message: format!("连接失败：{err}"),
+                    },
+                },
+            };
+            let _ = tx.send((sid, result));
+        });
+        true
+    }
+
+    fn poll_source_test_results(&self) -> Vec<(String, ProxyTestResult)> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.source_test_rx.lock() {
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+        }
+        out
     }
 
     fn on_source_preferences_changed(&self, settings: &AppSettings) {
@@ -1644,7 +1918,11 @@ impl AppServiceHooks for LiveServiceHooks {
     }
 
     fn submit_aniskip_query(&self, subject_id: SubjectId, episode_number: f32) -> bool {
-        if self.offline_mode || subject_id == 0 || episode_number <= 0.0 {
+        if self.offline_mode
+            || subject_id == 0
+            || is_synthetic_local_subject_id(subject_id)
+            || episode_number <= 0.0
+        {
             return false;
         }
         let proxy_url = self
@@ -1709,6 +1987,171 @@ impl AppServiceHooks for LiveServiceHooks {
             .and_then(|guard| guard.clone())
     }
 
+    fn query_player_runtime_info(&self) -> Option<PlayerRuntimeInfo> {
+        self.player_runtime_info
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+    }
+
+    fn on_reload_player_runtime(&self, custom_path: Option<String>) {
+        self.enqueue_player_command(PlayerCommand::ReloadRuntime(custom_path));
+    }
+
+    fn on_playback_set_viewport_size(&self, width: u32, height: u32) {
+        self.render_target
+            .0
+            .store(width.clamp(320, 3840), Ordering::Relaxed);
+        self.render_target
+            .1
+            .store(height.clamp(180, 2160), Ordering::Relaxed);
+    }
+
+    fn on_playback_set_aspect_ratio(&self, mode: AspectRatioMode) {
+        self.enqueue_player_command(PlayerCommand::SetAspectRatio(mode));
+    }
+
+    fn on_playback_take_screenshot(&self, output_path: &std::path::Path) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.enqueue_player_command(PlayerCommand::TakeScreenshot {
+            path: output_path.to_path_buf(),
+            ack: tx,
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "播放器截图超时".to_owned())?
+    }
+
+    fn on_playback_set_subtitle_delay(&self, secs: f64) {
+        self.enqueue_player_command(PlayerCommand::SetSubtitleDelay(secs));
+    }
+
+    fn on_playback_set_subtitle_scale(&self, scale: f64) {
+        self.enqueue_player_command(PlayerCommand::SetSubtitleScale(scale));
+    }
+
+    fn on_playback_set_dx12_zero_copy(&self, enabled: bool) {
+        self.enqueue_player_command(PlayerCommand::SetDx12ZeroCopy(enabled));
+    }
+
+    fn on_playback_set_danmaku_overlay(&self, res_x: u32, res_y: u32, ass_events: String) {
+        self.enqueue_player_command(PlayerCommand::SetAssOverlay {
+            res_x,
+            res_y,
+            ass_events,
+        });
+    }
+
+    fn on_playback_clear_danmaku_overlay(&self) {
+        self.enqueue_player_command(PlayerCommand::ClearAssOverlay);
+    }
+
+    fn submit_danmaku_fetch(&self, request: DanmakuFetchRequest) -> bool {
+        let tx = self.danmaku_tx.clone();
+        if self.offline_mode {
+            let ep_num = (request.episode_number.round() as u32).max(1);
+            let query = DanmakuMatchQuery {
+                file_name: if !request.anime_title.trim().is_empty() {
+                    format!("{} - {:02}", request.anime_title.trim(), ep_num)
+                } else {
+                    format!("Episode {:02}", ep_num)
+                },
+                file_size_bytes: None,
+                head_16mb_md5: None,
+                subject_id: (request.subject_id > 0).then_some(request.subject_id),
+                episode: (request.episode_number > 0.0).then_some(request.episode_number),
+            };
+            let comments = DemoDanmakuProvider
+                .fetch_comments(&query)
+                .unwrap_or_default();
+            let _ = tx.send(DanmakuFetchResult {
+                subject_id: request.subject_id,
+                episode_id: request.episode_id,
+                comments,
+                source_label: "内置示例弹幕".to_owned(),
+                error: None,
+            });
+            return true;
+        }
+        let proxy_url = self
+            .proxy
+            .read()
+            .ok()
+            .and_then(|p| p.effective_http_proxy_url());
+        self.tokio_rt.spawn_blocking(move || {
+            let ep_num = (request.episode_number.round() as u32).max(1);
+            let local_file = request.file_path.as_ref().filter(|p| p.is_file());
+            let file_size_bytes =
+                local_file.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
+            let head_16mb_md5 = local_file.and_then(|p| compute_dandanplay_hash(p).ok());
+            let file_name = if let Some(path) = local_file {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{} - {:02}", request.anime_title, ep_num))
+            } else if !request.anime_title.trim().is_empty() {
+                format!("{} - {:02}", request.anime_title.trim(), ep_num)
+            } else if !request.episode_title.trim().is_empty() {
+                request.episode_title.trim().to_owned()
+            } else {
+                format!("Episode {:02}", ep_num)
+            };
+            let source_label = if head_16mb_md5.is_some() {
+                "弹弹play (文件指纹)".to_owned()
+            } else {
+                "弹弹play (番剧标题)".to_owned()
+            };
+            let query = DanmakuMatchQuery {
+                file_name,
+                file_size_bytes,
+                head_16mb_md5,
+                subject_id: (request.subject_id > 0).then_some(request.subject_id),
+                episode: (request.episode_number > 0.0).then_some(request.episode_number),
+            };
+            let mut cfg = DandanplayConfig {
+                proxy_url,
+                with_related: request.with_related,
+                app_id: request.app_id.filter(|s| !s.trim().is_empty()),
+                app_secret: request.app_secret.filter(|s| !s.trim().is_empty()),
+                ..DandanplayConfig::default()
+            };
+            let trimmed_base = request.base_url.trim().trim_end_matches('/');
+            if !trimmed_base.is_empty() {
+                cfg.base_url = trimmed_base.to_owned();
+            }
+            let client = DandanplayClient::new(cfg);
+            match client.fetch_comments(&query) {
+                Ok(comments) => {
+                    let _ = tx.send(DanmakuFetchResult {
+                        subject_id: request.subject_id,
+                        episode_id: request.episode_id,
+                        comments,
+                        source_label,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(DanmakuFetchResult {
+                        subject_id: request.subject_id,
+                        episode_id: request.episode_id,
+                        comments: Vec::new(),
+                        source_label,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        });
+        true
+    }
+
+    fn poll_danmaku_results(&self) -> Vec<DanmakuFetchResult> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.danmaku_rx.lock() {
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
     fn set_watch_surface_active(&self, active: bool) {
         let (queue_lock, cvar) = &*self.player_pump;
         if let Ok(mut queue) = queue_lock.lock() {
@@ -1732,11 +2175,40 @@ impl AppServiceHooks for LiveServiceHooks {
     }
 }
 
+fn runtime_info_from_player(player: &MediaPlayer) -> PlayerRuntimeInfo {
+    match player.backend_state() {
+        PlayerBackendState::Ready { render_mode, .. } => PlayerRuntimeInfo {
+            initialized: true,
+            available: true,
+            dll_path: loaded_libmpv_info().map(|info| info.path),
+            backend_label: render_mode.label().to_owned(),
+            unavailable_reason: None,
+        },
+        PlayerBackendState::DegradedSimulated { reason } => PlayerRuntimeInfo {
+            initialized: true,
+            available: true,
+            dll_path: None,
+            backend_label: format!("Simulated ({reason})"),
+            unavailable_reason: None,
+        },
+        PlayerBackendState::Unavailable { reason } => PlayerRuntimeInfo {
+            initialized: true,
+            available: false,
+            dll_path: None,
+            backend_label: "未就绪".to_owned(),
+            unavailable_reason: Some(reason.clone()),
+        },
+    }
+}
+
 fn run_player_pump_loop(
     mut player: MediaPlayer,
     pump: Arc<(Mutex<PlayerPumpQueue>, Condvar)>,
     latest_snapshot: Arc<RwLock<Option<PlaybackSnapshot>>>,
     latest_enhancement: Arc<RwLock<crate::EnhancementTelemetry>>,
+    player_unavailable_reason: Arc<RwLock<Option<String>>>,
+    player_runtime_info: Arc<RwLock<PlayerRuntimeInfo>>,
+    render_target: Arc<(AtomicU32, AtomicU32)>,
 ) {
     let mut last_tick = Instant::now();
     let mut next_tick = last_tick + PLAYER_PUMP_CADENCE;
@@ -1793,12 +2265,27 @@ fn run_player_pump_loop(
                     start_position_secs,
                 } => {
                     let gen_before = player.frame_slot().generation();
-                    let _ = player.open_at(&uri, &headers, start_position_secs);
-                    let _ = player.play();
-                    last_tick = Instant::now();
-                    next_tick = last_tick + PLAYER_PUMP_CADENCE;
-                    if player.frame_slot().generation() == gen_before {
-                        force_render = true;
+                    match player.open_at(&uri, &headers, start_position_secs) {
+                        Ok(()) => {
+                            let _ = player.play();
+                            last_tick = Instant::now();
+                            next_tick = last_tick + PLAYER_PUMP_CADENCE;
+                            if player.frame_slot().generation() == gen_before {
+                                force_render = true;
+                            }
+                        }
+                        Err(err) => {
+                            let mut snap = player.poll_snapshot();
+                            snap.state = anineko_media::PlaybackState::Idle;
+                            snap.playing = false;
+                            snap.error = Some(err.to_string());
+                            if let Ok(mut guard) = latest_snapshot.write() {
+                                *guard = Some(snap);
+                            }
+                            if let Ok(mut queue) = pump.0.lock() {
+                                queue.playing = false;
+                            }
+                        }
                     }
                 }
                 PlayerCommand::SetPlaying(playing) => {
@@ -1837,6 +2324,50 @@ fn run_player_pump_loop(
                     let _ = player.set_enhancement_config(cfg);
                     enhancement_dirty = true;
                 }
+                PlayerCommand::SetAspectRatio(mode) => {
+                    let _ = player.set_aspect_ratio(mode.mpv_aspect_override(), mode.keepaspect());
+                    force_render = true;
+                }
+                PlayerCommand::TakeScreenshot { path, ack } => {
+                    let res = player.take_screenshot(&path).map_err(|e| e.to_string());
+                    let _ = ack.send(res);
+                }
+                PlayerCommand::SetSubtitleDelay(secs) => {
+                    let _ = player.set_subtitle_delay(secs);
+                    force_render = true;
+                }
+                PlayerCommand::SetSubtitleScale(scale) => {
+                    let _ = player.set_subtitle_scale(scale);
+                    force_render = true;
+                }
+                PlayerCommand::SetDx12ZeroCopy(enabled) => {
+                    player.set_dx12_zero_copy(enabled);
+                }
+                PlayerCommand::SetAssOverlay {
+                    res_x,
+                    res_y,
+                    ass_events,
+                } => {
+                    let _ =
+                        player.set_ass_overlay(64, i64::from(res_x), i64::from(res_y), &ass_events);
+                    force_render = true;
+                }
+                PlayerCommand::ClearAssOverlay => {
+                    let _ = player.clear_ass_overlay(64);
+                    force_render = true;
+                }
+                PlayerCommand::ReloadRuntime(custom_path) => {
+                    let _ = player.reload_backend(custom_path);
+                    let info = runtime_info_from_player(&player);
+                    if let Ok(mut guard) = player_unavailable_reason.write() {
+                        *guard = info.unavailable_reason.clone();
+                    }
+                    if let Ok(mut guard) = player_runtime_info.write() {
+                        *guard = info;
+                    }
+                    enhancement_dirty = true;
+                    force_render = true;
+                }
                 PlayerCommand::Shutdown => {
                     return;
                 }
@@ -1853,6 +2384,8 @@ fn run_player_pump_loop(
             }
         }
 
+        let target_w = render_target.0.load(Ordering::Relaxed);
+        let target_h = render_target.1.load(Ordering::Relaxed);
         let now = Instant::now();
         if is_active && (force_render || now >= next_tick) {
             let dt = now
@@ -1860,10 +2393,10 @@ fn run_player_pump_loop(
                 .min(Duration::from_millis(250));
             last_tick = now;
             next_tick = now + PLAYER_PUMP_CADENCE;
-            let _ = player.tick_and_render(dt.as_secs_f64(), 960, 540);
+            let _ = player.tick_and_render(dt.as_secs_f64(), target_w, target_h);
             did_work = true;
         } else if force_render {
-            let _ = player.tick_and_render(0.0, 960, 540);
+            let _ = player.tick_and_render(0.0, target_w, target_h);
             did_work = true;
         }
 

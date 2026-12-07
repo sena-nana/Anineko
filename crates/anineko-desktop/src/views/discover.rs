@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, DISCOVER_GENRES, DiscoverQuarter, DiscoverSeasonYear, DiscoverSort,
-    DiscoverTab, Route,
+    DiscoverTab, Route, current_year_and_quarter_utc,
 };
 use anineko_core::BangumiSubject;
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{self, IntoView, empty_state, heading_row};
+use nana_ui::runtime::view::{self, IntoView, callout, empty_state, heading_row, signal};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, StatusBadge, StatusTone, WhiteSpaceSpec,
+    ScrollView, SemanticColorRole, Stack, StatusBadge, StatusTone, TextInput, WhiteSpaceSpec,
 };
 use nana_ui::theme::SpacingStep;
 
@@ -21,27 +21,48 @@ use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
 };
 use crate::design::{
-    CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, DISCOVER_ICON, FILTER_ICON, PLAY_ICON,
-    SPARKLES_ICON, apply_badge_dark_scrim_style, ghost_button, media_primary_button,
-    media_secondary_button, muted_text, secondary_button, section_title,
+    ALERT_TRIANGLE_ICON, CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, DISCOVER_ICON,
+    FILTER_ICON, PLAY_ICON, REFRESH_ICON, SEARCH_ICON, SPARKLES_ICON, apply_badge_dark_scrim_style,
+    ghost_button, media_primary_button, media_secondary_button, muted_text, primary_button,
+    secondary_button, section_title,
 };
+use crate::views::tracking::placeholder_poster_tile;
 use crate::views::{
     POSTER_GAP_X, POSTER_GAP_Y, filter_row_label, hero_banner_card, page_bottom_padding,
     poster_cols_for_width, poster_rows, poster_tile, send_action, titlebar_clearance,
 };
 
-const QUICK_FEATURED_SEASONS: [(DiscoverSeasonYear, DiscoverQuarter, &str); 4] = [
-    (DiscoverSeasonYear::Y2026, DiscoverQuarter::Autumn, "2026秋"),
-    (DiscoverSeasonYear::Y2026, DiscoverQuarter::Summer, "2026夏"),
-    (DiscoverSeasonYear::Y2026, DiscoverQuarter::Spring, "2026春"),
-    (DiscoverSeasonYear::Y2026, DiscoverQuarter::Winter, "2026冬"),
-];
+fn quick_featured_seasons() -> [(DiscoverSeasonYear, DiscoverQuarter, String); 4] {
+    let (mut y, mut q) = current_year_and_quarter_utc();
+    let order = [
+        DiscoverQuarter::Winter,
+        DiscoverQuarter::Spring,
+        DiscoverQuarter::Summer,
+        DiscoverQuarter::Autumn,
+    ];
+    let mut out: Vec<(DiscoverSeasonYear, DiscoverQuarter, String)> = Vec::with_capacity(4);
+    let mut idx = order.iter().position(|&item| item == q).unwrap_or(0);
+    for _ in 0..4 {
+        q = order[idx];
+        let short = match q {
+            DiscoverQuarter::Winter => "冬",
+            DiscoverQuarter::Spring => "春",
+            DiscoverQuarter::Summer => "夏",
+            DiscoverQuarter::Autumn => "秋",
+            DiscoverQuarter::All => "",
+        };
+        out.push((DiscoverSeasonYear::Year(y), q, format!("{y}{short}")));
+        if idx == 0 {
+            y = y.saturating_sub(1);
+            idx = 3;
+        } else {
+            idx -= 1;
+        }
+    }
+    out.try_into().expect("4 seasons")
+}
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
-    if app.discover_tab == DiscoverTab::Schedule {
-        return crate::views::schedule::view(app);
-    }
-
     let sub_tabs = capsule_tab_bar(
         DiscoverTab::all()
             .into_iter()
@@ -49,7 +70,6 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                 let icon = match t {
                     DiscoverTab::Featured => SPARKLES_ICON,
                     DiscoverTab::Seasonal => CALENDAR_ICON,
-                    DiscoverTab::Schedule => CALENDAR_ICON,
                     DiscoverTab::Index => FILTER_ICON,
                 };
                 CapsuleTabItem {
@@ -67,30 +87,47 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let count = app.catalog.subjects.len();
     let show_source_pill =
         app.bangumi_hydrating || app.has_pending_discover_queries() || count == 0;
+    let search_sig = signal(app.discover_search_query.clone());
+    let mut search_input = TextInput::new("")
+        .placeholder("搜索 Bangumi 番剧关键词…")
+        .size(ControlSize::Small);
+    Arc::make_mut(&mut search_input.style.layout).width = Some(LengthSpec::Px(220.0));
+    let search_bar = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .with_layout(|l| l.align_items = AlignSpec::Center),
+    )
+    .children((
+        view::widget(search_input).model(search_sig),
+        view::widget(primary_button("搜索", ControlSize::Small).icon(SEARCH_ICON))
+            .on_cx::<Activate>(move |_, _, cx| {
+                send_action(cx, AppAction::SearchBangumi(search_sig.get()));
+            }),
+    ));
+
     let schedule_btn =
         view::widget(secondary_button("放送日历 →", ControlSize::Small).icon(CALENDAR_ICON))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Schedule)));
 
-    let mut right_items: Vec<view::AnyView> = vec![schedule_btn.into_any()];
+    let mut right_items: Vec<view::AnyView> = vec![search_bar.into_any(), schedule_btn.into_any()];
     if show_source_pill {
         let (source_hint, tone) = if app.bangumi_hydrating || app.has_pending_discover_queries() {
             (format!("Bangumi 同步中… · {count} 部"), StatusTone::Info)
         } else {
-            ("Bangumi 暂未加载（请检查网络）".to_owned(), StatusTone::Neutral)
+            (
+                "Bangumi 暂未加载（请检查网络）".to_owned(),
+                StatusTone::Neutral,
+            )
         };
         let mut status_badge = StatusBadge::new(source_hint, tone);
         Arc::make_mut(&mut status_badge.style.layout).flex_shrink = Some(0.0);
         right_items.push(view::widget(status_badge).into_any());
     }
 
-    let right_group = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let right_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children(right_items);
 
     let top_bar = view::widget(
@@ -107,11 +144,48 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     .into_any();
 
     let cols = poster_cols_for_width(content_width);
+    let active_error = match app.discover_tab {
+        DiscoverTab::Featured => app
+            .bangumi_hydration_error
+            .clone()
+            .or_else(|| app.discover_genre_error.clone()),
+        DiscoverTab::Seasonal => app.discover_season_error.clone(),
+        DiscoverTab::Index => app.discover_index_error.clone(),
+    };
+    let error_banner = active_error.map(|err| {
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Sm)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.flex_wrap = FlexWrap::Wrap;
+                }),
+        )
+        .children((
+            callout(
+                ALERT_TRIANGLE_ICON,
+                StatusTone::Warning,
+                format!("Bangumi 在线检索受阻：{err}"),
+            ),
+            view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
+                view::widget(secondary_button("重试封面", ControlSize::Small))
+                    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryFailedCovers)),
+                view::widget(primary_button("重新请求", ControlSize::Small).icon(REFRESH_ICON))
+                    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryDiscoverQuery)),
+            )),
+        ))
+        .into_any()
+    });
     let root_content = match app.discover_tab {
-        DiscoverTab::Featured => build_featured_view(app, top_bar, cols),
-        DiscoverTab::Seasonal => build_subpage_scroll_body(top_bar, build_seasonal_view(app, cols)),
-        DiscoverTab::Index => build_subpage_scroll_body(top_bar, build_index_view(app, cols)),
-        DiscoverTab::Schedule => unreachable!(),
+        DiscoverTab::Featured => build_featured_view(app, top_bar, error_banner, cols),
+        DiscoverTab::Seasonal => {
+            build_subpage_scroll_body(top_bar, error_banner, build_seasonal_view(app, cols))
+        }
+        DiscoverTab::Index => {
+            build_subpage_scroll_body(top_bar, error_banner, build_index_view(app, cols))
+        }
     };
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("找番内容");
@@ -127,7 +201,16 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     view::widget(scroll).children((root_content,)).into_any()
 }
 
-fn build_subpage_scroll_body(top_bar: view::AnyView, content: view::AnyView) -> view::AnyView {
+fn build_subpage_scroll_body(
+    top_bar: view::AnyView,
+    error_banner: Option<view::AnyView>,
+    content: view::AnyView,
+) -> view::AnyView {
+    let mut col_children = vec![top_bar];
+    if let Some(banner) = error_banner {
+        col_children.push(banner);
+    }
+    col_children.push(content);
     let padded = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xl)
@@ -139,17 +222,13 @@ fn build_subpage_scroll_body(top_bar: view::AnyView, content: view::AnyView) -> 
                 page_bottom_padding(l);
             }),
     )
-    .children((top_bar, content))
+    .children(col_children)
     .into_any();
 
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
+    view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Stretch;
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
     .children((titlebar_clearance(), padded))
     .into_any()
 }
@@ -161,6 +240,7 @@ fn build_subpage_scroll_body(top_bar: view::AnyView, content: view::AnyView) -> 
 fn build_featured_view(
     app: &AninekoApp,
     top_bar: view::AnyView,
+    error_banner: Option<view::AnyView>,
     cols: usize,
 ) -> view::AnyView {
     let mut seasonal = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
@@ -174,6 +254,17 @@ fn build_featured_view(
     let shelf_genre = build_featured_genre_shelf(app, cols, &trending);
     let shelf_top_ranked = build_featured_top_ranked_shelf(app, cols);
 
+    let mut shelf_children = vec![top_bar];
+    if let Some(banner) = error_banner {
+        shelf_children.push(banner);
+    }
+    shelf_children.extend([
+        shelf_seasonal,
+        shelf_same_type,
+        shelf_genre,
+        shelf_top_ranked,
+    ]);
+
     let shelves = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xxxl)
@@ -185,13 +276,7 @@ fn build_featured_view(
                 page_bottom_padding(l);
             }),
     )
-    .children((
-        top_bar,
-        shelf_seasonal,
-        shelf_same_type,
-        shelf_genre,
-        shelf_top_ranked,
-    ))
+    .children(shelf_children)
     .into_any();
 
     let mut root_children: Vec<view::AnyView> = Vec::new();
@@ -229,44 +314,45 @@ fn build_discover_spotlight_hero(
 
     let detail_cta = view::widget(media_primary_button("查看作品详情", ControlSize::Medium))
         .on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
-        });
+        send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+    });
     let play_cta =
         view::widget(media_secondary_button("立即播放", ControlSize::Medium).icon(PLAY_ICON))
             .on_cx::<Activate>(move |_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::PlayEpisode {
-                        subject_id,
-                        episode_id: None,
-                        source_id: None,
-                    },
-                );
-            });
+            send_action(
+                cx,
+                AppAction::PlayEpisode {
+                    subject_id,
+                    episode_id: None,
+                    source_id: None,
+                },
+            );
+        });
 
     let footer = (len > 1).then(|| {
         let prev_idx = (idx + len - 1) % len;
         let next_idx = (idx + 1) % len;
-        let nav_btn = |icon: nana_ui::Icon, tip: &'static str, target_idx: usize| -> view::AnyView {
-            let mut btn = IconButton::new(icon, tip)
-                .kind(ButtonKind::Ghost)
-                .size(ControlSize::Small)
-                .icon_size(14.0)
-                .with_tooltip(tip)
-                .colors_from_style();
-            btn.style.foreground = Some(SemanticColorRole::OnMedia);
-            {
-                let l = Arc::make_mut(&mut btn.style.layout);
-                l.width = Some(LengthSpec::Px(28.0));
-                l.height = Some(LengthSpec::Px(28.0));
-                apply_badge_dark_scrim_style(l);
-            }
-            view::widget(btn)
-                .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::SetDiscoverHeroIndex(target_idx));
-                })
-                .into_any()
-        };
+        let nav_btn =
+            |icon: nana_ui::Icon, tip: &'static str, target_idx: usize| -> view::AnyView {
+                let mut btn = IconButton::new(icon, tip)
+                    .kind(ButtonKind::Ghost)
+                    .size(ControlSize::Small)
+                    .icon_size(14.0)
+                    .with_tooltip(tip)
+                    .colors_from_style();
+                btn.style.foreground = Some(SemanticColorRole::OnMedia);
+                {
+                    let l = Arc::make_mut(&mut btn.style.layout);
+                    l.width = Some(LengthSpec::Px(28.0));
+                    l.height = Some(LengthSpec::Px(28.0));
+                    apply_badge_dark_scrim_style(l);
+                }
+                view::widget(btn)
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        send_action(cx, AppAction::SetDiscoverHeroIndex(target_idx));
+                    })
+                    .into_any()
+            };
         let dots = super::hero_carousel_dots(len, idx, AppAction::SetDiscoverHeroIndex);
         view::widget(
             Stack::row(0.0)
@@ -284,10 +370,10 @@ fn build_discover_spotlight_hero(
                     .gap_step(SpacingStep::Sm)
                     .with_layout(|l| l.align_items = AlignSpec::Center),
             )
-                .children((
-                    nav_btn(CHEVRON_LEFT_ICON, "上一部", prev_idx),
-                    nav_btn(CHEVRON_RIGHT_ICON, "下一部", next_idx),
-                )),
+            .children((
+                nav_btn(CHEVRON_LEFT_ICON, "上一部", prev_idx),
+                nav_btn(CHEVRON_RIGHT_ICON, "下一部", next_idx),
+            )),
         ))
         .into_any()
     });
@@ -315,10 +401,10 @@ fn build_featured_seasonal_shelf(
     let active_quarter = app.discover_quarter;
 
     let season_tabs = capsule_tab_bar(
-        QUICK_FEATURED_SEASONS
+        quick_featured_seasons()
             .into_iter()
             .map(|(year, quarter, label)| CapsuleTabItem {
-                label: label.to_owned(),
+                label,
                 icon: None,
                 active: active_year == year && active_quarter == quarter,
                 on_select: Box::new(move |cx| {
@@ -328,16 +414,12 @@ fn build_featured_seasonal_shelf(
             .collect(),
     );
 
-    let left = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.flex_grow = Some(1.0);
-            }),
-    )
+    let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_grow = Some(1.0);
+    }))
     .children((shelf_heading("当季新番"), season_tabs));
 
     let action_btn = shelf_more_button("按季度浏览 →", move |cx| {
@@ -382,15 +464,11 @@ fn build_featured_same_type_shelf(app: &AninekoApp, cols: usize) -> view::AnyVie
         .unwrap_or_else(|| "奇幻".to_owned());
 
     let title_text = format!("同类型推荐 · {reason}");
-    let left = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.flex_grow = Some(1.0);
-            }),
-    )
+    let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_grow = Some(1.0);
+    }))
     .with(|row| {
         row.add(shelf_heading(&title_text));
         for tag in matched_tags.iter().take(3) {
@@ -432,16 +510,12 @@ fn build_featured_genre_shelf(
 ) -> view::AnyView {
     let active_genre = app.featured_genre.clone();
 
-    let left = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.flex_grow = Some(1.0);
-            }),
-    )
+    let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_grow = Some(1.0);
+    }))
     .with(|row| {
         row.add(shelf_heading("题材探索"));
         for genre in DISCOVER_GENRES {
@@ -476,15 +550,11 @@ fn build_featured_genre_shelf(
 
 /// Shelf 4: 「Bangumi 高分口碑榜」 top-ranked masterpieces with `#rank` & `★ score`.
 fn build_featured_top_ranked_shelf(app: &AninekoApp, cols: usize) -> view::AnyView {
-    let left = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Baseline;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.flex_grow = Some(1.0);
-            }),
-    )
+    let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+        l.align_items = AlignSpec::Baseline;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_grow = Some(1.0);
+    }))
     .children((shelf_heading("Bangumi 高分口碑榜"),));
 
     let action_btn = shelf_more_button("查看全部 →", |cx| {
@@ -519,14 +589,10 @@ fn build_featured_top_ranked_shelf(app: &AninekoApp, cols: usize) -> view::AnyVi
 // ============================================================================
 
 fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
-    let year_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
+    let year_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+    }))
     .with(|row| {
         row.add(filter_row_label("年份"));
         for year in DiscoverSeasonYear::seasonal_choices() {
@@ -537,14 +603,10 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         }
     });
 
-    let quarter_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
+    let quarter_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+    }))
     .with(|row| {
         row.add(filter_row_label("季度"));
         for quarter in DiscoverQuarter::seasonal_choices() {
@@ -560,8 +622,11 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     });
 
     let results = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+    let earliest_cutoff = DiscoverSeasonYear::earliest_listed_year().saturating_sub(1);
     let season_caption = match (app.discover_season_year, app.discover_quarter) {
-        (DiscoverSeasonYear::Earlier, _) => format!("2021 年及更早 · 共 {} 部", results.len()),
+        (DiscoverSeasonYear::Earlier, _) => {
+            format!("{earliest_cutoff} 年及更早 · 共 {} 部", results.len())
+        }
         (year, quarter) => format!(
             "{} 年 {} · 共 {} 部",
             year.label_zh(),
@@ -570,14 +635,10 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         ),
     };
 
-    let sort_left = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
+    let sort_left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+    }))
     .with(|row| {
         row.add(filter_row_label("排序"));
         for sort in DiscoverSort::seasonal_choices() {
@@ -602,12 +663,11 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     )
     .children((sort_left, view::widget(summary_text)));
 
-    let filter_card = view::widget(surface_card(SpacingStep::Sm))
-        .children((year_row, quarter_row, sort_row));
+    let filter_card =
+        view::widget(surface_card(SpacingStep::Sm)).children((year_row, quarter_row, sort_row));
 
     let tiles: Vec<view::AnyView> = results
         .into_iter()
-        .take(30)
         .map(|s| poster_tile(s, Some(format_seasonal_subtitle(s)), false))
         .collect();
 
@@ -616,6 +676,14 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     } else {
         "该季度暂未检索到番剧，可切换其他年份或季度"
     };
+
+    let mut children = vec![
+        filter_card.into_any(),
+        tiles_or_skeleton(tiles, cols, empty_hint, app.has_pending_discover_queries()),
+    ];
+    if app.discover_season_has_more {
+        children.push(build_load_more_row(app.has_pending_discover_queries()));
+    }
 
     view::widget(
         Stack::column(0.0)
@@ -626,7 +694,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((filter_card, tiles_or_empty(tiles, cols, empty_hint)))
+    .children(children)
     .into_any()
 }
 
@@ -635,14 +703,10 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
 // ============================================================================
 
 fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
-    let genre_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
+    let genre_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+    }))
     .with(|row| {
         row.add(filter_row_label("类型"));
         row.add(filter_pill("全部", app.discover_genre.is_none(), |cx| {
@@ -656,14 +720,10 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         }
     });
 
-    let year_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
+    let year_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+    }))
     .with(|row| {
         row.add(filter_row_label("年份"));
         for year in DiscoverSeasonYear::all() {
@@ -674,14 +734,10 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         }
     });
 
-    let quarter_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
+    let quarter_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+    }))
     .with(|row| {
         row.add(filter_row_label("季度"));
         for quarter in DiscoverQuarter::all() {
@@ -694,14 +750,10 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
 
     let results = app.filtered_index_subjects();
 
-    let sort_left = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
+    let sort_left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+    }))
     .with(|row| {
         row.add(filter_row_label("排序"));
         for sort in DiscoverSort::all() {
@@ -712,14 +764,10 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         }
     });
 
-    let status_right = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let status_right = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .with(|row| {
         if !app.discover_search_query.trim().is_empty() {
             row.add(accent_pill_badge(
@@ -748,12 +796,15 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     )
     .children((sort_left, status_right));
 
-    let filters_card = view::widget(surface_card(SpacingStep::Sm))
-        .children((genre_row, year_row, quarter_row, sort_row));
+    let filters_card = view::widget(surface_card(SpacingStep::Sm)).children((
+        genre_row,
+        year_row,
+        quarter_row,
+        sort_row,
+    ));
 
     let tiles: Vec<view::AnyView> = results
         .into_iter()
-        .take(30)
         .map(|s| {
             let sub = if app.discover_sort == DiscoverSort::Rank {
                 format_rank_subtitle(s)
@@ -770,6 +821,14 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         "没有找到符合条件的番剧"
     };
 
+    let mut children = vec![
+        filters_card.into_any(),
+        tiles_or_skeleton(tiles, cols, empty_hint, app.has_pending_discover_queries()),
+    ];
+    if app.discover_index_has_more {
+        children.push(build_load_more_row(app.has_pending_discover_queries()));
+    }
+
     view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Lg)
@@ -779,7 +838,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((filters_card, tiles_or_empty(tiles, cols, empty_hint)))
+    .children(children)
     .into_any()
 }
 
@@ -835,6 +894,39 @@ fn tiles_or_empty(tiles: Vec<view::AnyView>, cols: usize, empty_label: &str) -> 
     } else {
         poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
     }
+}
+
+fn tiles_or_skeleton(
+    tiles: Vec<view::AnyView>,
+    cols: usize,
+    empty_label: &str,
+    loading: bool,
+) -> view::AnyView {
+    if tiles.is_empty() && loading {
+        let skels: Vec<view::AnyView> = (0..(cols * 2).max(6))
+            .map(|_| placeholder_poster_tile())
+            .collect();
+        return poster_rows(skels, cols, POSTER_GAP_X, POSTER_GAP_Y);
+    }
+    tiles_or_empty(tiles, cols, empty_label)
+}
+
+fn build_load_more_row(loading: bool) -> view::AnyView {
+    let label = if loading {
+        "加载中…"
+    } else {
+        "加载更多"
+    };
+    view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.justify_content = JustifySpec::Center),
+    )
+    .children((
+        view::widget(secondary_button(label, ControlSize::Medium).icon(REFRESH_ICON))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::LoadMoreDiscover)),
+    ))
+    .into_any()
 }
 
 fn format_seasonal_subtitle(s: &BangumiSubject) -> String {

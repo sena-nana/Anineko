@@ -260,6 +260,12 @@ pub struct BangumiSubject {
     pub tags: Vec<String>,
     pub images: SubjectImages,
     pub collection: Option<CollectionStatus>,
+    #[serde(default)]
+    pub user_rate: Option<u8>,
+    #[serde(default)]
+    pub user_comment: Option<String>,
+    #[serde(default)]
+    pub user_tags: Vec<String>,
     pub episodes: Vec<EpisodeInfo>,
 }
 
@@ -492,6 +498,119 @@ pub struct SpeedSample {
     pub upload_bps: u64,
 }
 
+/// Visual presentation mode for a single timed danmaku comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuMode {
+    #[default]
+    Scroll,
+    Top,
+    Bottom,
+}
+
+/// Single timed danmaku comment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DanmakuComment {
+    pub id: String,
+    pub time_secs: f64,
+    pub mode: DanmakuMode,
+    /// Packed 24-bit RGB hex color (e.g. `0xFFFFFF`).
+    pub color_rgb: u32,
+    pub font_size: u16,
+    pub text: String,
+    pub sender_hash: Option<String>,
+    pub source: String,
+}
+
+/// Matching strategy for a danmaku block rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuFilterKind {
+    Keyword,
+    Regex,
+    SenderHash,
+    Mode,
+}
+
+/// User-configured danmaku filter rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanmakuFilterRule {
+    pub id: String,
+    pub enabled: bool,
+    pub kind: DanmakuFilterKind,
+    pub pattern: String,
+    pub case_sensitive: bool,
+}
+
+fn default_danmaku_api_base() -> String {
+    "https://api.dandanplay.net".to_owned()
+}
+
+fn default_danmaku_opacity() -> f32 {
+    0.85
+}
+
+fn default_danmaku_density() -> f32 {
+    0.75
+}
+
+fn default_danmaku_scroll_secs() -> f64 {
+    8.0
+}
+
+fn default_danmaku_font_size() -> u16 {
+    26
+}
+
+/// Persisted danmaku overlay & DandanPlay-compatible provider settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DanmakuSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_danmaku_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_danmaku_density")]
+    pub density: f32,
+    #[serde(default = "default_danmaku_scroll_secs")]
+    pub scroll_duration_secs: f64,
+    #[serde(default = "default_danmaku_font_size")]
+    pub font_size: u16,
+    #[serde(default = "default_true")]
+    pub show_scroll: bool,
+    #[serde(default = "default_true")]
+    pub show_top: bool,
+    #[serde(default = "default_true")]
+    pub show_bottom: bool,
+    #[serde(default = "default_danmaku_api_base")]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub app_secret: Option<String>,
+    #[serde(default)]
+    pub filter_rules: Vec<DanmakuFilterRule>,
+}
+
+impl Default for DanmakuSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            opacity: default_danmaku_opacity(),
+            density: default_danmaku_density(),
+            scroll_duration_secs: default_danmaku_scroll_secs(),
+            font_size: default_danmaku_font_size(),
+            show_scroll: true,
+            show_top: true,
+            show_bottom: true,
+            api_base_url: default_danmaku_api_base(),
+            app_id: None,
+            app_secret: None,
+            filter_rules: Vec::new(),
+        }
+    }
+}
+
 /// Global bandwidth throttling mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -721,6 +840,27 @@ pub enum WindowMaterialPreference {
     Solid,
 }
 
+/// Main window close button behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    #[default]
+    AskWhenActive,
+    MinimizeToTray,
+    ExitImmediately,
+}
+
+impl CloseBehavior {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::AskWhenActive => "有任务时询问",
+            Self::MinimizeToTray => "最小化到系统托盘",
+            Self::ExitImmediately => "直接退出",
+        }
+    }
+}
+
 /// Download manager configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadSettings {
@@ -918,6 +1058,79 @@ impl Anime4kPreset {
     }
 }
 
+/// Video display aspect ratio mode applied to `libmpv` playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectRatioMode {
+    #[default]
+    Auto,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio21x9,
+    Stretch,
+}
+
+impl AspectRatioMode {
+    #[must_use]
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Auto,
+            Self::Ratio16x9,
+            Self::Ratio4x3,
+            Self::Ratio21x9,
+            Self::Stretch,
+        ]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动 (原始比例)",
+            Self::Ratio16x9 => "16:9 宽屏",
+            Self::Ratio4x3 => "4:3 经典",
+            Self::Ratio21x9 => "21:9 影院",
+            Self::Stretch => "拉伸铺满",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动比例",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio21x9 => "21:9",
+            Self::Stretch => "拉伸",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Ratio16x9,
+            Self::Ratio16x9 => Self::Ratio4x3,
+            Self::Ratio4x3 => Self::Ratio21x9,
+            Self::Ratio21x9 => Self::Stretch,
+            Self::Stretch => Self::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn mpv_aspect_override(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Stretch => "-1",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio21x9 => "21:9",
+        }
+    }
+
+    #[must_use]
+    pub const fn keepaspect(self) -> bool {
+        !matches!(self, Self::Stretch)
+    }
+}
+
 /// Media playback preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -949,6 +1162,10 @@ pub struct PlayerSettings {
     pub fixed_skip_secs: u32,
     #[serde(default)]
     pub anime4k_preset: Anime4kPreset,
+    #[serde(default)]
+    pub custom_libmpv_path: Option<String>,
+    #[serde(default)]
+    pub aspect_ratio: AspectRatioMode,
 }
 
 impl Default for PlayerSettings {
@@ -968,6 +1185,8 @@ impl Default for PlayerSettings {
             auto_skip_op_ed: false,
             fixed_skip_secs: default_fixed_skip_secs(),
             anime4k_preset: Anime4kPreset::ModeB,
+            custom_libmpv_path: None,
+            aspect_ratio: AspectRatioMode::Auto,
         }
     }
 }
@@ -1619,6 +1838,42 @@ impl StreamingSourceKind {
                 | Self::Alist { .. }
         )
     }
+
+    /// Best-effort base URL or endpoint URL used to probe source reachability.
+    #[must_use]
+    pub fn probe_url(&self) -> Option<&str> {
+        match self {
+            Self::Mikan { base_url }
+            | Self::Dmhy { base_url }
+            | Self::AcgRip { base_url }
+            | Self::Nyaa { base_url }
+            | Self::BangumiMoe { base_url }
+            | Self::AnimesGarden { base_url }
+            | Self::Kisssub { base_url }
+            | Self::WebDav { base_url, .. } => Some(base_url.as_str()),
+            Self::GenericRss { feed_url } => Some(feed_url.as_str()),
+            Self::CustomHttpApi { endpoint_url, .. } => Some(endpoint_url.as_str()),
+            Self::Jellyfin { server_url, .. }
+            | Self::Emby { server_url, .. }
+            | Self::Alist { server_url, .. } => Some(server_url.as_str()),
+            Self::AnimekoWebSelector { arguments } => arguments
+                .get("searchConfig")
+                .and_then(|s| s.get("searchUrl"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    arguments
+                        .get("searchUrl")
+                        .and_then(serde_json::Value::as_str)
+                }),
+            Self::AnimekoJsonApi { arguments } => arguments
+                .get("searchUrl")
+                .and_then(serde_json::Value::as_str),
+            Self::KazumiRule { rule } => rule
+                .get("baseUrl")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| rule.get("searchURL").and_then(serde_json::Value::as_str)),
+        }
+    }
 }
 
 /// Persisted streaming media source entry.
@@ -1862,7 +2117,10 @@ pub fn default_home_sections() -> Vec<HomeSectionConfig> {
 pub fn normalize_home_sections(sections: Vec<HomeSectionConfig>) -> Vec<HomeSectionConfig> {
     let mut out = Vec::with_capacity(HomeSectionKind::all().len());
     for entry in sections {
-        if !out.iter().any(|existing: &HomeSectionConfig| existing.kind == entry.kind) {
+        if !out
+            .iter()
+            .any(|existing: &HomeSectionConfig| existing.kind == entry.kind)
+        {
             out.push(entry);
         }
     }
@@ -1882,8 +2140,11 @@ pub struct AppSettings {
     pub colorful_domains: bool,
     pub window_material: WindowMaterialPreference,
     /// Whether the collapsible left navigation sidebar is expanded (`180px`) or collapsed (`60px` icon rail).
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sidebar_expanded: bool,
+    /// Whether the user has completed or dismissed the first-run onboarding card on Home.
+    #[serde(default)]
+    pub onboarding_completed: bool,
     /// Ordered Home Dashboard modules and their visibility flags.
     #[serde(default = "default_home_sections")]
     pub home_sections: Vec<HomeSectionConfig>,
@@ -1912,6 +2173,27 @@ pub struct AppSettings {
     /// Unified network proxy settings (Direct / System / Custom HTTP or SOCKS5).
     #[serde(default)]
     pub proxy: NetworkProxySettings,
+    /// Danmaku rendering & DandanPlay-compatible API settings.
+    #[serde(default)]
+    pub danmaku: DanmakuSettings,
+    /// Action taken when the main window close button is clicked.
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
+    /// Whether Anineko registers under HKCU Windows Run key to launch on user login.
+    #[serde(default)]
+    pub auto_start: bool,
+    /// Whether startup launches minimized straight to the system tray.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Last saved main window logical X coordinate (`None` = OS center).
+    #[serde(default)]
+    pub window_x: Option<f64>,
+    /// Last saved main window logical Y coordinate (`None` = OS center).
+    #[serde(default)]
+    pub window_y: Option<f64>,
+    /// Whether the main window was maximized when last saved.
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
 impl Default for AppSettings {
@@ -1920,7 +2202,8 @@ impl Default for AppSettings {
             theme: ThemePreference::System,
             colorful_domains: true,
             window_material: WindowMaterialPreference::Mica,
-            sidebar_expanded: false,
+            sidebar_expanded: true,
+            onboarding_completed: false,
             home_sections: default_home_sections(),
             window_width: 1280.0,
             window_height: 820.0,
@@ -1940,6 +2223,13 @@ impl Default for AppSettings {
             streaming_sources: default_streaming_sources(),
             source_subscriptions: Vec::new(),
             proxy: NetworkProxySettings::default(),
+            danmaku: DanmakuSettings::default(),
+            close_behavior: CloseBehavior::AskWhenActive,
+            auto_start: false,
+            start_minimized: false,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
         }
     }
 }
@@ -2107,6 +2397,9 @@ pub fn demo_catalog() -> DemoCatalog {
                 ),
             },
             collection: Some(CollectionStatus::Watching),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: frieren_episodes,
         },
         BangumiSubject {
@@ -2132,6 +2425,9 @@ pub fn demo_catalog() -> DemoCatalog {
                 thumbnail_url: None,
             },
             collection: Some(CollectionStatus::Watching),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: dungeon_episodes,
         },
         BangumiSubject {
@@ -2162,6 +2458,9 @@ pub fn demo_catalog() -> DemoCatalog {
                 thumbnail_url: None,
             },
             collection: Some(CollectionStatus::Done),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: makeine_episodes,
         },
         BangumiSubject {
@@ -2186,6 +2485,9 @@ pub fn demo_catalog() -> DemoCatalog {
                 thumbnail_url: None,
             },
             collection: Some(CollectionStatus::Wish),
+            user_rate: None,
+            user_comment: None,
+            user_tags: Vec::new(),
             episodes: Vec::new(),
         },
     ];
@@ -2560,10 +2862,13 @@ mod tests {
         }
         let decoded_legacy: AppSettings =
             serde_json::from_value(legacy_val).expect("deserialize legacy settings");
-        assert!(!decoded_legacy.sidebar_expanded);
+        assert!(decoded_legacy.sidebar_expanded);
         assert_eq!(decoded_legacy.home_sections, default_home_sections());
         assert_eq!(
-            normalize_home_sections(vec![HomeSectionConfig::new(HomeSectionKind::TrackingGrid, false)]),
+            normalize_home_sections(vec![HomeSectionConfig::new(
+                HomeSectionKind::TrackingGrid,
+                false
+            )]),
             vec![
                 HomeSectionConfig::new(HomeSectionKind::TrackingGrid, false),
                 HomeSectionConfig::new(HomeSectionKind::Hero, true),

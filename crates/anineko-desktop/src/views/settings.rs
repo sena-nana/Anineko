@@ -2,17 +2,19 @@
 
 use std::sync::Arc;
 
-use anineko_app::{AninekoApp, AppAction, SourceDialogTab};
+use anineko_app::{AninekoApp, AppAction, SettingsSection, SourceDialogTab};
 use anineko_core::{
-    Anime4kPreset, HdrPreference, ProxyMode, ProxyProtocol, SuperResolutionPreference,
-    ThemePreference, WindowMaterialPreference,
+    Anime4kPreset, CloseBehavior, HdrPreference, ProxyMode, ProxyProtocol,
+    SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
 };
+use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
     self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, FlexWrap, LengthSpec, ScrollAxes, ScrollView, SelectChanged,
-    SelectOption, SemanticColorRole, Stack, TextChanged, TextInput, ToggleChanged,
+    Activate, AlignSpec, Button, ControlSize, FlexWrap, JustifySpec, LengthSpec, RadiusTier,
+    ScrollAxes, ScrollView, SelectChanged, SelectOption, SemanticColorRole, Stack, TextChanged,
+    TextInput, ToggleChanged,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
@@ -22,7 +24,7 @@ use crate::capsule::{
 };
 use crate::design::{
     ADJUSTMENTS_ICON, FOLDER_OPEN_ICON, GPU_ICON, LINK_ICON, MOON_ICON, REFRESH_ICON, SERVER_ICON,
-    SETTINGS_ICON, SUN_ICON, VSR_ICON, muted_text, primary_button, quiet_badge, secondary_button,
+    SETTINGS_ICON, SUN_ICON, TRASH_ICON, VSR_ICON, primary_button, quiet_badge, secondary_button,
     styled_text,
 };
 use crate::views::{UiMsg, page_bottom_padding, send_action, titlebar_clearance};
@@ -31,10 +33,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     // 1. Appearance & Windows Material Group
     let theme_pills = capsule_tab_bar(vec![
         CapsuleTabItem {
+            label: "跟随系统".into(),
+            icon: None,
+            active: app.settings.theme == ThemePreference::System,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetTheme(ThemePreference::System));
+            }),
+        },
+        CapsuleTabItem {
             label: "深色".into(),
             icon: Some(MOON_ICON),
-            active: app.settings.theme == ThemePreference::Dark
-                || app.settings.theme == ThemePreference::System,
+            active: app.settings.theme == ThemePreference::Dark,
             on_select: Box::new(|cx| {
                 send_action(cx, AppAction::SetTheme(ThemePreference::Dark));
             }),
@@ -92,19 +101,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         } else {
             "立即同步"
         };
-        let controls = view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingRole::Buttons)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.flex_shrink = Some(0.0);
-                }),
-        )
+        let controls = view::widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).with_layout(
+            |l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            },
+        ))
         .children((
             view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::SyncBangumiCollections);
-                }),
+                send_action(cx, AppAction::SyncBangumiCollections);
+            }),
             view::widget(secondary_button("账号管理", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| {
                     send_action(cx, AppAction::OpenBangumiAccountDialog);
@@ -149,8 +156,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let home_layout_btn =
         view::widget(secondary_button("自定义布局", ControlSize::Small).icon(ADJUSTMENTS_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenHomeLayoutDialog);
-            });
+            send_action(cx, AppAction::OpenHomeLayoutDialog);
+        });
 
     let appearance_group = settings_group(
         Some("外观主题与界面布局".into()),
@@ -158,48 +165,132 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             group_row_on_line(
                 settings_row("色彩主题")
                     .hint(Some(Arc::from(
-                        "切换 Anineko NanaDesign（Obsidian × Halo）浅色 / 深色外观，所有控件与海报即时适配",
+                        "切换跟随系统、深色或浅色外观（快捷键 Ctrl+T 循环切换）",
                     )))
                     .control(theme_pills),
             ),
             group_row_on_line(
                 settings_row("窗口背景材质")
                     .hint(Some(Arc::from(
-                        "支持 Windows 11 原生 Mica / Acrylic 壳层半透明材质，或切换纯色不透明以获得零透明开销呈现",
+                        "支持 Windows 11 原生 Mica / Acrylic 半透明材质或纯色不透明呈现",
                     )))
                     .control(material_select),
             ),
             group_row_on_line(
                 settings_row("展开左侧导航栏")
                     .hint(Some(Arc::from(
-                        "关闭时使用 Seanime 60px 极简图标栏，开启后常驻 180px 文字导航栏",
+                        "关闭时收起为极简图标栏，开启后常驻显示文字标签",
                     )))
                     .control(sidebar_toggle),
             ),
             group_row_on_line(
-                settings_row("首页仪表盘模块")
+                settings_row("首页模块布局")
                     .hint(Some(Arc::from(
-                        "自定义首页 Hero 轮播、继续观看、追番墙、今日放送与本地库模块的显隐和顺序",
+                        "自定义首页推荐横幅、继续观看、追番墙、今日放送与本地库模块的显隐和顺序",
                     )))
                     .control(home_layout_btn),
             ),
-            bangumi_row,
+            group_row_on_line(
+                settings_row("重新显示新手引导卡片")
+                    .hint(Some(Arc::from(
+                        "在追番首页重新显示「快速上手指南」，检查本地目录与账号配置",
+                    )))
+                    .control(
+                        view::widget(secondary_button("显示引导", ControlSize::Small))
+                            .on_cx::<Activate>(|_, _, cx| {
+                                send_action(cx, AppAction::ResetOnboarding)
+                            }),
+                    ),
+            ),
         ],
     );
+
+    let close_behavior_pills = capsule_tab_bar(vec![
+        CapsuleTabItem {
+            label: CloseBehavior::AskWhenActive.label_zh().into(),
+            icon: None,
+            active: app.settings.close_behavior == CloseBehavior::AskWhenActive,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetCloseBehavior(CloseBehavior::AskWhenActive),
+                );
+            }),
+        },
+        CapsuleTabItem {
+            label: CloseBehavior::MinimizeToTray.label_zh().into(),
+            icon: None,
+            active: app.settings.close_behavior == CloseBehavior::MinimizeToTray,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
+                );
+            }),
+        },
+        CapsuleTabItem {
+            label: CloseBehavior::ExitImmediately.label_zh().into(),
+            icon: None,
+            active: app.settings.close_behavior == CloseBehavior::ExitImmediately,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetCloseBehavior(CloseBehavior::ExitImmediately),
+                );
+            }),
+        },
+    ]);
+    let auto_start_sig = signal(app.settings.auto_start);
+    let auto_start_toggle = switch("")
+        .model(auto_start_sig)
+        .on_cx::<ToggleChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetAutoStart(ev.checked));
+        });
+    let start_min_sig = signal(app.settings.start_minimized);
+    let start_min_toggle = switch("")
+        .model(start_min_sig)
+        .on_cx::<ToggleChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetStartMinimized(ev.checked));
+        });
+
+    let startup_tray_group = settings_group(
+        Some("启动行为与系统托盘".into()),
+        vec![
+            group_row_on_line(
+                settings_row("关闭主窗口行为")
+                    .hint(Some(Arc::from(
+                        "有下载或播放任务时可选择最小化到托盘继续后台运行，或直接退出",
+                    )))
+                    .control(close_behavior_pills),
+            ),
+            group_row_on_line(
+                settings_row("开机自启动")
+                    .hint(Some(Arc::from(
+                        "写入当前用户 Windows 启动项，登录系统后自动启动 Anineko",
+                    )))
+                    .control(auto_start_toggle),
+            ),
+            group_row_on_line(
+                settings_row("启动时最小化到托盘")
+                    .hint(Some(Arc::from(
+                        "静默启动并在系统托盘驻留，方便后台定时 RSS 追新与下载",
+                    )))
+                    .control(start_min_toggle),
+            ),
+        ],
+    );
+
+    let account_group = settings_group(Some("Bangumi 账号与追番同步".into()), vec![bangumi_row]);
 
     // 2. Pure-Rust Download Engine & Dual-Zone Storage Group
     let hardlink_sig = signal(app.settings.download.auto_hardlink_on_complete);
     let dht_sig = signal(app.settings.download.enable_dht);
 
     let perm_dir = app.settings.download.permanent_library_dir.clone();
-    let perm_controls = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let perm_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
@@ -211,14 +302,10 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     ));
 
     let cache_dir = app.settings.download.stream_cache_dir.clone();
-    let cache_controls = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let cache_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
@@ -263,7 +350,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             });
 
     let download_group = settings_group(
-        Some("纯 Rust 下载引擎 (librqbit) 与双域存储".into()),
+        Some("双域存储与下载引擎".into()),
         vec![
             group_row_on_line(
                 settings_row("永久媒体库根目录")
@@ -272,15 +359,15 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     .control(perm_controls),
             ),
             group_row_on_line(
-                settings_row("边下边播临时流缓存目录")
+                settings_row("边下边播临时缓存目录")
                     .hint(Some(Arc::from(cache_dir)))
                     .hint_is_path(true)
                     .control(cache_controls),
             ),
             group_row_on_line(
-                settings_row("临时流缓存配额 (LRU)")
+                settings_row("临时缓存容量上限")
                     .hint(Some(Arc::from(
-                        "超出配额时按 LRU 自动淘汰未保护的临时流缓存，不影响永久媒体库；更改目录立即生效并自动保存（已有任务保留原路径）",
+                        "超出上限后自动清理最久未观看的临时缓存，不影响永久媒体库；变更目录立即自动保存",
                     )))
                     .control(quota_select),
             ),
@@ -293,18 +380,18 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     .control(reset_dirs_btn),
             ),
             group_row_on_line(
-                settings_row("下载完成自动创建 NTFS 硬链接")
+                settings_row("下载完成自动归档为硬链接")
                     .hint(Some(Arc::from(
-                        "同卷调用 CreateHardLinkW 归档，原始做种文件零移动、零双倍占用",
+                        "在同一磁盘分区直接建立文件硬链接归档至媒体库，零重复空间占用且不影响做种",
                     )))
                     .control(switch("").model(hardlink_sig).on_cx::<ToggleChanged>(
                         |_, ev, cx| send_action(cx, AppAction::SetAutoHardlink(ev.checked)),
                     )),
             ),
             group_row_on_line(
-                settings_row("启用 DHT 与 UPnP 节点发现")
+                settings_row("启用 BT 分布式节点网络 (DHT / UPnP)")
                     .hint(Some(Arc::from(
-                        "纯 Rust librqbit 分布式节点网络，提升冷门番剧连接速度",
+                        "开启节点发现以提升冷门番剧种子与磁力链接的下载速度",
                     )))
                     .control(
                         switch("")
@@ -344,21 +431,18 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             SemanticColorRole::Muted,
         )
     };
-    let capability_badges = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .with(|row| {
-        row.add(gpu_badge);
-        row.add(hdr_display_badge);
-        if enh.fallback_reason.is_some() {
-            row.add(warning_pill_badge("已自动回退"));
-        }
-    });
+    let capability_badges =
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        }))
+        .with(|row| {
+            row.add(gpu_badge);
+            row.add(hdr_display_badge);
+            if enh.fallback_reason.is_some() {
+                row.add(warning_pill_badge("已自动回退"));
+            }
+        });
     let capability_hint = match &enh.fallback_reason {
         Some(reason) => format!(
             "已检测显卡：{} · 当前增强：{} / {}（{reason}）",
@@ -537,13 +621,65 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .collect(),
     );
 
+    let runtime_info = &app.player_runtime_info;
+    let runtime_hint = if runtime_info.available {
+        if let Some(path) = runtime_info.dll_path.as_deref() {
+            format!("已就绪（{}）：{path}", runtime_info.backend_label)
+        } else {
+            format!("已就绪（{}）", runtime_info.backend_label)
+        }
+    } else if app.libmpv_install_state.is_busy() {
+        app.libmpv_install_state.status_label_zh()
+    } else {
+        app.player_unavailable_reason
+            .clone()
+            .unwrap_or_else(|| "未检测到 libmpv-2.dll，点击一键下载或指定本地路径".to_owned())
+    };
+    let install_busy = app.libmpv_install_state.is_busy();
+    let runtime_available = runtime_info.available;
+    let mut install_runtime_btn = primary_button(
+        if install_busy {
+            "安装中…"
+        } else if runtime_available {
+            "重新检测"
+        } else {
+            "一键安装"
+        },
+        ControlSize::Small,
+    )
+    .icon(REFRESH_ICON);
+    install_runtime_btn.disabled = install_busy;
+    let runtime_controls = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .with_layout(|l| l.align_items = AlignSpec::Center),
+    )
+    .children((
+        view::widget(install_runtime_btn).on_cx::<Activate>(move |_, _, cx| {
+            if runtime_available {
+                send_action(cx, AppAction::ReloadPlayerRuntime);
+            } else {
+                send_action(cx, AppAction::InstallLibmpvRuntime);
+            }
+        }),
+        view::widget(secondary_button("选择 DLL…", ControlSize::Small))
+            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickCustomLibmpvDll)),
+        view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::OpenLibmpvRuntimeDir)),
+    ));
+
     let player_group = settings_group(
-        Some("Windows DX12 播放器管线 (libmpv · RTX VSR · Auto HDR)".into()),
+        Some("播放引擎与画质增强 (DX12 · 超分 · HDR)".into()),
         vec![
             group_row_on_line(
-                settings_row("DX12 / ANGLE 零拷贝视频呈现")
+                settings_row("播放内核状态")
+                    .hint(Some(Arc::from(runtime_hint)))
+                    .control(runtime_controls),
+            ),
+            group_row_on_line(
+                settings_row("DX12 硬件零拷贝渲染")
                     .hint(Some(Arc::from(
-                        "将 libmpv 渲染帧直通 HostTexture，不支持时自动回退 CPU 上传",
+                        "优先使用 GPU 显存直通渲染降低功耗，遇到显卡兼容性问题时可关闭以切换至软件渲染",
                     )))
                     .control(
                         switch("")
@@ -741,7 +877,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }),
             },
         ]);
-        proxy_rows.push(group_row_on_line(settings_row("代理协议").control(proto_pills)));
+        proxy_rows.push(group_row_on_line(
+            settings_row("代理协议").control(proto_pills),
+        ));
 
         let host_sig = signal(proxy.host.clone());
         let port_sig = signal(proxy.port.to_string());
@@ -763,15 +901,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .on_cx::<TextChanged>(|_, ev, cx| {
             send_action(cx, AppAction::SetProxyPort(ev.value.as_str().to_owned()));
         });
-        let host_port_controls = view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Sm)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.width = Some(LengthSpec::Px(260.0));
-                }),
-        )
-        .children((host_input, port_input));
+        let host_port_controls =
+            view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.width = Some(LengthSpec::Px(260.0));
+            }))
+            .children((host_input, port_input));
         proxy_rows.push(group_row_on_line(
             settings_row("代理服务器地址与端口")
                 .hint(Some(Arc::from("例如 127.0.0.1 与 7890")))
@@ -794,6 +929,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         });
         let pass_input = view::widget(
             TextInput::new("")
+                .secure(true)
                 .placeholder("密码（可选）")
                 .size(ControlSize::Small),
         )
@@ -804,17 +940,26 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 AppAction::SetProxyPassword(ev.value.as_str().to_owned()),
             );
         });
-        let auth_controls = view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Sm)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.width = Some(LengthSpec::Px(260.0));
-                }),
-        )
-        .children((user_input, pass_input));
+        let auth_controls =
+            view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.width = Some(LengthSpec::Px(260.0));
+            }))
+            .children((user_input, pass_input));
+        let host_invalid = proxy.host.trim().is_empty();
+        let port_invalid = proxy.port == 0;
+        let validation_hint = if host_invalid || port_invalid {
+            "请输入有效的代理主机地址和端口 (1–65535)"
+        } else {
+            "例如 127.0.0.1 与 7890"
+        };
+        if let Some(last) = proxy_rows.last_mut() {
+            let _ = last;
+        }
         proxy_rows.push(group_row_on_line(
-            settings_row("代理认证（可选）").control(auth_controls),
+            settings_row("代理认证（可选）")
+                .hint(Some(Arc::from(validation_hint)))
+                .control(auth_controls),
         ));
     }
 
@@ -876,11 +1021,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             row.add(
                 view::widget(primary_button("一键导入在线源", ControlSize::Small).icon(LINK_ICON))
                     .on_cx::<Activate>(|_, _, cx| {
-                        send_action(
-                            cx,
-                            AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
-                        );
-                    }),
+                    send_action(
+                        cx,
+                        AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                    );
+                }),
             );
         }
         row.add(
@@ -900,27 +1045,25 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             ),
         );
         row.add(
-            view::widget(
-                secondary_button("本地 .json", ControlSize::Small).icon(FOLDER_OPEN_ICON),
-            )
-            .on_cx::<Activate>(|_, _, cx| {
-                cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
-            }),
+            view::widget(secondary_button("本地 .json", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                    cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
+                }),
         );
         row.add(
             view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(
-                        cx,
-                        AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
-                    );
-                }),
+                send_action(
+                    cx,
+                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+                );
+            }),
         );
         row.add(
             view::widget(secondary_button("刷新订阅", ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::RefreshAllSourceSubscriptions);
-                }),
+                send_action(cx, AppAction::RefreshAllSourceSubscriptions);
+            }),
         );
         row.add(
             view::widget(secondary_button("恢复默认", ControlSize::Small)).on_cx::<Activate>(
@@ -1006,14 +1149,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             accent_pill_badge("待同步", false)
         };
 
-        let controls = view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingRole::Cluster)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.flex_shrink = Some(0.0);
-                }),
-        )
+        let controls = view::widget(Stack::row(0.0).gap_step(SpacingRole::Cluster).with_layout(
+            |l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            },
+        ))
         .children((
             status_badge,
             view::widget(secondary_button("刷新", ControlSize::Small)).on_cx::<Activate>(
@@ -1028,7 +1169,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::RemoveSourceSubscription(sub_id_remove.clone()),
+                        AppAction::OpenDeleteSourceSubscriptionDialog(sub_id_remove.clone()),
                     );
                 },
             ),
@@ -1056,17 +1197,22 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let mut sorted_sources: Vec<_> = app.settings.streaming_sources.iter().collect();
     sorted_sources.sort_by_key(|s| (!s.kind.is_online_streaming(), s.tier));
     let total_sources = sorted_sources.len();
-    let visible_sources = if !app.settings_show_all_sources && total_sources > INITIAL_VISIBLE_SOURCES {
-        &sorted_sources[..INITIAL_VISIBLE_SOURCES]
-    } else {
-        &sorted_sources[..]
-    };
+    let visible_sources =
+        if !app.settings_show_all_sources && total_sources > INITIAL_VISIBLE_SOURCES {
+            &sorted_sources[..INITIAL_VISIBLE_SOURCES]
+        } else {
+            &sorted_sources[..]
+        };
 
     for src in visible_sources.iter().copied() {
         let src_id_toggle = src.id.clone();
+        let src_id_edit = src.id.clone();
+        let src_id_test = src.id.clone();
         let src_id_remove = src.id.clone();
         let src_sig = signal(src.enabled);
         let is_online = src.kind.is_online_streaming();
+        let test_busy = app.source_test_busy.contains(&src.id);
+        let test_result = app.source_test_results.get(&src.id);
         let kind_badge = if is_online {
             emerald_pill_badge(src.kind.kind_label_zh())
         } else {
@@ -1081,40 +1227,78 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             SemanticColorRole::Subtle,
             SemanticColorRole::Muted,
         );
-        let hint_text = if src.subscription_url.is_some() {
+        let hint_text = if let Some(res) = test_result {
+            res.message.clone()
+        } else if src.subscription_url.is_some() {
             format!(
-                "{} · 来自远程订阅 · ID: {}",
-                if is_online { "在线流媒体源" } else { "BT/RSS 源" },
-                src.id
+                "{} · 来自远程订阅",
+                if is_online {
+                    "在线流媒体源"
+                } else {
+                    "BT/RSS 源"
+                }
             )
         } else {
             format!(
-                "{} · 本地/自定义配置 · ID: {}",
-                if is_online { "在线流媒体源" } else { "BT/RSS 源" },
-                src.id
+                "{} · 本地/自定义配置",
+                if is_online {
+                    "在线流媒体源"
+                } else {
+                    "BT/RSS 源"
+                }
             )
         };
 
-        let controls = view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingRole::Cluster)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.flex_shrink = Some(0.0);
-                }),
-        )
+        let controls = view::widget(Stack::row(0.0).gap_step(SpacingRole::Cluster).with_layout(
+            |l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            },
+        ))
         .with(|row| {
             if has_ads_tag {
                 row.add(warning_pill_badge("含广告"));
             }
+            if test_busy {
+                row.add(accent_pill_badge("测试中…", false));
+            } else if let Some(res) = test_result {
+                if res.success {
+                    let lbl = res
+                        .latency_ms
+                        .map_or_else(|| "可用".to_owned(), |ms| format!("{ms}ms"));
+                    row.add(emerald_pill_badge(lbl));
+                } else {
+                    row.add(warning_pill_badge("不可达"));
+                }
+            }
             row.add(kind_badge);
             row.add(tier_badge);
+            if src.kind.probe_url().is_some() {
+                row.add(
+                    view::widget(secondary_button(
+                        if test_busy { "探测中" } else { "测试" },
+                        ControlSize::Small,
+                    ))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        send_action(cx, AppAction::TestStreamingSource(src_id_test.clone()));
+                    }),
+                );
+            }
             row.add(
-                view::widget(secondary_button("移除", ControlSize::Small)).on_cx::<Activate>(
+                view::widget(secondary_button("编辑", ControlSize::Small)).on_cx::<Activate>(
                     move |_, _, cx| {
-                        send_action(cx, AppAction::RemoveStreamingSource(src_id_remove.clone()));
+                        send_action(cx, AppAction::EditStreamingSource(src_id_edit.clone()));
                     },
                 ),
+            );
+            row.add(
+                view::widget(secondary_button("移除", ControlSize::Small).icon(TRASH_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        send_action(
+                            cx,
+                            AppAction::OpenDeleteStreamingSourceDialog(src_id_remove.clone()),
+                        );
+                    }),
             );
             row.add(
                 switch("")
@@ -1148,7 +1332,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         let hint = if app.settings_show_all_sources {
             format!("当前已展开全部 {total_sources} 个数据源")
         } else {
-            format!("仅显示前 {INITIAL_VISIBLE_SOURCES} 个常用源以保持设置页流畅（共 {total_sources} 个）")
+            format!(
+                "仅显示前 {INITIAL_VISIBLE_SOURCES} 个常用源以保持设置页流畅（共 {total_sources} 个）"
+            )
         };
         let toggle_btn = view::widget(secondary_button(toggle_label, ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| {
@@ -1166,39 +1352,139 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         source_rows,
     );
 
-    let save_bar = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-            }),
-    )
-    .children((
-        view::widget(primary_button("原子保存设置到磁盘", ControlSize::Medium))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::SaveSettings)),
-        view::widget(muted_text(format!(
-            "配置文件：{}",
-            app.paths.settings_file().display()
-        ))),
-    ));
+    let advanced_group = settings_group(
+        Some("配置文件与维护".into()),
+        vec![
+            group_row_on_line(
+                settings_row("配置文件位置")
+                    .hint(Some(Arc::from(
+                        app.paths.settings_file().to_string_lossy().into_owned(),
+                    )))
+                    .hint_is_path(true)
+                    .control(
+                        view::widget(
+                            secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON),
+                        )
+                        .on_cx::<Activate>({
+                            let dir = app.paths.config_dir.to_string_lossy().into_owned();
+                            move |_, _, cx| {
+                                cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+                            }
+                        }),
+                    ),
+            ),
+            group_row_on_line(
+                settings_row("重新载入本地设置")
+                    .hint(Some(Arc::from("从硬盘重新读取 settings.json 并立即生效")))
+                    .control(
+                        view::widget(
+                            secondary_button("立即重载", ControlSize::Small).icon(REFRESH_ICON),
+                        )
+                        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ReloadSettings)),
+                    ),
+            ),
+            group_row_on_line(
+                settings_row("重新显示新手引导卡片")
+                    .hint(Some(Arc::from(
+                        "在追番首页显示「快速上手指南」，帮助重新检查本地目录与账号",
+                    )))
+                    .control(
+                        view::widget(secondary_button("显示引导", ControlSize::Small))
+                            .on_cx::<Activate>(|_, _, cx| {
+                                send_action(cx, AppAction::ResetOnboarding);
+                            }),
+                    ),
+            ),
+        ],
+    );
+
+    let active_groups: Vec<view::AnyView> = match app.settings_section {
+        SettingsSection::General => {
+            vec![appearance_group.into_any(), startup_tray_group.into_any()]
+        }
+        SettingsSection::Playback => vec![player_group.into_any()],
+        SettingsSection::Download => vec![download_group.into_any(), proxy_group.into_any()],
+        SettingsSection::Sources => vec![sources_group.into_any()],
+        SettingsSection::Account => vec![account_group.into_any()],
+        SettingsSection::Advanced => vec![advanced_group.into_any()],
+    };
 
     let header = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::SpaceBetween;
             }),
     )
     .children((
-        accent_icon_glyph(SETTINGS_ICON, 22.0),
-        view::widget(styled_text(
-            "应用设置",
-            TypeRole::Title,
-            TextWeight::Bold,
-            None,
-            Some(1),
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+        }))
+        .children((
+            accent_icon_glyph(SETTINGS_ICON, 22.0),
+            view::widget(styled_text(
+                "应用设置",
+                TypeRole::Title,
+                TextWeight::Bold,
+                None,
+                Some(1),
+            )),
         )),
+        emerald_pill_badge("所有变更自动保存"),
     ));
+
+    let category_rail = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .padding_step(SpacingStep::Md, SpacingStep::Md)
+            .surface(SemanticColorRole::Surface)
+            .radius(RadiusTier::Lg)
+            .with_layout(|l| {
+                l.width = Some(LengthSpec::Px(196.0));
+                l.flex_shrink = Some(0.0);
+                l.align_items = AlignSpec::Stretch;
+            }),
+    )
+    .with(|col| {
+        for sec in SettingsSection::all() {
+            let active = app.settings_section == sec;
+            let mut btn = Button::new(sec.label_zh())
+                .kind(if active {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Ghost
+                })
+                .size(ControlSize::Medium);
+            Arc::make_mut(&mut btn.style.layout).width = Some(LengthSpec::Fill);
+            col.add(view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
+                send_action(cx, AppAction::SetSettingsSection(sec));
+            }));
+        }
+    });
+
+    let right_col = view::widget(
+        Stack::column(0.0)
+            .gap_step(SpacingRole::GroupInPage)
+            .with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Stretch;
+            }),
+    )
+    .children(active_groups);
+
+    let two_col = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xl)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Start;
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((category_rail, right_col));
 
     let rail = view::widget(
         Stack::column(0.0)
@@ -1206,30 +1492,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .padding_step(SpacingStep::Page, SpacingStep::Xl)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
-                l.max_width = Some(LengthSpec::Px(900.0));
+                l.max_width = Some(LengthSpec::Px(1060.0));
                 l.align_items = AlignSpec::Stretch;
                 page_bottom_padding(l);
             }),
     )
-    .children((
-        titlebar_clearance(),
-        header,
-        appearance_group,
-        proxy_group,
-        sources_group,
-        download_group,
-        player_group,
-        save_bar,
-    ));
+    .children((titlebar_clearance(), header, two_col));
 
-    let centered_rail = view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
+    let centered_rail = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
     .children((rail,));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("应用设置");

@@ -10,9 +10,7 @@ use nana_ui::runtime::{
     NodeStyle, PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, StatusBadge,
     StatusTone, Text, ViewContext, WhiteSpaceSpec, WordBreakSpec,
 };
-use nana_ui::theme::{
-    SemanticColorMix, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
-};
+use nana_ui::theme::{SemanticColorMix, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
 pub(crate) const HAIRLINE: f32 = nana_ui::theme::HAIRLINE;
 
@@ -27,15 +25,13 @@ pub(crate) use nana_ui::icons_tabler::{
     CIRCLE as CIRCLE_ICON, CIRCLE_ARROW_DOWN as CIRCLE_ARROW_DOWN_ICON,
     CIRCLE_CHECK as CIRCLE_CHECK_ICON, CLOCK as CLOCK_ICON, CLOUD_DOWNLOAD as CLOUD_DOWNLOAD_ICON,
     COMPASS as DISCOVER_ICON, CPU as GPU_ICON, DOWNLOAD as DOWNLOAD_ICON, FILES as FILES_ICON,
-    FILTER as FILTER_ICON,
-    FOLDER_OPEN as FOLDER_OPEN_ICON, HDR as HDR_ICON, HOME as HOME_ICON,
+    FILTER as FILTER_ICON, FOLDER_OPEN as FOLDER_OPEN_ICON, HDR as HDR_ICON, HOME as HOME_ICON,
     INFO_CIRCLE as INFO_CIRCLE_ICON, LAYOUT_GRID as LAYOUT_GRID_ICON,
     LAYOUT_SIDEBAR_LEFT_COLLAPSE as SIDEBAR_COLLAPSE_ICON,
     LAYOUT_SIDEBAR_LEFT_EXPAND as SIDEBAR_EXPAND_ICON, LINK as LINK_ICON, LIST as LIST_ICON,
-    MOON as MOON_ICON, PICTURE_IN_PICTURE as PIP_ICON,
-    PICTURE_IN_PICTURE_OFF as PIP_EXIT_ICON, PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON,
-    PLAYLIST as PLAYLIST_ICON, PLUS as PLUS_ICON,
-    REFRESH as REFRESH_ICON, SEARCH as SEARCH_ICON, SERVER as SERVER_ICON,
+    MOON as MOON_ICON, PICTURE_IN_PICTURE as PIP_ICON, PICTURE_IN_PICTURE_OFF as PIP_EXIT_ICON,
+    PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON, PLAYLIST as PLAYLIST_ICON,
+    PLUS as PLUS_ICON, REFRESH as REFRESH_ICON, SEARCH as SEARCH_ICON, SERVER as SERVER_ICON,
     SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, STAR as STAR_ICON,
     SUBTITLES as SUBTITLES_ICON, SUN as SUN_ICON, TRASH as TRASH_ICON, USERS as USERS_ICON,
     VIDEO as VIDEO_ICON, VOLUME as VOLUME_ICON, VOLUME_OFF as VOLUME_OFF_ICON, X as CLOSE_ICON,
@@ -135,15 +131,11 @@ pub(crate) fn section_header(
     let left: view::AnyView = if subtitle.trim().is_empty() {
         title_view.into_any()
     } else {
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Md)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Baseline;
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.flex_grow = Some(1.0);
-                }),
-        )
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+            l.align_items = AlignSpec::Baseline;
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.flex_grow = Some(1.0);
+        }))
         .children((title_view, view::widget(muted_text(subtitle))))
         .into_any()
     };
@@ -176,7 +168,13 @@ pub(crate) fn quiet_badge(
 
 /// Soft semantic-tinted full-pill badge (0.10 opacity tint via `SemanticColorMix`, High Contrast safe).
 pub(crate) fn soft_tint_badge(label: impl Into<String>, role: SemanticColorRole) -> view::AnyView {
-    let mut text = styled_text(label, TypeRole::Meta, TextWeight::Medium, Some(role), Some(1));
+    let mut text = styled_text(
+        label,
+        TypeRole::Meta,
+        TextWeight::Medium,
+        Some(role),
+        Some(1),
+    );
     Arc::make_mut(&mut text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
     let mut style = NodeStyle::default();
     style.interaction.base.background_mix = Some(SemanticColorMix::alpha(role, 0.10));

@@ -296,6 +296,8 @@ struct HttpTaskState {
     speed_history: VecDeque<SpeedSample>,
     error_message: Option<String>,
     created_at_unix: u64,
+    http_headers: Vec<(String, String)>,
+    proxy_url: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
 }
@@ -305,23 +307,96 @@ pub struct HttpHlsDownloader {
     tasks: Arc<RwLock<HashMap<DownloadId, Arc<RwLock<HttpTaskState>>>>>,
     limiter: SpeedLimiter,
     id_counter: AtomicU64,
-    agent: ureq::Agent,
+    default_proxy_url: Arc<RwLock<Option<String>>>,
+}
+
+fn parse_ureq_proxy(proxy_url: &str) -> Option<ureq::Proxy> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&normalized).ok()?;
+    let proto = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" => ureq::ProxyProtocol::Http,
+        "https" => ureq::ProxyProtocol::Https,
+        "socks4" => ureq::ProxyProtocol::Socks4,
+        "socks4a" => ureq::ProxyProtocol::Socks4A,
+        "socks5" | "socks" => ureq::ProxyProtocol::Socks5,
+        "socks5h" => ureq::ProxyProtocol::Socks5h,
+        _ => return None,
+    };
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default().unwrap_or(match proto {
+        ureq::ProxyProtocol::Http => 80,
+        ureq::ProxyProtocol::Https => 443,
+        _ => 1080,
+    });
+    let mut builder = ureq::Proxy::builder(proto)
+        .host(host)
+        .port(port)
+        .no_proxy("localhost")
+        .no_proxy("127.0.0.1")
+        .no_proxy("::1");
+    if !parsed.username().is_empty() {
+        builder = builder.username(parsed.username());
+    }
+    if let Some(pass) = parsed.password() {
+        builder = builder.password(pass);
+    }
+    builder.build().ok()
+}
+
+fn build_http_agent(proxy_url: Option<&str>) -> ureq::Agent {
+    let cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .user_agent(format!("Anineko/{}", env!("CARGO_PKG_VERSION")))
+        .proxy(proxy_url.and_then(parse_ureq_proxy))
+        .build();
+    cfg.into()
+}
+
+fn apply_headers<B>(
+    mut req: ureq::RequestBuilder<B>,
+    headers: &[(String, String)],
+) -> ureq::RequestBuilder<B> {
+    for (k, v) in headers {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            req = req.header(key, val);
+        }
+    }
+    req
 }
 
 impl HttpHlsDownloader {
     /// Creates a new HTTP/HLS downloader sharing `limiter`.
     #[must_use]
     pub fn new(limiter: SpeedLimiter) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .user_agent(format!("Anineko/{}", env!("CARGO_PKG_VERSION")))
-            .build();
+        Self::new_with_proxy(limiter, None)
+    }
+
+    /// Creates a new HTTP/HLS downloader with an initial default HTTP/SOCKS5 proxy URL.
+    #[must_use]
+    pub fn new_with_proxy(limiter: SpeedLimiter, proxy_url: Option<String>) -> Self {
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             limiter,
             id_counter: AtomicU64::new(1),
-            agent: config.into(),
+            default_proxy_url: Arc::new(RwLock::new(proxy_url)),
+        }
+    }
+
+    /// Updates the default proxy URL used for newly spawned/resumed HTTP & HLS downloads.
+    pub fn set_proxy_url(&self, proxy_url: Option<String>) {
+        if let Ok(mut guard) = self.default_proxy_url.write() {
+            *guard = proxy_url;
         }
     }
 
@@ -388,6 +463,8 @@ impl HttpHlsDownloader {
             speed_history: VecDeque::with_capacity(MAX_SPEED_SAMPLES),
             error_message: None,
             created_at_unix: unix_now_secs(),
+            http_headers: request.http_headers,
+            proxy_url: request.proxy_url,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             pause_flag: Arc::new(AtomicBool::new(request.start_paused)),
         }));
@@ -627,11 +704,21 @@ impl HttpHlsDownloader {
     }
 
     fn spawn_worker(&self, task: Arc<RwLock<HttpTaskState>>) {
-        let agent = self.agent.clone();
+        let default_proxy = self.default_proxy_url.read().ok().and_then(|g| g.clone());
         let limiter = self.limiter.clone();
 
         tokio::task::spawn_blocking(move || {
-            let (backend, url, output_file, resume_meta_file, connections, pause_flag, cancel_flag) = {
+            let (
+                backend,
+                url,
+                output_file,
+                resume_meta_file,
+                connections,
+                http_headers,
+                task_proxy,
+                pause_flag,
+                cancel_flag,
+            ) = {
                 let Ok(mut g) = task.write() else {
                     return;
                 };
@@ -643,16 +730,22 @@ impl HttpHlsDownloader {
                     g.output_file.clone(),
                     g.resume_meta_file.clone(),
                     g.connections,
+                    g.http_headers.clone(),
+                    g.proxy_url.clone(),
                     Arc::clone(&g.pause_flag),
                     Arc::clone(&g.cancel_flag),
                 )
             };
+
+            let effective_proxy = task_proxy.or(default_proxy);
+            let agent = build_http_agent(effective_proxy.as_deref());
 
             let result = match backend {
                 DownloadBackendKind::Hls => run_hls_download(
                     &agent,
                     &limiter,
                     &url,
+                    &http_headers,
                     &output_file,
                     &resume_meta_file,
                     &task,
@@ -663,6 +756,7 @@ impl HttpHlsDownloader {
                     &agent,
                     &limiter,
                     &url,
+                    &http_headers,
                     &output_file,
                     &resume_meta_file,
                     connections,
@@ -706,6 +800,7 @@ fn run_http_download(
     agent: &ureq::Agent,
     limiter: &SpeedLimiter,
     url: &str,
+    http_headers: &[(String, String)],
     output_file: &Path,
     resume_meta_file: &Path,
     connections: usize,
@@ -714,7 +809,7 @@ fn run_http_download(
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(), DownloadError> {
     // 1. Probe remote length & Range support via HEAD (fallback to single stream if HEAD unsupported).
-    let (total_bytes, accepts_ranges, etag) = probe_http_target(agent, url);
+    let (total_bytes, accepts_ranges, etag) = probe_http_target(agent, url, http_headers);
 
     // 2. Load existing resume metadata if compatible, or plan fresh chunks.
     let mut resume =
@@ -783,8 +878,7 @@ fn run_http_download(
 
     // Single-stream fallback when Content-Length is unknown or server doesn't support ranges.
     if !resume.accepts_ranges || resume.chunks.len() <= 1 {
-        let mut resp = agent
-            .get(url)
+        let mut resp = apply_headers(agent.get(url), http_headers)
             .call()
             .map_err(|e| DownloadError::Engine(format!("HTTP GET failed: {e}")))?;
         let mut out = File::create(output_file)?;
@@ -851,6 +945,7 @@ fn run_http_download(
             let pause_flag = Arc::clone(pause_flag);
             let cancel_flag = Arc::clone(cancel_flag);
             let task = Arc::clone(task);
+            let http_headers = http_headers.to_vec();
             let output_file = output_file.to_path_buf();
             let resume_meta_file = resume_meta_file.to_path_buf();
 
@@ -867,7 +962,10 @@ fn run_http_download(
 
                 let start_offset = chunk.start + chunk.downloaded;
                 let range_header = format!("bytes={start_offset}-{}", chunk.end);
-                let mut resp = match agent.get(url).header("Range", &range_header).call() {
+                let mut resp = match apply_headers(agent.get(url), &http_headers)
+                    .header("Range", &range_header)
+                    .call()
+                {
                     Ok(r) => r,
                     Err(e) => {
                         if let Ok(mut err_slot) = first_error.write()
@@ -994,6 +1092,7 @@ fn run_hls_download(
     agent: &ureq::Agent,
     limiter: &SpeedLimiter,
     url: &str,
+    http_headers: &[(String, String)],
     output_file: &Path,
     resume_meta_file: &Path,
     task: &Arc<RwLock<HttpTaskState>>,
@@ -1003,8 +1102,7 @@ fn run_hls_download(
     let base_url = Url::parse(url)
         .map_err(|e| DownloadError::InvalidUri(format!("invalid HLS playlist URL: {e}")))?;
 
-    let playlist_body = agent
-        .get(url)
+    let playlist_body = apply_headers(agent.get(url), http_headers)
         .call()
         .map_err(|e| DownloadError::Engine(format!("HLS playlist GET failed: {e}")))?
         .body_mut()
@@ -1022,8 +1120,7 @@ fn run_hls_download(
                 })?;
             let variant_url = Url::parse(&best.url)
                 .map_err(|e| DownloadError::InvalidUri(format!("invalid variant URL: {e}")))?;
-            let media_body = agent
-                .get(&best.url)
+            let media_body = apply_headers(agent.get(&best.url), http_headers)
                 .call()
                 .map_err(|e| DownloadError::Engine(format!("HLS variant GET failed: {e}")))?
                 .body_mut()
@@ -1099,8 +1196,7 @@ fn run_hls_download(
     if resume.hls_completed_segments == 0
         && let Some(map_url) = init_map_url
     {
-        let mut resp = agent
-            .get(&map_url)
+        let mut resp = apply_headers(agent.get(&map_url), http_headers)
             .call()
             .map_err(|e| DownloadError::Engine(format!("HLS init map GET failed: {e}")))?;
         let mut reader = resp.body_mut().as_reader();
@@ -1132,7 +1228,7 @@ fn run_hls_download(
         let seg_start = Instant::now();
         let mut seg_bytes = 0u64;
 
-        let mut req = agent.get(&seg.url);
+        let mut req = apply_headers(agent.get(&seg.url), http_headers);
         if let Some((start, end)) = seg.byte_range {
             req = req.header("Range", &format!("bytes={start}-{end}"));
         }
@@ -1187,8 +1283,12 @@ fn run_hls_download(
     Ok(())
 }
 
-fn probe_http_target(agent: &ureq::Agent, url: &str) -> (Option<u64>, bool, Option<String>) {
-    let Ok(resp) = agent.head(url).call() else {
+fn probe_http_target(
+    agent: &ureq::Agent,
+    url: &str,
+    http_headers: &[(String, String)],
+) -> (Option<u64>, bool, Option<String>) {
+    let Ok(resp) = apply_headers(agent.head(url), http_headers).call() else {
         return (None, false, None);
     };
     let headers = resp.headers();
@@ -1445,6 +1545,7 @@ seg_001.ts
                     subject_id: Some(400_602),
                     episode_number: Some(1.0),
                     start_paused: false,
+                    ..AddDownloadRequest::default()
                 },
                 Some(4),
                 None,
@@ -1460,6 +1561,7 @@ seg_001.ts
                     subject_id: Some(400_602),
                     episode_number: Some(2.0),
                     start_paused: false,
+                    ..AddDownloadRequest::default()
                 },
                 None,
                 None,

@@ -115,6 +115,8 @@ pub struct MediaPlayerConfig {
     pub enhancement: VideoEnhancementConfig,
     /// Optional override for detected GPU & display HDR capabilities (probed via DXGI when `None`).
     pub display_capabilities_override: Option<DisplayCapabilities>,
+    /// Optional explicit user-chosen `libmpv` DLL path (or directory).
+    pub custom_libmpv_path: Option<String>,
 }
 
 impl Default for MediaPlayerConfig {
@@ -128,6 +130,7 @@ impl Default for MediaPlayerConfig {
             audio_output: None,
             enhancement: VideoEnhancementConfig::default(),
             display_capabilities_override: None,
+            custom_libmpv_path: None,
         }
     }
 }
@@ -173,8 +176,38 @@ impl MediaPlayer {
     /// UI/host can hold the slot before background player probing/initialization finishes.
     #[must_use]
     pub fn with_frame_slot(config: MediaPlayerConfig, frame_slot: Arc<VideoFrameSlot>) -> Self {
+        crate::ffi::set_custom_libmpv_path(config.custom_libmpv_path.clone());
         let probe = probe_libmpv();
         Self::from_probe_result_with_slot(config, probe, probe_angle_available(), frame_slot)
+    }
+
+    /// Re-probes `libmpv` (honoring an updated custom path or newly downloaded runtime DLL)
+    /// and rebuilds the underlying playback backend while preserving the shared [`VideoFrameSlot`].
+    pub fn reload_backend(&mut self, custom_path: Option<String>) -> PlayerBackendState {
+        if let Some(ref p) = custom_path {
+            self.config.custom_libmpv_path = Some(p.clone());
+        } else if custom_path.is_none() {
+            self.config.custom_libmpv_path = None;
+        }
+        crate::ffi::set_custom_libmpv_path(self.config.custom_libmpv_path.clone());
+        if let BackendImpl::LiveSoftware(session) = &mut self.backend {
+            let _ = session.stop();
+        }
+        let prev_vol = self.snapshot.volume;
+        let prev_muted = self.snapshot.muted;
+        let prev_speed = self.snapshot.speed;
+        let probe = probe_libmpv();
+        let mut next = Self::from_probe_result_with_slot(
+            self.config.clone(),
+            probe,
+            probe_angle_available(),
+            Arc::clone(&self.frame_slot),
+        );
+        next.snapshot.volume = prev_vol;
+        next.snapshot.muted = prev_muted;
+        next.snapshot.speed = prev_speed;
+        *self = next;
+        self.backend_state.clone()
     }
 
     /// Creates a deterministic simulated player regardless of whether `libmpv` is installed.
@@ -833,6 +866,100 @@ impl MediaPlayer {
         }
     }
 
+    /// Applies video display aspect ratio override and keep-aspect flag.
+    pub fn set_aspect_ratio(
+        &mut self,
+        aspect_override: &str,
+        keepaspect: bool,
+    ) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.set_aspect_ratio(aspect_override, keepaspect)?;
+                self.force_render_next = true;
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => {
+                self.force_render_next = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Captures the current video frame (with subtitles) to `output_path`.
+    pub fn take_screenshot(&mut self, output_path: &std::path::Path) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => session.take_screenshot(output_path),
+            BackendImpl::Simulated { .. } => Err(MediaError::CommandFailed(
+                "simulated preview does not support frame screenshots".into(),
+            )),
+        }
+    }
+
+    /// Adjusts `sub-delay` in seconds (`-60.0..=60.0`).
+    pub fn set_subtitle_delay(&mut self, secs: f64) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.set_subtitle_delay(secs)?;
+                self.force_render_next = true;
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => Ok(()),
+        }
+    }
+
+    /// Adjusts `sub-scale` multiplier (`0.3..=3.0`).
+    pub fn set_subtitle_scale(&mut self, scale: f64) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.set_subtitle_scale(scale)?;
+                self.force_render_next = true;
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => Ok(()),
+        }
+    }
+
+    /// Stores the DX12/ANGLE zero-copy preference on the player configuration.
+    pub fn set_dx12_zero_copy(&mut self, enabled: bool) {
+        self.config.prefer_dx12_zero_copy = enabled;
+    }
+
+    /// Pushes an ASS event overlay (`osd-overlay`, `id = 1`) for non-destructive danmaku rendering.
+    pub fn set_ass_overlay(
+        &mut self,
+        id: i64,
+        res_x: i64,
+        res_y: i64,
+        ass_events: &str,
+    ) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.set_ass_overlay(id, res_x, res_y, ass_events)?;
+                self.force_render_next = true;
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => Ok(()),
+        }
+    }
+
+    /// Clears a previously uploaded ASS overlay (`osd-overlay`, `format = "none"`).
+    pub fn clear_ass_overlay(&mut self, id: i64) -> Result<(), MediaError> {
+        match &mut self.backend {
+            BackendImpl::Unavailable(reason) => Err(MediaError::BackendUnavailable(reason.clone())),
+            BackendImpl::LiveSoftware(session) => {
+                session.clear_ass_overlay(id)?;
+                self.force_render_next = true;
+                Ok(())
+            }
+            BackendImpl::Simulated { .. } => Ok(()),
+        }
+    }
+
     /// Advances playback time (for simulated mode) or pumps events & renders at most one
     /// frame into [`VideoFrameSlot`] at the media's natural resolution.
     pub fn tick(&mut self, delta_secs: f64) {
@@ -864,11 +991,15 @@ impl MediaPlayer {
             BackendImpl::Unavailable(_) => None,
             BackendImpl::LiveSoftware(_) => {
                 let _ = self.poll_snapshot();
+                let allow_upscale = (target_width > 0 && target_height > 0)
+                    || self.config.enhancement.super_resolution
+                        != crate::enhancement::SuperResolutionMode::Off;
                 let (w, h) = resolve_render_dimensions(
                     self.snapshot.video_width,
                     self.snapshot.video_height,
                     target_width,
                     target_height,
+                    allow_upscale,
                 );
                 self.render_frame_to_slot_inner(w, h, true)
             }
@@ -894,7 +1025,8 @@ impl MediaPlayer {
                     } else {
                         self.config.simulated_resolution
                     };
-                let (w, h) = resolve_render_dimensions(src_w, src_h, target_width, target_height);
+                let (w, h) =
+                    resolve_render_dimensions(src_w, src_h, target_width, target_height, false);
                 self.render_frame_to_slot_inner(w, h, true)
             }
         }
@@ -1017,6 +1149,8 @@ impl MediaPlayer {
                     }
                     MpvSessionEvent::Error(msg) => {
                         self.snapshot.error = Some(msg);
+                        self.snapshot.state = PlaybackState::Idle;
+                        self.snapshot.playing = false;
                     }
                     MpvSessionEvent::Shutdown => {
                         self.snapshot.state = PlaybackState::Idle;
@@ -1099,27 +1233,43 @@ impl PlayerController for MediaPlayer {
     }
 }
 
+const MAX_RENDER_WIDTH: u32 = 3840;
+const MAX_RENDER_HEIGHT: u32 = 2160;
+
+fn clamp_render_bounds(width: u32, height: u32) -> (u32, u32) {
+    if width <= MAX_RENDER_WIDTH && height <= MAX_RENDER_HEIGHT {
+        return (width.max(1), height.max(1));
+    }
+    let scale = (f64::from(MAX_RENDER_WIDTH) / f64::from(width))
+        .min(f64::from(MAX_RENDER_HEIGHT) / f64::from(height));
+    let w = ((f64::from(width) * scale).round() as u32).clamp(1, MAX_RENDER_WIDTH);
+    let h = ((f64::from(height) * scale).round() as u32).clamp(1, MAX_RENDER_HEIGHT);
+    (w, h)
+}
+
 fn resolve_render_dimensions(
     video_width: u32,
     video_height: u32,
     target_width: u32,
     target_height: u32,
+    allow_upscale: bool,
 ) -> (u32, u32) {
     let has_video = video_width > 0 && video_height > 0;
     let has_target = target_width > 0 && target_height > 0;
 
     match (has_video, has_target) {
-        (true, false) => (video_width, video_height),
-        (false, true) => (target_width, target_height),
+        (true, false) => clamp_render_bounds(video_width, video_height),
+        (false, true) => clamp_render_bounds(target_width, target_height),
         (false, false) => (640, 360),
         (true, true) => {
-            if video_width <= target_width && video_height <= target_height {
-                (video_width, video_height)
+            let (eff_w, eff_h) = clamp_render_bounds(target_width, target_height);
+            if !allow_upscale && video_width <= eff_w && video_height <= eff_h {
+                clamp_render_bounds(video_width, video_height)
             } else {
-                let scale = (f64::from(target_width) / f64::from(video_width))
-                    .min(f64::from(target_height) / f64::from(video_height));
-                let w = ((f64::from(video_width) * scale).round() as u32).clamp(1, target_width);
-                let h = ((f64::from(video_height) * scale).round() as u32).clamp(1, target_height);
+                let scale = (f64::from(eff_w) / f64::from(video_width))
+                    .min(f64::from(eff_h) / f64::from(video_height));
+                let w = ((f64::from(video_width) * scale).round() as u32).clamp(1, eff_w);
+                let h = ((f64::from(video_height) * scale).round() as u32).clamp(1, eff_h);
                 (w, h)
             }
         }

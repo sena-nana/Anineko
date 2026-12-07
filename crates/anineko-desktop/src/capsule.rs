@@ -25,9 +25,9 @@ use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRo
 use nana_ui::{ButtonKind, CardKind, Icon, ThemeAppearance};
 
 use crate::design::{
-    CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, HOME_ICON,
-    MOON_ICON, SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON,
-    USERS_ICON, on_media_text, soft_tint_badge, styled_text,
+    CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, HOME_ICON, MOON_ICON,
+    SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON, USERS_ICON,
+    on_media_text, soft_tint_badge, styled_text,
 };
 use crate::textures::APP_BRAND_SLOT;
 use crate::views::{UiMsg, send_action};
@@ -74,11 +74,7 @@ pub(crate) fn framed_surface_card(gap: impl Into<Option<SpacingStep>>) -> Card {
 
 /// Soft interior row inside a `Surface` panel (`Subtle` fill, `Md` radius, `1px BorderSoft`).
 #[must_use]
-pub(crate) fn subtle_row(
-    gap_step: SpacingStep,
-    pad_x: SpacingStep,
-    pad_y: SpacingStep,
-) -> Stack {
+pub(crate) fn subtle_row(gap_step: SpacingStep, pad_x: SpacingStep, pad_y: SpacingStep) -> Stack {
     Stack::row(0.0)
         .gap_step(gap_step)
         .padding_step(pad_x, pad_y)
@@ -674,7 +670,13 @@ fn build_expanded_sidebar(
     refs: Option<[EntityRef<SidebarRow>; 6]>,
 ) -> view::AnyView {
     let is_dark = snap.appearance == ThemeAppearance::Dark;
-    let mut wordmark = styled_text("Anineko", TypeRole::CardTitle, TextWeight::Bold, None, Some(1));
+    let mut wordmark = styled_text(
+        "Anineko",
+        TypeRole::CardTitle,
+        TextWeight::Bold,
+        None,
+        Some(1),
+    );
     Arc::make_mut(&mut wordmark.style.layout).white_space = WhiteSpaceSpec::Nowrap;
     let top_brand = view::widget(
         Stack::row(0.0)
@@ -790,9 +792,13 @@ fn build_expanded_sidebar(
     };
 
     let theme_row = view::widget(
-        SidebarRow::new(if is_dark { "浅色主题" } else { "深色主题" })
-            .state(SidebarRowState::Idle)
-            .size(ControlSize::Small),
+        SidebarRow::new(if is_dark {
+            "浅色主题"
+        } else {
+            "深色主题"
+        })
+        .state(SidebarRowState::Idle)
+        .size(ControlSize::Small),
     )
     .leading(view::widget(SidebarRowIcon::new(if is_dark {
         SUN_ICON

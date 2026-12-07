@@ -1696,13 +1696,8 @@ fn web_selector_json_path_indexed_supports_link_template() {
         }
     });
 
-    let provider = anineko_source::AnimekoWebSelectorProvider::new(
-        "ws-tmpl",
-        "TemplateMock",
-        1,
-        vec![],
-        args,
-    );
+    let provider =
+        anineko_source::AnimekoWebSelectorProvider::new("ws-tmpl", "TemplateMock", 1, vec![], args);
     let items = provider
         .search(&SourceQuery::new("芙莉莲").with_episode(1.0))
         .expect("search linkTemplate");
@@ -1727,10 +1722,13 @@ fn subscription_default_enable_policy_filters_low_tier_ads_and_adult() {
     })
     .to_string();
 
-    let sub_parsed = anineko_source::parse_animeko_sources_json(&raw, Some("https://sub.example/css1.json"))
-        .expect("parse subscription");
-    let enabled_map: std::collections::HashMap<_, _> =
-        sub_parsed.iter().map(|s| (s.id.as_str(), s.enabled)).collect();
+    let sub_parsed =
+        anineko_source::parse_animeko_sources_json(&raw, Some("https://sub.example/css1.json"))
+            .expect("parse subscription");
+    let enabled_map: std::collections::HashMap<_, _> = sub_parsed
+        .iter()
+        .map(|s| (s.id.as_str(), s.enabled))
+        .collect();
     assert_eq!(enabled_map.get("t0-clean"), Some(&true));
     assert_eq!(enabled_map.get("t2-clean"), Some(&true));
     assert_eq!(enabled_map.get("t2-ads"), Some(&false));
@@ -1801,7 +1799,10 @@ fn fetch_subscription_resolves_kazumi_index_json() {
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].name, "AGE");
     assert_eq!(parsed[0].tier, 2);
-    assert_eq!(parsed[0].subscription_url.as_deref(), Some(index_url.as_str()));
+    assert_eq!(
+        parsed[0].subscription_url.as_deref(),
+        Some(index_url.as_str())
+    );
     assert!(matches!(
         parsed[0].kind,
         anineko_core::StreamingSourceKind::KazumiRule { .. }

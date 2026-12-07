@@ -123,10 +123,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let (paths, _temp_guard) = if use_live_profile {
         (AppPaths::resolve(), TempWorkspaceGuard { root: None })
     } else {
-        let temp_root = std::env::temp_dir().join(format!(
-            "anineko-visual-capture-{}",
-            std::process::id()
-        ));
+        let temp_root =
+            std::env::temp_dir().join(format!("anineko-visual-capture-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_root);
         let paths = AppPaths::from_root(temp_root.clone());
         paths.ensure_dirs()?;
@@ -239,35 +237,33 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     let dark_clear = rgba(DARK_PALETTE.header);
     let light_clear = rgba(LIGHT_PALETTE.header);
 
-    let make = |filename: &'static str,
-                stage: FixtureStage,
-                route: Route,
-                theme_pref: ThemePreference| {
-        CaptureScenario {
-            filename,
-            stage,
-            route,
-            discover_tab: None,
-            tracking_view_mode: None,
-            download_filter: None,
-            watch_side_tab: None,
-            watch_overlay: None,
-            episode_mode: None,
-            viewport_mode: None,
-            watch_playing: false,
-            watch_hovered: false,
-            open_bangumi_dialog: false,
-            open_home_layout_dialog: false,
-            sidebar_expanded: false,
-            logical_size: default_size,
-            scale_factor: 1.0,
-            theme_pref,
-            clear: match theme_pref {
-                ThemePreference::Dark => dark_clear,
-                _ => light_clear,
-            },
-        }
-    };
+    let make =
+        |filename: &'static str, stage: FixtureStage, route: Route, theme_pref: ThemePreference| {
+            CaptureScenario {
+                filename,
+                stage,
+                route,
+                discover_tab: None,
+                tracking_view_mode: None,
+                download_filter: None,
+                watch_side_tab: None,
+                watch_overlay: None,
+                episode_mode: None,
+                viewport_mode: None,
+                watch_playing: false,
+                watch_hovered: false,
+                open_bangumi_dialog: false,
+                open_home_layout_dialog: false,
+                sidebar_expanded: false,
+                logical_size: default_size,
+                scale_factor: 1.0,
+                theme_pref,
+                clear: match theme_pref {
+                    ThemePreference::Dark => dark_clear,
+                    _ => light_clear,
+                },
+            }
+        };
 
     let scenarios = vec![
         // 1. Unauthenticated onboarding empty state + login dialogs
@@ -628,7 +624,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             if !use_live_profile {
                 if let Some(cols) = saved_collections.take() {
                     for (sid, col, ep) in cols {
-                        if let Some(s) = shell.app.catalog.subjects.iter_mut().find(|x| x.id == sid) {
+                        if let Some(s) = shell.app.catalog.subjects.iter_mut().find(|x| x.id == sid)
+                        {
                             s.collection = col;
                             s.watched_episodes = ep;
                         }
@@ -847,7 +844,9 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
         for (idx, sub) in app.catalog.subjects.iter_mut().enumerate() {
             if sub.collection.is_none() {
                 sub.collection = Some(CollectionStatus::Watching);
-                sub.watched_episodes = ((idx as u32) % 8).saturating_add(1).min(sub.total_episodes.max(1));
+                sub.watched_episodes = ((idx as u32) % 8)
+                    .saturating_add(1)
+                    .min(sub.total_episodes.max(1));
                 watching_count += 1;
                 if watching_count >= 5 {
                     break;
@@ -1000,11 +999,7 @@ fn assert_scenario_invariants(
         }
     }
     if roots != 1 {
-        return Err(format!(
-            "{}: expected 1 a11y root, found {roots}",
-            scenario.filename
-        )
-        .into());
+        return Err(format!("{}: expected 1 a11y root, found {roots}", scenario.filename).into());
     }
     for node in &a11y_nodes {
         if let Some(pid) = node.parent {
@@ -1033,11 +1028,7 @@ fn assert_scenario_invariants(
         let Some(lb) = world.layout_box(node.id) else {
             continue;
         };
-        if !lb.width.is_finite()
-            || !lb.height.is_finite()
-            || lb.width < -0.5
-            || lb.height < -0.5
-        {
+        if !lb.width.is_finite() || !lb.height.is_finite() || lb.width < -0.5 || lb.height < -0.5 {
             return Err(format!(
                 "{}: invalid layout bounds on node {:?}: {lb:?}",
                 scenario.filename, node.kind
@@ -1070,11 +1061,7 @@ fn assert_scenario_invariants(
         && let Some(stage) = world.layout_box(stage_node)
     {
         if stage.width <= 200.0 || stage.height <= 100.0 {
-            return Err(format!(
-                "{}: watch stage collapsed: {stage:?}",
-                scenario.filename
-            )
-            .into());
+            return Err(format!("{}: watch stage collapsed: {stage:?}", scenario.filename).into());
         }
         let ratio = stage.width / stage.height;
         if (ratio - (16.0 / 9.0)).abs() >= 0.02 {

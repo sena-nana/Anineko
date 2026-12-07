@@ -12,7 +12,7 @@
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// `MPV_RENDER_PARAM_SW_*` was introduced in libmpv client API 2.1 (mpv >= 0.36).
 const API_VERSION_MINOR_MIN: u32 = 1;
@@ -377,6 +377,7 @@ pub(crate) struct MpvApi {
     pub(crate) command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
     pub(crate) command_ret:
         unsafe extern "C" fn(*mut c_void, *const *const c_char, *mut MpvNode) -> c_int,
+    pub(crate) command_node: unsafe extern "C" fn(*mut c_void, *mut MpvNode, *mut MpvNode) -> c_int,
     pub(crate) free_node_contents: unsafe extern "C" fn(*mut MpvNode),
     pub(crate) set_property:
         unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
@@ -437,6 +438,11 @@ fn lookup(lib: &loader::Library) -> Result<MpvApi, String> {
             lib,
             "mpv_command_ret",
             unsafe extern "C" fn(*mut c_void, *const *const c_char, *mut MpvNode) -> c_int
+        ),
+        command_node: sym!(
+            lib,
+            "mpv_command_node",
+            unsafe extern "C" fn(*mut c_void, *mut MpvNode, *mut MpvNode) -> c_int
         ),
         free_node_contents: sym!(
             lib,
@@ -624,13 +630,34 @@ fn push_existing_dir_library_candidates(paths: &mut Vec<String>, dir: &std::path
     }
 }
 
+fn push_override_path_or_dir(paths: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let as_path = std::path::Path::new(trimmed);
+    if as_path.is_dir() || !looks_like_shared_library(trimmed) {
+        push_dir_library_candidates(paths, as_path);
+    } else {
+        push_unique_candidate(paths, trimmed.to_string());
+    }
+}
+
 /// Computes the ordered dynamic library search candidates for the current environment.
 #[must_use]
 pub fn candidate_paths() -> Vec<String> {
+    let custom = custom_libmpv_path();
     let env_value = std::env::var("LIBMPV_PATH").ok();
     let exe = exe_dir();
     let runtime = managed_runtime_dir();
-    let mut paths = candidate_paths_with(env_value.as_deref(), exe.as_deref(), runtime.as_deref());
+    let mut paths = Vec::new();
+    if let Some(custom_path) = custom.as_deref() {
+        push_override_path_or_dir(&mut paths, custom_path);
+    }
+    for candidate in candidate_paths_with(env_value.as_deref(), exe.as_deref(), runtime.as_deref())
+    {
+        push_unique_candidate(&mut paths, candidate);
+    }
 
     #[cfg(windows)]
     {
@@ -699,15 +726,7 @@ pub(crate) fn candidate_paths_with(
 ) -> Vec<String> {
     let mut paths = Vec::new();
     if let Some(path) = libmpv_env {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            let as_path = std::path::Path::new(trimmed);
-            if as_path.is_dir() || !looks_like_shared_library(trimmed) {
-                push_dir_library_candidates(&mut paths, as_path);
-            } else {
-                push_unique_candidate(&mut paths, trimmed.to_string());
-            }
-        }
+        push_override_path_or_dir(&mut paths, path);
     }
 
     if cfg!(windows) {
@@ -802,6 +821,33 @@ fn load_libmpv_from(attempts: &[String]) -> Result<&'static LoadedMpv, String> {
 
 static LIBMPV: OnceLock<&'static LoadedMpv> = OnceLock::new();
 static LOAD_LOCK: Mutex<()> = Mutex::new(());
+static CUSTOM_LIBMPV_PATH: RwLock<Option<String>> = RwLock::new(None);
+
+/// Sets an explicit user-selected `libmpv` DLL path (or directory) to check ahead of defaults.
+pub fn set_custom_libmpv_path(path: Option<String>) {
+    let cleaned = path.and_then(|p| {
+        let trimmed = p.trim().to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    if let Ok(mut guard) = CUSTOM_LIBMPV_PATH.write() {
+        *guard = cleaned;
+    }
+}
+
+/// Returns the configured custom `libmpv` override path, if any.
+#[must_use]
+pub fn custom_libmpv_path() -> Option<String> {
+    CUSTOM_LIBMPV_PATH
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// Returns metadata about the already-loaded `libmpv` DLL without probing.
+#[must_use]
+pub fn loaded_libmpv_info() -> Option<LoadedLibmpvInfo> {
+    LIBMPV.get().map(|loaded| loaded.info.clone())
+}
 
 pub(crate) fn libmpv() -> Result<&'static MpvApi, String> {
     loaded_mpv().map(|loaded| &loaded.api)

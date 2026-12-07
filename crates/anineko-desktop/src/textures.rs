@@ -419,13 +419,7 @@ impl TextureStore {
         if let Some((bw, bh, ref backdrop_rgba)) = cover.backdrop
             && !self.banners.has_real_banner(cover.subject_id)
         {
-            self.upload_rgba(
-                gpu,
-                &backdrop_slot(cover.subject_id),
-                bw,
-                bh,
-                backdrop_rgba,
-            );
+            self.upload_rgba(gpu, &backdrop_slot(cover.subject_id), bw, bh, backdrop_rgba);
         }
         self.cover_lru.mark_resident(cover.subject_id);
     }
@@ -605,13 +599,8 @@ impl TextureStore {
             // Keep Hero / media card backdrop placeholders dark so `OnMedia` text stays legible.
             let (pw, ph, dark_src) =
                 render_subtle_placeholder(PLACEHOLDER_WIDTH, PLACEHOLDER_HEIGHT, idx as u64, false);
-            let bd_rgba = render_atmospheric_backdrop(
-                &dark_src,
-                pw,
-                ph,
-                BACKDROP_WIDTH,
-                BACKDROP_HEIGHT,
-            );
+            let bd_rgba =
+                render_atmospheric_backdrop(&dark_src, pw, ph, BACKDROP_WIDTH, BACKDROP_HEIGHT);
             self.upload_rgba(gpu, &slot, BACKDROP_WIDTH, BACKDROP_HEIGHT, &bd_rgba);
             self.owned
                 .get(&slot)

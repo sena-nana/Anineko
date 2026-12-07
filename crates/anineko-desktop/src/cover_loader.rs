@@ -1018,7 +1018,9 @@ impl BannerImageLoader {
         explicit_url: Option<String>,
     ) {
         self.drain_failed();
-        if subject_id == 0 || self.loaded.contains(&subject_id) || self.requested.contains(&subject_id)
+        if subject_id == 0
+            || self.loaded.contains(&subject_id)
+            || self.requested.contains(&subject_id)
         {
             return;
         }
@@ -1613,7 +1615,9 @@ mod tests {
         let mut loader = BannerImageLoader::with_cache_dir(dir.clone());
         loader.set_offline_mode(true);
         // Simulate offline transient enqueue block + failed retry backoff record.
-        loader.failed_attempts.insert(777, (3, Instant::now() + Duration::from_secs(3600)));
+        loader
+            .failed_attempts
+            .insert(777, (3, Instant::now() + Duration::from_secs(3600)));
         loader.enqueue(777, vec!["Cached Title".into()], None);
         assert_eq!(loader.pending_count(), 0);
 
@@ -1657,7 +1661,11 @@ mod tests {
         assert_eq!(loader.pending_count(), 0);
 
         let first_batch = loader.drain_ready_up_to(2);
-        assert_eq!(first_batch.len(), 2, "must cap drained covers per frame to 2");
+        assert_eq!(
+            first_batch.len(),
+            2,
+            "must cap drained covers per frame to 2"
+        );
         assert!(
             loader.has_ready(),
             "remaining decoded covers must stay queued for the next frame"

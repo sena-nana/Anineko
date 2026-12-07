@@ -10,8 +10,9 @@ use crate::speed::{
     EffectiveRateLimit, SpeedLimitPreset, SpeedLimiter, current_day_and_hour, evaluate_speed_mode,
 };
 use crate::stream_bridge::LocalStreamBridge;
-use crate::torrent::{LibrqbitEngine, LibrqbitEngineConfig};
+use crate::torrent::{LibrqbitEngine, LibrqbitEngineConfig, is_video_filename};
 use crate::{AddDownloadRequest, DownloadError, TorrentEngine};
+use anineko_core::parser::parse_anime_title;
 use anineko_core::storage::{AppPaths, load_json_versioned, save_json_atomic};
 use anineko_core::{
     DownloadBackendKind, DownloadId, DownloadSettings, DownloadState, DownloadTaskSnapshot,
@@ -69,6 +70,8 @@ pub struct DownloadManagerConfig {
     pub enable_stream_bridge: bool,
     /// Optional explicit override for `LibrqbitEngineConfig`.
     pub torrent_engine_config: Option<LibrqbitEngineConfig>,
+    /// Optional HTTP/HTTPS/SOCKS proxy URL applied to `HttpHlsDownloader`.
+    pub http_proxy_url: Option<String>,
     /// Optional SOCKS5 proxy URL (`socks5://...`) passed to `librqbit` when enabled.
     pub socks5_proxy_url: Option<String>,
 }
@@ -84,6 +87,7 @@ impl DownloadManagerConfig {
             enable_torrent_engine: true,
             enable_stream_bridge: true,
             torrent_engine_config: None,
+            http_proxy_url: None,
             socks5_proxy_url: None,
         }
     }
@@ -217,6 +221,17 @@ pub enum DownloadCommand {
         stream_cache_dir: Option<PathBuf>,
         permanent_library_dir: Option<PathBuf>,
         stream_cache_quota_bytes: Option<u64>,
+        reply: oneshot::Sender<Result<(), DownloadError>>,
+    },
+    UpdateProxy {
+        http_proxy: Option<String>,
+        socks5_proxy: Option<String>,
+        reply: oneshot::Sender<Result<(), DownloadError>>,
+    },
+    SetRuntimeOptions {
+        sequential_download: Option<bool>,
+        auto_hardlink_on_complete: Option<bool>,
+        enable_dht: Option<bool>,
         reply: oneshot::Sender<Result<(), DownloadError>>,
     },
     FlushPersistence {
@@ -513,6 +528,42 @@ impl DownloadHandle {
             .map_err(|_| DownloadError::Engine("download manager dropped reply".to_owned()))?
     }
 
+    /// Updates runtime HTTP/SOCKS5 proxy settings (`http_hls` updates immediately).
+    pub async fn update_proxy(
+        &self,
+        http_proxy: Option<String>,
+        socks5_proxy: Option<String>,
+    ) -> Result<(), DownloadError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(DownloadCommand::UpdateProxy {
+            http_proxy,
+            socks5_proxy,
+            reply,
+        })
+        .await?;
+        rx.await
+            .map_err(|_| DownloadError::Engine("download manager dropped reply".to_owned()))?
+    }
+
+    /// Updates runtime download behavior flags (auto-hardlink, sequential mode, DHT preference).
+    pub async fn set_runtime_options(
+        &self,
+        sequential_download: Option<bool>,
+        auto_hardlink_on_complete: Option<bool>,
+        enable_dht: Option<bool>,
+    ) -> Result<(), DownloadError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(DownloadCommand::SetRuntimeOptions {
+            sequential_download,
+            auto_hardlink_on_complete,
+            enable_dht,
+            reply,
+        })
+        .await?;
+        rx.await
+            .map_err(|_| DownloadError::Engine("download manager dropped reply".to_owned()))?
+    }
+
     /// Forces an immediate atomic write of `downloads.json`.
     pub async fn flush_persistence(&self) -> Result<(), DownloadError> {
         let (reply, rx) = oneshot::channel();
@@ -588,7 +639,10 @@ impl DownloadManager {
         );
 
         let speed_limiter = SpeedLimiter::new(initial_limits);
-        let http_hls = Arc::new(HttpHlsDownloader::new(speed_limiter.clone()));
+        let http_hls = Arc::new(HttpHlsDownloader::new_with_proxy(
+            speed_limiter.clone(),
+            config.http_proxy_url.clone(),
+        ));
 
         let torrent_engine = if config.enable_torrent_engine {
             let mut bt_cfg = config
@@ -651,6 +705,7 @@ impl DownloadManager {
                         episode_number: record.episode_number,
                         // Always restore paused on startup so restarts never surprise-saturate links.
                         start_paused: true,
+                        ..AddDownloadRequest::default()
                     };
                     if http_hls.enqueue(req, None, Some(record.id.clone())).is_ok() {
                         if let Some(hl) = &record.hardlink_target {
@@ -670,6 +725,7 @@ impl DownloadManager {
                             subject_id: record.subject_id,
                             episode_number: record.episode_number,
                             start_paused: true,
+                            ..AddDownloadRequest::default()
                         };
                         if bt
                             .try_attach_existing_torrent(
@@ -764,6 +820,7 @@ impl DownloadManager {
                         subject_id: record.subject_id,
                         episode_number: record.episode_number,
                         start_paused: true,
+                        ..AddDownloadRequest::default()
                     };
                     if let Ok(Ok(_)) = tokio::time::timeout(
                         Duration::from_secs(20),
@@ -792,6 +849,11 @@ impl DownloadManager {
             manual_max_download_kib_s: persisted.manual_max_download_kib_s,
             manual_max_upload_kib_s: persisted.manual_max_upload_kib_s,
             schedule: persisted.schedule,
+            auto_hardlink_on_complete: config.settings.auto_hardlink_on_complete,
+            sequential_download: false,
+            enable_dht: config.settings.enable_dht,
+            socks5_proxy_url: config.socks5_proxy_url,
+            auto_hardlinked_ids: HashSet::new(),
             records,
             active_stream_ids: HashSet::new(),
             global_speed_history: VecDeque::with_capacity(MAX_GLOBAL_SPEED_SAMPLES),
@@ -833,6 +895,11 @@ struct ManagerActor {
     manual_max_download_kib_s: u32,
     manual_max_upload_kib_s: u32,
     schedule: SpeedLimitSchedule,
+    auto_hardlink_on_complete: bool,
+    sequential_download: bool,
+    enable_dht: bool,
+    socks5_proxy_url: Option<String>,
+    auto_hardlinked_ids: HashSet<DownloadId>,
     records: HashMap<DownloadId, PersistedTaskRecord>,
     active_stream_ids: HashSet<DownloadId>,
     global_speed_history: VecDeque<SpeedSample>,
@@ -1084,6 +1151,34 @@ impl ManagerActor {
                 let ok = res.is_ok();
                 let _ = reply.send(res);
                 (ok, ok)
+            }
+            DownloadCommand::UpdateProxy {
+                http_proxy,
+                socks5_proxy,
+                reply,
+            } => {
+                self.http_hls.set_proxy_url(http_proxy);
+                self.socks5_proxy_url = socks5_proxy;
+                let _ = reply.send(Ok(()));
+                (false, false)
+            }
+            DownloadCommand::SetRuntimeOptions {
+                sequential_download,
+                auto_hardlink_on_complete,
+                enable_dht,
+                reply,
+            } => {
+                if let Some(seq) = sequential_download {
+                    self.sequential_download = seq;
+                }
+                if let Some(hl) = auto_hardlink_on_complete {
+                    self.auto_hardlink_on_complete = hl;
+                }
+                if let Some(dht) = enable_dht {
+                    self.enable_dht = dht;
+                }
+                let _ = reply.send(Ok(()));
+                (false, false)
             }
             DownloadCommand::FlushPersistence { reply } => {
                 let _ = reply.send(self.persist_state());
@@ -1495,12 +1590,83 @@ impl ManagerActor {
         self.publish_snapshot_inner(force, force);
     }
 
+    fn auto_hardlink_completed_tasks(&mut self, tasks: &mut [DownloadTaskSnapshot]) {
+        if !self.auto_hardlink_on_complete {
+            return;
+        }
+        struct Candidate {
+            id: DownloadId,
+            task_name: String,
+            fallback_ep: Option<f32>,
+            video_files: Vec<(usize, String)>,
+        }
+        let candidates: Vec<Candidate> = tasks
+            .iter()
+            .filter(|t| {
+                matches!(t.state, DownloadState::Completed | DownloadState::Seeding)
+                    && t.hardlink_target.is_none()
+                    && !self.auto_hardlinked_ids.contains(&t.id)
+            })
+            .map(|t| Candidate {
+                id: t.id.clone(),
+                task_name: t.name.clone(),
+                fallback_ep: t.episode_number,
+                video_files: t
+                    .files
+                    .iter()
+                    .filter(|f| f.is_video || is_video_filename(&f.relative_path))
+                    .map(|f| (f.index, f.relative_path.clone()))
+                    .collect(),
+            })
+            .collect();
+
+        for c in candidates {
+            self.auto_hardlinked_ids.insert(c.id.clone());
+            if c.video_files.is_empty() {
+                continue;
+            }
+            for (file_idx, rel_path) in c.video_files {
+                let parsed = parse_anime_title(&rel_path);
+                let fallback_parsed = parse_anime_title(&c.task_name);
+                let title = if !parsed.title.is_empty() {
+                    parsed.title
+                } else if !fallback_parsed.title.is_empty() {
+                    fallback_parsed.title
+                } else {
+                    c.task_name.clone()
+                };
+                let season = parsed.season.or(fallback_parsed.season).unwrap_or(1);
+                let episode = parsed
+                    .episode
+                    .or(fallback_parsed.episode)
+                    .or(c.fallback_ep)
+                    .unwrap_or(1.0);
+                let group = parsed.fansub_group.or(fallback_parsed.fansub_group);
+                if let Ok(outcome) = self.cmd_hardlink_to_library(
+                    &c.id,
+                    file_idx,
+                    &title,
+                    season,
+                    episode,
+                    group.as_deref(),
+                ) && outcome.is_archived()
+                    && let Some(task) = tasks.iter_mut().find(|t| t.id == c.id)
+                    && task.hardlink_target.is_none()
+                {
+                    task.hardlink_target =
+                        Some(outcome.target_path().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
     fn publish_snapshot_inner(&mut self, force: bool, rescan_cache_dir: bool) {
         let mut tasks = Vec::new();
         if let Some(bt) = &self.torrent_engine {
             tasks.extend(bt.list_snapshots());
         }
         tasks.extend(self.http_hls.list_snapshots());
+        self.auto_hardlink_completed_tasks(&mut tasks);
 
         // If torrent engine is disabled (e.g. unit test), surface persisted metadata records gracefully.
         if self.torrent_engine.is_none() {
@@ -1793,6 +1959,7 @@ mod tests {
                     subject_id: Some(400_602),
                     episode_number: Some(1.0),
                     start_paused: true,
+                    ..AddDownloadRequest::default()
                 },
                 Some(4),
             )
@@ -1885,6 +2052,7 @@ mod tests {
                     subject_id: Some(400_602),
                     episode_number: Some(9.0),
                     start_paused: true,
+                    ..AddDownloadRequest::default()
                 },
                 None,
                 None,
@@ -2007,6 +2175,7 @@ mod tests {
                     subject_id: Some(400_602),
                     episode_number: Some(9.0),
                     start_paused: false,
+                    ..AddDownloadRequest::default()
                 },
                 Some(2),
             )
@@ -2148,6 +2317,7 @@ mod tests {
                     subject_id: Some(395_490),
                     episode_number: Some(6.0),
                     start_paused: false,
+                    ..AddDownloadRequest::default()
                 },
                 None,
             )
@@ -2259,6 +2429,7 @@ mod tests {
                     subject_id: Some(400_602),
                     episode_number: Some(2.0),
                     start_paused: true,
+                    ..AddDownloadRequest::default()
                 },
                 Some(2),
             )
@@ -2374,6 +2545,7 @@ mod tests {
                     subject_id: Some(400_602),
                     episode_number: Some(1.0),
                     start_paused: true,
+                    ..AddDownloadRequest::default()
                 },
                 Some(2),
             )

@@ -13,9 +13,11 @@
 //!   reuse real Bangumi cover artwork whenever possible.
 //! - Group individual files into [`LocalLibraryGroup`] buckets sorted deterministically.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
 
 use anineko_core::{
     AppSettings, BangumiSubject, DemoCatalog, DownloadState, EpisodeStatus, LibraryEntry,
@@ -529,18 +531,75 @@ pub fn scan_archived_library_entries(
     entries
 }
 
-/// Resolves Bangumi subject IDs and canonical titles for scanned [`LibraryEntry`] records.
-pub fn resolve_library_entry_matches(entries: &mut [LibraryEntry], subjects: &[BangumiSubject]) {
-    if subjects.is_empty() || entries.is_empty() {
+/// Persisted user overrides mapping normalized local folder/title keys to Bangumi `SubjectId`s.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBindingStore {
+    #[serde(default)]
+    pub bindings: BTreeMap<String, SubjectId>,
+}
+
+/// Canonical binding key used for [`LocalLibraryGroup`] and [`LocalMediaItem`] lookup.
+#[must_use]
+pub fn local_group_binding_key(title: &str, directory: &str) -> String {
+    let dir_key = normalize_path_key(directory);
+    if !dir_key.is_empty() {
+        return format!("dir:{dir_key}");
+    }
+    format!("title:{}", normalize_title_key(title))
+}
+
+impl LocalBindingStore {
+    /// Looks up a manual Bangumi `SubjectId` binding by directory first, then title key, then subject key.
+    #[must_use]
+    pub fn lookup(
+        &self,
+        title: &str,
+        directory: &str,
+        existing_sid: Option<SubjectId>,
+    ) -> Option<SubjectId> {
+        let dir_key = format!("dir:{}", normalize_path_key(directory));
+        if let Some(&sid) = self.bindings.get(&dir_key) {
+            return Some(sid);
+        }
+        let title_key = format!("title:{}", normalize_title_key(title));
+        if let Some(&sid) = self.bindings.get(&title_key) {
+            return Some(sid);
+        }
+        existing_sid.and_then(|sid| self.bindings.get(&format!("sid:{sid}")).copied())
+    }
+}
+
+/// Resolves Bangumi subject IDs and canonical titles for scanned [`LibraryEntry`] records,
+/// prioritizing explicit user overrides in `bindings`.
+pub fn resolve_library_entry_matches_with_bindings(
+    entries: &mut [LibraryEntry],
+    subjects: &[BangumiSubject],
+    bindings: &LocalBindingStore,
+) {
+    if entries.is_empty() {
         return;
     }
     let subject_by_id: HashMap<SubjectId, &BangumiSubject> =
         subjects.iter().map(|s| (s.id, s)).collect();
     for entry in entries {
+        let dir = Path::new(&entry.file_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(bound_sid) = bindings.lookup(&entry.subject_title, &dir, entry.subject_id) {
+            entry.subject_id = Some(bound_sid);
+            if let Some(sub) = subject_by_id.get(&bound_sid) {
+                entry.subject_title = sub.display_title().to_owned();
+            }
+            continue;
+        }
         if entry
             .subject_id
             .is_some_and(|sid| subject_by_id.contains_key(&sid))
         {
+            continue;
+        }
+        if subjects.is_empty() {
             continue;
         }
         let filename = Path::new(&entry.file_path)
@@ -562,19 +621,38 @@ pub fn resolve_library_entry_matches(entries: &mut [LibraryEntry], subjects: &[B
     }
 }
 
+/// Resolves Bangumi subject IDs and canonical titles for scanned [`LibraryEntry`] records.
+pub fn resolve_library_entry_matches(entries: &mut [LibraryEntry], subjects: &[BangumiSubject]) {
+    resolve_library_entry_matches_with_bindings(entries, subjects, &LocalBindingStore::default());
+}
+
 /// Resolves Bangumi subject IDs and canonical titles in memory for items scanned on a
-/// background thread without holding a copy of the catalog.
-pub fn resolve_subject_matches(items: &mut [LocalMediaItem], subjects: &[BangumiSubject]) {
-    if subjects.is_empty() || items.is_empty() {
+/// background thread, prioritizing explicit user overrides in `bindings`.
+pub fn resolve_subject_matches_with_bindings(
+    items: &mut [LocalMediaItem],
+    subjects: &[BangumiSubject],
+    bindings: &LocalBindingStore,
+) {
+    if items.is_empty() {
         return;
     }
     let subject_by_id: HashMap<SubjectId, &BangumiSubject> =
         subjects.iter().map(|s| (s.id, s)).collect();
     for item in items {
+        if let Some(bound_sid) = bindings.lookup(&item.title, &item.directory, item.subject_id) {
+            item.subject_id = Some(bound_sid);
+            if let Some(sub) = subject_by_id.get(&bound_sid) {
+                item.title = sub.display_title().to_owned();
+            }
+            continue;
+        }
         if item
             .subject_id
             .is_some_and(|sid| subject_by_id.contains_key(&sid))
         {
+            continue;
+        }
+        if subjects.is_empty() {
             continue;
         }
         let filename = Path::new(&item.path)
@@ -594,6 +672,12 @@ pub fn resolve_subject_matches(items: &mut [LocalMediaItem], subjects: &[Bangumi
             }
         }
     }
+}
+
+/// Resolves Bangumi subject IDs and canonical titles in memory for items scanned on a
+/// background thread without holding a copy of the catalog.
+pub fn resolve_subject_matches(items: &mut [LocalMediaItem], subjects: &[BangumiSubject]) {
+    resolve_subject_matches_with_bindings(items, subjects, &LocalBindingStore::default());
 }
 
 /// Groups flat [`LocalMediaItem`]s by anime title / Bangumi `subject_id` in stable display order.
