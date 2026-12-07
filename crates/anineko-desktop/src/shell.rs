@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 
 use anineko_app::{
     AninekoApp, AppAction, BangumiAuthMethod, BangumiHydrationPayload, DiscoverTab,
-    LiveServiceHooks, NoopServiceHooks, PlaybackState, Route, ToastSeverity, WatchOverlayPanel,
-    WatchViewportMode, fetch_bangumi_hydration,
+    LiveServiceHooks, NoopServiceHooks, PlaybackState, Route, ScheduleViewMode, ToastSeverity,
+    WatchOverlayPanel, WatchViewportMode, fetch_bangumi_hydration,
 };
 use anineko_core::{
-    AirDay, AppPaths, BangumiSubject, CloseBehavior, CollectionStatus, HomeSectionKind,
-    RssRuleAction, StreamingSourceKind, ThemePreference, WindowMaterialPreference,
+    AppPaths, BangumiSubject, CloseBehavior, CollectionStatus, HomeSectionKind, RssRuleAction,
+    StreamingSourceKind, ThemePreference, WindowMaterialPreference,
 };
 use nana_ui::runtime::view::{self, IntoView, Signal, signal};
 use nana_ui::runtime::{
@@ -49,7 +49,10 @@ use crate::capsule::{
     NavSidebarSnapshot, SidebarRouteHandles, mount_nav_sidebar, sidebar_width_for,
     sync_nav_sidebar_active_route,
 };
-use crate::design::{BACK_ICON, CHEVRON_RIGHT_ICON, media_secondary_button, on_media_text};
+use crate::design::{
+    BACK_ICON, FORWARD_ICON, HAIRLINE, apply_media_scrim_style, media_secondary_button,
+    on_media_text,
+};
 use crate::dialogs::*;
 use crate::notify::{ToastNavEvent, ToastRequest};
 use crate::smtc::{SmtcController, SmtcSnapshot, build_smtc_snapshot, should_push_smtc_update};
@@ -87,12 +90,11 @@ fn is_hero_over_media_route(app: &AninekoApp) -> bool {
             app.settings
                 .home_sections
                 .iter()
-                .any(|s| s.kind == HomeSectionKind::Hero && s.visible)
+                .find(|s| s.visible)
+                .is_some_and(|s| s.kind == HomeSectionKind::Hero)
                 && app.has_home_hero_subjects()
         }
-        Route::Discover => {
-            app.discover_tab == DiscoverTab::Featured && app.has_discover_featured_hero()
-        }
+        Route::Discover => false,
         _ => false,
     }
 }
@@ -130,7 +132,10 @@ impl CachedPageKey {
     }
 
     const fn is_responsive_grid(self) -> bool {
-        matches!(self, Self::Tracking | Self::Discover | Self::Library)
+        matches!(
+            self,
+            Self::Tracking | Self::Schedule | Self::Discover | Self::Library
+        )
     }
 }
 
@@ -158,6 +163,7 @@ impl ChromeSnapshot {
             previous_route: app.previous_route,
             detail_return_route: app.detail_return_route,
             active_dl_count: app.active_download_count(),
+            failed_dl_count: app.failed_download_count(),
             today_schedule_count: app.today_schedule_count(),
             expanded: app.settings.sidebar_expanded,
             appearance,
@@ -320,6 +326,7 @@ pub(crate) struct AninekoShell {
     mounted_source_footer: Option<MountedView>,
     src_sub_name_sig: Signal<String>,
     src_sub_url_sig: Signal<String>,
+    src_url_err_sig: Signal<bool>,
     src_json_sig: Signal<String>,
     src_custom_kind_sig: Signal<Option<Arc<str>>>,
     src_custom_name_sig: Signal<String>,
@@ -333,6 +340,7 @@ pub(crate) struct AninekoShell {
     mounted_rss_body: Option<MountedView>,
     mounted_rss_footer: Option<MountedView>,
     rss_name_sig: Signal<String>,
+    rss_name_err_sig: Signal<bool>,
     rss_url_sig: Signal<String>,
     rss_include_sig: Signal<String>,
     rss_exclude_sig: Signal<String>,
@@ -417,6 +425,7 @@ impl AninekoShell {
         let delete_files_sig = signal(app.delete_confirm_remove_files);
         let src_sub_name_sig = signal(String::new());
         let src_sub_url_sig = signal(String::new());
+        let src_url_err_sig = signal(false);
         let src_json_sig = signal(String::new());
         let src_custom_kind_sig = signal(Some(Arc::<str>::from("jellyfin")));
         let src_custom_name_sig = signal(String::new());
@@ -425,6 +434,7 @@ impl AninekoShell {
         let src_custom_user_sig = signal(String::new());
         let src_custom_root_sig = signal(String::from("/"));
         let rss_name_sig = signal(String::new());
+        let rss_name_err_sig = signal(false);
         let rss_url_sig = signal(String::new());
         let rss_include_sig = signal(String::new());
         let rss_exclude_sig = signal(String::new());
@@ -562,10 +572,14 @@ impl AninekoShell {
                 Stack::column(0.0)
                     .width(LengthSpec::Px(initial_sidebar_width))
                     .height(LengthSpec::Fill)
+                    .border(SemanticColorRole::BorderSoft, HAIRLINE)
                     .with_layout(move |l| {
                         l.min_width = Some(LengthSpec::Px(initial_sidebar_width));
                         l.flex_shrink = Some(0.0);
                         l.align_items = AlignSpec::Stretch;
+                        l.border_sides.top_width = Some(0.0);
+                        l.border_sides.left_width = Some(0.0);
+                        l.border_sides.bottom_width = Some(0.0);
                     }),
             )
             .visible(chrome_visible_sig)
@@ -997,6 +1011,7 @@ impl AninekoShell {
             mounted_source_footer: None,
             src_sub_name_sig,
             src_sub_url_sig,
+            src_url_err_sig,
             src_json_sig,
             src_custom_kind_sig,
             src_custom_name_sig,
@@ -1010,6 +1025,7 @@ impl AninekoShell {
             mounted_rss_body: None,
             mounted_rss_footer: None,
             rss_name_sig,
+            rss_name_err_sig,
             rss_url_sig,
             rss_include_sig,
             rss_exclude_sig,
@@ -1253,6 +1269,14 @@ impl AninekoShell {
             action,
             AppAction::ToggleWatchOverlayPanel(_)
                 | AppAction::CloseWatchOverlayPanel
+                | AppAction::ToggleWatchSourceFilters
+                | AppAction::SetWatchSourceProtocolFilter(_)
+                | AppAction::SetWatchSourceResolutionFilter(_)
+                | AppAction::SetWatchSourceSubtitleFilter(_)
+                | AppAction::SetWatchSourceFansubFilter(_)
+                | AppAction::ClearWatchSourceFilters
+                | AppAction::TriggerWatchSourceCustomSearch
+                | AppAction::SaveWatchSourceAlias
                 | AppAction::ToggleDanmaku
                 | AppAction::SetDanmakuEnabled(_)
                 | AppAction::SetDanmakuOpacity(_)
@@ -1262,7 +1286,11 @@ impl AninekoShell {
                 | AppAction::ImportLocalDanmakuFile(_)
                 | AppAction::SendLocalDanmaku(_)
                 | AppAction::ReloadDanmaku
-        );
+        ) || (matches!(self.app.route, Route::Watch(_))
+            && matches!(
+                action,
+                AppAction::SetEpisodeDisplayMode(_) | AppAction::SelectWatchSideTab(_)
+            ));
         let is_in_place_playback_action = matches!(
             action,
             AppAction::SeekPlayback(_)
@@ -2180,6 +2208,7 @@ impl AninekoShell {
             | AppAction::SetWatchSourceSubtitleFilter(_)
             | AppAction::SetWatchSourceFansubFilter(_)
             | AppAction::ClearWatchSourceFilters
+            | AppAction::ToggleWatchSourceFilters
             | AppAction::RefreshEpisodeSources { .. }
             | AppAction::SetWatchViewportSize { .. }
             | AppAction::TakeScreenshot
@@ -2217,7 +2246,9 @@ impl AninekoShell {
                 self.mark_cached_page_dirty(CachedPageKey::Tracking);
             }
 
-            AppAction::SetScheduleWatchingOnly(_) => {
+            AppAction::SetScheduleWatchingOnly(_)
+            | AppAction::SetScheduleSelectedDay(_)
+            | AppAction::SetScheduleViewMode(_) => {
                 self.mark_cached_page_dirty(CachedPageKey::Schedule);
             }
 
@@ -2258,7 +2289,8 @@ impl AninekoShell {
                 self.mark_cached_page_dirty(CachedPageKey::Discover);
             }
 
-            AppAction::SelectDownload(_)
+            AppAction::SetCacheSection(_)
+            | AppAction::SelectDownload(_)
             | AppAction::SetDownloadFilter(_)
             | AppAction::SetDownloadSearch(_)
             | AppAction::SelectDownloadInspectorTab(_)
@@ -2410,11 +2442,13 @@ impl AninekoShell {
         let over_media_changed = prev
             .as_ref()
             .is_none_or(|p| p.over_media != snap.over_media);
-        let leading_changed = prev.as_ref().is_none_or(|p| {
-            p.leading_title != snap.leading_title
-                || p.can_go_back != snap.can_go_back
-                || p.can_go_forward != snap.can_go_forward
-        });
+        let leading_changed = over_media_changed
+            || prev.as_ref().is_none_or(|p| {
+                p.leading_title != snap.leading_title
+                    || p.can_go_back != snap.can_go_back
+                    || p.can_go_forward != snap.can_go_forward
+                    || p.sidebar.route != snap.sidebar.route
+            });
         let sidebar_needs_remount = prev
             .as_ref()
             .is_none_or(|p| !p.sidebar.same_non_route_state(&snap.sidebar))
@@ -2628,10 +2662,12 @@ impl AninekoShell {
     }
 
     fn remount_source_dialog(&mut self) -> Result<(), FrameworkError> {
+        self.src_url_err_sig.set(false);
         let body_view = build_source_dialog_body(
             &self.app,
             self.src_sub_name_sig,
             self.src_sub_url_sig,
+            self.src_url_err_sig,
             self.src_json_sig,
             self.src_custom_kind_sig,
             self.src_custom_name_sig,
@@ -2644,6 +2680,7 @@ impl AninekoShell {
             &self.app,
             self.src_sub_name_sig,
             self.src_sub_url_sig,
+            self.src_url_err_sig,
             self.src_json_sig,
             self.src_custom_kind_sig,
             self.src_custom_name_sig,
@@ -2666,6 +2703,7 @@ impl AninekoShell {
     }
 
     fn sync_rss_dialog_signals(&self) {
+        self.rss_name_err_sig.set(false);
         if let Some(rule) = &self.app.rss_editing_rule {
             self.rss_name_sig.set(rule.name.clone());
             self.rss_url_sig
@@ -2692,6 +2730,7 @@ impl AninekoShell {
     fn remount_rss_dialog(&mut self) -> Result<(), FrameworkError> {
         let body_view = build_rss_dialog_body(
             self.rss_name_sig,
+            self.rss_name_err_sig,
             self.rss_url_sig,
             self.rss_include_sig,
             self.rss_exclude_sig,
@@ -2702,6 +2741,7 @@ impl AninekoShell {
         let footer_view = build_rss_dialog_footer(
             &self.app,
             self.rss_name_sig,
+            self.rss_name_err_sig,
             self.rss_url_sig,
             self.rss_include_sig,
             self.rss_exclude_sig,
@@ -4003,20 +4043,35 @@ fn apply_workspace_frame_style(stack: Stack, framed: bool) -> Stack {
 /// - Primary routes: completely clean (zero logo/search noise over Heroes).
 /// - Detail / Watch views: compact translucent `← 返回` + active anime title.
 fn build_top_leading(app: &AninekoApp) -> view::AnyView {
-    let mut back_btn = IconButton::new(BACK_ICON, "后退 (Alt+Left)")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    back_btn.icon_size = Some(15.0);
-    back_btn.disabled = !app.can_go_back();
+    let over_media = is_hero_over_media_route(app);
+    let make_nav_btn = |icon: nana_ui::Icon, tip: &'static str, disabled: bool| {
+        let mut btn = IconButton::new(icon, tip)
+            .kind(ButtonKind::Ghost)
+            .size(ControlSize::Small);
+        btn.icon_size = Some(15.0);
+        btn.disabled = disabled;
+        if over_media {
+            btn = btn.colors_from_style();
+            btn.style.foreground = Some(if disabled {
+                SemanticColorRole::Muted
+            } else {
+                SemanticColorRole::OnMedia
+            });
+            btn.style.interaction.hovered.foreground = Some(SemanticColorRole::OnMedia);
+            btn.style.interaction.hovered.background_mix = Some(
+                nana_ui::theme::SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.16),
+            );
+            let l = Arc::make_mut(&mut btn.style.layout);
+            apply_media_scrim_style(l, 0.42, 0.12);
+        }
+        btn
+    };
 
-    let mut fwd_btn = IconButton::new(CHEVRON_RIGHT_ICON, "前进 (Alt+Right)")
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small);
-    fwd_btn.icon_size = Some(15.0);
-    fwd_btn.disabled = !app.can_go_forward();
+    let back_btn = make_nav_btn(BACK_ICON, "后退 (Alt+Left)", !app.can_go_back());
+    let fwd_btn = make_nav_btn(FORWARD_ICON, "前进 (Alt+Right)", !app.can_go_forward());
 
     let nav_history_row =
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xxs).with_layout(|l| {
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
             l.align_items = AlignSpec::Center;
         }))
         .children((
@@ -4251,14 +4306,12 @@ fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesPlan<'_> {
                         extend_unique(&mut seen_backdrops, &mut backdrops, cw, 8);
                     }
                     HomeSectionKind::TrackingGrid => {
-                        if app.settings.bangumi.connected {
-                            extend_unique(
-                                &mut seen_posters,
-                                &mut posters,
-                                app.subjects_in_collection(app.selected_collection_tab),
-                                app.tracking_visible_limit,
-                            );
-                        }
+                        extend_unique(
+                            &mut seen_posters,
+                            &mut posters,
+                            app.subjects_in_collection(app.selected_collection_tab),
+                            app.tracking_visible_limit,
+                        );
                     }
                     HomeSectionKind::TodaySchedule => {
                         let today = app
@@ -4278,18 +4331,16 @@ fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesPlan<'_> {
             }
         }
         Route::Schedule => {
-            for day in AirDay::all() {
-                if let Some(first) = app
-                    .schedule_for_day(day)
+            if app.schedule_view_mode == ScheduleViewMode::DailyGrid {
+                let day_subjects = app
+                    .schedule_for_day(app.schedule_selected_day)
                     .iter()
                     .filter_map(|entry| app.subject(entry.subject_id))
-                    .find(|sub| {
+                    .filter(|sub| {
                         !app.schedule_watching_only
                             || sub.collection == Some(CollectionStatus::Watching)
-                    })
-                {
-                    extend_unique(&mut seen_backdrops, &mut backdrops, [first], 1);
-                }
+                    });
+                extend_unique(&mut seen_posters, &mut posters, day_subjects, usize::MAX);
             }
         }
         Route::Discover => match app.discover_tab {
@@ -4306,36 +4357,36 @@ fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesPlan<'_> {
                     seasonal.iter().copied(),
                     5,
                 );
-                extend_unique(&mut seen_posters, &mut posters, seasonal.iter().copied(), 6);
-                extend_unique(&mut seen_posters, &mut posters, trending.iter().copied(), 6);
+                extend_unique(&mut seen_posters, &mut posters, seasonal.iter().copied(), 8);
+                extend_unique(&mut seen_posters, &mut posters, trending.iter().copied(), 8);
 
                 let (_, _, recs) = app.same_type_recommendations_detailed();
-                extend_unique(&mut seen_posters, &mut posters, recs, 6);
+                extend_unique(&mut seen_posters, &mut posters, recs, 8);
 
                 let mut genre_items = app.featured_genre_subjects();
                 if genre_items.is_empty() {
                     genre_items = trending;
                 }
-                extend_unique(&mut seen_posters, &mut posters, genre_items, 6);
+                extend_unique(&mut seen_posters, &mut posters, genre_items, 8);
 
                 extend_unique(
                     &mut seen_posters,
                     &mut posters,
                     app.top_ranked_subjects(),
-                    6,
+                    8,
                 );
             }
             DiscoverTab::Seasonal => {
                 let seasonal =
                     app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
-                extend_unique(&mut seen_posters, &mut posters, seasonal, 30);
+                extend_unique(&mut seen_posters, &mut posters, seasonal, usize::MAX);
             }
             DiscoverTab::Index => {
                 extend_unique(
                     &mut seen_posters,
                     &mut posters,
                     app.filtered_index_subjects(),
-                    30,
+                    usize::MAX,
                 );
             }
         },
@@ -4625,15 +4676,29 @@ mod tests {
         let mut app = AninekoApp::default();
         app.settings.bangumi.connected = false;
         app.route = Route::Tracking;
-        // When only TrackingGrid is enabled while disconnected, no posters are pulled.
+        // When TrackingGrid is disconnected and no items have local/collection status, 0 posters are pulled.
         app.settings.home_sections = vec![anineko_core::HomeSectionConfig::new(
             HomeSectionKind::TrackingGrid,
             true,
         )];
+        let saved_cols: Vec<_> = app
+            .catalog
+            .subjects
+            .iter()
+            .map(|s| (s.id, s.collection))
+            .collect();
+        for s in &mut app.catalog.subjects {
+            s.collection = None;
+        }
         assert!(
             collect_visible_subjects(&app).is_empty(),
-            "unauthenticated TrackingGrid renders 0 posters"
+            "empty TrackingGrid renders 0 posters"
         );
+        for (sid, col) in saved_cols {
+            if let Some(s) = app.catalog.subjects.iter_mut().find(|x| x.id == sid) {
+                s.collection = col;
+            }
+        }
 
         // Even with all home sections enabled, Tracking stays viewport-scoped.
         app.settings.home_sections = anineko_core::default_home_sections();
@@ -5866,18 +5931,24 @@ mod tests {
         let mut app = AninekoApp::default();
         app.settings.bangumi.connected = true;
 
-        // Schedule renders backdrop_slot only on the first anime of each weekday column (<= 7).
+        // Default Schedule DailyGrid renders selected-day 2:3 posters and skips backdrop synthesis.
         app.route = Route::Schedule;
-        let sched_plan = collect_visible_texture_plan(&app);
+        app.schedule_view_mode = ScheduleViewMode::DailyGrid;
+        let daily_plan = collect_visible_texture_plan(&app);
         assert!(
-            sched_plan.posters.is_empty(),
-            "Schedule should not request 2:3 poster textures"
+            daily_plan.backdrops.is_empty(),
+            "Schedule DailyGrid should not trigger backdrop synthesis"
         );
         assert!(
-            sched_plan.backdrops.len() <= 7,
-            "Schedule should request at most 7 weekday header backdrops, got {}",
-            sched_plan.backdrops.len()
+            !daily_plan.posters.is_empty(),
+            "Schedule DailyGrid should request 2:3 posters for the active weekday"
         );
+
+        // WeeklyCompact renders a theme-adaptive 7-column text board with zero backdrops/posters.
+        app.schedule_view_mode = ScheduleViewMode::WeeklyCompact;
+        let weekly_plan = collect_visible_texture_plan(&app);
+        assert!(weekly_plan.posters.is_empty());
+        assert!(weekly_plan.backdrops.is_empty());
 
         // TrackingGrid posters must populate `posters` only, never triggering backdrop synthesis.
         app.route = Route::Tracking;

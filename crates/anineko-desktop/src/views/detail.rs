@@ -20,20 +20,20 @@ use nana_ui::runtime::{
     ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, TextInput, Thumbnail,
     WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, SemanticColorMix, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
     warning_pill_badge,
 };
 use crate::design::{
-    ALERT_TRIANGLE_ICON, ARCHIVE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON,
-    CIRCLE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON,
-    PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, STAR_ICON, apply_badge_dark_scrim_style,
-    apply_media_poster_border_style, body_text, hero_bottom_fade, hero_left_scrim, hero_top_scrim,
-    media_filter_pill, media_primary_button, media_secondary_button, muted_text, on_media_text,
-    overlay_hit_button, poster_bottom_scrim, primary_button, quiet_badge, secondary_button,
-    styled_text,
+    ALERT_TRIANGLE_ICON, ARCHIVE_ICON, BOOK_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON,
+    CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, HAIRLINE, LAYOUT_GRID_ICON,
+    LIST_ICON, PLAY_ICON, PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, STAR_ICON,
+    apply_badge_dark_scrim_style, apply_media_poster_border_style, body_text, hero_bottom_fade,
+    hero_left_scrim, hero_top_scrim, media_filter_pill, media_primary_button,
+    media_secondary_button, media_secondary_trigger_style, muted_text, on_media_text,
+    overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::watch::{build_episodes_grid_view, build_episodes_list_view, build_sources_tab};
@@ -71,8 +71,6 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             ))
             .into_any()
         });
-    let synopsis_card = build_synopsis_card(subject);
-    let review_card = build_user_review_card(subject);
     let control_bar = build_detail_control_bar(app, subject);
     let main_body = build_detail_main_body(app, subject, content_width);
 
@@ -80,7 +78,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     if let Some(banner) = error_banner {
         body_children.push(banner);
     }
-    body_children.extend([synopsis_card, review_card, control_bar, main_body]);
+    body_children.extend([control_bar, main_body]);
 
     let padded_body = view::widget(
         Stack::column(0.0)
@@ -230,6 +228,17 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         ))
         .into_any(),
     );
+    let rating_label = match subject.user_rate {
+        Some(r) => format!("我的评分：{r} 分"),
+        None => "评分 / 短评".to_owned(),
+    };
+    meta_items.push(
+        view::widget(media_secondary_button(rating_label, ControlSize::Small).icon(STAR_ICON))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Info));
+            })
+            .into_any(),
+    );
 
     let meta_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
         l.align_items = AlignSpec::Center;
@@ -295,7 +304,8 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         view::widget(
             ActionMenu::new()
                 .trigger("更多操作")
-                .trigger_kind(ButtonKind::Subtle),
+                .trigger_kind(ButtonKind::Ghost)
+                .trigger_style(media_secondary_trigger_style()),
         )
         .children((
             view::widget(ActionMenuItem::new("标记下集已看").leading(CHECK_ICON))
@@ -367,7 +377,7 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
     let _ = app;
     view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
         l.position = PositionSpec::Relative;
-        l.min_height = Some(LengthSpec::Px(340.0));
+        l.min_height = Some(LengthSpec::Px(320.0));
         l.overflow_x = OverflowSpec::Hidden;
         l.overflow_y = OverflowSpec::Hidden;
         l.min_width = Some(LengthSpec::Px(0.0));
@@ -456,7 +466,7 @@ fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
     .children((
         view::widget(comment_input).model(comment_sig),
         view::widget(tags_input).model(tags_sig),
-        view::widget(primary_button("保存评价", ControlSize::Small).icon(CHECK_ICON))
+        view::widget(secondary_button("保存评价", ControlSize::Small).icon(CHECK_ICON))
             .on_cx::<Activate>(move |_, _, cx| {
                 send_action(
                     cx,
@@ -564,6 +574,14 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
             active: app.watch_side_tab == WatchSideTab::Sources,
             on_select: Box::new(|cx| {
                 send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+            }),
+        },
+        CapsuleTabItem {
+            label: WatchSideTab::Info.label_zh().to_owned(),
+            icon: Some(BOOK_ICON),
+            active: app.watch_side_tab == WatchSideTab::Info,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Info));
             }),
         },
     ]);
@@ -675,6 +693,20 @@ fn build_detail_main_body(
                 .children((build_sources_tab(app, subject_id, ep_id, ep_num),))
                 .into_any()
         }
+        WatchSideTab::Info => view::widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Lg)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Stretch;
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }),
+        )
+        .children((
+            build_synopsis_card(subject),
+            build_user_review_card(subject),
+        ))
+        .into_any(),
     }
 }
 
@@ -758,47 +790,76 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     };
 
     let ep_badge_num = format!("{:02}", ep.number.round() as u32);
-    let mut num_txt = on_media_text(ep_badge_num, TypeRole::Section, TextWeight::Bold, Some(1));
+    let num_fg = if active {
+        SemanticColorRole::AccentText
+    } else {
+        match ep.status {
+            EpisodeStatus::Watched => SemanticColorRole::Success,
+            EpisodeStatus::Cached => SemanticColorRole::AccentOnSoft,
+            EpisodeStatus::Downloading => SemanticColorRole::Warning,
+            EpisodeStatus::Unwatched => SemanticColorRole::Text,
+            EpisodeStatus::Unaired => SemanticColorRole::Faint,
+        }
+    };
+    let mut num_txt = styled_text(
+        ep_badge_num,
+        TypeRole::Section,
+        TextWeight::Bold,
+        Some(num_fg),
+        Some(1),
+    );
     {
         let l = Arc::make_mut(&mut num_txt.style.layout);
         l.white_space = WhiteSpaceSpec::Nowrap;
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let mut bd_mini = Thumbnail::new(backdrop_slot(subject_id))
-        .fit(ContentFit::Cover)
-        .label(format!("第 {} 话", format_ep(ep.number)));
-    bd_mini.style.radius = Some(RadiusTier::Md);
-    {
-        let l = Arc::make_mut(&mut bd_mini.style.layout);
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        l.pointer_events = Some(PointerEventsSpec::None);
+    let mut tile_style = nana_ui::runtime::NodeStyle::default();
+    if active {
+        tile_style.background = Some(SemanticColorRole::Accent);
+    } else {
+        match ep.status {
+            EpisodeStatus::Watched => {
+                tile_style.interaction.base.background_mix =
+                    Some(SemanticColorMix::alpha(SemanticColorRole::Success, 0.12));
+                tile_style.border = Some(SemanticColorRole::Success);
+            }
+            EpisodeStatus::Cached => {
+                tile_style.background = Some(SemanticColorRole::Selected);
+                tile_style.border = Some(SemanticColorRole::Accent);
+            }
+            EpisodeStatus::Downloading => {
+                tile_style.background = Some(SemanticColorRole::WarningSoft);
+                tile_style.border = Some(SemanticColorRole::Warning);
+            }
+            EpisodeStatus::Unwatched => {
+                tile_style.background = Some(SemanticColorRole::Subtle);
+                tile_style.border = Some(SemanticColorRole::BorderSoft);
+            }
+            EpisodeStatus::Unaired => {
+                tile_style.background = Some(SemanticColorRole::Background);
+                tile_style.border = Some(SemanticColorRole::BorderSoft);
+            }
+        }
     }
 
     let left_tile = view::widget(
         Stack::column(0.0)
-            .width(LengthSpec::Px(80.0))
-            .height(LengthSpec::Px(52.0))
+            .style(tile_style)
+            .width(LengthSpec::Px(54.0))
+            .height(LengthSpec::Px(48.0))
             .radius(RadiusTier::Md)
             .with_layout(|l| {
-                l.position = PositionSpec::Relative;
-                l.overflow_x = OverflowSpec::Hidden;
-                l.overflow_y = OverflowSpec::Hidden;
+                if !active {
+                    l.border_width = Some(HAIRLINE);
+                }
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::Center;
                 l.flex_shrink = Some(0.0);
                 l.pointer_events = Some(PointerEventsSpec::None);
             }),
     )
-    .children((
-        view::widget(bd_mini),
-        poster_bottom_scrim(),
-        view::widget(num_txt),
-    ));
+    .children((view::widget(num_txt),));
 
     let dur_str = ep
         .duration_secs

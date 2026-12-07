@@ -119,7 +119,7 @@ pub(crate) fn send_action<C: nana_ui::runtime::View>(
 pub(crate) fn build_page(app: &AninekoApp, content_width: f32) -> view::AnyView {
     match app.route {
         Route::Tracking => tracking::view(app, content_width),
-        Route::Schedule => schedule::view(app),
+        Route::Schedule => schedule::view(app, content_width),
         Route::Discover => discover::view(app, content_width),
         Route::Detail(_) => detail::view(app, content_width),
         Route::Watch(_) => watch::view(app),
@@ -290,13 +290,18 @@ pub(crate) fn poster_tile(
                 Some(1),
             );
             Arc::make_mut(&mut score_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-            let score_stack = Stack::row(0.0).gap_step(SpacingStep::Xxs).with_layout(|l| {
-                l.position = PositionSpec::Absolute;
-                l.offset_bottom = Some(LengthSpec::Px(8.0));
-                l.offset_right = Some(LengthSpec::Px(10.0));
-                l.align_items = AlignSpec::Center;
-                l.pointer_events = Some(PointerEventsSpec::None);
-            });
+            let score_stack = Stack::row(0.0)
+                .gap_step(SpacingStep::Xxs)
+                .padding_step(SpacingStep::Xs, SpacingStep::Xxs)
+                .radius(RadiusTier::Full)
+                .with_layout(|l| {
+                    l.position = PositionSpec::Absolute;
+                    l.offset_bottom = Some(LengthSpec::Px(7.0));
+                    l.offset_right = Some(LengthSpec::Px(8.0));
+                    l.align_items = AlignSpec::Center;
+                    l.pointer_events = Some(PointerEventsSpec::None);
+                    apply_badge_dark_scrim_style(l);
+                });
             box_el.add(
                 view::widget(score_stack)
                     .children((view::widget(star_icon), view::widget(score_text))),
@@ -442,6 +447,7 @@ pub(crate) fn hero_banner_card(
     top_right: Option<view::AnyView>,
     footer_controls: Option<view::AnyView>,
     show_mini_poster: bool,
+    full_bleed: bool,
 ) -> view::AnyView {
     let mut bd_thumb = Thumbnail::new(backdrop_slot(subject.id))
         .fit(ContentFit::Cover)
@@ -610,7 +616,10 @@ pub(crate) fn hero_banner_card(
             }),
     )
     .with(|col| {
-        let mut top_slot_children: Vec<view::AnyView> = vec![titlebar_clearance()];
+        let mut top_slot_children: Vec<view::AnyView> = Vec::new();
+        if full_bleed {
+            top_slot_children.push(titlebar_clearance());
+        }
         if has_top_right {
             top_slot_children.push(
                 view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
@@ -640,26 +649,33 @@ pub(crate) fn hero_banner_card(
         }
     });
 
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(height))
-            .with_layout(|l| {
-                l.position = PositionSpec::Relative;
-                l.overflow_x = OverflowSpec::Hidden;
-                l.overflow_y = OverflowSpec::Hidden;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((
-        view::widget(bd_thumb),
-        hero_top_scrim(),
-        hero_left_scrim(),
-        hero_bottom_fade(),
-        foreground_col,
-    ))
-    .into_any()
+    let mut container = Stack::column(0.0)
+        .width(LengthSpec::Fill)
+        .height(LengthSpec::Px(height))
+        .with_layout(|l| {
+            l.position = PositionSpec::Relative;
+            l.overflow_x = OverflowSpec::Hidden;
+            l.overflow_y = OverflowSpec::Hidden;
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.flex_shrink = Some(0.0);
+        });
+    if !full_bleed {
+        container = container.radius(RadiusTier::Lg);
+        bd_thumb.style.radius = Some(RadiusTier::Lg);
+    }
+
+    let mut layers: Vec<view::AnyView> = vec![view::widget(bd_thumb).into_any()];
+    if full_bleed {
+        layers.push(hero_top_scrim());
+        layers.push(hero_left_scrim());
+        layers.push(hero_bottom_fade());
+    } else {
+        layers.push(hero_left_scrim());
+        layers.push(poster_bottom_scrim());
+    }
+    layers.push(foreground_col.into_any());
+
+    view::widget(container).children(layers).into_any()
 }
 
 /// Shared crisp 6px-tall Seanime-style capsule dot strip for Hero / Spotlight carousels.

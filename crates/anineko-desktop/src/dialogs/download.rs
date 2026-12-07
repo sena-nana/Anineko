@@ -64,7 +64,7 @@ pub(crate) fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> 
         ),
     ));
 
-    view::widget(Dialog::new("新建纯 Rust 缓存任务").size(DialogSize::Medium))
+    view::widget(Dialog::new("新建下载任务").size(DialogSize::Medium))
         .entity_ref(dialog_ref)
         .body(body)
         .footer(footer)

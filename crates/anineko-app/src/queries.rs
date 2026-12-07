@@ -1056,6 +1056,16 @@ impl AninekoApp {
             .count()
     }
 
+    /// Number of download tasks currently in an error state.
+    #[must_use]
+    pub fn failed_download_count(&self) -> usize {
+        self.catalog
+            .downloads
+            .iter()
+            .filter(|t| t.state == DownloadState::Error)
+            .count()
+    }
+
     /// Aggregate global `(download_bps, upload_bps)` across all download tasks.
     #[must_use]
     pub fn global_transfer_rates(&self) -> (u64, u64) {

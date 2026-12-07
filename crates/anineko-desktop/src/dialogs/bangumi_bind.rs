@@ -119,7 +119,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
                 view::widget(muted_text(meta)),
             ));
 
-            let mut bind_btn = primary_button("关联", ControlSize::Small).icon(CHECK_ICON);
+            let mut bind_btn = secondary_button("关联", ControlSize::Small).icon(CHECK_ICON);
             Arc::make_mut(&mut bind_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
             let right = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -186,11 +186,10 @@ pub(crate) fn build_bangumi_bind_dialog_footer(app: &AninekoApp) -> view::AnyVie
             .is_some()
     });
     let has_unbind = unbind_group.is_some();
-    let cancel_btn = view::widget(secondary_button("取消", ControlSize::Medium)).on_cx::<Activate>(
-        |_, _, cx| {
+    let cancel_btn =
+        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, AppAction::CloseBangumiBindDialog);
-        },
-    );
+        });
     view::widget(footer_bar().with_layout(move |l| {
         l.justify_content = if has_unbind {
             JustifySpec::SpaceBetween
@@ -202,12 +201,10 @@ pub(crate) fn build_bangumi_bind_dialog_footer(app: &AninekoApp) -> view::AnyVie
     .with(|bar| {
         if let Some(group_key) = unbind_group {
             bar.add(
-                view::widget(
-                    secondary_button("解除手动关联", ControlSize::Medium).icon(TRASH_ICON),
-                )
-                .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::UnbindLocalGroup(group_key.clone()));
-                }),
+                view::widget(secondary_button("解除手动关联", ControlSize::Small).icon(TRASH_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        send_action(cx, AppAction::UnbindLocalGroup(group_key.clone()));
+                    }),
             );
         }
         bar.add(cancel_btn);

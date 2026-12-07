@@ -23,10 +23,10 @@ use anineko_app::{
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, progress, signal};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Chip, ChipDismissed, ContentFit, ControlSize, FlexWrap, IconButton,
-    IconGlyph, JustifySpec, LengthSpec, NodeStyle, PointerEventsSpec, PositionSpec, RadiusTier,
-    ScrollAxes, ScrollView, SemanticColorRole, Stack, TextChanged, TextInput, Thumbnail,
-    WhiteSpaceSpec,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Chip, ChipDismissed, ContentFit, ControlSize,
+    FlexWrap, IconButton, IconGlyph, JustifySpec, LengthSpec, NodeStyle, PointerEventsSpec,
+    PopoverPlacement, PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack,
+    TextChanged, TextInput, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
@@ -35,10 +35,11 @@ use crate::capsule::{
     surface_card, warning_pill_badge,
 };
 use crate::design::{
-    FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LINK_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
-    TRASH_ICON, VIDEO_ICON, apply_badge_dark_scrim_style, apply_media_emerald_badge_style,
-    ghost_button, meta_text, muted_text, on_media_text, poster_bottom_scrim, primary_button,
-    quiet_badge, secondary_button, section_header, styled_text,
+    DOTS_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LINK_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON,
+    REFRESH_ICON, TRASH_ICON, VIDEO_ICON, apply_badge_dark_scrim_style,
+    apply_media_emerald_badge_style, ghost_button, meta_text, muted_text, on_media_text,
+    page_header, poster_bottom_scrim, primary_button, quiet_badge, secondary_button,
+    section_header, styled_text,
 };
 use crate::textures::poster_slot;
 use crate::views::{
@@ -48,9 +49,8 @@ use crate::views::{
 };
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
-    let top_bar = build_top_bar(app);
-    let search_sort_bar = build_search_sort_bar(app);
-    let user_dirs_strip = build_user_dirs_strip(app);
+    let header_row = build_top_header_row(app);
+    let control_row = build_filter_search_row(app);
 
     let groups = app.filtered_local_library_groups();
     let files = app.filtered_local_media_items();
@@ -109,34 +109,14 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     )
     .with(|root| {
         root.add(titlebar_clearance());
-        root.add(top_bar);
-        root.add(search_sort_bar);
-        if let Some(strip) = user_dirs_strip {
-            root.add(strip);
-        }
+        root.add(header_row);
+        root.add(control_row);
         root.add(view::widget(scroll).children((body,)));
     })
     .into_any()
 }
 
-fn build_top_bar(app: &AninekoApp) -> view::AnyView {
-    let filter_tabs = capsule_tab_bar(
-        LocalLibraryFilter::all()
-            .into_iter()
-            .map(|filter| {
-                let count = app.local_library_group_count(filter);
-                CapsuleTabItem {
-                    label: format!("{} ({count})", filter.label_zh()),
-                    icon: None,
-                    active: app.library_filter == filter,
-                    on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetLibraryFilter(filter));
-                    }),
-                }
-            })
-            .collect(),
-    );
-
+fn build_top_header_row(app: &AninekoApp) -> view::AnyView {
     let mut add_btn = primary_button("添加本地目录", ControlSize::Small).icon(PLUS_ICON);
     Arc::make_mut(&mut add_btn.style.layout).flex_shrink = Some(0.0);
 
@@ -175,24 +155,16 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
         format_bytes(kpi.total_bytes),
         kpi.watched_dirs_count
     );
-    let mut kpi_txt = muted_text(summary_text);
-    {
-        let l = Arc::make_mut(&mut kpi_txt.style.layout);
-        l.white_space = WhiteSpaceSpec::Nowrap;
-        l.flex_shrink = Some(0.0);
-    }
-
-    let left_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_wrap = FlexWrap::Wrap;
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.flex_grow = Some(1.0);
-    }))
-    .children((filter_tabs, view::widget(kpi_txt)));
+    let kpi_pill = quiet_badge(
+        summary_text,
+        SemanticColorRole::Surface,
+        SemanticColorRole::Muted,
+    );
 
     let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingRole::Cluster).with_layout(
         |l| {
             l.align_items = AlignSpec::Center;
+            l.flex_wrap = FlexWrap::Wrap;
             l.flex_shrink = Some(0.0);
         },
     ))
@@ -208,30 +180,79 @@ fn build_top_bar(app: &AninekoApp) -> view::AnyView {
 
     view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Page, SpacingStep::Md)
+            .padding_step(SpacingStep::Page, SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((left_group, right_controls))
+    .children((page_header("本地库", Some(kpi_pill), right_controls),))
     .into_any()
 }
 
-fn build_search_sort_bar(app: &AninekoApp) -> view::AnyView {
+fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
+    let filter_tabs = capsule_tab_bar(
+        LocalLibraryFilter::all()
+            .into_iter()
+            .map(|filter| {
+                let count = app.local_library_group_count(filter);
+                CapsuleTabItem {
+                    label: format!("{} ({count})", filter.label_zh()),
+                    icon: None,
+                    active: app.library_filter == filter,
+                    on_select: Box::new(move |cx| {
+                        send_action(cx, AppAction::SetLibraryFilter(filter));
+                    }),
+                }
+            })
+            .collect(),
+    );
+
     let search_sig = signal(app.local_library_search.clone());
     let mut search_input = TextInput::new("")
         .placeholder("筛选本地番剧、目录或字幕组…")
         .size(ControlSize::Small);
     {
         let l = Arc::make_mut(&mut search_input.style.layout);
-        l.max_width = Some(LengthSpec::Px(280.0));
-        l.flex_grow = Some(1.0);
-        l.min_width = Some(LengthSpec::Px(160.0));
+        l.width = Some(LengthSpec::Px(210.0));
+        l.min_width = Some(LengthSpec::Px(150.0));
+        l.flex_shrink = Some(1.0);
     }
+    let search_box = view::widget(search_input)
+        .model(search_sig)
+        .on_cx::<TextChanged>(|_, ev, cx| {
+            send_action(cx, AppAction::SetLocalLibrarySearch(ev.value.to_string()));
+        });
+
+    let left_cluster = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_grow = Some(1.0);
+    }))
+    .with(|row| {
+        row.add(filter_tabs);
+        row.add(search_box);
+        for dir in &app.settings.user_library_dirs {
+            let dir_for_remove = dir.clone();
+            let display = compact_display_path(dir, 26);
+            row.add(
+                view::widget(
+                    Chip::new(display)
+                        .dismissible(true)
+                        .close_label("移除本地目录")
+                        .size(ControlSize::Small),
+                )
+                .on_cx::<ChipDismissed>(move |_, _, cx| {
+                    send_action(
+                        cx,
+                        AppAction::OpenDeleteUserLibraryDirDialog(dir_for_remove.clone()),
+                    );
+                }),
+            );
+        }
+    });
 
     let sort_tabs = capsule_tab_bar(
         LocalLibrarySort::all()
@@ -255,60 +276,12 @@ fn build_search_sort_bar(app: &AninekoApp) -> view::AnyView {
             .with_layout(|l| {
                 l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((
-        view::widget(search_input)
-            .model(search_sig)
-            .on_cx::<TextChanged>(|_, ev, cx| {
-                send_action(cx, AppAction::SetLocalLibrarySearch(ev.value.to_string()));
-            }),
-        sort_tabs,
-    ))
-    .into_any()
-}
-
-fn build_user_dirs_strip(app: &AninekoApp) -> Option<view::AnyView> {
-    if app.settings.user_library_dirs.is_empty() {
-        return None;
-    }
-
-    let strip = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Page, SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
                 l.flex_wrap = FlexWrap::Wrap;
-                l.min_width = Some(LengthSpec::Px(0.0));
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .with(|row| {
-        for dir in &app.settings.user_library_dirs {
-            let dir_for_remove = dir.clone();
-            let display = compact_display_path(dir, 30);
-            row.add(
-                view::widget(
-                    Chip::new(display)
-                        .dismissible(true)
-                        .close_label("移除本地目录")
-                        .size(ControlSize::Small),
-                )
-                .on_cx::<ChipDismissed>(move |_, _, cx| {
-                    send_action(
-                        cx,
-                        AppAction::OpenDeleteUserLibraryDirDialog(dir_for_remove.clone()),
-                    );
-                }),
-            );
-        }
-    })
-    .into_any();
-
-    Some(strip)
+    .children((left_cluster, sort_tabs))
+    .into_any()
 }
 
 fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
@@ -426,17 +399,22 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         }
     };
 
-    // Clean bottom-left text label over poster_bottom_scrim (`N 话 · 1.25 GiB`)
-    let mut bottom_text = on_media_text(
-        format!(
-            "{} 话 · {}",
-            group.episode_count,
-            format_bytes(group.total_size_bytes)
-        ),
-        TypeRole::Meta,
-        TextWeight::Bold,
-        Some(1),
+    let meta_str = format!(
+        "{} 话 · {}",
+        group.episode_count,
+        format_bytes(group.total_size_bytes)
     );
+    let mut bottom_text = if group.subject_id.is_some() {
+        on_media_text(meta_str, TypeRole::Meta, TextWeight::Bold, Some(1))
+    } else {
+        styled_text(
+            meta_str,
+            TypeRole::Meta,
+            TextWeight::Medium,
+            Some(SemanticColorRole::Muted),
+            Some(1),
+        )
+    };
     Arc::make_mut(&mut bottom_text.style.layout).white_space = WhiteSpaceSpec::Nowrap;
     let bottom_label = view::widget(Stack::row(0.0).with_layout(|l| {
         l.position = PositionSpec::Absolute;
@@ -457,7 +435,9 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
 
     let art_box = poster_art_frame(|box_el| {
         box_el.add(art_layer);
-        box_el.add(poster_bottom_scrim());
+        if group.subject_id.is_some() {
+            box_el.add(poster_bottom_scrim());
+        }
         box_el.add(origin_badge);
         box_el.add(bottom_label);
         box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
@@ -524,75 +504,15 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     let mut sub_text = muted_text(sub_line);
     Arc::make_mut(&mut sub_text.style.layout).pointer_events = Some(PointerEventsSpec::None);
 
-    let episodes_key = group_key.clone();
-    let bind_key = group_key;
-    let quick_actions = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-            }),
-    )
-    .children((
-        view::widget(ghost_button(
-            format!("剧集 ({})", group.episode_count),
-            ControlSize::Small,
-        ))
-        .on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenLocalEpisodesDrawer(episodes_key.clone()));
-        }),
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xxs)).children((
-            view::widget({
-                let label = if play_subject_id.is_some() {
-                    "重绑 Bangumi"
-                } else {
-                    "绑定条目"
-                };
-                let mut btn = IconButton::new(LINK_ICON, label)
-                    .kind(ButtonKind::Ghost)
-                    .size(ControlSize::Small)
-                    .with_tooltip(label);
-                btn.icon_size = Some(14.0);
-                btn
-            })
-            .on_cx::<Activate>(move |_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::OpenBangumiBindDialog {
-                        group_key: bind_key.clone(),
-                        initial_query: group_title_for_bind.clone(),
-                    },
-                );
-            }),
-            view::widget({
-                let mut btn = IconButton::new(FOLDER_OPEN_ICON, "打开所在目录")
-                    .kind(ButtonKind::Ghost)
-                    .size(ControlSize::Small)
-                    .with_tooltip("在资源管理器中打开目录");
-                btn.icon_size = Some(14.0);
-                btn
-            })
-            .on_cx::<Activate>(move |_, _, cx| {
-                cx.dispatch_program_all(UiMsg::OpenLocalPath(dir_for_open.clone()));
-            }),
-        )),
-    ));
-
-    let meta_block = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.position = PositionSpec::Relative;
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.padding_left = Some(LengthSpec::Px(2.0));
-                l.padding_right = Some(LengthSpec::Px(2.0));
-                l.padding_top = Some(LengthSpec::Px(2.0));
-            }),
-    )
+    let title_meta_col = view::widget(Stack::column(0.0).gap_step(SpacingStep::Xxs).with_layout(
+        |l| {
+            l.position = PositionSpec::Relative;
+            l.flex_grow = Some(1.0);
+            l.flex_basis = Some(LengthSpec::Px(0.0));
+            l.min_width = Some(LengthSpec::Px(0.0));
+            l.align_items = AlignSpec::Stretch;
+        },
+    ))
     .children((
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
             if let Some(sid) = play_subject_id {
@@ -616,8 +536,59 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         }),
         view::widget(title_text),
         view::widget(sub_text),
-        quick_actions,
     ));
+
+    let episodes_key = group_key.clone();
+    let bind_key = group_key;
+    let bind_label = if play_subject_id.is_some() {
+        "重绑 Bangumi"
+    } else {
+        "绑定 Bangumi 条目"
+    };
+    let more_menu = view::widget(
+        ActionMenu::new()
+            .trigger_icon(DOTS_ICON, "更多操作")
+            .compact_trigger(true)
+            .trigger_kind(ButtonKind::Ghost)
+            .placement(PopoverPlacement::Bottom),
+    )
+    .children((
+        view::widget(
+            ActionMenuItem::new(format!("查看剧集 ({})", group.episode_count)).leading(LIST_ICON),
+        )
+        .on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, AppAction::OpenLocalEpisodesDrawer(episodes_key.clone()));
+        }),
+        view::widget(ActionMenuItem::new(bind_label).leading(LINK_ICON)).on_cx::<Activate>(
+            move |_, _, cx| {
+                send_action(
+                    cx,
+                    AppAction::OpenBangumiBindDialog {
+                        group_key: bind_key.clone(),
+                        initial_query: group_title_for_bind.clone(),
+                    },
+                );
+            },
+        ),
+        view::widget(ActionMenuItem::new("打开所在目录").leading(FOLDER_OPEN_ICON))
+            .on_cx::<Activate>(move |_, _, cx| {
+                cx.dispatch_program_all(UiMsg::OpenLocalPath(dir_for_open.clone()));
+            }),
+    ));
+
+    let meta_block = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Start;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.padding_left = Some(LengthSpec::Px(2.0));
+                l.padding_right = Some(LengthSpec::Px(2.0));
+                l.padding_top = Some(LengthSpec::Px(2.0));
+            }),
+    )
+    .children((title_meta_col, more_menu));
 
     view::widget(
         Stack::column(0.0)

@@ -12,8 +12,8 @@ use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{accent_pill_badge, subtle_row};
 use crate::design::{
-    FOLDER_OPEN_ICON, LINK_ICON, PLAY_ICON, TRASH_ICON, VIDEO_ICON, muted_text, primary_button,
-    quiet_badge, secondary_button, styled_text,
+    FOLDER_OPEN_ICON, LINK_ICON, PLAY_ICON, TRASH_ICON, VIDEO_ICON, muted_text, quiet_badge,
+    secondary_button, styled_text,
 };
 use crate::views::{UiMsg, send_action};
 
@@ -140,7 +140,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
                 ),
             ));
 
-            let mut play_btn = primary_button("播放", ControlSize::Small).icon(PLAY_ICON);
+            let mut play_btn = secondary_button("播放", ControlSize::Small).icon(PLAY_ICON);
             Arc::make_mut(&mut play_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
             let right = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -201,7 +201,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
 }
 
 pub(crate) fn build_local_episodes_dialog_footer() -> view::AnyView {
-    let close_btn = view::widget(secondary_button("关闭", ControlSize::Medium))
+    let close_btn = view::widget(secondary_button("关闭", ControlSize::Small))
         .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::CloseLocalEpisodesDrawer));
     view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::End;

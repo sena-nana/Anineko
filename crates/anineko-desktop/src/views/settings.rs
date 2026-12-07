@@ -12,9 +12,10 @@ use nana_ui::runtime::view::{
     self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FlexWrap, JustifySpec, LengthSpec, RadiusTier,
-    ScrollAxes, ScrollView, SelectChanged, SelectOption, SemanticColorRole, Stack, TextChanged,
-    TextInput, ToggleChanged,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, FlexWrap, JustifySpec,
+    LengthSpec, PopoverPlacement, RadiusTier, ScrollAxes, ScrollView, SelectChanged, SelectOption,
+    SemanticColorRole, SidebarRow, SidebarRowIcon, SidebarRowState, Stack, TextChanged, TextInput,
+    ToggleChanged,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
@@ -23,9 +24,9 @@ use crate::capsule::{
     warning_pill_badge,
 };
 use crate::design::{
-    ADJUSTMENTS_ICON, FOLDER_OPEN_ICON, GPU_ICON, LINK_ICON, MOON_ICON, REFRESH_ICON, SERVER_ICON,
-    SETTINGS_ICON, SUN_ICON, TRASH_ICON, VSR_ICON, primary_button, quiet_badge, secondary_button,
-    styled_text,
+    ADJUSTMENTS_ICON, DOTS_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, GPU_ICON, LINK_ICON, MOON_ICON,
+    PALETTE_ICON, PLAY_ICON, REFRESH_ICON, SERVER_ICON, SETTINGS_ICON, SUN_ICON, TOOL_ICON,
+    TRASH_ICON, USER_ICON, VSR_ICON, primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::views::{UiMsg, page_bottom_padding, send_action, titlebar_clearance};
 
@@ -64,7 +65,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         WindowMaterialPreference::Solid => "solid".into(),
     };
     let mat_sig = signal(Some(mat_val));
-    let material_select = select()
+    let material_select = view::widget(Stack::row(0.0).with_layout(|l| {
+        l.max_width = Some(LengthSpec::Px(220.0));
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((select()
         .label("Windows 窗口材质")
         .fit_options(true)
         .options(vec![
@@ -80,7 +85,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 _ => WindowMaterialPreference::Mica,
             };
             send_action(cx, AppAction::SetWindowMaterial(mat));
-        });
+        }),));
 
     let bangumi_row = if app.settings.bangumi.connected {
         let nickname = app
@@ -332,7 +337,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             SelectOption::new(quota_gib.to_string(), format!("{quota_gib} GiB (自定义)")),
         );
     }
-    let quota_select = select()
+    let quota_select = view::widget(Stack::row(0.0).with_layout(|l| {
+        l.max_width = Some(LengthSpec::Px(220.0));
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((select()
         .label("临时流缓存配额")
         .fit_options(true)
         .options(quota_options)
@@ -341,7 +350,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             if let Ok(gib) = ev.value.as_ref().parse::<u32>() {
                 send_action(cx, AppAction::SetStreamCacheQuota(gib));
             }
-        });
+        }),));
 
     let reset_dirs_btn =
         view::widget(secondary_button("恢复默认", ControlSize::Small).icon(REFRESH_ICON))
@@ -503,20 +512,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     ]);
 
     let current_a4k_preset = app.settings.player.anime4k_preset;
-    let anime4k_preset_pills = capsule_tab_bar(
-        Anime4kPreset::all()
-            .into_iter()
-            .map(|preset| CapsuleTabItem {
-                label: preset.short_label_zh().into(),
-                icon: None,
-                active: current_a4k_preset == preset,
-                on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetAnime4kPreset(preset));
-                }),
-            })
-            .collect(),
-    );
-
     let auto_skip_sig = signal(app.settings.player.auto_skip_op_ed);
     let current_fixed_skip = app.settings.player.fixed_skip_secs;
     let fixed_skip_pills = capsule_tab_bar(
@@ -534,18 +529,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     );
 
     let current_vsr_level = app.settings.player.vsr_quality.clamp(1, 4);
-    let vsr_level_pills = capsule_tab_bar(
-        (1..=4u8)
-            .map(|level| CapsuleTabItem {
-                label: format!("L{level}"),
-                icon: None,
-                active: current_vsr_level == level,
-                on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetVsrQuality(level));
-                }),
-            })
-            .collect(),
-    );
 
     let current_hdr = app.settings.player.hdr_mode;
     let hdr_pills = capsule_tab_bar(vec![
@@ -607,19 +590,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let auto_next_sig = signal(app.settings.player.auto_play_next);
     let auto_mark_sig = signal(app.settings.player.auto_mark_watched);
     let current_threshold = app.settings.player.auto_mark_watched_threshold;
-    let threshold_pills = capsule_tab_bar(
-        [0.75_f32, 0.85, 0.90, 0.95]
-            .into_iter()
-            .map(|th| CapsuleTabItem {
-                label: format!("{}%", (th * 100.0).round() as u32),
-                icon: None,
-                active: (current_threshold - th).abs() < 0.02,
-                on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetAutoMarkThreshold(th));
-                }),
-            })
-            .collect(),
-    );
 
     let runtime_info = &app.player_runtime_info;
     let runtime_hint = if runtime_info.available {
@@ -637,16 +607,18 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     };
     let install_busy = app.libmpv_install_state.is_busy();
     let runtime_available = runtime_info.available;
-    let mut install_runtime_btn = primary_button(
-        if install_busy {
-            "安装中…"
-        } else if runtime_available {
-            "重新检测"
-        } else {
-            "一键安装"
-        },
-        ControlSize::Small,
-    )
+    let mut install_runtime_btn = if runtime_available && !install_busy {
+        secondary_button("重新检测", ControlSize::Small)
+    } else {
+        primary_button(
+            if install_busy {
+                "安装中…"
+            } else {
+                "一键安装"
+            },
+            ControlSize::Small,
+        )
+    }
     .icon(REFRESH_ICON);
     install_runtime_btn.disabled = install_busy;
     let runtime_controls = view::widget(
@@ -668,107 +640,156 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::OpenLibmpvRuntimeDir)),
     ));
 
+    let mut player_rows =
+        vec![
+        group_row_on_line(
+            settings_row("播放内核状态")
+                .hint(Some(Arc::from(runtime_hint)))
+                .control(runtime_controls),
+        ),
+        group_row_on_line(
+            settings_row("DX12 硬件零拷贝渲染")
+                .hint(Some(Arc::from(
+                    "优先使用 GPU 显存直通渲染降低功耗，遇到显卡兼容性问题时可关闭以切换至软件渲染",
+                )))
+                .control(
+                    switch("")
+                        .model(dx12_sig)
+                        .on_cx::<ToggleChanged>(|_, ev, cx| {
+                            send_action(cx, AppAction::SetDx12ZeroCopy(ev.checked))
+                        }),
+                ),
+        ),
+        group_row_on_line(
+            settings_row("默认播放倍速")
+                .hint(Some(Arc::from(
+                    "新开剧集时自动应用默认倍速（播放页支持 0.5x–2.0x 与快捷键即时切换）",
+                )))
+                .control(speed_pills),
+        ),
+        group_row_on_line(
+            settings_row("播完自动连播下一话")
+                .hint(Some(Arc::from(
+                    "单集结束时弹出 5 秒倒计时悬浮条，支持取消或立即播放下一话",
+                )))
+                .control(switch("").model(auto_next_sig).on_cx::<ToggleChanged>(
+                    |_, ev, cx| send_action(cx, AppAction::SetAutoPlayNext(ev.checked)),
+                )),
+        ),
+        group_row_on_line(
+            settings_row("达到阈值自动点格子（标为已看）")
+                .hint(Some(Arc::from(
+                    "播放进度达到设定百分比时自动标记本话为已看（同步云端或本地进度）",
+                )))
+                .control(switch("").model(auto_mark_sig).on_cx::<ToggleChanged>(
+                    |_, ev, cx| send_action(cx, AppAction::SetAutoMarkWatched(ev.checked)),
+                )),
+        ),
+    ];
+    if app.settings.player.auto_mark_watched {
+        let threshold_pills = capsule_tab_bar(
+            [0.75_f32, 0.85, 0.90, 0.95]
+                .into_iter()
+                .map(|th| CapsuleTabItem {
+                    label: format!("{}%", (th * 100.0).round() as u32),
+                    icon: None,
+                    active: (current_threshold - th).abs() < 0.02,
+                    on_select: Box::new(move |cx| {
+                        send_action(cx, AppAction::SetAutoMarkThreshold(th));
+                    }),
+                })
+                .collect(),
+        );
+        player_rows.push(group_row_on_line(
+            settings_row("自动点格子进度阈值")
+                .hint(Some(Arc::from("推荐 85%：避开片尾曲与下集预告干扰")))
+                .control(threshold_pills),
+        ));
+    }
+    player_rows.push(group_row_on_line(
+        settings_row("硬件与显示器能力检测")
+            .hint(Some(Arc::from(capability_hint)))
+            .control(capability_badges),
+    ));
+    player_rows.push(group_row_on_line(
+        settings_row("超分辨率（NVIDIA RTX VSR / Anime4K / 高质量缩放）")
+            .hint(Some(Arc::from(
+                "支持 NVIDIA RTX D3D11 VSR、Anime4K GLSL 着色器与高质量缩放，不兼容时自动安全回退",
+            )))
+            .control(vsr_pills),
+    ));
+    if current_vsr == SuperResolutionPreference::Anime4k {
+        let anime4k_preset_pills = capsule_tab_bar(
+            Anime4kPreset::all()
+                .into_iter()
+                .map(|preset| CapsuleTabItem {
+                    label: preset.short_label_zh().into(),
+                    icon: None,
+                    active: current_a4k_preset == preset,
+                    on_select: Box::new(move |cx| {
+                        send_action(cx, AppAction::SetAnime4kPreset(preset));
+                    }),
+                })
+                .collect(),
+        );
+        player_rows.push(group_row_on_line(
+            settings_row("Anime4K 着色器预设")
+                .hint(Some(Arc::from(
+                    "仅在超分辨率选择「Anime4K GLSL」时注入 libmpv GLSL 着色器管线",
+                )))
+                .control(anime4k_preset_pills),
+        ));
+    }
+    if current_vsr == SuperResolutionPreference::NvidiaVsr {
+        let vsr_level_pills = capsule_tab_bar(
+            (1..=4u8)
+                .map(|level| CapsuleTabItem {
+                    label: format!("L{level}"),
+                    icon: None,
+                    active: current_vsr_level == level,
+                    on_select: Box::new(move |cx| {
+                        send_action(cx, AppAction::SetVsrQuality(level));
+                    }),
+                })
+                .collect(),
+        );
+        player_rows.push(group_row_on_line(
+            settings_row("VSR 锐化等级 (1–4)")
+                .hint(Some(Arc::from(
+                    "L1 柔和 · L2 均衡（推荐）· L3 清晰 · L4 极致，实时同步至 libmpv 管线",
+                )))
+                .control(vsr_level_pills),
+        ));
+    }
+    player_rows.extend([
+        group_row_on_line(
+            settings_row("自动跳过 OP / ED")
+                .hint(Some(Arc::from(
+                    "优先使用 MKV 章节与 AniSkip 社区时间轴，检测到 OP/ED 区间后自动跳转（快捷键 K 手动跳过）",
+                )))
+                .control(switch("").model(auto_skip_sig).on_cx::<ToggleChanged>(
+                    |_, ev, cx| send_action(cx, AppAction::SetAutoSkipOpEd(ev.checked)),
+                )),
+        ),
+        group_row_on_line(
+            settings_row("无章节/数据时固定跳过时长")
+                .hint(Some(Arc::from(
+                    "当剧集缺少章节与 AniSkip 数据时按固定秒数提供「跳过片头」能力",
+                )))
+                .control(fixed_skip_pills),
+        ),
+        group_row_on_line(
+            settings_row("自动 HDR / 色调映射")
+                .hint(Some(Arc::from(
+                    "自动检测显示 HDR 能力，支持直通或 BT.2446a 色调映射",
+                )))
+                .control(hdr_pills),
+        ),
+    ]);
+
     let player_group = settings_group(
         Some("播放引擎与画质增强 (DX12 · 超分 · HDR)".into()),
-        vec![
-            group_row_on_line(
-                settings_row("播放内核状态")
-                    .hint(Some(Arc::from(runtime_hint)))
-                    .control(runtime_controls),
-            ),
-            group_row_on_line(
-                settings_row("DX12 硬件零拷贝渲染")
-                    .hint(Some(Arc::from(
-                        "优先使用 GPU 显存直通渲染降低功耗，遇到显卡兼容性问题时可关闭以切换至软件渲染",
-                    )))
-                    .control(
-                        switch("")
-                            .model(dx12_sig)
-                            .on_cx::<ToggleChanged>(|_, ev, cx| {
-                                send_action(cx, AppAction::SetDx12ZeroCopy(ev.checked))
-                            }),
-                    ),
-            ),
-            group_row_on_line(
-                settings_row("默认播放倍速")
-                    .hint(Some(Arc::from(
-                        "新开剧集时自动应用默认倍速（播放页支持 0.5x–2.0x 与快捷键即时切换）",
-                    )))
-                    .control(speed_pills),
-            ),
-            group_row_on_line(
-                settings_row("播完自动连播下一话")
-                    .hint(Some(Arc::from(
-                        "单集结束时弹出 5 秒倒计时悬浮条，支持取消或立即播放下一话",
-                    )))
-                    .control(switch("").model(auto_next_sig).on_cx::<ToggleChanged>(
-                        |_, ev, cx| send_action(cx, AppAction::SetAutoPlayNext(ev.checked)),
-                    )),
-            ),
-            group_row_on_line(
-                settings_row("达到阈值自动点格子（标为已看）")
-                    .hint(Some(Arc::from(
-                        "播放进度达到设定百分比时自动标记本话为已看（同步云端或本地进度）",
-                    )))
-                    .control(switch("").model(auto_mark_sig).on_cx::<ToggleChanged>(
-                        |_, ev, cx| send_action(cx, AppAction::SetAutoMarkWatched(ev.checked)),
-                    )),
-            ),
-            group_row_on_line(
-                settings_row("自动点格子进度阈值")
-                    .hint(Some(Arc::from("推荐 85%：避开片尾曲与下集预告干扰")))
-                    .control(threshold_pills),
-            ),
-            group_row_on_line(
-                settings_row("硬件与显示器能力检测")
-                    .hint(Some(Arc::from(capability_hint)))
-                    .control(capability_badges),
-            ),
-            group_row_on_line(
-                settings_row("超分辨率（NVIDIA RTX VSR / Anime4K / 高质量缩放）")
-                    .hint(Some(Arc::from(
-                        "支持 NVIDIA RTX D3D11 VSR、Anime4K GLSL 着色器与高质量缩放，不兼容时自动安全回退",
-                    )))
-                    .control(vsr_pills),
-            ),
-            group_row_on_line(
-                settings_row("Anime4K 着色器预设")
-                    .hint(Some(Arc::from(
-                        "仅在超分辨率选择「Anime4K GLSL」时注入 libmpv GLSL 着色器管线",
-                    )))
-                    .control(anime4k_preset_pills),
-            ),
-            group_row_on_line(
-                settings_row("自动跳过 OP / ED")
-                    .hint(Some(Arc::from(
-                        "优先使用 MKV 章节与 AniSkip 社区时间轴，检测到 OP/ED 区间后自动跳转（快捷键 K 手动跳过）",
-                    )))
-                    .control(switch("").model(auto_skip_sig).on_cx::<ToggleChanged>(
-                        |_, ev, cx| send_action(cx, AppAction::SetAutoSkipOpEd(ev.checked)),
-                    )),
-            ),
-            group_row_on_line(
-                settings_row("无章节/数据时固定跳过时长")
-                    .hint(Some(Arc::from(
-                        "当剧集缺少章节与 AniSkip 数据时按固定秒数提供「跳过片头」能力",
-                    )))
-                    .control(fixed_skip_pills),
-            ),
-            group_row_on_line(
-                settings_row("VSR 锐化等级 (1–4)")
-                    .hint(Some(Arc::from(
-                        "L1 柔和 · L2 均衡（推荐）· L3 清晰 · L4 极致，实时同步至 libmpv 管线",
-                    )))
-                    .control(vsr_level_pills),
-            ),
-            group_row_on_line(
-                settings_row("自动 HDR / 色调映射")
-                    .hint(Some(Arc::from(
-                        "自动检测显示 HDR 能力，支持直通或 BT.2446a 色调映射",
-                    )))
-                    .control(hdr_pills),
-            ),
-        ],
+        player_rows,
     );
 
     // Network Proxy Settings Group
@@ -907,9 +928,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.width = Some(LengthSpec::Px(260.0));
             }))
             .children((host_input, port_input));
+        let host_invalid = proxy.host.trim().is_empty();
+        let port_invalid = proxy.port == 0;
+        let validation_hint = if host_invalid || port_invalid {
+            "请输入有效的代理主机地址和端口 (1–65535)"
+        } else {
+            "例如 127.0.0.1 与 7890"
+        };
         proxy_rows.push(group_row_on_line(
             settings_row("代理服务器地址与端口")
-                .hint(Some(Arc::from("例如 127.0.0.1 与 7890")))
+                .hint(Some(Arc::from(validation_hint)))
                 .control(host_port_controls),
         ));
 
@@ -946,19 +974,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 l.width = Some(LengthSpec::Px(260.0));
             }))
             .children((user_input, pass_input));
-        let host_invalid = proxy.host.trim().is_empty();
-        let port_invalid = proxy.port == 0;
-        let validation_hint = if host_invalid || port_invalid {
-            "请输入有效的代理主机地址和端口 (1–65535)"
-        } else {
-            "例如 127.0.0.1 与 7890"
-        };
-        if let Some(last) = proxy_rows.last_mut() {
-            let _ = last;
-        }
         proxy_rows.push(group_row_on_line(
             settings_row("代理认证（可选）")
-                .hint(Some(Arc::from(validation_hint)))
+                .hint(Some(Arc::from("仅在代理服务器要求账号密码认证时填写")))
                 .control(auth_controls),
         ));
     }
@@ -966,7 +984,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     proxy_rows.push(group_row_on_line(
         settings_row("BT 下载引擎走 SOCKS5 代理")
             .hint(Some(Arc::from(
-                "仅当配置为 SOCKS5 代理时向 librqbit 传递出站代理（本地流网关始终直连）",
+                "仅当配置为 SOCKS5 代理时向 BT 下载引擎传递出站代理（本地流网关始终直连）",
             )))
             .control(
                 switch("")
@@ -1273,33 +1291,47 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }
             row.add(kind_badge);
             row.add(tier_badge);
-            if src.kind.probe_url().is_some() {
-                row.add(
-                    view::widget(secondary_button(
-                        if test_busy { "探测中" } else { "测试" },
-                        ControlSize::Small,
-                    ))
-                    .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, AppAction::TestStreamingSource(src_id_test.clone()));
-                    }),
+            let more_menu = view::widget(
+                ActionMenu::new()
+                    .trigger_icon(DOTS_ICON, "数据源操作")
+                    .compact_trigger(true)
+                    .trigger_kind(ButtonKind::Ghost)
+                    .placement(PopoverPlacement::Bottom),
+            )
+            .with(|menu| {
+                if src.kind.probe_url().is_some() {
+                    let test_label = if test_busy {
+                        "正在测试…"
+                    } else {
+                        "测试连通性"
+                    };
+                    menu.add(
+                        view::widget(ActionMenuItem::new(test_label).leading(REFRESH_ICON))
+                            .on_cx::<Activate>(move |_, _, cx| {
+                                send_action(
+                                    cx,
+                                    AppAction::TestStreamingSource(src_id_test.clone()),
+                                );
+                            }),
+                    );
+                }
+                menu.add(
+                    view::widget(ActionMenuItem::new("编辑配置").leading(LINK_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::EditStreamingSource(src_id_edit.clone()));
+                        }),
                 );
-            }
-            row.add(
-                view::widget(secondary_button("编辑", ControlSize::Small)).on_cx::<Activate>(
-                    move |_, _, cx| {
-                        send_action(cx, AppAction::EditStreamingSource(src_id_edit.clone()));
-                    },
-                ),
-            );
-            row.add(
-                view::widget(secondary_button("移除", ControlSize::Small).icon(TRASH_ICON))
-                    .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(
-                            cx,
-                            AppAction::OpenDeleteStreamingSourceDialog(src_id_remove.clone()),
-                        );
-                    }),
-            );
+                menu.add(
+                    view::widget(ActionMenuItem::new("移除数据源").leading(TRASH_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(
+                                cx,
+                                AppAction::OpenDeleteStreamingSourceDialog(src_id_remove.clone()),
+                            );
+                        }),
+                );
+            });
+            row.add(more_menu);
             row.add(
                 switch("")
                     .model(src_sig)
@@ -1383,18 +1415,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ReloadSettings)),
                     ),
             ),
-            group_row_on_line(
-                settings_row("重新显示新手引导卡片")
-                    .hint(Some(Arc::from(
-                        "在追番首页显示「快速上手指南」，帮助重新检查本地目录与账号",
-                    )))
-                    .control(
-                        view::widget(secondary_button("显示引导", ControlSize::Small))
-                            .on_cx::<Activate>(|_, _, cx| {
-                                send_action(cx, AppAction::ResetOnboarding);
-                            }),
-                    ),
-            ),
         ],
     );
 
@@ -1438,7 +1458,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let category_rail = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Md, SpacingStep::Md)
+            .padding_step(SpacingStep::Sm, SpacingStep::Sm)
             .surface(SemanticColorRole::Surface)
             .radius(RadiusTier::Lg)
             .with_layout(|l| {
@@ -1450,17 +1470,28 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .with(|col| {
         for sec in SettingsSection::all() {
             let active = app.settings_section == sec;
-            let mut btn = Button::new(sec.label_zh())
-                .kind(if active {
-                    ButtonKind::Primary
+            let icon = match sec {
+                SettingsSection::General => PALETTE_ICON,
+                SettingsSection::Playback => PLAY_ICON,
+                SettingsSection::Download => DOWNLOAD_ICON,
+                SettingsSection::Sources => SERVER_ICON,
+                SettingsSection::Account => USER_ICON,
+                SettingsSection::Advanced => TOOL_ICON,
+            };
+            let row = SidebarRow::new(sec.label_zh())
+                .size(ControlSize::Medium)
+                .state(if active {
+                    SidebarRowState::Active
                 } else {
-                    ButtonKind::Ghost
-                })
-                .size(ControlSize::Medium);
-            Arc::make_mut(&mut btn.style.layout).width = Some(LengthSpec::Fill);
-            col.add(view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::SetSettingsSection(sec));
-            }));
+                    SidebarRowState::Idle
+                });
+            col.add(
+                view::widget(row)
+                    .leading(view::widget(SidebarRowIcon::new(icon)))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                        send_action(cx, AppAction::SetSettingsSection(sec));
+                    }),
+            );
         }
     });
 

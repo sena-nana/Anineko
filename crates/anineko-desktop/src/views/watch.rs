@@ -28,7 +28,7 @@ use nana_ui::runtime::{
     MediaTransportDensity, MediaTransportEvent, MediaTransportPlacement, MountedView, OverflowSpec,
     OverlayVisibilityChanged, PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier,
     RangeMarker, ScrollAxes, ScrollView, SemanticColorRole, StableNodeId, Stack, StatusTone, Text,
-    TextChanged, TextInput, WhiteSpaceSpec,
+    TextChanged, TextInput, TextSubmitted, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     ElevationRole, SemanticColorMix, SpacingRole, SpacingStep, TextWeight, TypeRole,
@@ -36,15 +36,15 @@ use nana_ui::theme::{
 
 use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, filter_pill,
-    status_dot, subtle_row, surface_card, warning_pill_badge,
+    status_dot, subtle_row, surface_card,
 };
 use crate::design::{
     ADJUSTMENTS_ICON, ALERT_TRIANGLE_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK_ICON,
-    CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON,
-    FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, INFO_CIRCLE_ICON, LAYOUT_GRID_ICON, LINK_ICON,
-    LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON, PLAY_ICON, PLAYLIST_ICON,
-    REFRESH_ICON, SERVER_ICON, SUBTITLES_ICON, VSR_ICON, apply_cinema_canvas_style,
-    apply_media_progress_track_style, apply_media_scrim_style, hairline_divider,
+    CIRCLE_ICON, CLOCK_ICON, CLOSE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, FILTER_ICON,
+    FOLDER_OPEN_ICON, FULLSCREEN_EXIT_ICON, FULLSCREEN_ICON, HDR_ICON, INFO_CIRCLE_ICON,
+    LAYOUT_GRID_ICON, LINK_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON,
+    PLAY_ICON, PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, VSR_ICON, apply_cinema_canvas_style,
+    apply_media_progress_track_style, apply_media_scrim_style, hairline_divider, legend_dot_item,
     media_secondary_button, muted_text, on_media_text, primary_button, quiet_badge,
     secondary_button, styled_text, transport_icons,
 };
@@ -58,7 +58,6 @@ pub(crate) struct WatchPanelTriggerRefs {
     pub episodes: Entity<Button>,
     pub sources: Entity<Button>,
     pub speed: Entity<Button>,
-    pub tracks: Entity<Button>,
     pub danmaku: Entity<Button>,
     pub enhancement: Entity<Button>,
 }
@@ -67,7 +66,6 @@ struct WatchPanelTriggerEntityRefs {
     episodes: view::EntityRef<Button>,
     sources: view::EntityRef<Button>,
     speed: view::EntityRef<Button>,
-    tracks: view::EntityRef<Button>,
     danmaku: view::EntityRef<Button>,
     enhancement: view::EntityRef<Button>,
 }
@@ -78,7 +76,6 @@ impl WatchPanelTriggerEntityRefs {
             episodes: view::entity_ref::<Button>(),
             sources: view::entity_ref::<Button>(),
             speed: view::entity_ref::<Button>(),
-            tracks: view::entity_ref::<Button>(),
             danmaku: view::entity_ref::<Button>(),
             enhancement: view::entity_ref::<Button>(),
         }
@@ -168,7 +165,7 @@ pub(crate) fn mount_watch(
         mounted,
         (
             (bar_entity, buffer_entity, osd_label_entity, stage_node, panel_content_host),
-            [ep_btn, src_btn, spd_btn, trk_btn, dmk_btn, enh_btn],
+            [ep_btn, src_btn, spd_btn, dmk_btn, enh_btn],
         ),
     ) = cx.mount_view(host, || {
         let bar_ref = view::entity_ref::<MediaTransportBar>();
@@ -220,7 +217,6 @@ pub(crate) fn mount_watch(
                     trigger_refs.episodes,
                     trigger_refs.sources,
                     trigger_refs.speed,
-                    trigger_refs.tracks,
                     trigger_refs.danmaku,
                     trigger_refs.enhancement,
                 ],
@@ -243,7 +239,6 @@ pub(crate) fn mount_watch(
                 episodes: ep_btn,
                 sources: src_btn,
                 speed: spd_btn,
-                tracks: trk_btn,
                 danmaku: dmk_btn,
                 enhancement: enh_btn,
             }),
@@ -405,7 +400,7 @@ fn build_normal_watch_view(
     let subject = app.active_watch_subject();
 
     let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
-    video_tex.corner_radius = 14.0;
+    video_tex.corner_radius = 12.0;
     {
         let l = Arc::make_mut(&mut video_tex.style.layout);
         l.position = PositionSpec::Absolute;
@@ -418,11 +413,7 @@ fn build_normal_watch_view(
     let title_str = if subject.display_title().trim().is_empty() {
         "未选择番剧".to_owned()
     } else {
-        format!(
-            "{} · {}",
-            subject.display_title(),
-            format_episode_heading(pb.episode_number, &pb.episode_title)
-        )
+        format_episode_heading(pb.episode_number, &pb.episode_title)
     };
     let status_str = match pb.state {
         PlaybackState::Idle => "待机 · 未加载视频".to_owned(),
@@ -572,7 +563,7 @@ fn build_normal_watch_view(
             .with_layout(|l| {
                 l.padding_left = Some(LengthSpec::Px(20.0));
                 l.padding_right = Some(LengthSpec::Px(20.0));
-                l.padding_top = Some(LengthSpec::Px(16.0));
+                l.padding_top = Some(LengthSpec::Px(42.0));
                 l.padding_bottom = Some(LengthSpec::Px(16.0));
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::Center;
@@ -1134,13 +1125,6 @@ pub(crate) fn sync_transport_panel_triggers(
     cx.update_component(triggers.speed, |btn, _| {
         apply_transport_status_pill_style(btn, speed_active, false);
     })?;
-    cx.update_component(triggers.tracks, |btn, _| {
-        apply_transport_status_pill_style(
-            btn,
-            app.watch_overlay_panel == WatchOverlayPanel::Tracks,
-            false,
-        );
-    })?;
     cx.update_component(triggers.danmaku, |btn, _| {
         apply_transport_status_pill_style(
             btn,
@@ -1151,7 +1135,10 @@ pub(crate) fn sync_transport_panel_triggers(
     cx.update_component(triggers.enhancement, |btn, _| {
         apply_transport_status_pill_style(
             btn,
-            app.watch_overlay_panel == WatchOverlayPanel::Enhancement,
+            matches!(
+                app.watch_overlay_panel,
+                WatchOverlayPanel::Tracks | WatchOverlayPanel::Enhancement
+            ),
             enh_warning,
         );
     })?;
@@ -1229,32 +1216,6 @@ fn build_transport_trailing_controls(
         },
     );
 
-    let sub_count = app
-        .playback
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Subtitle)
-        .count();
-    let tracks_label = if sub_count > 0 {
-        format!("音轨/字幕 ({sub_count})")
-    } else {
-        "音轨/字幕".to_owned()
-    };
-    let tracks_active = app.watch_overlay_panel == WatchOverlayPanel::Tracks;
-    let tracks_pill = transport_status_pill(
-        tracks_label,
-        SUBTITLES_ICON,
-        tracks_active,
-        false,
-        trigger_refs.map(|r| r.tracks),
-        |cx| {
-            send_action(
-                cx,
-                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Tracks),
-            )
-        },
-    );
-
     let danmaku_active =
         app.watch_overlay_panel == WatchOverlayPanel::Danmaku || app.settings.danmaku.enabled;
     let danmaku_label = if !app.danmaku_comments.is_empty() && app.settings.danmaku.enabled {
@@ -1281,11 +1242,14 @@ fn build_transport_trailing_controls(
     let enh_warning = (vsr_pref == SuperResolutionPreference::NvidiaVsr
         && enh.fallback_reason.is_some())
         || (hdr_pref == HdrPreference::Passthrough && !enh.display_hdr_supported);
-    let enh_active = app.watch_overlay_panel == WatchOverlayPanel::Enhancement;
+    let enh_active = matches!(
+        app.watch_overlay_panel,
+        WatchOverlayPanel::Tracks | WatchOverlayPanel::Enhancement
+    );
     let enh_label = if vsr_pref != SuperResolutionPreference::Off {
         format!("设置 · {}", enh.vsr_effective_label)
     } else {
-        "设置".to_owned()
+        "播放设置".to_owned()
     };
     let enh_pill = transport_status_pill(
         enh_label,
@@ -1329,7 +1293,6 @@ fn build_transport_trailing_controls(
         ep_pill,
         sources_pill,
         speed_pill,
-        tracks_pill,
         danmaku_pill,
         enh_pill,
         pip_btn,
@@ -1499,131 +1462,6 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 "播放倍速",
                 view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm))
                     .children((row, view::widget(hint)))
-                    .into_any(),
-            )
-        }
-        WatchOverlayPanel::Tracks => {
-            let audio_tracks: Vec<_> = app
-                .playback
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Audio)
-                .cloned()
-                .collect();
-            let sub_tracks: Vec<_> = app
-                .playback
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Subtitle)
-                .cloned()
-                .collect();
-
-            let mut audio_btns = Vec::new();
-            if audio_tracks.is_empty() {
-                audio_btns.push(view::widget(muted_text("暂无可选音轨")).into_any());
-            } else {
-                for t in audio_tracks {
-                    let active = app.playback.active_audio_track == Some(t.id) || t.selected;
-                    let mut label = t
-                        .title
-                        .clone()
-                        .or_else(|| t.lang.clone())
-                        .unwrap_or_else(|| format!("音轨 #{}", t.id));
-                    if let Some(lang) = &t.lang
-                        && !label.contains(lang)
-                    {
-                        label = format!("{label} ({lang})");
-                    }
-                    let id = t.id;
-                    let btn = if active {
-                        primary_button(label, ControlSize::Small).icon(CHECK_ICON)
-                    } else {
-                        secondary_button(label, ControlSize::Small)
-                    };
-                    audio_btns.push(
-                        view::widget(btn)
-                            .on_cx::<Activate>(move |_, _, cx| {
-                                send_action(cx, AppAction::SelectAudioTrack(Some(id)))
-                            })
-                            .into_any(),
-                    );
-                }
-            }
-
-            let mut sub_btns = Vec::new();
-            let off_active = app.playback.active_subtitle_track.is_none();
-            let off_btn = if off_active {
-                Button::new("关闭字幕")
-                    .kind(ButtonKind::Selected)
-                    .size(ControlSize::Small)
-                    .icon(CLOSE_ICON)
-            } else {
-                secondary_button("关闭字幕", ControlSize::Small)
-            };
-            sub_btns.push(
-                view::widget(off_btn)
-                    .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AppAction::SelectSubtitleTrack(None))
-                    })
-                    .into_any(),
-            );
-            for t in sub_tracks {
-                let active = app.playback.active_subtitle_track == Some(t.id) || t.selected;
-                let mut label = t
-                    .title
-                    .clone()
-                    .or_else(|| t.lang.clone())
-                    .unwrap_or_else(|| format!("字幕 #{}", t.id));
-                if t.external {
-                    label = format!("[外挂] {label}");
-                }
-                let id = t.id;
-                let btn = if active {
-                    Button::new(label)
-                        .kind(ButtonKind::Selected)
-                        .size(ControlSize::Small)
-                        .icon(CHECK_ICON)
-                } else {
-                    secondary_button(label, ControlSize::Small)
-                };
-                sub_btns.push(
-                    view::widget(btn)
-                        .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::SelectSubtitleTrack(Some(id)))
-                        })
-                        .into_any(),
-                );
-            }
-            let ext_btn = view::widget(
-                secondary_button("加载外挂字幕...", ControlSize::Small).icon(FOLDER_OPEN_ICON),
-            )
-            .on_cx::<Activate>(|_, _, cx| {
-                cx.dispatch_program_all(UiMsg::PickExternalSubtitle);
-            })
-            .into_any();
-            sub_btns.push(ext_btn);
-
-            (
-                "音轨与字幕切换",
-                view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm))
-                    .children((
-                        view::widget(styled_text(
-                            "音轨 (快捷键 A)",
-                            TypeRole::Meta,
-                            TextWeight::Semibold,
-                            None,
-                            None,
-                        )),
-                        pill_rows(audio_btns),
-                        view::widget(styled_text(
-                            "字幕 (快捷键 S)",
-                            TypeRole::Meta,
-                            TextWeight::Semibold,
-                            None,
-                            None,
-                        )),
-                        pill_rows(sub_btns),
-                    ))
                     .into_any(),
             )
         }
@@ -1845,7 +1683,111 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     .into_any(),
             )
         }
-        WatchOverlayPanel::Enhancement => {
+        WatchOverlayPanel::Tracks | WatchOverlayPanel::Enhancement => {
+            let audio_tracks: Vec<_> = app
+                .playback
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .cloned()
+                .collect();
+            let sub_tracks: Vec<_> = app
+                .playback
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .cloned()
+                .collect();
+
+            let mut audio_btns = Vec::new();
+            if audio_tracks.is_empty() {
+                audio_btns.push(view::widget(muted_text("暂无可选音轨")).into_any());
+            } else {
+                for t in audio_tracks {
+                    let active = app.playback.active_audio_track == Some(t.id) || t.selected;
+                    let mut label = t
+                        .title
+                        .clone()
+                        .or_else(|| t.lang.clone())
+                        .unwrap_or_else(|| format!("音轨 #{}", t.id));
+                    if let Some(lang) = &t.lang
+                        && !label.contains(lang)
+                    {
+                        label = format!("{label} ({lang})");
+                    }
+                    let id = t.id;
+                    let btn = if active {
+                        Button::new(label)
+                            .kind(ButtonKind::Selected)
+                            .size(ControlSize::Small)
+                            .icon(CHECK_ICON)
+                    } else {
+                        secondary_button(label, ControlSize::Small)
+                    };
+                    audio_btns.push(
+                        view::widget(btn)
+                            .on_cx::<Activate>(move |_, _, cx| {
+                                send_action(cx, AppAction::SelectAudioTrack(Some(id)))
+                            })
+                            .into_any(),
+                    );
+                }
+            }
+
+            let mut sub_btns = Vec::new();
+            let off_active = app.playback.active_subtitle_track.is_none();
+            let off_btn = if off_active {
+                Button::new("关闭字幕")
+                    .kind(ButtonKind::Selected)
+                    .size(ControlSize::Small)
+                    .icon(CLOSE_ICON)
+            } else {
+                secondary_button("关闭字幕", ControlSize::Small)
+            };
+            sub_btns.push(
+                view::widget(off_btn)
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::SelectSubtitleTrack(None))
+                    })
+                    .into_any(),
+            );
+            for t in sub_tracks {
+                let active = app.playback.active_subtitle_track == Some(t.id) || t.selected;
+                let mut label = t
+                    .title
+                    .clone()
+                    .or_else(|| t.lang.clone())
+                    .unwrap_or_else(|| format!("字幕 #{}", t.id));
+                if t.external {
+                    label = format!("[外挂] {label}");
+                }
+                let id = t.id;
+                let btn = if active {
+                    Button::new(label)
+                        .kind(ButtonKind::Selected)
+                        .size(ControlSize::Small)
+                        .icon(CHECK_ICON)
+                } else {
+                    secondary_button(label, ControlSize::Small)
+                };
+                sub_btns.push(
+                    view::widget(btn)
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::SelectSubtitleTrack(Some(id)))
+                        })
+                        .into_any(),
+                );
+            }
+            sub_btns.push(
+                view::widget(
+                    secondary_button("加载外挂字幕...", ControlSize::Small).icon(FOLDER_OPEN_ICON),
+                )
+                .on_cx::<Activate>(|_, _, cx| {
+                    cx.dispatch_program_all(UiMsg::PickExternalSubtitle);
+                })
+                .into_any(),
+            );
+
             let enh = &app.playback.enhancement;
             let vsr_pref = app.settings.player.super_resolution;
             let hdr_pref = app.settings.player.hdr_mode;
@@ -1866,47 +1808,51 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 .icon(HDR_ICON),
             )
             .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::CycleHdrMode));
-            let detail_pills = if vsr_pref == SuperResolutionPreference::Anime4k {
-                let mut preset_pills = Vec::new();
-                for preset in Anime4kPreset::all() {
-                    let active = app.settings.player.anime4k_preset == preset;
-                    let btn = if active {
-                        Button::new(preset.short_label_zh())
-                            .kind(ButtonKind::Selected)
-                            .size(ControlSize::Small)
-                    } else {
-                        secondary_button(preset.short_label_zh(), ControlSize::Small)
-                    };
-                    preset_pills.push(
-                        view::widget(btn)
-                            .on_cx::<Activate>(move |_, _, cx| {
-                                send_action(cx, AppAction::SetAnime4kPreset(preset))
-                            })
-                            .into_any(),
-                    );
+            let detail_pills = match vsr_pref {
+                SuperResolutionPreference::Anime4k => {
+                    let mut preset_pills = Vec::new();
+                    for preset in Anime4kPreset::all() {
+                        let active = app.settings.player.anime4k_preset == preset;
+                        let btn = if active {
+                            Button::new(preset.short_label_zh())
+                                .kind(ButtonKind::Selected)
+                                .size(ControlSize::Small)
+                        } else {
+                            secondary_button(preset.short_label_zh(), ControlSize::Small)
+                        };
+                        preset_pills.push(
+                            view::widget(btn)
+                                .on_cx::<Activate>(move |_, _, cx| {
+                                    send_action(cx, AppAction::SetAnime4kPreset(preset))
+                                })
+                                .into_any(),
+                        );
+                    }
+                    Some(pill_rows(preset_pills))
                 }
-                pill_rows(preset_pills)
-            } else {
-                let mut quality_pills = Vec::new();
-                for q in 1..=4 {
-                    let active = app.settings.player.vsr_quality == q;
-                    let label = format!("VSR L{q}");
-                    let btn = if active {
-                        Button::new(label)
-                            .kind(ButtonKind::Selected)
-                            .size(ControlSize::Small)
-                    } else {
-                        secondary_button(label, ControlSize::Small)
-                    };
-                    quality_pills.push(
-                        view::widget(btn)
-                            .on_cx::<Activate>(move |_, _, cx| {
-                                send_action(cx, AppAction::SetVsrQuality(q))
-                            })
-                            .into_any(),
-                    );
+                SuperResolutionPreference::NvidiaVsr => {
+                    let mut quality_pills = Vec::new();
+                    for q in 1..=4 {
+                        let active = app.settings.player.vsr_quality == q;
+                        let label = format!("VSR L{q}");
+                        let btn = if active {
+                            Button::new(label)
+                                .kind(ButtonKind::Selected)
+                                .size(ControlSize::Small)
+                        } else {
+                            secondary_button(label, ControlSize::Small)
+                        };
+                        quality_pills.push(
+                            view::widget(btn)
+                                .on_cx::<Activate>(move |_, _, cx| {
+                                    send_action(cx, AppAction::SetVsrQuality(q))
+                                })
+                                .into_any(),
+                        );
+                    }
+                    Some(pill_rows(quality_pills))
                 }
-                pill_rows(quality_pills)
+                SuperResolutionPreference::Off | SuperResolutionPreference::QualityScaler => None,
             };
             let status_note = if let Some(reason) = &enh.fallback_reason {
                 muted_text(reason.clone())
@@ -1916,20 +1862,53 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     enh.vsr_effective_label, enh.hdr_effective_label, enh.gpu_name
                 ))
             };
+            let content = view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm)).with(|col| {
+                col.add(view::widget(styled_text(
+                    "音轨 (快捷键 A)",
+                    TypeRole::Meta,
+                    TextWeight::Semibold,
+                    None,
+                    None,
+                )));
+                col.add(pill_rows(audio_btns));
+                col.add(view::widget(styled_text(
+                    "字幕 (快捷键 S)",
+                    TypeRole::Meta,
+                    TextWeight::Semibold,
+                    None,
+                    None,
+                )));
+                col.add(pill_rows(sub_btns));
+                col.add(hairline_divider());
+                col.add(view::widget(styled_text(
+                    "画质增强",
+                    TypeRole::Meta,
+                    TextWeight::Semibold,
+                    None,
+                    None,
+                )));
+                col.add(
+                    view::widget(
+                        Stack::row(0.0)
+                            .gap_step(SpacingRole::Buttons)
+                            .with_layout(|l| l.flex_wrap = FlexWrap::Wrap),
+                    )
+                    .children((vsr_btn, hdr_btn)),
+                );
+                if let Some(pills) = detail_pills {
+                    col.add(pills);
+                }
+                col.add(view::widget(status_note));
+            });
+            let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("播放设置");
+            {
+                let l = Arc::make_mut(&mut scroll.style.layout);
+                l.width = Some(LengthSpec::Fill);
+                l.max_height = Some(LengthSpec::Px(400.0));
+            }
             (
-                "画质增强",
-                view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm))
-                    .children((
-                        view::widget(
-                            Stack::row(0.0)
-                                .gap_step(SpacingRole::Buttons)
-                                .with_layout(|l| l.flex_wrap = FlexWrap::Wrap),
-                        )
-                        .children((vsr_btn, hdr_btn)),
-                        detail_pills,
-                        view::widget(status_note),
-                    ))
-                    .into_any(),
+                "播放设置",
+                view::widget(scroll).children((content,)).into_any(),
             )
         }
     };
@@ -2276,7 +2255,7 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
 
     let legend = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -2284,15 +2263,11 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
             }),
     )
     .children((
-        quiet_badge(
-            "已看",
-            SemanticColorRole::Subtle,
-            SemanticColorRole::Success,
-        ),
-        accent_pill_badge("已缓存", false),
-        warning_pill_badge("下载中"),
-        quiet_badge("未看", SemanticColorRole::Subtle, SemanticColorRole::Text),
-        quiet_badge("未播", SemanticColorRole::Subtle, SemanticColorRole::Faint),
+        legend_dot_item(SemanticColorRole::Success, "已看"),
+        legend_dot_item(SemanticColorRole::Accent, "已缓存"),
+        legend_dot_item(SemanticColorRole::Warning, "下载中"),
+        legend_dot_item(SemanticColorRole::Text, "未看"),
+        legend_dot_item(SemanticColorRole::Faint, "未播"),
     ));
 
     let point_grid = view::widget(
@@ -2668,6 +2643,12 @@ pub(crate) fn build_sources_tab(
         header_actions,
     ));
 
+    let active_filter_count = usize::from(app.watch_source_protocol_filter.is_some())
+        + usize::from(app.watch_source_resolution_filter.is_some())
+        + usize::from(app.watch_source_subtitle_filter.is_some())
+        + usize::from(app.watch_source_fansub_filter.is_some());
+    let has_active_filter = active_filter_count > 0;
+
     let query_sig = signal(app.watch_source_search_query.clone());
     let search_input = view::widget(Stack::row(0.0).with_layout(|l| {
         l.flex_grow = Some(1.0);
@@ -2684,18 +2665,54 @@ pub(crate) fn build_sources_tab(
             cx,
             AppAction::SetWatchSourceSearchQuery(ev.value.as_str().to_owned()),
         );
+    })
+    .on_cx::<TextSubmitted>(|_, _, cx| {
+        send_action(cx, AppAction::TriggerWatchSourceCustomSearch);
     }),));
-    let search_btn = view::widget(primary_button("搜索", ControlSize::Small))
+    let search_btn = view::widget(secondary_button("搜索", ControlSize::Small))
         .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::TriggerWatchSourceCustomSearch));
+    let filter_label = if active_filter_count > 0 {
+        format!("筛选 ({active_filter_count})")
+    } else {
+        "筛选".to_owned()
+    };
+    let filter_toggle_btn = view::widget(
+        Button::new(filter_label)
+            .kind(if app.watch_sources_filters_open || has_active_filter {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Subtle
+            })
+            .size(ControlSize::Small)
+            .icon(FILTER_ICON),
+    )
+    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleWatchSourceFilters));
     let alias_btn = view::widget(secondary_button("存为别名", ControlSize::Small))
         .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::SaveWatchSourceAlias));
     let search_row = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
             .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Center),
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+            }),
     )
-    .children((search_input, search_btn, alias_btn));
+    .with(|row| {
+        row.add(search_input);
+        row.add(search_btn);
+        row.add(filter_toggle_btn);
+        if !app.watch_sources_filters_open && has_active_filter {
+            row.add(
+                view::widget(secondary_button("清除筛选", ControlSize::Small)).on_cx::<Activate>(
+                    |_, _, cx| {
+                        send_action(cx, AppAction::ClearWatchSourceFilters);
+                    },
+                ),
+            );
+        }
+        row.add(alias_btn);
+    });
 
     let make_chip = |label: String, active: bool, action: AppAction| -> view::AnyView {
         filter_pill(label, active, move |cx| send_action(cx, action.clone()))
@@ -2811,11 +2828,6 @@ pub(crate) fn build_sources_tab(
     let mut secondary_filters = sub_pills;
     secondary_filters.extend(fansub_pills);
 
-    let has_active_filter = app.watch_source_protocol_filter.is_some()
-        || app.watch_source_resolution_filter.is_some()
-        || app.watch_source_subtitle_filter.is_some()
-        || app.watch_source_fansub_filter.is_some();
-
     view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
@@ -2828,23 +2840,24 @@ pub(crate) fn build_sources_tab(
     .with(|col| {
         col.add(header_row);
         col.add(search_row);
-        col.add(pill_rows(primary_filters));
-        col.add(pill_rows(secondary_filters));
-        if has_active_filter {
-            col.add(
-                view::widget(secondary_button("重置过滤", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| {
-                        send_action(cx, AppAction::ClearWatchSourceFilters);
-                    },
-                ),
-            );
+        if app.watch_sources_filters_open {
+            col.add(pill_rows(primary_filters));
+            col.add(pill_rows(secondary_filters));
+            if has_active_filter {
+                col.add(
+                    view::widget(secondary_button("重置过滤", ControlSize::Small))
+                        .on_cx::<Activate>(|_, _, cx| {
+                            send_action(cx, AppAction::ClearWatchSourceFilters);
+                        }),
+                );
+            }
         }
         if enabled_online_count == 0 && !app.has_pending_sources_queries() {
             col.add(
                 callout(
                     INFO_CIRCLE_ICON,
                     StatusTone::Info,
-                    "当前尚未启用任何在线源（HTTP/HLS），仅使用 BT/RSS 源检索。可点击右上角「添加在线源」导入社区订阅或 Kazumi 规则。",
+                    "当前仅启用 BT/RSS 源，可点击右上角「添加在线源」导入 HTTP/HLS 规则。",
                 )
                 .into_any(),
             );
@@ -2900,10 +2913,7 @@ pub(crate) fn build_sources_tab(
                 return;
             }
             let (title, empty_msg) = if app.has_pending_sources_queries() {
-                (
-                    "正在检索数据源",
-                    "正在从已配置流媒体源与 RSS 检索可用资源…",
-                )
+                ("正在检索数据源", "正在从已配置流媒体源与 RSS 检索可用资源…")
             } else if !all_sources.is_empty() {
                 (
                     "当前过滤条件下无匹配数据源",

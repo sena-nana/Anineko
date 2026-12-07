@@ -1,6 +1,7 @@
 use crate::capsule::subtle_row;
 use crate::design::{
-    ARROW_DOWN_ICON, ARROW_UP_ICON, muted_text, primary_button, secondary_button, styled_text,
+    ARROW_DOWN_ICON, ARROW_UP_ICON, GRIP_ICON, muted_text, primary_button, secondary_button,
+    styled_text,
 };
 use crate::views::send_action;
 use anineko_app::{AninekoApp, AppAction};
@@ -8,8 +9,8 @@ use anineko_core::HomeSectionKind;
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, switch};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, IconButton, JustifySpec, LengthSpec, ReorderItem,
-    ReorderList, ReorderListEvent, Stack, ToggleChanged,
+    Activate, AlignSpec, ControlSize, IconButton, IconGlyph, JustifySpec, LengthSpec, NodeStyle,
+    ReorderItem, ReorderList, ReorderListEvent, SemanticColorRole, Stack, ToggleChanged,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
@@ -92,6 +93,11 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
         }))
         .children((up_view, down_view, toggle));
 
+        let grip_icon = view::widget(IconGlyph::new(GRIP_ICON).size(14.0).style(NodeStyle {
+            foreground: Some(SemanticColorRole::Muted),
+            ..NodeStyle::default()
+        }));
+
         rows.push(
             view::widget(
                 subtle_row(SpacingStep::Md, SpacingStep::Md, SpacingStep::Sm).with_layout(|l| {
@@ -99,7 +105,7 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
                     l.align_items = AlignSpec::Center;
                 }),
             )
-            .children((text_col, controls))
+            .children((grip_icon, text_col, controls))
             .into_any(),
         );
     }

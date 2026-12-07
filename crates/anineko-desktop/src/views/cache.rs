@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, DownloadFilter, DownloadInspectorTab, backend_short_label,
-    compact_display_path, format_bytes, format_ep, format_eta, format_speed,
+    AninekoApp, AppAction, CacheViewSection, DownloadFilter, DownloadInspectorTab,
+    backend_short_label, compact_display_path, format_bytes, format_ep, format_eta, format_speed,
     resolve_task_local_video_path,
 };
 use anineko_core::{
@@ -16,7 +16,7 @@ use anineko_core::{
 };
 use nana_ui::ButtonKind;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
-use nana_ui::runtime::view::{self, IntoView, callout, empty_state, signal, switch};
+use nana_ui::runtime::view::{self, IntoView, callout, empty_state, progress, signal, switch};
 use nana_ui::runtime::{
     Activate, AlignSpec, Chart, ControlSize, DisplaySpec, Divider, FlexDirection, GpuTextureView,
     IconButton, JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec,
@@ -30,13 +30,13 @@ use nana_ui::theme::{
 
 use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_tab_bar, framed_surface_card, status_dot,
-    subtle_row, surface_card, warning_pill_badge,
+    subtle_row, surface_card,
 };
 use crate::design::{
     ALERT_CIRCLE_ICON, CHART_LINE_ICON, FILES_ICON, FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON,
-    PAUSE_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON, TRASH_ICON, USERS_ICON, body_text,
-    ghost_button, hairline_divider, meta_text, muted_text, overlay_hit_button, primary_button,
-    quiet_badge, secondary_button, styled_text,
+    PAUSE_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON, RSS_ICON, TRASH_ICON, USERS_ICON, body_text,
+    ghost_button, hairline_divider, legend_dot_item, meta_text, muted_text, overlay_hit_button,
+    page_header, primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::textures::PIECE_MAP_SLOT;
 use crate::views::{UiMsg, send_action, titlebar_clearance};
@@ -47,10 +47,33 @@ use crate::views::{UiMsg, send_action, titlebar_clearance};
 const INSPECTOR_HEIGHT: f32 = 286.0;
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
+    let is_rss = app.cache_section == CacheViewSection::RssSubscriptions;
+    let section_tabs = capsule_tab_bar(vec![
+        CapsuleTabItem {
+            label: "下载任务".into(),
+            icon: None,
+            active: !is_rss,
+            on_select: Box::new(|cx| {
+                send_action(cx, AppAction::SetCacheSection(CacheViewSection::Tasks));
+            }),
+        },
+        CapsuleTabItem {
+            label: format!("RSS 追新 ({})", app.rss_store.rules.len()),
+            icon: Some(RSS_ICON),
+            active: is_rss,
+            on_select: Box::new(|cx| {
+                send_action(
+                    cx,
+                    AppAction::SetCacheSection(CacheViewSection::RssSubscriptions),
+                );
+            }),
+        },
+    ]);
+    let header = page_header("缓存与下载", None, section_tabs);
     let toolbar = build_toolbar(app);
     let filter_bar = build_filter_tabs(app);
 
-    let main_area: view::AnyView = if app.download_filter == DownloadFilter::RssSubscriptions {
+    let main_area: view::AnyView = if is_rss {
         build_rss_subscriptions_body(app)
     } else if app.cache_inspector_open {
         let table_pane = build_task_table(app);
@@ -75,7 +98,6 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     };
 
     let status_bar = build_view_local_status_bar(app);
-    let is_rss = app.download_filter == DownloadFilter::RssSubscriptions;
 
     let root = view::widget(
         Stack::column(0.0)
@@ -90,11 +112,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }),
     );
     if is_rss {
-        root.children((titlebar_clearance(), filter_bar, main_area, status_bar))
+        root.children((titlebar_clearance(), header, main_area, status_bar))
             .into_any()
     } else {
         root.children((
             titlebar_clearance(),
+            header,
             toolbar,
             filter_bar,
             main_area,
@@ -147,11 +170,12 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
     search_input.style.background = Some(SemanticColorRole::Subtle);
     search_input.style.border = Some(SemanticColorRole::BorderSoft);
 
-    let search_box = view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Px(196.0))
-            .with_layout(|l| l.align_items = AlignSpec::Center),
-    )
+    let search_box = view::widget(Stack::row(0.0).with_layout(|l| {
+        l.width = Some(LengthSpec::Px(152.0));
+        l.min_width = Some(LengthSpec::Px(110.0));
+        l.flex_shrink = Some(1.0);
+        l.align_items = AlignSpec::Center;
+    }))
     .children((view::widget(search_input)
         .model(search_sig)
         .on_cx::<TextChanged>(|_, ev, cx| {
@@ -179,7 +203,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             view::widget(ghost_button("清理流缓存", ControlSize::Small).icon(TRASH_ICON))
                 .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ClearStreamCache)),
             accent_pill_badge(
-                format!("流缓存 {} / {} GiB", format_bytes(cache_bytes), quota_gib),
+                format!("{} / {} GiB", format_bytes(cache_bytes), quota_gib),
                 false,
             ),
             view::widget(ghost_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
@@ -187,8 +211,6 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
                 let dir = app.settings.download.stream_cache_dir.clone();
                 move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
             }),
-            view::widget(ghost_button("更改目录", ControlSize::Small))
-                .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir)),
             view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))),
             search_box,
         ))
@@ -197,7 +219,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
 
 fn build_filter_tabs(app: &AninekoApp) -> view::AnyView {
     let tabs = capsule_tab_bar(
-        DownloadFilter::all()
+        DownloadFilter::task_filters()
             .into_iter()
             .map(|f| {
                 let cnt = app.download_count(f);
@@ -551,15 +573,15 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
 
     let header_row = view::widget(TableRow::new().style(table_row_style(true))).children((
         table_header_cell("任务名称 / 字幕组 / 存储域", None),
-        table_header_cell("协议", Some(44.0)),
-        table_header_cell("状态", Some(58.0)),
-        table_header_cell("进度", Some(46.0)),
-        table_header_cell("大小", Some(76.0)),
-        table_header_cell("下载速率", Some(74.0)),
-        table_header_cell("上传速率", Some(70.0)),
-        table_header_cell("Peers", Some(50.0)),
-        table_header_cell("ETA", Some(62.0)),
-        table_header_cell("操作", Some(164.0)),
+        table_header_cell("协议", Some(40.0)),
+        table_header_cell("状态", Some(52.0)),
+        table_header_cell("进度", Some(84.0)),
+        table_header_cell("大小", Some(66.0)),
+        table_header_cell("下载速率", Some(68.0)),
+        table_header_cell("上传速率", Some(68.0)),
+        table_header_cell("Peers", Some(44.0)),
+        table_header_cell("ETA", Some(52.0)),
+        table_header_cell("操作", Some(144.0)),
     ));
 
     let mut table_widget = Table::new().label("缓存任务列表");
@@ -594,11 +616,10 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         for task in tasks {
             let tid = task.id.clone();
             let selected = selected_id == Some(&task.id);
-            let intent_tag = match task.intent {
-                StorageIntent::StreamCache => " [流缓存]",
-                StorageIntent::PermanentLibrary => " [永久库]",
+            let intent_label = match task.intent {
+                StorageIntent::StreamCache => "流缓存",
+                StorageIntent::PermanentLibrary => "永久库",
             };
-            let name_display = format!("{}{intent_tag}", task.name);
             let pct = format!("{:.0}%", task.progress * 100.0);
             let peers = format!("{}/{}", task.connected_peers, task.connected_seeds);
 
@@ -620,29 +641,55 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 });
             });
 
+            let mut title_txt = styled_text(
+                task.name.clone(),
+                TypeRole::Body,
+                if selected {
+                    TextWeight::Semibold
+                } else {
+                    TextWeight::Regular
+                },
+                None,
+                Some(1),
+            );
+            {
+                let l = Arc::make_mut(&mut title_txt.style.layout);
+                l.flex_shrink = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }
+            let title_row = view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Center;
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                        l.overflow_x = OverflowSpec::Hidden;
+                    }),
+            )
+            .children((
+                view::widget(title_txt),
+                quiet_badge(
+                    intent_label,
+                    SemanticColorRole::Subtle,
+                    SemanticColorRole::Muted,
+                ),
+            ));
+
             let name_col = view::widget(
                 Stack::column(0.0)
                     .gap_step(SpacingStep::Xxs)
                     .with_layout(|l| {
                         l.flex_grow = Some(1.0);
                         l.flex_basis = Some(LengthSpec::Px(0.0));
-                        l.min_width = Some(LengthSpec::Px(180.0));
+                        l.min_width = Some(LengthSpec::Px(136.0));
+                        l.overflow_x = OverflowSpec::Hidden;
                         l.align_items = AlignSpec::Stretch;
                         l.pointer_events = Some(PointerEventsSpec::None);
                     }),
             )
             .with(|col| {
-                col.add(view::widget(styled_text(
-                    name_display,
-                    TypeRole::Body,
-                    if selected {
-                        TextWeight::Semibold
-                    } else {
-                        TextWeight::Regular
-                    },
-                    None,
-                    Some(1),
-                )));
+                col.add(title_row);
                 if task.state == DownloadState::Error
                     && let Some(err) = task.error_message.as_deref()
                 {
@@ -660,6 +707,35 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 }
                 _ => None,
             };
+
+            let progress_bar = progress(1.0)
+                .value(f64::from(task.progress).clamp(0.0, 1.0))
+                .thickness(4.0)
+                .track(SemanticColorRole::Subtle)
+                .fill(state_color.unwrap_or(SemanticColorRole::Accent));
+            let progress_wrap = view::widget(Stack::row(0.0).with_layout(|l| {
+                l.flex_grow = Some(1.0);
+                l.flex_basis = Some(LengthSpec::Px(0.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.align_items = AlignSpec::Center;
+            }))
+            .children((progress_bar,));
+            let mut pct_txt = meta_text(pct, SemanticColorRole::Muted);
+            {
+                let l = Arc::make_mut(&mut pct_txt.style.layout);
+                l.white_space = WhiteSpaceSpec::Nowrap;
+                l.flex_shrink = Some(0.0);
+            }
+            let progress_cell = view::widget(
+                Stack::row(6.0)
+                    .width(LengthSpec::Px(84.0))
+                    .with_layout(|l| {
+                        l.flex_shrink = Some(0.0);
+                        l.align_items = AlignSpec::Center;
+                        l.pointer_events = Some(PointerEventsSpec::None);
+                    }),
+            )
+            .children((progress_wrap, view::widget(pct_txt)));
 
             let mut play_btn = secondary_button("播放", ControlSize::Small).icon(PLAY_ICON);
             if task.subject_id.is_none()
@@ -718,8 +794,8 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             delete_btn.style.foreground = Some(SemanticColorRole::Danger);
 
             let actions_wrap = view::widget(
-                Stack::row(4.0)
-                    .width(LengthSpec::Px(164.0))
+                Stack::row(2.0)
+                    .width(LengthSpec::Px(144.0))
                     .with_layout(|l| {
                         l.flex_shrink = Some(0.0);
                         l.align_items = AlignSpec::Center;
@@ -762,14 +838,14 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                     move |_, _, cx| send_action(cx, AppAction::SelectDownload(tid.clone()))
                 }),
                 name_col,
-                table_passive_cell(backend_short_label(task.backend), 44.0, None),
-                table_passive_cell(task.state.label_zh(), 58.0, state_color),
-                table_passive_cell(pct, 46.0, None),
-                table_passive_cell(format_bytes(task.total_bytes), 76.0, None),
-                table_passive_cell(format_speed(task.download_bps), 74.0, None),
-                table_passive_cell(format_speed(task.upload_bps), 70.0, None),
-                table_passive_cell(peers, 50.0, None),
-                table_passive_cell(format_eta(task.eta_secs), 62.0, None),
+                table_passive_cell(backend_short_label(task.backend), 40.0, None),
+                table_passive_cell(task.state.label_zh(), 52.0, state_color),
+                progress_cell,
+                table_passive_cell(format_bytes(task.total_bytes), 66.0, None),
+                table_passive_cell(format_speed(task.download_bps), 68.0, None),
+                table_passive_cell(format_speed(task.upload_bps), 68.0, None),
+                table_passive_cell(peers, 44.0, None),
+                table_passive_cell(format_eta(task.eta_secs), 52.0, None),
                 actions_wrap,
             ));
             tbl.add(row);
@@ -806,13 +882,14 @@ fn table_header_cell(label: &str, width_px: Option<f32>) -> view::El<TableCell> 
     let mut cell = TableCell::new(label).column_header(true);
     cell.style.foreground = Some(SemanticColorRole::Muted);
     let l = Arc::make_mut(&mut cell.style.layout);
+    l.white_space = WhiteSpaceSpec::Nowrap;
     if let Some(w) = width_px {
         l.width = Some(LengthSpec::Px(w));
         l.flex_shrink = Some(0.0);
     } else {
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(180.0));
+        l.min_width = Some(LengthSpec::Px(136.0));
     }
     view::widget(cell)
 }
@@ -889,7 +966,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
             toggle_btn.disabled = true;
         }
 
-        let mut watch_btn = ghost_button("立即观看", ControlSize::Small);
+        let mut watch_btn = ghost_button("播放", ControlSize::Small);
         Arc::make_mut(&mut watch_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
         let mut open_dir_btn = IconButton::new(FOLDER_OPEN_ICON, "打开所在目录")
@@ -1147,30 +1224,21 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
             ))),
         )),
         view::widget(piece_view),
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Xs)
-                .with_layout(|l| l.align_items = AlignSpec::Center),
-        )
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_wrap = nana_ui::runtime::FlexWrap::Wrap;
+        }))
         .children((
-            quiet_badge(
-                "已完成",
-                SemanticColorRole::Subtle,
-                SemanticColorRole::Success,
-            ),
-            accent_pill_badge("顺序窗", false),
-            warning_pill_badge("校验中"),
-            quiet_badge(
-                "待获取",
-                SemanticColorRole::Subtle,
-                SemanticColorRole::Muted,
-            ),
+            legend_dot_item(SemanticColorRole::Success, "已就绪"),
+            legend_dot_item(SemanticColorRole::Accent, "下载中"),
+            legend_dot_item(SemanticColorRole::Warning, "优先头尾"),
+            legend_dot_item(SemanticColorRole::Border, "未下载"),
         )),
     ));
 
     let intent_str = match task.intent {
         StorageIntent::StreamCache => format!("流缓存 (LRU {quota_gib} GiB)"),
-        StorageIntent::PermanentLibrary => "永久媒体库 (Hardlink)".to_owned(),
+        StorageIntent::PermanentLibrary => "永久媒体库 (硬链接)".to_owned(),
     };
     let hash_short = task
         .info_hash
@@ -1464,7 +1532,7 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool
                 Some(1),
             )),
             quiet_badge(
-                "CreateHardLinkW 同卷零冗余",
+                "同盘硬链接 · 零额外空间",
                 SemanticColorRole::Subtle,
                 SemanticColorRole::Success,
             ),
@@ -1493,7 +1561,7 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool
     )
     .children((
         view::widget(styled_text(
-            "librqbit 顺序滑窗与做种策略",
+            "顺序流式下载与做种策略",
             TypeRole::Body,
             TextWeight::Semibold,
             None,
@@ -1540,10 +1608,7 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
     }))
     .children((
         status_dot(SemanticColorRole::Success),
-        nowrap(meta_text(
-            "纯 Rust librqbit + HTTP/HLS",
-            SemanticColorRole::Text,
-        )),
+        nowrap(meta_text("BT / HTTP 下载引擎", SemanticColorRole::Text)),
         compact_v_divider(),
         nowrap(muted_text(format!("DHT {} 节点", app.dht_nodes))),
         nowrap(muted_text(format!(

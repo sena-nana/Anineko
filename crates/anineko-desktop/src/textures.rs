@@ -281,6 +281,8 @@ impl TextureStore {
         }
 
         let mut handled_covers = HashSet::with_capacity(protected.len());
+        let mut enqueued_covers = 0usize;
+        const MAX_ENQUEUED_COVERS_PER_PLAN: usize = 48;
         for subject in poster_subjects.iter().chain(backdrop_subjects.iter()) {
             let sid = subject.id;
             if !handled_covers.insert(sid) {
@@ -301,15 +303,21 @@ impl TextureStore {
                     && has_http_cover
                     && !self.owned.contains_key(&backdrop_slot(sid))
                     && !self.banners.has_real_banner(sid)
+                    && enqueued_covers < MAX_ENQUEUED_COVERS_PER_PLAN
                 {
                     self.covers.enqueue(sid, url, true);
+                    enqueued_covers += 1;
                 }
             } else {
                 if !self.registered_placeholders.contains(&sid) {
                     self.bind_placeholder_for_subject(sid);
                 }
-                if !self.covers.has_real_cover(sid) && has_http_cover {
+                if !self.covers.has_real_cover(sid)
+                    && has_http_cover
+                    && enqueued_covers < MAX_ENQUEUED_COVERS_PER_PLAN
+                {
                     self.covers.enqueue(sid, url, need_backdrop);
+                    enqueued_covers += 1;
                 }
             }
         }
@@ -945,6 +953,9 @@ pub(crate) fn render_atmospheric_backdrop(
         rgb
     };
 
+    let is_portrait_fallback = src_aspect < 1.2;
+    let exposure = if is_portrait_fallback { 0.78 } else { 0.84 };
+
     for y in 0..dh {
         let v = (y as f32 + 0.5) / dh as f32;
         let sy = crop_y + v * crop_h;
@@ -953,14 +964,90 @@ pub(crate) fn render_atmospheric_backdrop(
             let sx = crop_x + u * crop_w;
             let c = sample_src(sx, sy);
             let off = (y * dw + x) * 4;
-            out[off] = (c[0] * 0.84).round().clamp(0.0, 255.0) as u8;
-            out[off + 1] = (c[1] * 0.84).round().clamp(0.0, 255.0) as u8;
-            out[off + 2] = (c[2] * 0.84).round().clamp(0.0, 255.0) as u8;
+            out[off] = (c[0] * exposure).round().clamp(0.0, 255.0) as u8;
+            out[off + 1] = (c[1] * exposure).round().clamp(0.0, 255.0) as u8;
+            out[off + 2] = (c[2] * exposure).round().clamp(0.0, 255.0) as u8;
             out[off + 3] = 255;
         }
     }
 
+    // When synthesizing a 16:9 backdrop from a vertical 2:3 poster (no horizontal banner),
+    // apply a smooth separable box blur (2 passes) so enlarged poster details melt into
+    // an atmospheric ambient canvas behind the crisp 2:3 mini poster.
+    if is_portrait_fallback {
+        let radius = ((dw as f32 * (16.0 / 640.0)).round() as usize).clamp(4, 24);
+        box_blur_rgba_in_place(&mut out, dw, dh, radius);
+        box_blur_rgba_in_place(&mut out, dw, dh, radius);
+    }
+
     out
+}
+
+fn box_blur_rgba_in_place(pixels: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 || pixels.len() < w * h * 4 {
+        return;
+    }
+    let mut temp = vec![0u8; w * h * 4];
+    let window = (radius * 2 + 1) as u32;
+
+    // Horizontal pass
+    for y in 0..h {
+        let row_off = y * w * 4;
+        let mut sum_r = 0u32;
+        let mut sum_g = 0u32;
+        let mut sum_b = 0u32;
+        for dx in -(radius as isize)..=(radius as isize) {
+            let sx = dx.clamp(0, (w - 1) as isize) as usize;
+            let off = row_off + sx * 4;
+            sum_r += u32::from(pixels[off]);
+            sum_g += u32::from(pixels[off + 1]);
+            sum_b += u32::from(pixels[off + 2]);
+        }
+        for x in 0..w {
+            let dst = row_off + x * 4;
+            temp[dst] = (sum_r / window) as u8;
+            temp[dst + 1] = (sum_g / window) as u8;
+            temp[dst + 2] = (sum_b / window) as u8;
+            temp[dst + 3] = 255;
+
+            let remove_x = (x as isize - radius as isize).clamp(0, (w - 1) as isize) as usize;
+            let add_x = (x as isize + radius as isize + 1).clamp(0, (w - 1) as isize) as usize;
+            let r_off = row_off + remove_x * 4;
+            let a_off = row_off + add_x * 4;
+            sum_r = sum_r + u32::from(pixels[a_off]) - u32::from(pixels[r_off]);
+            sum_g = sum_g + u32::from(pixels[a_off + 1]) - u32::from(pixels[r_off + 1]);
+            sum_b = sum_b + u32::from(pixels[a_off + 2]) - u32::from(pixels[r_off + 2]);
+        }
+    }
+
+    // Vertical pass
+    for x in 0..w {
+        let mut sum_r = 0u32;
+        let mut sum_g = 0u32;
+        let mut sum_b = 0u32;
+        for dy in -(radius as isize)..=(radius as isize) {
+            let sy = dy.clamp(0, (h - 1) as isize) as usize;
+            let off = (sy * w + x) * 4;
+            sum_r += u32::from(temp[off]);
+            sum_g += u32::from(temp[off + 1]);
+            sum_b += u32::from(temp[off + 2]);
+        }
+        for y in 0..h {
+            let dst = (y * w + x) * 4;
+            pixels[dst] = (sum_r / window) as u8;
+            pixels[dst + 1] = (sum_g / window) as u8;
+            pixels[dst + 2] = (sum_b / window) as u8;
+            pixels[dst + 3] = 255;
+
+            let remove_y = (y as isize - radius as isize).clamp(0, (h - 1) as isize) as usize;
+            let add_y = (y as isize + radius as isize + 1).clamp(0, (h - 1) as isize) as usize;
+            let r_off = (remove_y * w + x) * 4;
+            let a_off = (add_y * w + x) * 4;
+            sum_r = sum_r + u32::from(temp[a_off]) - u32::from(temp[r_off]);
+            sum_g = sum_g + u32::from(temp[a_off + 1]) - u32::from(temp[r_off + 1]);
+            sum_b = sum_b + u32::from(temp[a_off + 2]) - u32::from(temp[r_off + 2]);
+        }
+    }
 }
 
 fn premultiply_rgba_bytes(pixels: &mut [u8]) {

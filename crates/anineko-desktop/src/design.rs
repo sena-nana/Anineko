@@ -18,23 +18,25 @@ pub(crate) const HAIRLINE: f32 = nana_ui::theme::HAIRLINE;
 pub(crate) use nana_ui::icons_tabler::{
     ADJUSTMENTS_HORIZONTAL as ADJUSTMENTS_ICON, ALERT_CIRCLE as ALERT_CIRCLE_ICON,
     ALERT_TRIANGLE as ALERT_TRIANGLE_ICON, ARCHIVE as ARCHIVE_ICON, ARROW_DOWN as ARROW_DOWN_ICON,
-    ARROW_LEFT as BACK_ICON, ARROW_UP as ARROW_UP_ICON, ARROWS_MAXIMIZE as FULLSCREEN_ICON,
-    ARROWS_MINIMIZE as FULLSCREEN_EXIT_ICON, ASPECT_RATIO as PAGE_FULLSCREEN_ICON,
-    BOLT as VSR_ICON, CALENDAR as CALENDAR_ICON, CHART_LINE as CHART_LINE_ICON,
-    CHECK as CHECK_ICON, CHEVRON_LEFT as CHEVRON_LEFT_ICON, CHEVRON_RIGHT as CHEVRON_RIGHT_ICON,
-    CIRCLE as CIRCLE_ICON, CIRCLE_ARROW_DOWN as CIRCLE_ARROW_DOWN_ICON,
-    CIRCLE_CHECK as CIRCLE_CHECK_ICON, CLOCK as CLOCK_ICON, CLOUD_DOWNLOAD as CLOUD_DOWNLOAD_ICON,
-    COMPASS as DISCOVER_ICON, CPU as GPU_ICON, DOWNLOAD as DOWNLOAD_ICON, FILES as FILES_ICON,
-    FILTER as FILTER_ICON, FOLDER_OPEN as FOLDER_OPEN_ICON, HDR as HDR_ICON, HOME as HOME_ICON,
-    INFO_CIRCLE as INFO_CIRCLE_ICON, LAYOUT_GRID as LAYOUT_GRID_ICON,
-    LAYOUT_SIDEBAR_LEFT_COLLAPSE as SIDEBAR_COLLAPSE_ICON,
+    ARROW_LEFT as BACK_ICON, ARROW_RIGHT as FORWARD_ICON, ARROW_UP as ARROW_UP_ICON,
+    ARROWS_MAXIMIZE as FULLSCREEN_ICON, ARROWS_MINIMIZE as FULLSCREEN_EXIT_ICON,
+    ASPECT_RATIO as PAGE_FULLSCREEN_ICON, BOLT as VSR_ICON, BOOK_2 as BOOK_ICON,
+    CALENDAR as CALENDAR_ICON, CHART_LINE as CHART_LINE_ICON, CHECK as CHECK_ICON,
+    CHEVRON_LEFT as CHEVRON_LEFT_ICON, CHEVRON_RIGHT as CHEVRON_RIGHT_ICON, CIRCLE as CIRCLE_ICON,
+    CIRCLE_ARROW_DOWN as CIRCLE_ARROW_DOWN_ICON, CIRCLE_CHECK as CIRCLE_CHECK_ICON,
+    CLOCK as CLOCK_ICON, CLOUD_DOWNLOAD as CLOUD_DOWNLOAD_ICON, COMPASS as DISCOVER_ICON,
+    CPU as GPU_ICON, DOTS as DOTS_ICON, DOWNLOAD as DOWNLOAD_ICON, FILES as FILES_ICON,
+    FILTER as FILTER_ICON, FOLDER_OPEN as FOLDER_OPEN_ICON, GRIP_VERTICAL as GRIP_ICON,
+    HDR as HDR_ICON, HOME as HOME_ICON, INFO_CIRCLE as INFO_CIRCLE_ICON,
+    LAYOUT_GRID as LAYOUT_GRID_ICON, LAYOUT_SIDEBAR_LEFT_COLLAPSE as SIDEBAR_COLLAPSE_ICON,
     LAYOUT_SIDEBAR_LEFT_EXPAND as SIDEBAR_EXPAND_ICON, LINK as LINK_ICON, LIST as LIST_ICON,
-    MOON as MOON_ICON, PICTURE_IN_PICTURE as PIP_ICON, PICTURE_IN_PICTURE_OFF as PIP_EXIT_ICON,
-    PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON, PLAYLIST as PLAYLIST_ICON,
-    PLUS as PLUS_ICON, REFRESH as REFRESH_ICON, SEARCH as SEARCH_ICON, SERVER as SERVER_ICON,
-    SETTINGS as SETTINGS_ICON, SPARKLES as SPARKLES_ICON, STAR as STAR_ICON,
-    SUBTITLES as SUBTITLES_ICON, SUN as SUN_ICON, TRASH as TRASH_ICON, USERS as USERS_ICON,
-    VIDEO as VIDEO_ICON, VOLUME as VOLUME_ICON, VOLUME_OFF as VOLUME_OFF_ICON, X as CLOSE_ICON,
+    MOON as MOON_ICON, PALETTE as PALETTE_ICON, PICTURE_IN_PICTURE as PIP_ICON,
+    PICTURE_IN_PICTURE_OFF as PIP_EXIT_ICON, PLAYER_PAUSE as PAUSE_ICON, PLAYER_PLAY as PLAY_ICON,
+    PLAYLIST as PLAYLIST_ICON, PLUS as PLUS_ICON, REFRESH as REFRESH_ICON, RSS as RSS_ICON,
+    SEARCH as SEARCH_ICON, SERVER as SERVER_ICON, SETTINGS as SETTINGS_ICON,
+    SPARKLES as SPARKLES_ICON, STAR as STAR_ICON, SUN as SUN_ICON, TOOL as TOOL_ICON,
+    TRASH as TRASH_ICON, USER as USER_ICON, USERS as USERS_ICON, VIDEO as VIDEO_ICON,
+    VOLUME as VOLUME_ICON, VOLUME_OFF as VOLUME_OFF_ICON, X as CLOSE_ICON,
 };
 
 /// Editorial text builder with proper shrinkable `min_width = 0` and clean word wrapping.
@@ -141,6 +143,62 @@ pub(crate) fn section_header(
     };
 
     heading_row(left, trailing).into_any()
+}
+
+/// Consistent top-level page header for non-Hero routes (`Title = 24px Bold` + optional pill/summary + trailing controls).
+pub(crate) fn page_header(
+    title: &str,
+    badge: Option<view::AnyView>,
+    trailing: impl IntoView + 'static,
+) -> view::AnyView {
+    let mut title_view = styled_text(title, TypeRole::Title, TextWeight::Bold, None, Some(1));
+    Arc::make_mut(&mut title_view.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+
+    let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = nana_ui::runtime::FlexWrap::Wrap;
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_grow = Some(1.0);
+    }))
+    .with(|row| {
+        row.add(view::widget(title_view));
+        if let Some(b) = badge {
+            row.add(b);
+        }
+    });
+
+    view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.justify_content = nana_ui::runtime::JustifySpec::SpaceBetween;
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((left, trailing))
+    .into_any()
+}
+
+/// Non-interactive compact status legend item (`8px` colored dot + muted label).
+pub(crate) fn legend_dot_item(color: SemanticColorRole, label: &str) -> view::AnyView {
+    let dot = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(8.0))
+            .height(LengthSpec::Px(8.0))
+            .radius(RadiusTier::Full)
+            .surface(color)
+            .with_layout(|l| l.flex_shrink = Some(0.0)),
+    );
+    let mut txt = muted_text(label);
+    Arc::make_mut(&mut txt.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+    view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((dot, view::widget(txt)))
+    .into_any()
 }
 
 /// Full-pill tag (`RadiusTier::Full` everywhere) using theme spacing steps.
@@ -293,7 +351,7 @@ pub(crate) fn hero_top_scrim() -> view::AnyView {
         l.pointer_events = Some(nana_ui::runtime::PointerEventsSpec::None);
     }))
     .css(css! {
-        background: linear-gradient(180deg, rgba(9, 9, 11, 0.62) 0%, rgba(9, 9, 11, 0.0) 100%);
+        background: linear-gradient(180deg, rgba(9, 9, 11, 0.72) 0%, rgba(9, 9, 11, 0.0) 100%);
     })
     .into_any()
 }
@@ -311,23 +369,6 @@ pub(crate) fn poster_bottom_scrim() -> view::AnyView {
     }))
     .css(css! {
         background: linear-gradient(180deg, rgba(9, 9, 11, 0.0) 0%, rgba(9, 9, 11, 0.82) 100%);
-    })
-    .into_any()
-}
-
-/// Full-height dark translucent scrim over Seanime-style calendar column backdrop artwork so
-/// `OnMedia` text rows remain legible across bright and dark illustrations alike.
-pub(crate) fn calendar_artwork_scrim() -> view::AnyView {
-    view::widget(Stack::row(0.0).with_layout(|l| {
-        l.position = PositionSpec::Absolute;
-        l.offset_left = Some(LengthSpec::Px(0.0));
-        l.offset_top = Some(LengthSpec::Px(0.0));
-        l.width = Some(LengthSpec::Percent(100.0));
-        l.height = Some(LengthSpec::Percent(100.0));
-        l.pointer_events = Some(nana_ui::runtime::PointerEventsSpec::None);
-    }))
-    .css(css! {
-        background: linear-gradient(180deg, rgba(9, 9, 11, 0.72) 0%, rgba(9, 9, 11, 0.86) 100%);
     })
     .into_any()
 }
@@ -367,6 +408,22 @@ pub(crate) fn media_primary_button(label: impl Into<String>, size: ControlSize) 
         .size(size);
     Arc::make_mut(&mut btn.style.layout).flex_shrink = Some(0.0);
     btn
+}
+
+/// Fixed-contrast secondary glass pill style for `ActionMenu::trigger_style` on dark media banners.
+pub(crate) fn media_secondary_trigger_style() -> NodeStyle {
+    let mut style = NodeStyle {
+        foreground: Some(SemanticColorRole::OnMedia),
+        ..NodeStyle::default()
+    };
+    style.interaction.hovered.background_mix =
+        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.16));
+    style.interaction.pressed.background_mix =
+        Some(SemanticColorMix::alpha(SemanticColorRole::OnMedia, 0.24));
+    let l = Arc::make_mut(&mut style.layout);
+    apply_media_scrim_style(l, 0.64, 0.18);
+    l.flex_shrink = Some(0.0);
+    style
 }
 
 /// Fixed-contrast secondary glass pill for dark Hero/media banners in both Dark & Light modes

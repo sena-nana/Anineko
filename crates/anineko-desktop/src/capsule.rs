@@ -26,7 +26,7 @@ use nana_ui::{ButtonKind, CardKind, Icon, ThemeAppearance};
 
 use crate::design::{
     CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, HOME_ICON, MOON_ICON,
-    SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON, USERS_ICON,
+    SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON, USER_ICON,
     on_media_text, soft_tint_badge, styled_text,
 };
 use crate::textures::APP_BRAND_SLOT;
@@ -223,6 +223,7 @@ pub(crate) struct NavSidebarSnapshot {
     pub previous_route: Route,
     pub detail_return_route: Route,
     pub active_dl_count: usize,
+    pub failed_dl_count: usize,
     pub today_schedule_count: usize,
     pub expanded: bool,
     pub appearance: ThemeAppearance,
@@ -248,6 +249,7 @@ impl NavSidebarSnapshot {
 
     pub(crate) fn same_non_route_state(&self, other: &Self) -> bool {
         self.active_dl_count == other.active_dl_count
+            && self.failed_dl_count == other.failed_dl_count
             && self.today_schedule_count == other.today_schedule_count
             && self.expanded == other.expanded
             && self.appearance == other.appearance
@@ -263,7 +265,7 @@ impl NavSidebarSnapshot {
 /// updates active highlights in-place without unmounting/remounting the sidebar.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SidebarRouteHandles {
-    Collapsed([(Route, Entity<IconButton>); 6]),
+    Collapsed([(Route, Entity<IconButton>, view::Signal<bool>); 6]),
     Expanded([(Route, Entity<SidebarRow>); 6]),
 }
 
@@ -274,6 +276,14 @@ pub(crate) fn mount_nav_sidebar(
     snap: NavSidebarSnapshot,
 ) -> Result<(MountedView, SidebarRouteHandles), FrameworkError> {
     if !snap.expanded {
+        let ind_sigs = [
+            view::signal(snap.is_active(Route::Tracking)),
+            view::signal(snap.is_active(Route::Schedule)),
+            view::signal(snap.is_active(Route::Discover)),
+            view::signal(snap.is_active(Route::Library)),
+            view::signal(snap.is_active(Route::Cache)),
+            view::signal(snap.is_active(Route::Settings)),
+        ];
         let (mounted, (r0, r1, r2, r3, r4, r5)) = cx.mount_view(host, || {
             let refs = [
                 view::entity_ref::<IconButton>(),
@@ -283,18 +293,18 @@ pub(crate) fn mount_nav_sidebar(
                 view::entity_ref::<IconButton>(),
                 view::entity_ref::<IconButton>(),
             ];
-            let root = build_collapsed_rail(snap, Some(refs));
+            let root = build_collapsed_rail(snap, Some(refs), Some(ind_sigs));
             view::with_refs(root, (refs[0], refs[1], refs[2], refs[3], refs[4], refs[5]))
         })?;
         Ok((
             mounted,
             SidebarRouteHandles::Collapsed([
-                (Route::Tracking, r0),
-                (Route::Schedule, r1),
-                (Route::Discover, r2),
-                (Route::Library, r3),
-                (Route::Cache, r4),
-                (Route::Settings, r5),
+                (Route::Tracking, r0, ind_sigs[0]),
+                (Route::Schedule, r1, ind_sigs[1]),
+                (Route::Discover, r2, ind_sigs[2]),
+                (Route::Library, r3, ind_sigs[3]),
+                (Route::Cache, r4, ind_sigs[4]),
+                (Route::Settings, r5, ind_sigs[5]),
             ]),
         ))
     } else {
@@ -332,8 +342,9 @@ pub(crate) fn sync_nav_sidebar_active_route(
 ) -> Result<(), FrameworkError> {
     match handles {
         SidebarRouteHandles::Collapsed(items) => {
-            for &(route, entity) in items {
+            for &(route, entity, ind_sig) in items {
                 let active = snap.is_active(route);
+                ind_sig.set_if_changed(active);
                 cx.update_component(entity, |btn, _| {
                     apply_rail_route_active(btn, active);
                 })?;
@@ -359,7 +370,7 @@ pub(crate) fn sync_nav_sidebar_active_route(
 #[allow(dead_code)]
 pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
     if !snap.expanded {
-        return build_collapsed_rail(snap, None);
+        return build_collapsed_rail(snap, None, None);
     }
     build_expanded_sidebar(snap, None)
 }
@@ -383,6 +394,7 @@ fn brand_emblem_thumb() -> view::AnyView {
 fn build_collapsed_rail(
     snap: NavSidebarSnapshot,
     refs: Option<[EntityRef<IconButton>; 6]>,
+    ind_sigs: Option<[view::Signal<bool>; 6]>,
 ) -> view::AnyView {
     let is_dark = snap.appearance == ThemeAppearance::Dark;
     let top_brand = view::widget(
@@ -396,6 +408,13 @@ fn build_collapsed_rail(
             }),
     )
     .children((brand_emblem_thumb(),));
+
+    let dl_badge_count = if snap.failed_dl_count > 0 {
+        snap.failed_dl_count
+    } else {
+        snap.active_dl_count
+    };
+    let dl_badge_danger = snap.failed_dl_count > 0;
 
     let body_items = view::widget(
         Stack::column(0.0)
@@ -414,7 +433,9 @@ fn build_collapsed_rail(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[0]),
+            ind_sigs.map(|s| s[0]),
         ),
         rail_route_item(
             "放送日历",
@@ -423,7 +444,9 @@ fn build_collapsed_rail(
             &snap,
             snap.today_schedule_count,
             false,
+            false,
             refs.map(|r| r[1]),
+            ind_sigs.map(|s| s[1]),
         ),
         rail_route_item(
             "找番",
@@ -432,7 +455,9 @@ fn build_collapsed_rail(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[2]),
+            ind_sigs.map(|s| s[2]),
         ),
         rail_route_item(
             "本地库",
@@ -441,17 +466,22 @@ fn build_collapsed_rail(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[3]),
+            ind_sigs.map(|s| s[3]),
         ),
         rail_route_item(
             "缓存",
             DOWNLOAD_ICON,
             Route::Cache,
             &snap,
-            snap.active_dl_count,
+            dl_badge_count,
             true,
+            dl_badge_danger,
             refs.map(|r| r[4]),
+            ind_sigs.map(|s| s[4]),
         ),
+        view::widget(Divider::horizontal()),
         rail_action_item("搜索番剧或指令 (Ctrl+K)", SEARCH_ICON, |cx| {
             send_action(cx, AppAction::ToggleCommandPalette);
         }),
@@ -486,7 +516,7 @@ fn build_collapsed_rail(
     )
     .children((
         view::widget(Divider::horizontal()),
-        rail_status_action_item(bangumi_tip, USERS_ICON, bangumi_dot_color, |cx| {
+        rail_status_action_item(bangumi_tip, USER_ICON, bangumi_dot_color, |cx| {
             send_action(cx, AppAction::OpenBangumiAccountDialog);
         }),
         rail_action_item(
@@ -510,7 +540,9 @@ fn build_collapsed_rail(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[5]),
+            ind_sigs.map(|s| s[5]),
         ),
     ));
 
@@ -535,26 +567,29 @@ fn build_collapsed_rail(
 
 fn apply_rail_route_active(btn: &mut IconButton, active: bool) {
     *btn = btn.clone().kind(if active {
-        ButtonKind::Subtle
+        ButtonKind::Selected
     } else {
         ButtonKind::Ghost
     });
     btn.style.foreground = Some(if active {
-        SemanticColorRole::Text
+        SemanticColorRole::AccentOnSoft
     } else {
         SemanticColorRole::Muted
     });
-    btn.style.background = active.then_some(SemanticColorRole::Raised);
+    btn.style.background = active.then_some(SemanticColorRole::Selected);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rail_route_item(
     label: &'static str,
     icon: Icon,
     target: Route,
     snap: &NavSidebarSnapshot,
     badge_count: usize,
-    crimson_badge: bool,
+    show_badge: bool,
+    danger_badge: bool,
     entity_ref: Option<EntityRef<IconButton>>,
+    indicator_sig: Option<view::Signal<bool>>,
 ) -> view::AnyView {
     let active = snap.is_active(target);
     let mut btn = IconButton::new(icon, label)
@@ -574,13 +609,43 @@ fn rail_route_item(
     let btn_view =
         btn_el.on_cx::<Activate>(move |_, _, cx| send_action(cx, AppAction::Navigate(target)));
 
-    let mut children: Vec<view::AnyView> = vec![btn_view.into_any()];
+    let mut indicator = view::widget(
+        Stack::row(0.0)
+            .width(LengthSpec::Px(3.0))
+            .height(LengthSpec::Px(16.0))
+            .radius(RadiusTier::Full)
+            .surface(SemanticColorRole::Accent)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_left = Some(LengthSpec::Px(-6.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+            }),
+    );
+    if let Some(sig) = indicator_sig {
+        indicator = indicator.visible(sig);
+    } else {
+        let sig = view::signal(active);
+        indicator = indicator.visible(sig);
+    }
 
-    if badge_count > 0 && crimson_badge {
-        let mut badge_num = on_media_text(
+    let mut children: Vec<view::AnyView> = vec![indicator.into_any(), btn_view.into_any()];
+
+    if badge_count > 0 && show_badge {
+        let fg = if danger_badge {
+            SemanticColorRole::OnMedia
+        } else {
+            SemanticColorRole::AccentText
+        };
+        let bg = if danger_badge {
+            SemanticColorRole::Danger
+        } else {
+            SemanticColorRole::Accent
+        };
+        let mut badge_num = styled_text(
             badge_count.to_string(),
             TypeRole::Hint,
             TextWeight::Bold,
+            Some(fg),
             Some(1),
         );
         Arc::make_mut(&mut badge_num.style.layout).white_space = WhiteSpaceSpec::Nowrap;
@@ -588,7 +653,7 @@ fn rail_route_item(
             Stack::row(0.0)
                 .padding_step(SpacingStep::Xs, SpacingStep::Xxs)
                 .radius(RadiusTier::Full)
-                .surface(SemanticColorRole::Danger)
+                .surface(bg)
                 .with_layout(|l| {
                     l.position = PositionSpec::Absolute;
                     l.offset_right = Some(LengthSpec::Px(-3.0));
@@ -602,7 +667,7 @@ fn rail_route_item(
         children.push(badge.into_any());
     }
 
-    view::widget(Stack::row(0.0).with_layout(|l| {
+    view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
         l.position = PositionSpec::Relative;
         l.align_items = AlignSpec::Center;
         l.justify_content = JustifySpec::Center;
@@ -702,6 +767,13 @@ fn build_expanded_sidebar(
     })
     .into_any();
 
+    let dl_badge_count = if snap.failed_dl_count > 0 {
+        snap.failed_dl_count
+    } else {
+        snap.active_dl_count
+    };
+    let dl_badge_danger = snap.failed_dl_count > 0;
+
     let top_group = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xs)
@@ -719,6 +791,7 @@ fn build_expanded_sidebar(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[0]),
         ),
         nav_sidebar_item(
@@ -727,6 +800,7 @@ fn build_expanded_sidebar(
             Route::Schedule,
             &snap,
             snap.today_schedule_count,
+            false,
             false,
             refs.map(|r| r[1]),
         ),
@@ -737,6 +811,7 @@ fn build_expanded_sidebar(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[2]),
         ),
         nav_sidebar_item(
@@ -746,6 +821,7 @@ fn build_expanded_sidebar(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[3]),
         ),
         nav_sidebar_item(
@@ -753,10 +829,12 @@ fn build_expanded_sidebar(
             DOWNLOAD_ICON,
             Route::Cache,
             &snap,
-            snap.active_dl_count,
+            dl_badge_count,
             true,
+            dl_badge_danger,
             refs.map(|r| r[4]),
         ),
+        view::widget(Divider::horizontal()),
         search_row,
     ));
 
@@ -772,14 +850,10 @@ fn build_expanded_sidebar(
     let bangumi_row = {
         let mut r = view::widget(
             SidebarRow::new(bangumi_label)
-                .state(if snap.bangumi_assumed_logged_in {
-                    SidebarRowState::Active
-                } else {
-                    SidebarRowState::Idle
-                })
+                .state(SidebarRowState::Idle)
                 .size(ControlSize::Small),
         )
-        .leading(view::widget(SidebarRowIcon::new(USERS_ICON)));
+        .leading(view::widget(SidebarRowIcon::new(USER_ICON)));
         if snap.bangumi_connected {
             r = r.trailing(status_dot(SemanticColorRole::Success));
         } else if snap.bangumi_session_checking {
@@ -841,6 +915,7 @@ fn build_expanded_sidebar(
             &snap,
             0,
             false,
+            false,
             refs.map(|r| r[5]),
         ),
     ));
@@ -873,13 +948,15 @@ fn apply_sidebar_row_active(row: &mut SidebarRow, active: bool) {
     row.style.foreground = active.then_some(SemanticColorRole::Text);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nav_sidebar_item(
     label: &'static str,
     icon: Icon,
     target: Route,
     snap: &NavSidebarSnapshot,
     badge_count: usize,
-    crimson_badge: bool,
+    show_badge: bool,
+    danger_badge: bool,
     entity_ref: Option<EntityRef<SidebarRow>>,
 ) -> view::AnyView {
     let active = snap.is_active(target);
@@ -892,30 +969,33 @@ fn nav_sidebar_item(
     if let Some(r) = entity_ref {
         row_el = row_el.entity_ref(r);
     }
-    if badge_count > 0 {
-        let badge = if crimson_badge {
+    if badge_count > 0 && show_badge {
+        let badge = if danger_badge {
             crimson_pill_badge(badge_count.to_string())
         } else {
-            let mut badge_num = Text::new(badge_count.to_string())
-                .typography(TypeRole::Meta)
-                .text_weight(TextWeight::Medium);
-            badge_num.style.foreground = Some(SemanticColorRole::Muted);
-            Arc::make_mut(&mut badge_num.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-            view::widget(
-                Stack::row(0.0)
-                    .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
-                    .radius(RadiusTier::Full)
-                    .surface(SemanticColorRole::Raised)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Center;
-                        l.justify_content = JustifySpec::Center;
-                        l.flex_shrink = Some(0.0);
-                        l.pointer_events = Some(PointerEventsSpec::None);
-                    }),
-            )
-            .children((view::widget(badge_num),))
-            .into_any()
+            accent_pill_badge(badge_count.to_string(), true)
         };
+        row_el = row_el.trailing(badge);
+    } else if badge_count > 0 {
+        let mut badge_num = Text::new(badge_count.to_string())
+            .typography(TypeRole::Meta)
+            .text_weight(TextWeight::Medium);
+        badge_num.style.foreground = Some(SemanticColorRole::Muted);
+        Arc::make_mut(&mut badge_num.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+        let badge = view::widget(
+            Stack::row(0.0)
+                .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+                .radius(RadiusTier::Full)
+                .surface(SemanticColorRole::Raised)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::Center;
+                    l.flex_shrink = Some(0.0);
+                    l.pointer_events = Some(PointerEventsSpec::None);
+                }),
+        )
+        .children((view::widget(badge_num),))
+        .into_any();
         row_el = row_el.trailing(badge);
     }
 

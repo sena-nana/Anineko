@@ -25,12 +25,12 @@ use std::time::Duration;
 use anineko_app::{
     AninekoApp, AppAction, AppServiceHooks, DiscoverQuarter, DiscoverSeasonYear, DiscoverTab,
     DownloadFilter, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin,
-    LocalMediaItem, Route, TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode,
-    rich_demo_catalog,
+    LocalMediaItem, Route, ScheduleViewMode, TrackingViewMode, WatchOverlayPanel, WatchSideTab,
+    WatchViewportMode, rich_demo_catalog,
 };
 use anineko_core::{
-    AppPaths, AppSettings, CollectionStatus, RssRuleAction, RssRuleKind, RssSubscriptionRule,
-    ThemePreference, WatchHistoryEntry,
+    AirDay, AppPaths, AppSettings, CollectionStatus, RssRuleAction, RssRuleKind,
+    RssSubscriptionRule, ScheduleDay, ScheduleEntry, ThemePreference, WatchHistoryEntry,
 };
 use anineko_media::{RenderPipelineMode, SimulatedFrameGenerator, VideoFrameSlot};
 use nana_ui::NanaTextShaper;
@@ -88,6 +88,7 @@ struct CaptureScenario {
     stage: FixtureStage,
     route: Route,
     discover_tab: Option<DiscoverTab>,
+    schedule_view_mode: Option<ScheduleViewMode>,
     tracking_view_mode: Option<TrackingViewMode>,
     download_filter: Option<DownloadFilter>,
     watch_side_tab: Option<WatchSideTab>,
@@ -137,6 +138,10 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     };
     let narrow_size = Size {
         width: 1024,
+        height: 720,
+    };
+    let hd_16x9_size = Size {
+        width: 1280,
         height: 720,
     };
     let pip_size = Size {
@@ -244,6 +249,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 stage,
                 route,
                 discover_tab: None,
+                schedule_view_mode: None,
                 tracking_view_mode: None,
                 download_filter: None,
                 watch_side_tab: None,
@@ -314,6 +320,15 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
+            logical_size: narrow_size,
+            ..make(
+                "tracking-narrow-dark.png",
+                FixtureStage::Populated,
+                Route::Tracking,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
             sidebar_expanded: true,
             ..make(
                 "sidebar-expanded-dark.png",
@@ -344,6 +359,24 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             Route::Schedule,
             ThemePreference::Light,
         ),
+        CaptureScenario {
+            schedule_view_mode: Some(ScheduleViewMode::WeeklyCompact),
+            ..make(
+                "schedule-weekly-dark.png",
+                FixtureStage::Populated,
+                Route::Schedule,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            schedule_view_mode: Some(ScheduleViewMode::WeeklyCompact),
+            ..make(
+                "schedule-weekly-light.png",
+                FixtureStage::Populated,
+                Route::Schedule,
+                ThemePreference::Light,
+            )
+        },
         CaptureScenario {
             discover_tab: Some(DiscoverTab::Featured),
             ..make(
@@ -393,6 +426,15 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             Route::Detail(watch_subject_id),
             ThemePreference::Light,
         ),
+        CaptureScenario {
+            watch_side_tab: Some(WatchSideTab::Info),
+            ..make(
+                "detail-info-dark.png",
+                FixtureStage::Populated,
+                Route::Detail(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
         // 4. Watch views (Playing simulated video frame, hover delta, Grid, Sources, Overlay, PiP)
         CaptureScenario {
             episode_mode: Some(EpisodeDisplayMode::List),
@@ -484,6 +526,30 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
+            viewport_mode: Some(WatchViewportMode::Normal),
+            watch_overlay: Some(WatchOverlayPanel::Enhancement),
+            watch_playing: true,
+            watch_hovered: true,
+            ..make(
+                "watch-settings-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            viewport_mode: Some(WatchViewportMode::Normal),
+            watch_playing: true,
+            watch_hovered: true,
+            logical_size: hd_16x9_size,
+            ..make(
+                "watch-16x9-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
             viewport_mode: Some(WatchViewportMode::PageFullscreen),
             watch_playing: true,
             watch_hovered: true,
@@ -535,6 +601,16 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 FixtureStage::Populated,
                 Route::Cache,
                 ThemePreference::Light,
+            )
+        },
+        CaptureScenario {
+            download_filter: Some(DownloadFilter::All),
+            logical_size: narrow_size,
+            ..make(
+                "cache-narrow-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
             )
         },
         CaptureScenario {
@@ -664,6 +740,13 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 })?;
             }
         }
+        if matches!(scenario.route, Route::Schedule) {
+            shell.apply_action(AppAction::SetScheduleViewMode(
+                scenario
+                    .schedule_view_mode
+                    .unwrap_or(ScheduleViewMode::DailyGrid),
+            ))?;
+        }
         if let Some(mode) = scenario.tracking_view_mode {
             shell.apply_action(AppAction::SetTrackingViewMode(mode))?;
         }
@@ -678,6 +761,9 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             scenario.logical_size.height as f32,
         ));
         shell.apply_action(AppAction::Navigate(scenario.route))?;
+        if matches!(scenario.route, Route::Detail(_)) && scenario.watch_side_tab.is_none() {
+            shell.apply_action(AppAction::SelectWatchSideTab(WatchSideTab::Episodes))?;
+        }
         if let Some(side_tab) = scenario.watch_side_tab {
             shell.apply_action(AppAction::SelectWatchSideTab(side_tab))?;
             if side_tab == WatchSideTab::Sources {
@@ -873,6 +959,36 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
         }
     }
 
+    // 1b. Ensure Weekly Schedule has populated entries built from hydrated subjects if empty.
+    if app.catalog.schedule.is_empty() && !app.catalog.subjects.is_empty() {
+        let times = ["21:30", "22:00", "23:00", "23:30", "00:00", "01:05"];
+        let mut cursor = 0usize;
+        app.catalog.schedule = AirDay::all()
+            .into_iter()
+            .enumerate()
+            .map(|(day_idx, day)| {
+                let per_day = if day_idx == 0 { 4 } else { 2 };
+                let mut items = Vec::with_capacity(per_day);
+                for slot in 0..per_day {
+                    let sub = &app.catalog.subjects[cursor % app.catalog.subjects.len()];
+                    cursor += 1;
+                    items.push(ScheduleEntry {
+                        subject_id: sub.id,
+                        title: sub.name.clone(),
+                        title_cn: sub.display_title().to_owned(),
+                        poster_url: sub.cover_url().to_owned(),
+                        air_time: times[(day_idx + slot) % times.len()].to_owned(),
+                        latest_episode: (sub.watched_episodes + 1).max(1),
+                        score: sub.score,
+                        has_source: true,
+                        best_fansub: Some("LoliHouse".to_owned()),
+                    });
+                }
+                ScheduleDay { day, items }
+            })
+            .collect();
+    }
+
     // 2. Populate Cache download tasks + 1 RSS auto-follow rule.
     if app.catalog.downloads.is_empty() {
         app.catalog.downloads = demo.downloads;
@@ -1023,6 +1139,8 @@ fn assert_scenario_invariants(
         }
     }
 
+    let viewport_w = scenario.logical_size.width as f32;
+    let viewport_h = scenario.logical_size.height as f32;
     let nodes = world.extract_document(doc_id);
     for node in &nodes {
         let Some(lb) = world.layout_box(node.id) else {
@@ -1035,22 +1153,37 @@ fn assert_scenario_invariants(
             )
             .into());
         }
-        if matches!(scenario.route, Route::Cache)
-            && let NodeKind::Element { tag } = &*node.kind
-        {
-            if tag == "toolbar" && lb.height > 64.0 {
+        if let NodeKind::Element { tag } = &*node.kind {
+            if matches!(tag.as_str(), "button" | "icon-button" | "text-input")
+                && lb.width > 0.0
+                && lb.height > 0.0
+                && lb.x >= 0.0
+                && lb.x < viewport_w
+                && lb.y >= 0.0
+                && lb.y < viewport_h
+                && lb.x + lb.width > viewport_w + 2.0
+            {
                 return Err(format!(
-                    "{}: Toolbar stretched vertically ({:.1}px > 64px)",
-                    scenario.filename, lb.height
+                    "{}: interactive <{tag}> clipped beyond viewport right edge ({:.1} + {:.1} > {:.1})",
+                    scenario.filename, lb.x, lb.width, viewport_w
                 )
                 .into());
             }
-            if tag == "status-bar" && lb.height > 44.0 {
-                return Err(format!(
-                    "{}: StatusBar stretched vertically ({:.1}px > 44px)",
-                    scenario.filename, lb.height
-                )
-                .into());
+            if matches!(scenario.route, Route::Cache) {
+                if tag == "toolbar" && lb.height > 64.0 {
+                    return Err(format!(
+                        "{}: Toolbar stretched vertically ({:.1}px > 64px)",
+                        scenario.filename, lb.height
+                    )
+                    .into());
+                }
+                if tag == "status-bar" && lb.height > 44.0 {
+                    return Err(format!(
+                        "{}: StatusBar stretched vertically ({:.1}px > 44px)",
+                        scenario.filename, lb.height
+                    )
+                    .into());
+                }
             }
         }
     }
@@ -1062,6 +1195,13 @@ fn assert_scenario_invariants(
     {
         if stage.width <= 200.0 || stage.height <= 100.0 {
             return Err(format!("{}: watch stage collapsed: {stage:?}", scenario.filename).into());
+        }
+        if stage.y < 34.0 {
+            return Err(format!(
+                "{}: watch stage overlaps top titlebar (y = {:.1} < 34.0)",
+                scenario.filename, stage.y
+            )
+            .into());
         }
         let ratio = stage.width / stage.height;
         if (ratio - (16.0 / 9.0)).abs() >= 0.02 {

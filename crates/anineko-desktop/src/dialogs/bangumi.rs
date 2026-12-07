@@ -292,6 +292,20 @@ pub(crate) fn build_bangumi_dialog_body(
                 view::widget(muted_text(
                     "App Secret 仅用于本次令牌交换，关闭窗口即刻从内存清除，绝不写入 settings.json。",
                 )),
+                view::widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingRole::Buttons)
+                        .with_layout(|l| {
+                            l.padding_top = Some(LengthSpec::Px(4.0));
+                            l.align_items = AlignSpec::Center;
+                        }),
+                )
+                .children((view::widget(
+                    secondary_button("打开 Bangumi 开发者平台", ControlSize::Small).icon(LINK_ICON),
+                )
+                .on_cx::<Activate>(|_, _, cx| {
+                    cx.dispatch_program_all(UiMsg::OpenExternalUrl("https://bgm.tv/dev/app".into()));
+                }),)),
             ));
 
             let id_input = text_input()

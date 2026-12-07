@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, DISCOVER_GENRES, DiscoverQuarter, DiscoverSeasonYear, DiscoverSort,
-    DiscoverTab, Route, current_year_and_quarter_utc,
+    DiscoverTab, current_year_and_quarter_utc,
 };
 use anineko_core::BangumiSubject;
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{self, IntoView, callout, empty_state, heading_row, signal};
+use nana_ui::runtime::view::{self, IntoView, callout, empty_state, heading_row};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, StatusBadge, StatusTone, TextInput, WhiteSpaceSpec,
+    ScrollView, SemanticColorRole, Stack, StatusBadge, StatusTone, WhiteSpaceSpec,
 };
 use nana_ui::theme::SpacingStep;
 
@@ -22,8 +22,8 @@ use crate::capsule::{
 };
 use crate::design::{
     ALERT_TRIANGLE_ICON, CALENDAR_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, DISCOVER_ICON,
-    FILTER_ICON, PLAY_ICON, REFRESH_ICON, SEARCH_ICON, SPARKLES_ICON, apply_badge_dark_scrim_style,
-    ghost_button, media_primary_button, media_secondary_button, muted_text, primary_button,
+    FILTER_ICON, PLAY_ICON, REFRESH_ICON, SPARKLES_ICON, apply_badge_dark_scrim_style,
+    ghost_button, media_primary_button, media_secondary_button, muted_text, page_header,
     secondary_button, section_title,
 };
 use crate::views::tracking::placeholder_poster_tile;
@@ -87,30 +87,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let count = app.catalog.subjects.len();
     let show_source_pill =
         app.bangumi_hydrating || app.has_pending_discover_queries() || count == 0;
-    let search_sig = signal(app.discover_search_query.clone());
-    let mut search_input = TextInput::new("")
-        .placeholder("搜索 Bangumi 番剧关键词…")
-        .size(ControlSize::Small);
-    Arc::make_mut(&mut search_input.style.layout).width = Some(LengthSpec::Px(220.0));
-    let search_bar = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| l.align_items = AlignSpec::Center),
-    )
-    .children((
-        view::widget(search_input).model(search_sig),
-        view::widget(primary_button("搜索", ControlSize::Small).icon(SEARCH_ICON))
-            .on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::SearchBangumi(search_sig.get()));
-            }),
-    ));
-
-    let schedule_btn =
-        view::widget(secondary_button("放送日历 →", ControlSize::Small).icon(CALENDAR_ICON))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Schedule)));
-
-    let mut right_items: Vec<view::AnyView> = vec![search_bar.into_any(), schedule_btn.into_any()];
-    if show_source_pill {
+    let status_badge = show_source_pill.then(|| {
         let (source_hint, tone) = if app.bangumi_hydrating || app.has_pending_discover_queries() {
             (format!("Bangumi 同步中… · {count} 部"), StatusTone::Info)
         } else {
@@ -119,29 +96,21 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                 StatusTone::Neutral,
             )
         };
-        let mut status_badge = StatusBadge::new(source_hint, tone);
-        Arc::make_mut(&mut status_badge.style.layout).flex_shrink = Some(0.0);
-        right_items.push(view::widget(status_badge).into_any());
-    }
+        let mut badge = StatusBadge::new(source_hint, tone);
+        Arc::make_mut(&mut badge.style.layout).flex_shrink = Some(0.0);
+        view::widget(badge).into_any()
+    });
 
-    let right_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children(right_items);
-
-    let top_bar = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Lg)
+    let fixed_header = view::widget(
+        Stack::column(0.0)
+            .padding_step(SpacingStep::Page, SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
+                l.align_items = AlignSpec::Stretch;
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((sub_tabs, right_group))
-    .into_any();
+    .children((page_header("找番", status_badge, sub_tabs),));
 
     let cols = poster_cols_for_width(content_width);
     let active_error = match app.discover_tab {
@@ -172,20 +141,18 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
                 view::widget(secondary_button("重试封面", ControlSize::Small))
                     .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryFailedCovers)),
-                view::widget(primary_button("重新请求", ControlSize::Small).icon(REFRESH_ICON))
+                view::widget(secondary_button("重新请求", ControlSize::Small).icon(REFRESH_ICON))
                     .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryDiscoverQuery)),
             )),
         ))
         .into_any()
     });
     let root_content = match app.discover_tab {
-        DiscoverTab::Featured => build_featured_view(app, top_bar, error_banner, cols),
+        DiscoverTab::Featured => build_featured_view(app, error_banner, cols),
         DiscoverTab::Seasonal => {
-            build_subpage_scroll_body(top_bar, error_banner, build_seasonal_view(app, cols))
+            build_subpage_scroll_body(error_banner, build_seasonal_view(app, cols))
         }
-        DiscoverTab::Index => {
-            build_subpage_scroll_body(top_bar, error_banner, build_index_view(app, cols))
-        }
+        DiscoverTab::Index => build_subpage_scroll_body(error_banner, build_index_view(app, cols)),
     };
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("找番内容");
@@ -198,20 +165,34 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         l.min_height = Some(LengthSpec::Px(0.0));
     }
 
-    view::widget(scroll).children((root_content,)).into_any()
+    view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .height(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Stretch;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.min_height = Some(LengthSpec::Px(0.0));
+            }),
+    )
+    .children((
+        titlebar_clearance(),
+        fixed_header,
+        view::widget(scroll).children((root_content,)),
+    ))
+    .into_any()
 }
 
 fn build_subpage_scroll_body(
-    top_bar: view::AnyView,
     error_banner: Option<view::AnyView>,
     content: view::AnyView,
 ) -> view::AnyView {
-    let mut col_children = vec![top_bar];
+    let mut col_children = Vec::new();
     if let Some(banner) = error_banner {
         col_children.push(banner);
     }
     col_children.push(content);
-    let padded = view::widget(
+    view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xl)
             .padding_step(SpacingStep::Page, SpacingStep::Sm)
@@ -223,13 +204,6 @@ fn build_subpage_scroll_body(
             }),
     )
     .children(col_children)
-    .into_any();
-
-    view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Stretch;
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
-    .children((titlebar_clearance(), padded))
     .into_any()
 }
 
@@ -239,7 +213,6 @@ fn build_subpage_scroll_body(
 
 fn build_featured_view(
     app: &AninekoApp,
-    top_bar: view::AnyView,
     error_banner: Option<view::AnyView>,
     cols: usize,
 ) -> view::AnyView {
@@ -254,7 +227,10 @@ fn build_featured_view(
     let shelf_genre = build_featured_genre_shelf(app, cols, &trending);
     let shelf_top_ranked = build_featured_top_ranked_shelf(app, cols);
 
-    let mut shelf_children = vec![top_bar];
+    let mut shelf_children = Vec::new();
+    if let Some(hero) = spotlight {
+        shelf_children.push(hero);
+    }
     if let Some(banner) = error_banner {
         shelf_children.push(banner);
     }
@@ -265,7 +241,7 @@ fn build_featured_view(
         shelf_top_ranked,
     ]);
 
-    let shelves = view::widget(
+    view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xxxl)
             .padding_step(SpacingStep::Page, SpacingStep::Sm)
@@ -277,26 +253,6 @@ fn build_featured_view(
             }),
     )
     .children(shelf_children)
-    .into_any();
-
-    let mut root_children: Vec<view::AnyView> = Vec::new();
-    if let Some(hero) = spotlight {
-        root_children.push(hero);
-    } else {
-        root_children.push(titlebar_clearance());
-    }
-    root_children.push(shelves);
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children(root_children)
     .into_any()
 }
 
@@ -383,11 +339,12 @@ fn build_discover_spotlight_hero(
         subject,
         "精选聚光灯",
         rank_meta,
-        380.0,
+        340.0,
         vec![detail_cta.into_any(), play_cta.into_any()],
         None,
         footer,
         true,
+        false,
     ))
 }
 

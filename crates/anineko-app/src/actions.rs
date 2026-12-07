@@ -28,6 +28,8 @@ pub enum AppAction {
     SetHeroCarouselIndex(usize),
     SetDiscoverHeroIndex(usize),
     SetScheduleWatchingOnly(bool),
+    SetScheduleSelectedDay(AirDay),
+    SetScheduleViewMode(ScheduleViewMode),
 
     // 找番 (Discover: Featured / Seasonal / Index)
     SetDiscoverTab(DiscoverTab),
@@ -131,6 +133,7 @@ pub enum AppAction {
     },
 
     // 缓存 (Pro PC Download Manager & Local Media Library)
+    SetCacheSection(CacheViewSection),
     SelectDownload(DownloadId),
     SetDownloadFilter(DownloadFilter),
     SetDownloadSearch(String),
@@ -335,6 +338,7 @@ pub enum AppAction {
     SetWatchSourceSubtitleFilter(Option<String>),
     SetWatchSourceFansubFilter(Option<String>),
     ClearWatchSourceFilters,
+    ToggleWatchSourceFilters,
     SetPreferredFansubGroups(String),
     SetPreferredSubtitleLangs(String),
 

@@ -19,19 +19,20 @@ use anineko_core::{
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, progress};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ContentFit, ControlSize, IconButton, JustifySpec, LengthSpec,
+    Activate, AlignSpec, ContentFit, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec,
     OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
-    SemanticColorRole, Skeleton, Stack, Thumbnail,
+    SemanticColorRole, Skeleton, Stack, Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_card};
 use crate::design::{
     ADJUSTMENTS_ICON, CALENDAR_ICON, CHECK_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, CLOCK_ICON,
-    CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, TRASH_ICON,
-    apply_badge_dark_scrim_style, apply_media_progress_track_style, ghost_button,
-    media_primary_button, media_secondary_button, meta_text, muted_text, overlay_hit_button,
-    poster_bottom_scrim, primary_button, secondary_button, section_header, styled_text,
+    CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON,
+    SPARKLES_ICON, TRASH_ICON, apply_badge_dark_scrim_style, apply_media_progress_track_style,
+    ghost_button, media_primary_button, media_secondary_button, meta_text, muted_text,
+    on_media_text, overlay_hit_button, poster_bottom_scrim, primary_button, secondary_button,
+    section_header, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::{
@@ -42,21 +43,18 @@ use crate::views::{
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let heroes = app.home_hero_subjects();
-    let hero_visible = app
-        .settings
-        .home_sections
-        .iter()
-        .any(|s| s.kind == HomeSectionKind::Hero && s.visible);
+    let first_visible = app.settings.home_sections.iter().find(|s| s.visible);
+    let hero_is_top =
+        first_visible.is_some_and(|s| s.kind == HomeSectionKind::Hero) && !heroes.is_empty();
 
     let mut top_hero: Option<view::AnyView> = None;
     let mut section_views: Vec<view::AnyView> = Vec::new();
 
-    if !hero_visible || heroes.is_empty() {
+    if !hero_is_top {
         section_views.push(build_compact_dashboard_header(app));
-    }
-
-    if let Some(onboarding) = build_onboarding_welcome_card(app) {
-        section_views.push(onboarding);
+        if let Some(onboarding) = build_onboarding_strip(app) {
+            section_views.push(onboarding);
+        }
     }
 
     for sec in &app.settings.home_sections {
@@ -66,10 +64,13 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         match sec.kind {
             HomeSectionKind::Hero => {
                 if !heroes.is_empty() {
-                    if top_hero.is_none() && section_views.is_empty() {
-                        top_hero = Some(build_hero_section(app, &heroes));
+                    if hero_is_top && top_hero.is_none() {
+                        top_hero = Some(build_hero_section(app, &heroes, true));
+                        if let Some(onboarding) = build_onboarding_strip(app) {
+                            section_views.push(onboarding);
+                        }
                     } else {
-                        section_views.push(build_hero_section(app, &heroes));
+                        section_views.push(build_hero_section(app, &heroes, false));
                     }
                 }
             }
@@ -79,7 +80,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                 }
             }
             HomeSectionKind::TrackingGrid => {
-                section_views.push(build_tracking_grid_section(app, content_width));
+                section_views.push(build_tracking_grid_section(app, content_width, hero_is_top));
             }
             HomeSectionKind::TodaySchedule => {
                 if let Some(v) = build_today_schedule_section(app, content_width) {
@@ -192,8 +193,8 @@ fn build_compact_dashboard_header(app: &AninekoApp) -> view::AnyView {
     )
 }
 
-fn build_onboarding_welcome_card(app: &AninekoApp) -> Option<view::AnyView> {
-    if app.settings.onboarding_completed {
+fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
+    if app.settings.onboarding_completed || app.bangumi_session_checking {
         return None;
     }
 
@@ -201,162 +202,159 @@ fn build_onboarding_welcome_card(app: &AninekoApp) -> Option<view::AnyView> {
     let bangumi_done = app.settings.bangumi.connected;
     let engine_done = app.player_runtime_info.available || app.enabled_online_source_count() > 0;
 
-    let step_card = |num: &str,
-                     title: &str,
-                     desc: &str,
-                     done: bool,
-                     cta: &str,
-                     action: AppAction|
-     -> view::AnyView {
-        let badge_stack = Stack::row(0.0)
-            .width(LengthSpec::Px(24.0))
-            .height(LengthSpec::Px(24.0))
-            .radius(RadiusTier::Full)
-            .surface(if done {
-                SemanticColorRole::Success
-            } else {
-                SemanticColorRole::Selected
-            })
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::Center;
-                l.flex_shrink = Some(0.0);
-            });
-
-        let badge: view::AnyView = if done {
-            view::widget(badge_stack)
-                .children((view::widget(
-                    nana_ui::runtime::IconGlyph::new(CHECK_ICON)
-                        .size(14.0)
-                        .style(nana_ui::runtime::NodeStyle {
-                            foreground: Some(SemanticColorRole::AccentOnSoft),
-                            ..Default::default()
-                        }),
-                ),))
-                .into_any()
-        } else {
-            view::widget(badge_stack)
-                .children((view::widget(styled_text(
-                    num,
-                    TypeRole::Meta,
-                    TextWeight::Bold,
-                    Some(SemanticColorRole::AccentOnSoft),
-                    Some(1),
-                )),))
-                .into_any()
-        };
-
-        let btn = if done {
-            view::widget(secondary_button("已完成", ControlSize::Small))
-                .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
-        } else {
-            view::widget(primary_button(cta, ControlSize::Small))
-                .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
-        };
-
-        view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Sm)
-                .padding_step(SpacingStep::Md, SpacingStep::Md)
-                .radius(RadiusTier::Md)
-                .surface(SemanticColorRole::Surface)
+    let step_pill = |num: &str, label: &str, done: bool, action: AppAction| -> view::AnyView {
+        let dot = view::widget(
+            Stack::row(0.0)
+                .width(LengthSpec::Px(18.0))
+                .height(LengthSpec::Px(18.0))
+                .radius(RadiusTier::Full)
+                .surface(if done {
+                    SemanticColorRole::Success
+                } else {
+                    SemanticColorRole::Selected
+                })
                 .with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.flex_basis = Some(LengthSpec::Px(0.0));
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::Center;
+                    l.flex_shrink = Some(0.0);
+                    l.pointer_events = Some(PointerEventsSpec::None);
                 }),
         )
-        .children((
-            view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-            }))
-            .children((
-                badge,
-                view::widget(styled_text(
-                    title,
-                    TypeRole::Body,
-                    TextWeight::Semibold,
-                    None,
-                    Some(1),
-                )),
-            )),
-            view::widget(muted_text(desc)),
-            btn,
-        ))
+        .children((if done {
+            view::widget(
+                nana_ui::runtime::IconGlyph::new(CHECK_ICON)
+                    .size(11.0)
+                    .style(nana_ui::runtime::NodeStyle {
+                        foreground: Some(SemanticColorRole::OnMedia),
+                        ..Default::default()
+                    }),
+            )
+            .into_any()
+        } else {
+            view::widget(styled_text(
+                num,
+                TypeRole::Meta,
+                TextWeight::Bold,
+                Some(SemanticColorRole::AccentOnSoft),
+                Some(1),
+            ))
+            .into_any()
+        },));
+
+        let mut btn = secondary_button(label, ControlSize::Small);
+        Arc::make_mut(&mut btn.style.layout).flex_shrink = Some(0.0);
+        let btn_view = view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
+            send_action(cx, action.clone());
+        });
+
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.flex_shrink = Some(0.0);
+        }))
+        .children((dot, btn_view))
         .into_any()
     };
 
-    let s1 = step_card(
-        "1",
-        "添加本地番剧目录",
-        "扫描电脑上的番剧文件夹，建立只读索引即可离线播放",
-        dir_done,
-        "选择文件夹",
-        AppAction::OpenAddLibraryDialog,
-    );
-    let s2 = step_card(
-        "2",
-        "登录 Bangumi 同步",
-        "可选登录 Bangumi 账号，多端同步追番列表与观看进度",
-        bangumi_done,
-        "连接账号",
-        AppAction::OpenBangumiAccountDialog,
-    );
-    let s3 = step_card(
-        "3",
-        "确认播放内核与源",
-        "查看播放引擎状态，按需添加或订阅在线追番数据源",
-        engine_done,
-        "前往设置",
-        AppAction::Navigate(Route::Settings),
-    );
-
-    let header = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
+    let lead_icon = view::widget(
+        nana_ui::runtime::IconGlyph::new(SPARKLES_ICON)
+            .size(18.0)
+            .style(nana_ui::runtime::NodeStyle {
+                foreground: Some(SemanticColorRole::Accent),
+                ..Default::default()
             }),
-    )
+    );
+    let mut lead_title = styled_text(
+        "快速上手",
+        TypeRole::Body,
+        TextWeight::Semibold,
+        None,
+        Some(1),
+    );
+    Arc::make_mut(&mut lead_title.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+
+    let lead_cluster = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((lead_icon, view::widget(lead_title)));
+
+    let left_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_wrap = FlexWrap::Wrap;
+        l.row_gap = Some(LengthSpec::Px(8.0));
+        l.flex_grow = Some(1.0);
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
     .children((
-        view::widget(Stack::column(0.0).gap_step(SpacingStep::Xxs)).children((
-            view::widget(styled_text(
-                "欢迎使用 Anineko · 快速上手指南",
-                TypeRole::Section,
-                TextWeight::Semibold,
-                None,
-                Some(1),
-            )),
-            view::widget(muted_text(
-                "三步完成初始化配置，所有步骤均可跳过并在设置中随时修改",
-            )),
-        )),
-        view::widget(ghost_button("暂不显示", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::DismissOnboarding);
-        }),
+        lead_cluster,
+        step_pill(
+            "1",
+            if dir_done {
+                "本地目录已添加"
+            } else {
+                "添加本地目录"
+            },
+            dir_done,
+            AppAction::OpenAddLibraryDialog,
+        ),
+        step_pill(
+            "2",
+            if bangumi_done {
+                "Bangumi 已连接"
+            } else {
+                "登录 Bangumi"
+            },
+            bangumi_done,
+            AppAction::OpenBangumiAccountDialog,
+        ),
+        step_pill(
+            "3",
+            if engine_done {
+                "播放与源已就绪"
+            } else {
+                "检查播放内核与源"
+            },
+            engine_done,
+            AppAction::Navigate(Route::Settings),
+        ),
     ));
 
-    let steps_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-            }),
-    )
-    .children((s1, s2, s3));
+    let mut dismiss_btn = ghost_button("暂不显示", ControlSize::Small).icon(CLOSE_ICON);
+    {
+        let l = Arc::make_mut(&mut dismiss_btn.style.layout);
+        l.flex_shrink = Some(0.0);
+        l.white_space = WhiteSpaceSpec::Nowrap;
+    }
 
     Some(
-        view::widget(surface_card(SpacingStep::Lg))
-            .children((header, steps_row))
-            .into_any(),
+        view::widget(
+            Stack::row(0.0)
+                .gap_step(SpacingStep::Md)
+                .padding_step(SpacingStep::Md, SpacingStep::Sm)
+                .width(LengthSpec::Fill)
+                .radius(RadiusTier::Md)
+                .surface(SemanticColorRole::Subtle)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Center;
+                    l.justify_content = JustifySpec::SpaceBetween;
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }),
+        )
+        .children((
+            left_group,
+            view::widget(dismiss_btn).on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, AppAction::DismissOnboarding);
+            }),
+        ))
+        .into_any(),
     )
 }
 
-fn build_hero_section(app: &AninekoApp, heroes: &[&BangumiSubject]) -> view::AnyView {
+fn build_hero_section(
+    app: &AninekoApp,
+    heroes: &[&BangumiSubject],
+    full_bleed: bool,
+) -> view::AnyView {
     if heroes.is_empty() {
         return build_compact_dashboard_header(app);
     }
@@ -393,35 +391,6 @@ fn build_hero_section(app: &AninekoApp, heroes: &[&BangumiSubject]) -> view::Any
         .on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::OpenAnimeDetail(subject_id));
         });
-
-    let mut top_right_items = Vec::new();
-    if app.settings.bangumi.connected {
-        let sync_label = if app.bangumi_sync_busy {
-            "同步中…"
-        } else {
-            "同步"
-        };
-        top_right_items.push(
-            view::widget(media_secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::SyncBangumiCollections);
-                })
-                .into_any(),
-        );
-    }
-    top_right_items.push(
-        view::widget(media_secondary_button("首页布局", ControlSize::Small).icon(ADJUSTMENTS_ICON))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenHomeLayoutDialog);
-            })
-            .into_any(),
-    );
-    let top_right = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children(top_right_items)
-    .into_any();
 
     let footer = (len > 1).then(|| {
         let prev_idx = (idx + len - 1) % len;
@@ -470,11 +439,12 @@ fn build_hero_section(app: &AninekoApp, heroes: &[&BangumiSubject]) -> view::Any
         subject,
         eyebrow,
         extra_meta,
-        400.0,
+        if full_bleed { 350.0 } else { 330.0 },
         vec![play_cta.into_any(), detail_cta.into_any()],
-        Some(top_right),
+        None,
         footer,
-        false,
+        true,
+        full_bleed,
     )
 }
 
@@ -610,6 +580,27 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
         },
     );
 
+    let mut ep_pill_txt = on_media_text(
+        format!("第 {} 话", format_ep(item.episode_number)),
+        TypeRole::Meta,
+        TextWeight::Bold,
+        Some(1),
+    );
+    Arc::make_mut(&mut ep_pill_txt.style.layout).white_space = WhiteSpaceSpec::Nowrap;
+    let ep_pill = view::widget(
+        Stack::row(0.0)
+            .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+            .radius(RadiusTier::Full)
+            .with_layout(|l| {
+                l.position = PositionSpec::Absolute;
+                l.offset_left = Some(LengthSpec::Px(10.0));
+                l.offset_top = Some(LengthSpec::Px(10.0));
+                l.pointer_events = Some(PointerEventsSpec::None);
+                apply_badge_dark_scrim_style(l);
+            }),
+    )
+    .children((view::widget(ep_pill_txt),));
+
     let art = view::widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
@@ -625,6 +616,7 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     .children((
         view::widget(bd),
         poster_bottom_scrim(),
+        ep_pill,
         progress_track,
         view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
             if let Some(path) = local_path.as_ref().filter(|p| !p.trim().is_empty())
@@ -716,7 +708,11 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     .into_any()
 }
 
-fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::AnyView {
+fn build_tracking_grid_section(
+    app: &AninekoApp,
+    content_width: f32,
+    hero_is_top: bool,
+) -> view::AnyView {
     let collection_counts = app.collection_counts();
     let mut tabs: Vec<CapsuleTabItem> = CollectionStatus::all()
         .into_iter()
@@ -776,27 +772,58 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         },
     ]);
 
-    let right_controls = if app.tracking_show_history {
+    let mut right_items: Vec<view::AnyView> = Vec::new();
+    if app.tracking_show_history {
         if !app.watch_history.is_empty() {
-            view::widget(secondary_button("清空历史", ControlSize::Small).icon(TRASH_ICON))
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::ClearWatchHistory);
-                })
-                .into_any()
-        } else {
-            view::widget(Stack::row(0.0)).into_any()
+            right_items.push(
+                view::widget(secondary_button("清空历史", ControlSize::Small).icon(TRASH_ICON))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::ClearWatchHistory);
+                    })
+                    .into_any(),
+            );
         }
     } else {
-        mode_capsule
-    };
+        right_items.push(mode_capsule);
+    }
+    if hero_is_top {
+        if app.settings.bangumi.connected {
+            let sync_label = if app.bangumi_sync_busy {
+                "同步中…"
+            } else {
+                "同步"
+            };
+            right_items.push(
+                view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AppAction::SyncBangumiCollections);
+                    })
+                    .into_any(),
+            );
+        }
+        right_items.push(
+            view::widget(secondary_button("首页布局", ControlSize::Small).icon(ADJUSTMENTS_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::OpenHomeLayoutDialog);
+                })
+                .into_any(),
+        );
+    }
+    let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
+    .children(right_items);
 
     let bar = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Lg)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
+                l.flex_wrap = FlexWrap::Wrap;
+                l.row_gap = Some(LengthSpec::Px(8.0));
                 l.flex_shrink = Some(0.0);
             }),
     )

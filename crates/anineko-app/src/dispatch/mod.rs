@@ -217,6 +217,12 @@ impl AninekoApp {
             AppAction::SetScheduleWatchingOnly(only) => {
                 self.schedule_watching_only = only;
             }
+            AppAction::SetScheduleSelectedDay(day) => {
+                self.schedule_selected_day = day;
+            }
+            AppAction::SetScheduleViewMode(mode) => {
+                self.schedule_view_mode = mode;
+            }
             AppAction::SetDiscoverTab(tab) => {
                 self.discover_tab = tab;
                 match tab {
@@ -1062,6 +1068,19 @@ impl AninekoApp {
                     }
                 }
             }
+            AppAction::SetCacheSection(section) => {
+                self.cache_section = section;
+                match section {
+                    CacheViewSection::Tasks => {
+                        if self.download_filter == DownloadFilter::RssSubscriptions {
+                            self.download_filter = DownloadFilter::All;
+                        }
+                    }
+                    CacheViewSection::RssSubscriptions => {
+                        self.download_filter = DownloadFilter::RssSubscriptions;
+                    }
+                }
+            }
             AppAction::SelectDownload(id) => {
                 if self.catalog.downloads.iter().any(|d| d.id == id) {
                     self.selected_download_id = Some(id);
@@ -1073,20 +1092,24 @@ impl AninekoApp {
                     self.library_filter = LocalLibraryFilter::Cached;
                     return;
                 }
+                if filter == DownloadFilter::RssSubscriptions {
+                    self.cache_section = CacheViewSection::RssSubscriptions;
+                    self.download_filter = filter;
+                    return;
+                }
+                self.cache_section = CacheViewSection::Tasks;
                 self.download_filter = filter;
-                if filter != DownloadFilter::ArchivedLibrary {
-                    let visible_ids: Vec<DownloadId> = self
-                        .filtered_downloads()
-                        .into_iter()
-                        .map(|t| t.id.clone())
-                        .collect();
-                    if let Some(selected) = &self.selected_download_id {
-                        if !visible_ids.contains(selected) {
-                            self.selected_download_id = visible_ids.into_iter().next();
-                        }
-                    } else {
+                let visible_ids: Vec<DownloadId> = self
+                    .filtered_downloads()
+                    .into_iter()
+                    .map(|t| t.id.clone())
+                    .collect();
+                if let Some(selected) = &self.selected_download_id {
+                    if !visible_ids.contains(selected) {
                         self.selected_download_id = visible_ids.into_iter().next();
                     }
+                } else {
+                    self.selected_download_id = visible_ids.into_iter().next();
                 }
             }
             AppAction::SetDownloadSearch(query) => {
@@ -2812,6 +2835,9 @@ impl AninekoApp {
                 self.watch_source_subtitle_filter = None;
                 self.watch_source_fansub_filter = None;
             }
+            AppAction::ToggleWatchSourceFilters => {
+                self.watch_sources_filters_open = !self.watch_sources_filters_open;
+            }
             AppAction::SetPreferredFansubGroups(raw) => {
                 self.settings.preferred_fansub_groups = parse_comma_list(&raw);
                 self.services.on_source_preferences_changed(&self.settings);
@@ -2928,6 +2954,7 @@ impl AninekoApp {
             matches!(r.kind, RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id)
         }) {
             let name = existing.name.clone();
+            self.cache_section = CacheViewSection::RssSubscriptions;
             self.download_filter = DownloadFilter::RssSubscriptions;
             self.push_toast(
                 format!("已开启「{name}」RSS 自动追新"),

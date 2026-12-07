@@ -429,13 +429,14 @@ pub(crate) fn air_date_bounds_for_filter(
     }
 }
 
-/// Right 2-tab panel on the unified Watch page (`Route::Watch`).
+/// Right 2-tab panel on the unified Watch page (`Route::Watch`) and 3-tab panel on `Route::Detail`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchSideTab {
     #[default]
     Episodes,
     Sources,
+    Info,
 }
 
 impl WatchSideTab {
@@ -445,10 +446,59 @@ impl WatchSideTab {
     }
 
     #[must_use]
+    pub const fn detail_tabs() -> [Self; 3] {
+        [Self::Episodes, Self::Sources, Self::Info]
+    }
+
+    #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::Episodes => "选集",
             Self::Sources => "数据源",
+            Self::Info => "简介与评价",
+        }
+    }
+}
+
+/// Presentation mode on `Route::Schedule` (放送日历).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleViewMode {
+    #[default]
+    DailyGrid,
+    WeeklyCompact,
+}
+
+impl ScheduleViewMode {
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::DailyGrid => "按日卡片",
+            Self::WeeklyCompact => "7日简表",
+        }
+    }
+}
+
+/// Top-level section switcher inside `Route::Cache` (缓存与下载).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheViewSection {
+    #[default]
+    Tasks,
+    RssSubscriptions,
+}
+
+impl CacheViewSection {
+    #[must_use]
+    pub const fn all() -> [Self; 2] {
+        [Self::Tasks, Self::RssSubscriptions]
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Tasks => "下载任务",
+            Self::RssSubscriptions => "RSS 追新",
         }
     }
 }
@@ -681,6 +731,18 @@ impl DownloadFilter {
             Self::Completed,
             Self::Paused,
             Self::RssSubscriptions,
+        ]
+    }
+
+    #[must_use]
+    pub const fn task_filters() -> [Self; 6] {
+        [
+            Self::All,
+            Self::Downloading,
+            Self::Seeding,
+            Self::StreamCache,
+            Self::Completed,
+            Self::Paused,
         ]
     }
 

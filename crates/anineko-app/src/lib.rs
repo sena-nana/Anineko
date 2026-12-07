@@ -48,15 +48,15 @@ pub use services::{
 };
 pub use state::{AninekoApp, AppState};
 pub use types::{
-    BangumiAuthMethod, BangumiHydrationPayload, CommandEntry, CommandKind, ContinueWatchingItem,
-    DISCOVER_GENRES, DeleteConfirmTarget, DetailEpisodeMode, DiscoverQuarter, DiscoverSeasonYear,
-    DiscoverSort, DiscoverTab, DownloadFilter, DownloadInspectorTab, EnhancementTelemetry,
-    EpisodeDisplayMode, LibraryKpiSummary, LocalBangumiMergeSummary, LocalLibrarySort, NavRoute,
-    NewDownloadDraft, PLAYBACK_SPEED_PRESETS, PlaybackSession, PlaybackViewState, Route,
-    SYNTHETIC_LOCAL_SUBJECT_ID_BASE, SettingsSection, SourceDialogTab, SubjectId, TickChanges,
-    ToastMessage, ToastSeverity, TrackingViewMode, WatchOverlayPanel, WatchSideTab,
-    WatchSourceProtocolFilter, WatchViewportMode, current_year_and_quarter_utc,
-    fetch_bangumi_hydration, is_synthetic_local_subject_id,
+    BangumiAuthMethod, BangumiHydrationPayload, CacheViewSection, CommandEntry, CommandKind,
+    ContinueWatchingItem, DISCOVER_GENRES, DeleteConfirmTarget, DetailEpisodeMode, DiscoverQuarter,
+    DiscoverSeasonYear, DiscoverSort, DiscoverTab, DownloadFilter, DownloadInspectorTab,
+    EnhancementTelemetry, EpisodeDisplayMode, LibraryKpiSummary, LocalBangumiMergeSummary,
+    LocalLibrarySort, NavRoute, NewDownloadDraft, PLAYBACK_SPEED_PRESETS, PlaybackSession,
+    PlaybackViewState, Route, SYNTHETIC_LOCAL_SUBJECT_ID_BASE, ScheduleViewMode, SettingsSection,
+    SourceDialogTab, SubjectId, TickChanges, ToastMessage, ToastSeverity, TrackingViewMode,
+    WatchOverlayPanel, WatchSideTab, WatchSourceProtocolFilter, WatchViewportMode,
+    current_year_and_quarter_utc, fetch_bangumi_hydration, is_synthetic_local_subject_id,
 };
 #[cfg(test)]
 mod tests {

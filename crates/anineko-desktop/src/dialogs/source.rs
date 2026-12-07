@@ -19,6 +19,7 @@ pub(crate) fn build_source_dialog_body(
     app: &AninekoApp,
     sub_name_sig: Signal<String>,
     sub_url_sig: Signal<String>,
+    url_err_sig: Signal<bool>,
     json_sig: Signal<String>,
     custom_kind_sig: Signal<Option<Arc<str>>>,
     custom_name_sig: Signal<String>,
@@ -106,7 +107,7 @@ pub(crate) fn build_source_dialog_body(
                             view::widget(muted_text(preset.description)),
                         )),
                         view::widget(
-                            primary_button("一键导入", ControlSize::Small).icon(LINK_ICON),
+                            secondary_button("一键导入", ControlSize::Small).icon(LINK_ICON),
                         )
                         .on_cx::<Activate>(move |_, _, cx| {
                             send_action(
@@ -122,6 +123,23 @@ pub(crate) fn build_source_dialog_body(
                 }
             });
 
+            let sub_url_input = text_input()
+                .placeholder("https://raw.githubusercontent.com/.../sources.json")
+                .model(sub_url_sig)
+                .on_cx::<TextChanged>(move |_, ev, _| {
+                    if !ev.value.trim().is_empty() {
+                        url_err_sig.set(false);
+                    }
+                });
+            let sub_url_err_hint = view::widget(styled_text(
+                "请填写订阅 URL 地址（不能为空）",
+                TypeRole::Meta,
+                TextWeight::Medium,
+                Some(SemanticColorRole::Danger),
+                Some(1),
+            ))
+            .visible(url_err_sig);
+
             view::widget(
                 Stack::column(0.0)
                     .gap_step(SpacingStep::Md)
@@ -136,10 +154,9 @@ pub(crate) fn build_source_dialog_body(
                 text_input()
                     .placeholder("例如：Animeko 社区精选源")
                     .model(sub_name_sig),
-                view::widget(muted_text("订阅 JSON URL：")),
-                text_input()
-                    .placeholder("https://raw.githubusercontent.com/.../sources.json")
-                    .model(sub_url_sig),
+                view::widget(muted_text("订阅 JSON URL（必填）：")),
+                sub_url_input,
+                sub_url_err_hint,
             ))
             .into_any()
         }
@@ -221,10 +238,22 @@ pub(crate) fn build_source_dialog_body(
                 .model(custom_url_sig)
                 .on_cx::<TextChanged>(move |_, ev, _| {
                     let t = ev.value.trim();
+                    if !t.is_empty() {
+                        url_err_sig.set(false);
+                    }
                     url_warning_sig.set(
                         !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://"),
                     );
                 });
+
+            let custom_url_err_hint = view::widget(styled_text(
+                "请填写服务地址 URL（不能为空）",
+                TypeRole::Meta,
+                TextWeight::Medium,
+                Some(SemanticColorRole::Danger),
+                Some(1),
+            ))
+            .visible(url_err_sig);
 
             let mut url_warn_text = styled_text(
                 "地址应以 http:// 或 https:// 开头",
@@ -305,6 +334,7 @@ pub(crate) fn build_source_dialog_body(
                 )));
                 col.add(url_input);
                 col.add(view::widget(url_warn_text).visible(url_warning_sig));
+                col.add(custom_url_err_hint);
                 col.add(key_section);
                 col.add(user_section);
                 col.add(root_section);
@@ -319,6 +349,7 @@ pub(crate) fn build_source_dialog_footer(
     app: &AninekoApp,
     sub_name_sig: Signal<String>,
     sub_url_sig: Signal<String>,
+    url_err_sig: Signal<bool>,
     json_sig: Signal<String>,
     custom_kind_sig: Signal<Option<Arc<str>>>,
     custom_name_sig: Signal<String>,
@@ -338,6 +369,11 @@ pub(crate) fn build_source_dialog_footer(
                 .on_cx::<Activate>(move |_, _, cx| {
                 let name = sub_name_sig.get();
                 let url = sub_url_sig.get();
+                if url.trim().is_empty() {
+                    url_err_sig.set(true);
+                    return;
+                }
+                url_err_sig.set(false);
                 send_action(cx, AppAction::AddSourceSubscription { name, url });
             })
         }
@@ -362,15 +398,10 @@ pub(crate) fn build_source_dialog_footer(
                         .unwrap_or_else(|| Arc::<str>::from("jellyfin"));
                     let raw_url = custom_url_sig.get().trim().to_owned();
                     if raw_url.is_empty() {
-                        send_action(
-                            cx,
-                            AppAction::AddSourceSubscription {
-                                name: String::new(),
-                                url: String::new(),
-                            },
-                        );
+                        url_err_sig.set(true);
                         return;
                     }
+                    url_err_sig.set(false);
                     let raw_name = custom_name_sig.get().trim().to_owned();
                     let key_val = {
                         let k = custom_key_sig.get();
