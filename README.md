@@ -161,7 +161,7 @@ cargo build --profile dist -p anineko-desktop
 ### 本地配置与存储路径
 
 应用启动后通过 `AppPaths::resolve()`（`moe.anineko.Anineko`）自动管理本地路径：
-- **配置文件**：`%APPDATA%\anineko\Anineko\config\settings.json`
+- **配置文件**：`%APPDATA%\anineko\Anineko\config\settings.json`（账号令牌、密码和密钥保存在 Windows 凭据管理器，不写入此文件）
 - **应用数据与下载状态**：`%LOCALAPPDATA%\anineko\Anineko\data\`
 - **临时缓存**：`%LOCALAPPDATA%\anineko\Anineko\cache\`
 
@@ -184,6 +184,12 @@ cargo test --workspace
 cargo run -p anineko-desktop --features visual-capture -- --visual-capture visual-captures
 ```
 
+### 发布新版本
+
+1. 修改根目录 [Cargo.toml](./Cargo.toml) 的 `version` 并提交。
+2. 推送同名标签（如 `v0.2.0`）。[release.yml](./.github/workflows/release.yml) 会运行测试、构建安装包并创建草稿发布。
+3. 检查草稿后发布。发布之后，应用内「检查更新」才会看到新版本。
+
 > [!NOTE]
 > Workspace 根 [Cargo.toml](./Cargo.toml) 中所有 `nana-*` 依赖均统一锁定到同一个 Git commit，以确保 `Cargo.lock` 中仅存在单一版本的 `nana-wgpu` 与 `ureq`。修改依赖时请保持统一版本对齐。
 
@@ -199,8 +205,9 @@ cargo run -p anineko-desktop --features visual-capture -- --visual-capture visua
 - [x] Animeko 协议订阅 / JSON API / 自建媒体库流媒体源聚合
 - [ ] Bangumi 观看进度自动回传与完整 OAuth2 登录向导
 - [x] 自动追新订阅与定时 RSS 下载规则
-- [ ] 持续集成（Windows）
-- [ ] MSIX / 安装包构建与自动更新流水线
+- [x] 持续集成（Windows）
+- [x] 安装包构建与应用内更新
+- [ ] 安装包代码签名
 
 更完整的检查结论与待办见 [整体检查：架构、产品与交互](./docs/design/product-architecture-review.md)。
 
