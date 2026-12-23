@@ -142,11 +142,18 @@ impl AninekoApp {
                 Err(err) => self.push_toast("导出备份失败", Some(err), ToastSeverity::Error),
             },
             SettingsAction::ImportBackup(path) => match self.import_backup(Path::new(&path)) {
-                Ok(count) => self.push_toast(
-                    "已从备份恢复",
-                    Some(format!("设置已生效，更新了 {count} 条观看记录")),
-                    ToastSeverity::Success,
-                ),
+                Ok(summary) => {
+                    let mut message = format!("设置已生效，更新了 {} 条观看记录", summary.history);
+                    let mut severity = ToastSeverity::Success;
+                    if summary.missing_tokens > 0 {
+                        message.push_str(&format!(
+                            "；数据源或订阅中有 {} 处令牌需要重新填写（显示为 ***）",
+                            summary.missing_tokens
+                        ));
+                        severity = ToastSeverity::Warning;
+                    }
+                    self.push_toast("已从备份恢复", Some(message), severity);
+                }
                 Err(err) => self.push_toast("恢复备份失败", Some(err), ToastSeverity::Error),
             },
             SettingsAction::SetCheckUpdatesOnStart(enabled) => {

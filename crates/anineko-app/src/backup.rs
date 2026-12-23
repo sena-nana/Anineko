@@ -1,6 +1,7 @@
 //! Portable backup of settings and watch records in one JSON file.
 //!
-//! A backup never holds account tokens, passwords or keys. Restoring replaces preferences, keeps
+//! A backup never holds account tokens, passwords or keys, including those inside addresses and
+//! source arguments. Restoring replaces preferences, keeps
 //! everything tied to this machine (folders, window, account), and merges records so that nothing
 //! already recorded here is lost.
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::LocalBindingStore;
 use crate::persistence::{save_local_bindings, save_settings};
+use crate::redact::{count_removed, redact, restore};
 use crate::secrets;
 use crate::state::AninekoApp;
 
@@ -36,6 +38,15 @@ struct Backup {
     local_bindings: LocalBindingStore,
 }
 
+/// What a restore did.
+#[derive(Debug)]
+pub(crate) struct RestoreSummary {
+    /// Watch history entries that were added or updated.
+    pub history: usize,
+    /// Addresses and arguments whose token has to be entered again.
+    pub missing_tokens: usize,
+}
+
 impl AninekoApp {
     pub(crate) fn export_backup(&self, path: &Path) -> Result<(), String> {
         let mut settings = self.settings.clone();
@@ -49,11 +60,12 @@ impl AninekoApp {
             source_memory: self.source_memory.clone(),
             local_bindings: self.local_bindings.clone(),
         };
+        let mut backup = serde_json::to_value(&backup).map_err(|err| err.to_string())?;
+        redact(&mut backup);
         save_json_atomic(path, BACKUP_SCHEMA_VERSION, &backup).map_err(|err| err.to_string())
     }
 
-    /// Restores `path` and returns how many watch history entries were added or updated.
-    pub(crate) fn import_backup(&mut self, path: &Path) -> Result<usize, String> {
+    pub(crate) fn import_backup(&mut self, path: &Path) -> Result<RestoreSummary, String> {
         let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
         let envelope: VersionedEnvelope<Backup> =
             serde_json::from_str(&raw).map_err(|_| "不是有效的 Anineko 备份文件".to_owned())?;
@@ -62,14 +74,14 @@ impl AninekoApp {
         }
         let backup = envelope.payload;
 
-        let mut settings = backup.settings;
+        let mut settings = restore_tokens(&backup.settings, &self.settings)?;
         secrets::adopt(&mut settings, &mut self.settings);
         settings.home_sections = normalize_home_sections(settings.home_sections);
         self.keep_machine_settings(&mut settings);
         save_settings(&self.paths, &settings).map_err(|err| err.to_string())?;
         self.apply_loaded_settings(settings);
 
-        let restored = merge_history(&mut self.watch_history, backup.watch_history);
+        let history = merge_history(&mut self.watch_history, backup.watch_history);
         merge_tracking(&mut self.local_tracking, backup.local_tracking);
         merge_rss(&mut self.rss_store, backup.rss);
         for (id, memory) in backup.source_memory.subjects {
@@ -84,7 +96,10 @@ impl AninekoApp {
         self.save_source_memory();
         let _ = save_local_bindings(&self.paths, &self.local_bindings);
         self.apply_local_tracking_to_catalog();
-        Ok(restored)
+        Ok(RestoreSummary {
+            history,
+            missing_tokens: missing_tokens(&self.settings) + missing_tokens(&self.rss_store.rules),
+        })
     }
 
     fn keep_machine_settings(&self, settings: &mut AppSettings) {
@@ -115,6 +130,18 @@ impl AninekoApp {
             }
         }
     }
+}
+
+/// `incoming` with the tokens that this machine still knows for the same addresses.
+fn restore_tokens(incoming: &AppSettings, current: &AppSettings) -> Result<AppSettings, String> {
+    let to_value = |settings| serde_json::to_value(settings).map_err(|err| err.to_string());
+    let mut value = to_value(incoming)?;
+    restore(&mut value, &to_value(current)?);
+    serde_json::from_value(value).map_err(|err| err.to_string())
+}
+
+fn missing_tokens(value: &impl Serialize) -> usize {
+    serde_json::to_value(value).map_or(0, |value| count_removed(&value))
 }
 
 /// Keeps the most recently watched record of each entry, newest first.

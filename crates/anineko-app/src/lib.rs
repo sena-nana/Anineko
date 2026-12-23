@@ -13,6 +13,7 @@ pub mod modal;
 pub mod persistence;
 pub mod polling;
 pub mod queries;
+mod redact;
 pub mod runtime_installer;
 mod secrets;
 pub mod seed;
@@ -4567,10 +4568,28 @@ mod tests {
         old.settings.danmaku.opacity = 0.4;
         old.settings.proxy.password = "proxy-pass".into();
         old.settings.download.permanent_library_dir = "old-library".into();
+        let feed = "https://mikanani.me/RSS/MyBangumi?token=feed-token";
+        old.settings.streaming_sources.push(StreamingSourceConfig {
+            id: "private-feed".into(),
+            name: "private".into(),
+            enabled: true,
+            tier: 0,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: anineko_core::StreamingSourceKind::GenericRss {
+                feed_url: feed.into(),
+            },
+        });
         old.watch_history = vec![entry("shared", 100.0, 10), entry("only-old", 5.0, 5)];
         old.dispatch(SettingsAction::ExportBackup(file.clone()));
         let raw = std::fs::read_to_string(&file).expect("backup written");
         assert!(!raw.contains("proxy-pass"));
+        assert!(!raw.contains("feed-token"));
+
+        // The machine that wrote the backup keeps its tokens; any other is told what is missing.
+        let expected = old.settings.clone();
+        old.dispatch(SettingsAction::ImportBackup(file.clone()));
+        assert_eq!(old.settings, expected);
 
         let mut new = AninekoApp::new(
             AppPaths::from_root(root.join("new")),
@@ -4579,6 +4598,8 @@ mod tests {
         new.settings.download.permanent_library_dir = "new-library".into();
         new.watch_history = vec![entry("shared", 200.0, 20)];
         new.dispatch(SettingsAction::ImportBackup(file.clone()));
+        let toast = new.toasts.last().unwrap();
+        assert!(toast.detail.as_deref().unwrap().contains("1 处令牌"));
         assert_eq!(new.settings.danmaku.opacity, 0.4);
         assert_eq!(new.settings.download.permanent_library_dir, "new-library");
         let positions: Vec<_> = new

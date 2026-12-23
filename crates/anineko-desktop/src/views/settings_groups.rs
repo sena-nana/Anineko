@@ -304,7 +304,7 @@ pub(super) fn backup_group() -> view::AnyView {
             group_row_on_line(
                 settings_row("导出备份")
                     .hint(Some(Arc::from(
-                        "包含设置、观看记录、本地追番与自动追新规则，不含登录凭据、密码和密钥",
+                        "包含设置、观看记录、本地追番与自动追新规则，不含登录凭据和密钥，地址中的令牌会替换为 ***",
                     )))
                     .control(pick("导出…", PickPurpose::ExportBackup)),
             ),
