@@ -1,6 +1,5 @@
 //! Bangumi sign-in, sync and sign-out.
 
-use crate::services::BangumiHooks;
 use anineko_core::BangumiAccountConfig;
 
 use crate::actions::AccountAction;

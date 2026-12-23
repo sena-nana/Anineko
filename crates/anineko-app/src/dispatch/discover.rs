@@ -1,7 +1,6 @@
 //! Discover tabs, season/genre browsing and the broadcast schedule.
 
 use crate::actions::DiscoverAction;
-use crate::services::BangumiHooks;
 use crate::state::AninekoApp;
 use crate::types::*;
 

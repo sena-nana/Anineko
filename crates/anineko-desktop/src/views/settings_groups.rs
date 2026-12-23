@@ -214,7 +214,7 @@ pub(super) fn danmaku_provider_group(app: &AninekoApp) -> view::AnyView {
             ))),
             group_row_on_line(
                 settings_row("AppSecret")
-                    .hint(Some(Arc::from("以明文保存在本机 settings.json 中")))
+                    .hint(Some(Arc::from("保存在 Windows 凭据管理器中")))
                     .control(field(
                         danmaku.app_secret.clone().unwrap_or_default(),
                         "可选",

@@ -604,6 +604,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn detects_cross_volume_cleanly() {
         let root = unique_temp_dir("cross-vol");

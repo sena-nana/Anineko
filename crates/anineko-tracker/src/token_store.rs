@@ -398,6 +398,38 @@ impl TokenStore for WindowsCredentialStore {
     }
 }
 
+/// Credential Manager target prefix for application secrets other than the Bangumi token.
+#[cfg(windows)]
+const SECRET_TARGET_PREFIX: &str = "Anineko/Secret/";
+
+/// Reads one application secret from Windows Credential Manager.
+#[cfg(windows)]
+pub fn read_os_secret(key: &str) -> Result<Option<String>, TrackerError> {
+    let bytes = win_cred::read_generic(&format!("{SECRET_TARGET_PREFIX}{key}"))
+        .map_err(|code| TrackerError::Storage(format!("CredReadW failed (code {code})")))?;
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| TrackerError::Storage("credential is not UTF-8".into()))
+        })
+        .transpose()
+}
+
+/// Stores one application secret in Windows Credential Manager.
+#[cfg(windows)]
+pub fn write_os_secret(key: &str, value: &str) -> Result<(), TrackerError> {
+    let target = format!("{SECRET_TARGET_PREFIX}{key}");
+    win_cred::write_generic(&target, None, value.as_bytes())
+        .map_err(|code| TrackerError::Storage(format!("CredWriteW failed (code {code})")))
+}
+
+/// Removes one application secret from Windows Credential Manager (no-op if absent).
+#[cfg(windows)]
+pub fn delete_os_secret(key: &str) -> Result<(), TrackerError> {
+    win_cred::delete_generic(&format!("{SECRET_TARGET_PREFIX}{key}"))
+        .map_err(|code| TrackerError::Storage(format!("CredDeleteW failed (code {code})")))
+}
+
 /// Platform default token store: tries Windows Credential Manager on Windows and falls
 /// back gracefully to [`FileTokenStore`] if the OS credential vault is unavailable.
 #[derive(Debug, Clone)]

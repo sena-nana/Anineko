@@ -1,6 +1,5 @@
 //! Streaming sources, source subscriptions and watch-page source filters.
 
-use crate::services::SourceHooks;
 use anineko_core::{
     SourceSubscriptionConfig, StreamingSourceKind, SubjectSourceMemory, default_streaming_sources,
 };

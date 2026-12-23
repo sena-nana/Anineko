@@ -36,12 +36,12 @@ pub use oauth::OAuthLoopbackSession;
 pub use service::{
     SessionRestoreOutcome, TRACKER_CACHE_SCHEMA_VERSION, TrackerCache, TrackerService,
 };
-#[cfg(windows)]
-pub use token_store::WindowsCredentialStore;
 pub use token_store::{
     DEFAULT_CREDENTIAL_TARGET, DefaultTokenStore, FileTokenStore, MemoryTokenStore, StoredToken,
     TokenStore,
 };
+#[cfg(windows)]
+pub use token_store::{WindowsCredentialStore, delete_os_secret, read_os_secret, write_os_secret};
 
 /// Errors returned by Bangumi tracker operations.
 #[derive(Debug, Error)]

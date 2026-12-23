@@ -561,7 +561,7 @@ fn window_presentation_policy_wires_mica_acrylic_and_solid_materials() {
 
 #[test]
 fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_session() {
-    use anineko_app::{AppServiceHooks, BangumiAsyncEvent, TrackingViewMode};
+    use anineko_app::{BangumiAsyncEvent, TrackingViewMode};
     use std::sync::Mutex;
 
     struct StartupRestoreStub {

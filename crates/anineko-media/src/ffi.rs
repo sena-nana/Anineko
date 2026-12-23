@@ -971,6 +971,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn candidate_paths_respect_priority_order() {
         let paths = candidate_paths_with(

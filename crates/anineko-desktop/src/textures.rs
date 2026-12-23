@@ -3,7 +3,6 @@
 //! VRAM LRU eviction, in-place `wgpu::Texture` reuse for live media playback frames,
 //! and the BitTorrent Piece Map visualization.
 
-use anineko_app::services::PlaybackHooks;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;

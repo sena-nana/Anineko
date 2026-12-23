@@ -13,6 +13,7 @@ pub mod persistence;
 pub mod polling;
 pub mod queries;
 pub mod runtime_installer;
+mod secrets;
 pub mod seed;
 pub mod services;
 pub mod state;
