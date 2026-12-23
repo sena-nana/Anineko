@@ -3,6 +3,7 @@
 //! The task list keeps to what decides the next step (state, progress, speed, ETA); protocol,
 //! upload and peer figures live in the inspector, which opens when a task is selected.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anineko_app::{
@@ -11,7 +12,9 @@ use anineko_app::{
     format_bytes, format_ep, format_eta, format_speed, resolve_task_local_video_path,
     speed_limit_summary,
 };
-use anineko_core::{DownloadState, DownloadTaskSnapshot, FilePriority, RssRuleKind, StorageIntent};
+use anineko_core::{
+    DownloadId, DownloadState, DownloadTaskSnapshot, FilePriority, RssRuleKind, StorageIntent,
+};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
 use nana_ui::runtime::view::{self, IntoView, callout, empty_state, progress, signal, switch};
@@ -27,14 +30,15 @@ use nana_ui::theme::{
 };
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, framed_surface_card, library_hub_tabs,
-    status_dot, subtle_row, surface_card,
+    CapsuleTabItem, accent_icon_glyph, accent_pill_badge, capsule_tab_bar, framed_surface_card,
+    library_hub_tabs, status_dot, subtle_row, surface_card,
 };
 use crate::design::{
-    ALERT_CIRCLE_ICON, CHART_LINE_ICON, CLOSE_ICON, DOTS_ICON, FILES_ICON, FOLDER_OPEN_ICON,
-    HAIRLINE, LINK_ICON, PAUSE_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON, SETTINGS_ICON, TRASH_ICON,
-    USERS_ICON, body_text, ghost_button, hairline_divider, legend_dot_item, meta_text, muted_text,
-    overlay_hit_button, page_header, primary_button, quiet_badge, secondary_button, styled_text,
+    ALERT_CIRCLE_ICON, CHART_LINE_ICON, CHECKLIST_ICON, CLOSE_ICON, DOTS_ICON, FILES_ICON,
+    FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON, PAUSE_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
+    SETTINGS_ICON, SQUARE_CHECK_ICON, SQUARE_ICON, TRASH_ICON, USERS_ICON, body_text, ghost_button,
+    hairline_divider, legend_dot_item, meta_text, muted_text, overlay_hit_button, page_header,
+    primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::textures::PIECE_MAP_SLOT;
 use crate::views::{UiMsg, send_action, titlebar_clearance};
@@ -94,7 +98,10 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         root.children((
             titlebar_clearance(),
             header,
-            build_toolbar(app),
+            match &app.download_selection {
+                Some(selection) => build_selection_bar(app, selection),
+                None => build_toolbar(app),
+            },
             main_area,
             status_bar,
         ))
@@ -151,6 +158,9 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::ResumeAllDownloads)),
         view::widget(ActionMenuItem::new("全部暂停").leading(PAUSE_ICON))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::PauseAllDownloads)),
+        view::widget(ActionMenuItem::new("多选").leading(CHECKLIST_ICON)).on_cx::<Activate>(
+            |_, _, cx| send_action(cx, DownloadAction::SetDownloadSelecting(true)),
+        ),
         view::widget(ActionMenuItem::new("限速设置").leading(SETTINGS_ICON)).on_cx::<Activate>(
             |_, _, cx| {
                 send_action(
@@ -193,6 +203,74 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
                     send_action(cx, DownloadAction::OpenNewDownloadDialog(None));
                 }),
             more,
+        )),
+    ))
+    .into_any()
+}
+
+/// Replaces the toolbar while tasks are being picked for a batch operation.
+fn build_selection_bar(app: &AninekoApp, selection: &BTreeSet<DownloadId>) -> view::AnyView {
+    let count = app
+        .catalog
+        .downloads
+        .iter()
+        .filter(|task| selection.contains(&task.id))
+        .count();
+    let button = |label: &str, icon, needs_selection: bool, action: DownloadAction| {
+        let mut button = secondary_button(label, ControlSize::Small).icon(icon);
+        button.disabled = needs_selection && count == 0;
+        view::widget(button)
+            .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
+            .into_any()
+    };
+    let cluster = || {
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+        }))
+    };
+    view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.flex_wrap = FlexWrap::Wrap;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((
+        cluster().children((
+            view::widget(body_text(format!("已选 {count} 个任务"))),
+            button(
+                "全选",
+                CHECKLIST_ICON,
+                false,
+                DownloadAction::ToggleAllDownloadsSelected,
+            ),
+        )),
+        cluster().children((
+            button(
+                "开始",
+                PLAY_ICON,
+                true,
+                DownloadAction::ResumeSelectedDownloads,
+            ),
+            button(
+                "暂停",
+                PAUSE_ICON,
+                true,
+                DownloadAction::PauseSelectedDownloads,
+            ),
+            button(
+                "删除…",
+                TRASH_ICON,
+                true,
+                DownloadAction::OpenDeleteSelectedDownloadsDialog,
+            ),
+            view::widget(primary_button("完成", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| send_action(cx, DownloadAction::SetDownloadSelecting(false)),
+            ),
         )),
     ))
     .into_any()
@@ -560,7 +638,11 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         }
         for task in tasks {
             let tid = task.id.clone();
-            let selected = selected_id == Some(&task.id);
+            let selecting = app.download_selection.is_some();
+            let selected = match &app.download_selection {
+                Some(selection) => selection.contains(&task.id),
+                None => selected_id == Some(&task.id),
+            };
             let intent_label = match task.intent {
                 StorageIntent::StreamCache => "流缓存",
                 StorageIntent::PermanentLibrary => "永久库",
@@ -611,14 +693,24 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                         l.overflow_x = OverflowSpec::Hidden;
                     }),
             )
-            .children((
-                view::widget(title_txt),
-                quiet_badge(
+            .with(|row| {
+                if selecting {
+                    row.add(accent_icon_glyph(
+                        if selected {
+                            SQUARE_CHECK_ICON
+                        } else {
+                            SQUARE_ICON
+                        },
+                        16.0,
+                    ));
+                }
+                row.add(view::widget(title_txt));
+                row.add(quiet_badge(
                     intent_label,
                     SemanticColorRole::Subtle,
                     SemanticColorRole::Muted,
-                ),
-            ));
+                ));
+            });
 
             let name_col = view::widget(
                 Stack::column(0.0)
@@ -791,7 +883,17 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             .children((
                 view::widget(row_hit).on_cx::<Activate>({
                     let tid = tid.clone();
-                    move |_, _, cx| send_action(cx, DownloadAction::SelectDownload(tid.clone()))
+                    move |_, _, cx| {
+                        let id = tid.clone();
+                        send_action(
+                            cx,
+                            if selecting {
+                                DownloadAction::ToggleDownloadSelected(id)
+                            } else {
+                                DownloadAction::SelectDownload(id)
+                            },
+                        );
+                    }
                 }),
                 name_col,
                 table_passive_cell(task.state.label_zh(), 56.0, state_color),

@@ -3,21 +3,33 @@
 use std::sync::Arc;
 
 use anineko_app::keymap::{SHORTCUTS, ShortcutScope};
-use anineko_app::{AninekoApp, AppAction, DanmakuAction, DownloadAction, format_speed_cap};
-use anineko_core::SpeedLimitMode;
+use anineko_app::{
+    AninekoApp, AppAction, DanmakuAction, DownloadAction, SettingsAction, UpdateState,
+    format_speed_cap,
+};
+use anineko_core::{DanmakuFilterKind, SpeedLimitMode};
+use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
-    self, IntoView, group_row_on_line, select, settings_group, settings_row, signal,
+    self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
 };
 use nana_ui::runtime::{
-    AlignSpec, ControlSize, LengthSpec, SelectChanged, SelectOption, Stack, TextChanged, TextInput,
+    Activate, AlignSpec, ControlSize, IconButton, LengthSpec, SelectChanged, SelectOption, Stack,
+    TextChanged, TextInput, TextSubmitted, ToggleChanged,
 };
 use nana_ui::theme::SpacingStep;
 
 use crate::capsule::{CapsuleTabItem, capsule_tab_bar};
-use crate::views::send_action;
+use crate::design::{TRASH_ICON, secondary_button};
+use crate::views::{PickPurpose, UiMsg, send_action};
 
 /// Preset caps in KiB/s (`0` = uncapped).
 const DOWNLOAD_CAPS: [u32; 7] = [0, 1024, 2048, 4096, 8192, 16_384, 32_768];
+/// Rule kinds offered in settings; whole danmaku modes have their own switches in the player.
+const RULE_KINDS: [(DanmakuFilterKind, &str, &str); 3] = [
+    (DanmakuFilterKind::Keyword, "关键词", "包含的文字"),
+    (DanmakuFilterKind::Regex, "正则", "例如 ^第?\\d+$"),
+    (DanmakuFilterKind::SenderHash, "发送者", "发送者 ID"),
+];
 const UPLOAD_CAPS: [u32; 7] = [0, 128, 256, 512, 1024, 2048, 4096];
 
 fn control_row() -> view::El<Stack> {
@@ -171,6 +183,178 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
         )));
     }
     settings_group(Some("限速".into()), rows).into_any()
+}
+
+/// `弹幕屏蔽`: keyword, regular expression and sender rules.
+pub(super) fn danmaku_rules_group(app: &AninekoApp) -> view::AnyView {
+    let (kind, pattern) = &app.danmaku_rule_draft;
+    let kinds = capsule_tab_bar(
+        RULE_KINDS
+            .into_iter()
+            .map(|(value, label, _)| CapsuleTabItem {
+                label: label.into(),
+                icon: None,
+                active: *kind == value,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, DanmakuAction::SetDanmakuRuleDraftKind(value));
+                }),
+            })
+            .collect(),
+    );
+    let placeholder = RULE_KINDS
+        .iter()
+        .find(|(value, ..)| value == kind)
+        .map_or("", |(.., placeholder)| placeholder);
+    let input = view::widget(Stack::row(0.0).with_layout(|l| {
+        l.width = Some(LengthSpec::Px(200.0));
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((view::widget(
+        TextInput::new("")
+            .placeholder(placeholder)
+            .size(ControlSize::Small),
+    )
+    .model(signal(pattern.clone()))
+    .on_cx::<TextChanged>(|_, ev, cx| {
+        let pattern = ev.value.as_str().to_owned();
+        send_action(cx, DanmakuAction::SetDanmakuRuleDraftPattern(pattern));
+    })
+    .on_cx::<TextSubmitted>(|_, _, cx| send_action(cx, DanmakuAction::AddDanmakuRule)),));
+    let add = view::widget(secondary_button("添加", ControlSize::Small))
+        .on_cx::<Activate>(|_, _, cx| send_action(cx, DanmakuAction::AddDanmakuRule));
+    let hint = app
+        .danmaku_rule_error
+        .clone()
+        .unwrap_or_else(|| "命中规则的弹幕不会显示，不区分大小写".to_owned());
+    let mut rows = vec![group_row_on_line(
+        settings_row("新增规则")
+            .hint(Some(Arc::from(hint)))
+            .control(control_row().children((kinds, input, add))),
+    )];
+    for rule in &app.settings.danmaku.filter_rules {
+        let label = RULE_KINDS
+            .iter()
+            .find(|(value, ..)| *value == rule.kind)
+            .map_or("弹幕类型", |(_, label, _)| label);
+        let (toggle_id, remove_id) = (rule.id.clone(), rule.id.clone());
+        let mut remove = IconButton::new(TRASH_ICON, format!("删除规则 {}", rule.pattern))
+            .kind(ButtonKind::Ghost)
+            .size(ControlSize::Small)
+            .with_tooltip("删除");
+        remove.icon_size = Some(15.0);
+        let controls = control_row().children((
+            view::widget(remove).on_cx::<Activate>(move |_, _, cx| {
+                send_action(cx, DanmakuAction::RemoveDanmakuRule(remove_id.clone()));
+            }),
+            switch("")
+                .model(signal(rule.enabled))
+                .on_cx::<ToggleChanged>(move |_, ev, cx| {
+                    send_action(
+                        cx,
+                        DanmakuAction::SetDanmakuRuleEnabled {
+                            id: toggle_id.clone(),
+                            enabled: ev.checked,
+                        },
+                    );
+                }),
+        ));
+        rows.push(group_row_on_line(
+            settings_row(rule.pattern.clone())
+                .hint(Some(Arc::from(label)))
+                .control(controls),
+        ));
+    }
+    settings_group(Some("弹幕屏蔽".into()), rows).into_any()
+}
+
+/// `任务数量`: how many downloads run side by side.
+pub(super) fn concurrency_group(app: &AninekoApp) -> view::AnyView {
+    let picker = number_select(
+        "同时下载任务数",
+        app.settings.download.max_active_downloads,
+        [0, 1, 2, 3, 4, 6, 8],
+        |count| match count {
+            0 => "不限制".to_owned(),
+            count => format!("{count} 个"),
+        },
+        |count| DownloadAction::SetMaxActiveDownloads(count).into(),
+    );
+    settings_group(
+        Some("任务数量".into()),
+        vec![group_row_on_line(
+            settings_row("同时下载任务数")
+                .hint(Some(Arc::from(
+                    "超出的任务排队等待；边下边播不占名额，调低时不会中断进行中的任务",
+                )))
+                .control(picker),
+        )],
+    )
+    .into_any()
+}
+
+/// `备份与恢复`: one JSON file with preferences and watch records.
+pub(super) fn backup_group() -> view::AnyView {
+    let pick = |label: &str, purpose: PickPurpose| {
+        view::widget(secondary_button(label, ControlSize::Small))
+            .on_cx::<Activate>(move |_, _, cx| cx.dispatch_program_all(UiMsg::PickFile(purpose)))
+    };
+    settings_group(
+        Some("备份与恢复".into()),
+        vec![
+            group_row_on_line(
+                settings_row("导出备份")
+                    .hint(Some(Arc::from(
+                        "包含设置、观看记录、本地追番与自动追新规则，不含登录凭据、密码和密钥",
+                    )))
+                    .control(pick("导出…", PickPurpose::ExportBackup)),
+            ),
+            group_row_on_line(
+                settings_row("从备份恢复")
+                    .hint(Some(Arc::from(
+                        "设置以备份为准，本机目录与账号不变；观看与追番记录合并，不会丢失现有内容",
+                    )))
+                    .control(pick("选择文件…", PickPurpose::ImportBackup)),
+            ),
+        ],
+    )
+    .into_any()
+}
+
+/// `软件更新`: check, download and install a newer release.
+pub(super) fn update_group(app: &AninekoApp) -> view::AnyView {
+    let state = &app.update_state;
+    let (label, action) = match state {
+        UpdateState::Available(_) => ("下载更新", SettingsAction::DownloadUpdate),
+        UpdateState::Ready { .. } => ("重启并安装", SettingsAction::InstallUpdate),
+        _ => ("检查更新", SettingsAction::CheckForUpdates),
+    };
+    let mut button = secondary_button(label, ControlSize::Small);
+    button.disabled = state.is_busy();
+    settings_group(
+        Some("软件更新".into()),
+        vec![
+            group_row_on_line(
+                settings_row("Anineko")
+                    .hint(Some(Arc::from(state.status_label_zh())))
+                    .control(
+                        view::widget(button)
+                            .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone())),
+                    ),
+            ),
+            group_row_on_line(
+                settings_row("启动时检查更新")
+                    .hint(Some(Arc::from("只提示新版本，不会自动下载或安装")))
+                    .control(
+                        switch("")
+                            .model(signal(app.settings.check_updates_on_start))
+                            .on_cx::<ToggleChanged>(|_, ev, cx| {
+                                send_action(cx, SettingsAction::SetCheckUpdatesOnStart(ev.checked));
+                            }),
+                    ),
+            ),
+        ],
+    )
+    .into_any()
 }
 
 /// `弹幕服务`: DandanPlay-compatible endpoint and credentials.

@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use anineko_app::{
     AninekoApp, AppAction, BangumiHydrationPayload, LiveServiceHooks, NoopServiceHooks,
-    PlaybackAction, PlaybackState, Route, ShellAction, ToastSeverity, WatchOverlayPanel,
-    WatchViewportMode, fetch_bangumi_hydration,
+    PlaybackAction, PlaybackState, Route, SettingsAction, ShellAction, ToastSeverity, UpdateState,
+    WatchOverlayPanel, WatchViewportMode, fetch_bangumi_hydration,
 };
 use anineko_core::{AppPaths, WindowMaterialPreference};
 use nana_ui::runtime::view::{self, IntoView, Signal, signal};
@@ -1551,6 +1551,27 @@ impl AninekoShell {
                     .remove_toast(self.toast_stack, entity);
                 let _ = self.apply_action(ShellAction::DismissToast(id));
                 return RuntimeProgramUpdate::redraw_all();
+            }
+            UiMsg::Action(AppAction::Settings(SettingsAction::InstallUpdate)) => {
+                let UpdateState::Ready { installer, .. } = &self.app.update_state else {
+                    return RuntimeProgramUpdate::default();
+                };
+                // Silent mode waits for this process to exit, then starts the new version.
+                match std::process::Command::new(installer).arg("/S").spawn() {
+                    Ok(_) => {
+                        self.persist_window_bounds_into_settings();
+                        return RuntimeProgramUpdate::exit();
+                    }
+                    Err(err) => {
+                        self.app.push_toast(
+                            "无法启动安装程序",
+                            Some(err.to_string()),
+                            ToastSeverity::Error,
+                        );
+                        let _ = self.sync_toasts();
+                        let _ = self.document.context_mut().flush_reactive();
+                    }
+                }
             }
             UiMsg::Action(action) => {
                 if let AppAction::Playback(PlaybackAction::SetWatchStageHovered(hovered)) = action {

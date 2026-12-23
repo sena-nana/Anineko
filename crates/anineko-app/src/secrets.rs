@@ -4,7 +4,7 @@
 //! live in the OS credential vault. The settings file only holds [`VAULT_MARKER`] in their place.
 //! A secret the vault refuses to store stays in the file, so a save never loses it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anineko_core::storage::AppPaths;
 use anineko_core::{AppSettings, StreamingSourceKind};
@@ -128,13 +128,68 @@ pub(crate) fn unseal(vault: Option<&dyn SecretVault>, settings: &mut AppSettings
             has_plain = true;
         }
     });
+    drop_blank(settings);
     has_plain
+}
+
+/// Blanks every secret, for copies that leave this machine.
+pub(crate) fn strip(settings: &mut AppSettings) {
+    for_each_secret(settings, |_, value| value.clear());
+    drop_blank(settings);
+}
+
+/// Fills secrets missing from `settings` with the ones `current` holds for the same field.
+pub(crate) fn adopt(settings: &mut AppSettings, current: &mut AppSettings) {
+    let mut known = BTreeMap::new();
+    for_each_secret(current, |key, value| {
+        known.insert(key.to_owned(), value.clone());
+    });
+    if settings.danmaku.app_secret.is_none() {
+        settings.danmaku.app_secret = Some(String::new());
+    }
+    for source in &mut settings.streaming_sources {
+        match &mut source.kind {
+            StreamingSourceKind::CustomHttpApi { api_key: slot, .. }
+            | StreamingSourceKind::WebDav { password: slot, .. }
+            | StreamingSourceKind::Alist { token: slot, .. } => {
+                slot.get_or_insert_default();
+            }
+            _ => {}
+        }
+    }
+    for_each_secret(settings, |key, value| {
+        if (value.is_empty() || value == VAULT_MARKER)
+            && let Some(secret) = known.get(key)
+        {
+            value.clone_from(secret);
+        } else if value == VAULT_MARKER {
+            value.clear();
+        }
+    });
+    drop_blank(settings);
+}
+
+/// An absent optional secret is `None`, never an empty string.
+fn drop_blank(settings: &mut AppSettings) {
+    let drop = |slot: &mut Option<String>| {
+        if slot.as_deref() == Some("") {
+            *slot = None;
+        }
+    };
+    drop(&mut settings.danmaku.app_secret);
+    for source in &mut settings.streaming_sources {
+        match &mut source.kind {
+            StreamingSourceKind::CustomHttpApi { api_key: slot, .. }
+            | StreamingSourceKind::WebDav { password: slot, .. }
+            | StreamingSourceKind::Alist { token: slot, .. } => drop(slot),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
 
     use super::*;
 
@@ -201,6 +256,19 @@ mod tests {
         seal(&vault, &mut next, Some(&mut on_disk));
         let keys: Vec<_> = vault.entries.borrow().keys().cloned().collect();
         assert_eq!(keys, ["danmaku/app_secret"]);
+    }
+
+    #[test]
+    fn stripped_copies_regain_the_secrets_of_the_machine_they_return_to() {
+        let mut current = settings_with_secrets();
+        let mut copy = current.clone();
+        strip(&mut copy);
+        let json = serde_json::to_string(&copy).unwrap();
+        for secret in ["proxy-pass", "app-secret", "api-secret", "header-secret"] {
+            assert!(!json.contains(secret), "{secret} leaked into the copy");
+        }
+        adopt(&mut copy, &mut current);
+        assert_eq!(copy, current);
     }
 
     #[test]

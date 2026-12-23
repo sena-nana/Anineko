@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use anineko_core::{
     AirDay, AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus,
-    DanmakuComment, DemoCatalog, DownloadId, EpisodeStatus, LocalLibraryFilter,
+    DanmakuComment, DanmakuFilterKind, DemoCatalog, DownloadId, EpisodeStatus, LocalLibraryFilter,
     LocalLibraryViewMode, LocalMediaItem, LocalTrackingState, RssSubscriptionRule,
     RssSubscriptionStore, SourceMemoryStore, StorageError, WatchHistoryEntry,
     normalize_home_sections, resolve_system_proxy_url,
@@ -106,6 +106,13 @@ pub struct AninekoApp {
     pub playback: PlaybackSession,
     pub player_unavailable_reason: Option<String>,
     pub player_runtime_info: crate::services::PlayerRuntimeInfo,
+    pub update_state: crate::updater::UpdateState,
+    pub(crate) update_rx: Option<std::sync::mpsc::Receiver<crate::updater::UpdateState>>,
+    /// Rule being written in settings: kind, pattern, and why it was last refused.
+    pub danmaku_rule_draft: (DanmakuFilterKind, String),
+    pub danmaku_rule_error: Option<String>,
+    /// Tasks picked for a batch operation; `None` outside multi-select.
+    pub download_selection: Option<BTreeSet<DownloadId>>,
     pub libmpv_install_state: crate::runtime_installer::LibmpvInstallState,
     pub(crate) libmpv_install_rx:
         Option<std::sync::mpsc::Receiver<crate::runtime_installer::LibmpvInstallState>>,
@@ -499,6 +506,11 @@ impl AninekoApp {
             playback,
             player_unavailable_reason,
             player_runtime_info,
+            update_state: crate::updater::UpdateState::Idle,
+            update_rx: None,
+            danmaku_rule_draft: (DanmakuFilterKind::Keyword, String::new()),
+            danmaku_rule_error: None,
+            download_selection: None,
             libmpv_install_state: crate::runtime_installer::LibmpvInstallState::Idle,
             libmpv_install_rx: None,
             current_playback_source_id: None,
@@ -685,6 +697,11 @@ impl AninekoApp {
         app.load_rss_store();
         app.load_source_memory();
         app.request_local_library_rescan(false);
+        if app.settings.check_updates_on_start && app.services.is_live_runtime() {
+            app.update_rx = Some(crate::updater::spawn_check(
+                app.settings.proxy.effective_http_proxy_url(),
+            ));
+        }
         Ok(app)
     }
 

@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use anineko_core::DanmakuFilterRule;
+
 use crate::actions::DanmakuAction;
 use crate::state::AninekoApp;
 use crate::types::*;
@@ -90,6 +92,28 @@ impl AninekoApp {
                 self.settings.danmaku.app_secret = (!trimmed.is_empty()).then_some(trimmed);
                 self.persist_settings_quiet();
             }
+            DanmakuAction::SetDanmakuRuleDraftKind(kind) => {
+                self.danmaku_rule_draft.0 = kind;
+                self.danmaku_rule_error = None;
+            }
+            DanmakuAction::SetDanmakuRuleDraftPattern(pattern) => {
+                self.danmaku_rule_draft.1 = pattern;
+            }
+            DanmakuAction::AddDanmakuRule => self.add_danmaku_rule(),
+            DanmakuAction::SetDanmakuRuleEnabled { id, enabled } => {
+                let rules = &mut self.settings.danmaku.filter_rules;
+                if let Some(rule) = rules.iter_mut().find(|rule| rule.id == id) {
+                    rule.enabled = enabled;
+                    self.apply_danmaku_rules();
+                }
+            }
+            DanmakuAction::RemoveDanmakuRule(id) => {
+                self.settings
+                    .danmaku
+                    .filter_rules
+                    .retain(|rule| rule.id != id);
+                self.apply_danmaku_rules();
+            }
             DanmakuAction::ImportLocalDanmakuFile(path) => {
                 let trimmed = path.trim();
                 if trimmed.is_empty() {
@@ -159,5 +183,49 @@ impl AninekoApp {
                 self.trigger_danmaku_fetch_for_active_episode(true);
             }
         }
+    }
+
+    fn add_danmaku_rule(&mut self) {
+        let (kind, pattern) = (self.danmaku_rule_draft.0, self.danmaku_rule_draft.1.trim());
+        if pattern.is_empty() {
+            return;
+        }
+        let rules = &self.settings.danmaku.filter_rules;
+        if rules
+            .iter()
+            .any(|rule| rule.kind == kind && rule.pattern == pattern)
+        {
+            self.danmaku_rule_error = Some("这条规则已经存在".to_owned());
+            return;
+        }
+        let next = rules
+            .iter()
+            .filter_map(|rule| rule.id.strip_prefix("rule-")?.parse::<u64>().ok())
+            .max()
+            .map_or(1, |last| last + 1);
+        let rule = DanmakuFilterRule {
+            id: format!("rule-{next}"),
+            enabled: true,
+            kind,
+            pattern: pattern.to_owned(),
+            case_sensitive: false,
+        };
+        if anineko_danmaku::DanmakuFilter::new()
+            .apply_rule(&rule)
+            .is_err()
+        {
+            self.danmaku_rule_error = Some("正则表达式无效".to_owned());
+            return;
+        }
+        self.settings.danmaku.filter_rules.push(rule);
+        self.danmaku_rule_draft.1.clear();
+        self.danmaku_rule_error = None;
+        self.apply_danmaku_rules();
+    }
+
+    fn apply_danmaku_rules(&mut self) {
+        self.sync_danmaku_engine_settings();
+        self.push_danmaku_overlay(true);
+        self.persist_settings_quiet();
     }
 }

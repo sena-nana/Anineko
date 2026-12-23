@@ -232,6 +232,7 @@ pub enum DownloadCommand {
         sequential_download: Option<bool>,
         auto_hardlink_on_complete: Option<bool>,
         enable_dht: Option<bool>,
+        max_active_downloads: Option<u32>,
         reply: oneshot::Sender<Result<(), DownloadError>>,
     },
     FlushPersistence {
@@ -545,18 +546,21 @@ impl DownloadHandle {
             .map_err(|_| DownloadError::Engine("download manager dropped reply".to_owned()))?
     }
 
-    /// Updates runtime download behavior flags (auto-hardlink, sequential mode, DHT preference).
+    /// Updates runtime download behavior (auto-hardlink, sequential mode, DHT preference and how
+    /// many downloads may run at once, `0` = no limit).
     pub async fn set_runtime_options(
         &self,
         sequential_download: Option<bool>,
         auto_hardlink_on_complete: Option<bool>,
         enable_dht: Option<bool>,
+        max_active_downloads: Option<u32>,
     ) -> Result<(), DownloadError> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd(DownloadCommand::SetRuntimeOptions {
             sequential_download,
             auto_hardlink_on_complete,
             enable_dht,
+            max_active_downloads,
             reply,
         })
         .await?;
@@ -694,7 +698,9 @@ impl DownloadManager {
 
         let mut records: HashMap<DownloadId, PersistedTaskRecord> = HashMap::new();
         let mut deferred_bt_records: Vec<PersistedTaskRecord> = Vec::new();
-        for record in persisted.tasks {
+        for mut record in persisted.tasks {
+            // Every task comes back paused, so the record must say so too.
+            record.paused = true;
             let restored = match record.backend {
                 DownloadBackendKind::HttpSegmented | DownloadBackendKind::Hls => {
                     let req = AddDownloadRequest {
@@ -852,6 +858,8 @@ impl DownloadManager {
             auto_hardlink_on_complete: config.settings.auto_hardlink_on_complete,
             sequential_download: false,
             enable_dht: config.settings.enable_dht,
+            max_active_downloads: config.settings.max_active_downloads,
+            waiting: VecDeque::new(),
             socks5_proxy_url: config.socks5_proxy_url,
             auto_hardlinked_ids: HashSet::new(),
             records,
@@ -898,6 +906,10 @@ struct ManagerActor {
     auto_hardlink_on_complete: bool,
     sequential_download: bool,
     enable_dht: bool,
+    /// How many library downloads may run at once (`0` = no limit). Playback streams are exempt.
+    max_active_downloads: u32,
+    /// Tasks the user wants running that wait for a free slot; paused inside their engine.
+    waiting: VecDeque<DownloadId>,
     socks5_proxy_url: Option<String>,
     auto_hardlinked_ids: HashSet<DownloadId>,
     records: HashMap<DownloadId, PersistedTaskRecord>,
@@ -922,6 +934,7 @@ impl ManagerActor {
             tokio::select! {
                 _ = ticker.tick() => {
                     self.refresh_effective_speed_limits();
+                    self.start_waiting_tasks().await;
                     self.publish_snapshot(false);
                 }
                 maybe_ev = internal_rx.recv() => {
@@ -963,6 +976,9 @@ impl ManagerActor {
                     let (force_publish, rescan_cache_dir) = self.handle_command(cmd).await;
                     if force_publish || rescan_cache_dir {
                         self.publish_snapshot_inner(force_publish, rescan_cache_dir);
+                    }
+                    if self.start_waiting_tasks().await {
+                        self.publish_snapshot_inner(true, false);
                     }
                 }
             }
@@ -1166,6 +1182,7 @@ impl ManagerActor {
                 sequential_download,
                 auto_hardlink_on_complete,
                 enable_dht,
+                max_active_downloads,
                 reply,
             } => {
                 if let Some(seq) = sequential_download {
@@ -1176,6 +1193,9 @@ impl ManagerActor {
                 }
                 if let Some(dht) = enable_dht {
                     self.enable_dht = dht;
+                }
+                if let Some(max) = max_active_downloads {
+                    self.max_active_downloads = max;
                 }
                 let _ = reply.send(Ok(()));
                 (false, false)
@@ -1202,8 +1222,10 @@ impl ManagerActor {
         if request.save_dir.as_os_str().is_empty() {
             request.save_dir = self.domains.task_dir_for(request.intent, &task_id);
         }
+        let mut engine_request = request.clone();
+        let must_wait = self.hold_for_slot(&task_id, &mut engine_request);
         let id = bt
-            .add_torrent(request.clone(), only_files.clone(), Some(task_id))
+            .add_torrent(engine_request, only_files.clone(), Some(task_id))
             .await?;
 
         self.records.insert(
@@ -1221,6 +1243,9 @@ impl ManagerActor {
                 only_files,
             },
         );
+        if must_wait {
+            self.waiting.push_back(id.clone());
+        }
         self.persist_state()?;
         Ok(id)
     }
@@ -1240,8 +1265,10 @@ impl ManagerActor {
         if request.save_dir.as_os_str().is_empty() {
             request.save_dir = self.domains.task_dir_for(request.intent, &task_id);
         }
+        let mut engine_request = request.clone();
+        let must_wait = self.hold_for_slot(&task_id, &mut engine_request);
         let id = bt
-            .add_torrent_bytes(bytes, request.clone(), only_files.clone(), Some(task_id))
+            .add_torrent_bytes(bytes, engine_request, only_files.clone(), Some(task_id))
             .await?;
 
         self.records.insert(
@@ -1259,6 +1286,9 @@ impl ManagerActor {
                 only_files,
             },
         );
+        if must_wait {
+            self.waiting.push_back(id.clone());
+        }
         self.persist_state()?;
         Ok(id)
     }
@@ -1273,9 +1303,11 @@ impl ManagerActor {
         if request.save_dir.as_os_str().is_empty() {
             request.save_dir = self.domains.task_dir_for(request.intent, &task_id);
         }
+        let mut engine_request = request.clone();
+        let must_wait = self.hold_for_slot(&task_id, &mut engine_request);
         let id = self
             .http_hls
-            .enqueue(request.clone(), connections, Some(task_id))?;
+            .enqueue(engine_request, connections, Some(task_id))?;
 
         let backend = if is_hls {
             DownloadBackendKind::Hls
@@ -1298,12 +1330,118 @@ impl ManagerActor {
                 only_files: None,
             },
         );
+        if must_wait {
+            self.waiting.push_back(id.clone());
+        }
         self.persist_state()?;
         Ok(id)
     }
 
-    async fn cmd_pause(&mut self, id: &DownloadId) -> Result<(), DownloadError> {
+    /// Whether `intent` competes for a download slot. Streams feed the player and never wait.
+    fn is_limited(&self, id: &DownloadId, intent: StorageIntent) -> bool {
+        self.max_active_downloads > 0
+            && intent == StorageIntent::PermanentLibrary
+            && !self.active_stream_ids.contains(id)
+    }
+
+    /// Marks `request` paused when it has to wait for a slot, and returns whether it does.
+    fn hold_for_slot(&self, id: &DownloadId, request: &mut AddDownloadRequest) -> bool {
+        let must_wait = !request.start_paused
+            && self.is_limited(id, request.intent)
+            && (!self.waiting.is_empty()
+                || self.active_count(&self.engine_states()) >= self.max_active_downloads as usize);
+        request.start_paused |= must_wait;
+        must_wait
+    }
+
+    /// Limited tasks that occupy a slot.
+    fn active_count(&self, states: &HashMap<DownloadId, DownloadState>) -> usize {
+        let is_done = |id| {
+            matches!(
+                states.get(id),
+                Some(DownloadState::Completed | DownloadState::Seeding | DownloadState::Error)
+            )
+        };
+        self.records
+            .values()
+            .filter(|record| {
+                !record.paused
+                    && !self.waiting.contains(&record.id)
+                    && self.is_limited(&record.id, record.intent)
+                    && !is_done(&record.id)
+            })
+            .count()
+    }
+
+    /// Starts waiting tasks in order while slots are free. Returns `true` if any was started.
+    async fn start_waiting_tasks(&mut self) -> bool {
+        if self.waiting.is_empty() {
+            return false;
+        }
+        let states = self.engine_states();
+        let mut active = self.active_count(&states);
+        let mut started = false;
+        for id in std::mem::take(&mut self.waiting) {
+            let Some(intent) = self.records.get(&id).map(|record| record.intent) else {
+                continue;
+            };
+            let state = states.get(&id).copied();
+            let is_done = matches!(
+                state,
+                Some(DownloadState::Completed | DownloadState::Seeding)
+            );
+            let needs_slot = self.is_limited(&id, intent) && !is_done;
+            if needs_slot && active >= self.max_active_downloads as usize {
+                self.waiting.push_back(id);
+                continue;
+            }
+            active += usize::from(needs_slot);
+            match state {
+                // librqbit ignores a resume while it verifies files, so try again next tick.
+                Some(DownloadState::Checking) => self.waiting.push_back(id),
+                Some(DownloadState::Downloading | DownloadState::Seeding) => {}
+                _ => {
+                    started = true;
+                    if self.engine_resume(&id).await.is_err()
+                        && let Some(record) = self.records.get_mut(&id)
+                    {
+                        record.paused = true;
+                    }
+                }
+            }
+        }
+        started
+    }
+
+    fn engine_states(&self) -> HashMap<DownloadId, DownloadState> {
+        let torrents = self
+            .torrent_engine
+            .iter()
+            .flat_map(|bt| bt.list_snapshots());
+        torrents
+            .chain(self.http_hls.list_snapshots())
+            .map(|task| (task.id, task.state))
+            .collect()
+    }
+
+    async fn engine_resume(&self, id: &DownloadId) -> Result<(), DownloadError> {
         if let Some(bt) = &self.torrent_engine
+            && bt.contains_task(id)
+        {
+            bt.resume_async(id).await
+        } else if self.http_hls.contains_task(id) {
+            self.http_hls.resume(id)
+        } else {
+            Err(DownloadError::NotFound(id.clone()))
+        }
+    }
+
+    async fn cmd_pause(&mut self, id: &DownloadId) -> Result<(), DownloadError> {
+        let was_waiting = self.waiting.contains(id);
+        self.waiting.retain(|waiting| waiting != id);
+        if was_waiting {
+            // The engine already holds it paused.
+        } else if let Some(bt) = &self.torrent_engine
             && bt.contains_task(id)
         {
             bt.pause_async(id).await?;
@@ -1320,14 +1458,16 @@ impl ManagerActor {
     }
 
     async fn cmd_resume(&mut self, id: &DownloadId) -> Result<(), DownloadError> {
-        if let Some(bt) = &self.torrent_engine
-            && bt.contains_task(id)
-        {
-            bt.resume_async(id).await?;
-        } else if self.http_hls.contains_task(id) {
-            self.http_hls.resume(id)?;
-        } else {
+        let known = self.http_hls.contains_task(id)
+            || self
+                .torrent_engine
+                .as_ref()
+                .is_some_and(|bt| bt.contains_task(id));
+        if !known {
             return Err(DownloadError::NotFound(id.clone()));
+        }
+        if !self.waiting.contains(id) {
+            self.waiting.push_back(id.clone());
         }
         if let Some(rec) = self.records.get_mut(id) {
             rec.paused = false;
@@ -1345,7 +1485,17 @@ impl ManagerActor {
     }
 
     async fn cmd_resume_all(&mut self) -> Result<(), DownloadError> {
-        let ids: Vec<DownloadId> = self.records.keys().cloned().collect();
+        let mut ids: Vec<DownloadId> = self
+            .records
+            .values()
+            .filter(|record| record.paused)
+            .map(|record| record.id.clone())
+            .collect();
+        // Ids end in a sequence number, so this resumes in the order the tasks were added.
+        ids.sort_by_key(|id| {
+            let sequence = id.as_str().rsplit('-').next().unwrap_or_default();
+            sequence.parse::<u64>().unwrap_or(u64::MAX)
+        });
         for id in ids {
             let _ = self.cmd_resume(&id).await;
         }
@@ -1497,6 +1647,7 @@ impl ManagerActor {
         delete_files: bool,
     ) -> Result<(), DownloadError> {
         self.active_stream_ids.remove(id);
+        self.waiting.retain(|waiting| waiting != id);
         if let Some(bridge) = &self.stream_bridge {
             bridge.unregister_task(id);
         }
@@ -1666,6 +1817,13 @@ impl ManagerActor {
             tasks.extend(bt.list_snapshots());
         }
         tasks.extend(self.http_hls.list_snapshots());
+        for task in &mut tasks {
+            if matches!(task.state, DownloadState::Paused | DownloadState::Error)
+                && self.waiting.contains(&task.id)
+            {
+                task.state = DownloadState::Queued;
+            }
+        }
         self.auto_hardlink_completed_tasks(&mut tasks);
 
         // If torrent engine is disabled (e.g. unit test), surface persisted metadata records gracefully.
@@ -1916,6 +2074,75 @@ mod tests {
             "anineko-dl-mgr-{label}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[tokio::test]
+    async fn library_downloads_wait_for_a_slot_while_streams_start_at_once() {
+        let root = unique_temp_root("slots");
+        let mut cfg = DownloadManagerConfig::from_app_paths(
+            AppPaths::from_root(root.clone()),
+            DownloadSettings {
+                max_active_downloads: 1,
+                ..DownloadSettings::default()
+            },
+        );
+        cfg.enable_torrent_engine = false;
+        // A server that accepts and never answers keeps started tasks running.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = server.accept().await {
+                open.push(socket);
+            }
+        });
+        let handle = DownloadManager::start(cfg).await.expect("start manager");
+        let add = |name: &str, intent| {
+            handle.add_http(
+                AddDownloadRequest {
+                    uri: format!("{base}/{name}.mkv"),
+                    save_dir: PathBuf::new(),
+                    intent,
+                    start_paused: false,
+                    ..AddDownloadRequest::default()
+                },
+                Some(1),
+            )
+        };
+        let first = add("1", StorageIntent::PermanentLibrary).await.unwrap();
+        let second = add("2", StorageIntent::PermanentLibrary).await.unwrap();
+        let stream = add("3", StorageIntent::StreamCache).await.unwrap();
+
+        let settle = || async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let snapshot = handle.latest_snapshot();
+            move |id: &DownloadId| {
+                let task = snapshot.tasks.iter().find(|t| &t.id == id);
+                task.map(|t| t.state).expect("task")
+            }
+        };
+        let running = |state| !matches!(state, DownloadState::Queued | DownloadState::Paused);
+        let state = settle().await;
+        assert!(running(state(&first)), "{:?}", state(&first));
+        assert_eq!(state(&second), DownloadState::Queued);
+        assert!(running(state(&stream)), "{:?}", state(&stream));
+
+        // Pausing the running task hands its slot over; resuming it goes to the back of the line.
+        handle.pause(first.clone()).await.unwrap();
+        handle.resume(first.clone()).await.unwrap();
+        let state = settle().await;
+        assert!(running(state(&second)), "{:?}", state(&second));
+        assert_eq!(state(&first), DownloadState::Queued);
+
+        handle
+            .set_runtime_options(None, None, None, Some(0))
+            .await
+            .unwrap();
+        let state = settle().await;
+        assert!(running(state(&first)), "{:?}", state(&first));
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

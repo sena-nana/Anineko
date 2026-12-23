@@ -1,12 +1,15 @@
 //! Appearance, proxy, startup and settings persistence.
 
-use anineko_core::{ProxyMode, ThemePreference, resolve_system_proxy_url};
+use std::path::Path;
+
+use anineko_core::{AppSettings, ProxyMode, ThemePreference, resolve_system_proxy_url};
 
 use crate::actions::SettingsAction;
 use crate::persistence::{load_settings, save_settings};
 use crate::services::ProxyTestResult;
 use crate::state::AninekoApp;
 use crate::types::*;
+use crate::updater::{self, UpdateState};
 
 impl AninekoApp {
     pub(super) fn dispatch_settings(&mut self, action: SettingsAction) {
@@ -113,15 +116,7 @@ impl AninekoApp {
             },
             SettingsAction::ReloadSettings => match load_settings(&self.paths) {
                 Ok(loaded) => {
-                    self.settings = loaded;
-                    self.playback.volume = self.settings.player.volume;
-                    self.playback.speed = self.settings.player.default_speed.clamp(0.25, 4.0);
-                    self.apply_video_enhancement_settings();
-                    self.services
-                        .on_streaming_sources_changed(&self.settings.streaming_sources);
-                    self.services.on_proxy_changed(&self.settings.proxy);
-                    self.services.on_source_preferences_changed(&self.settings);
-                    self.request_local_library_rescan(false);
+                    self.apply_loaded_settings(loaded);
                     self.push_toast("已重新载入本地设置", None, ToastSeverity::Info);
                 }
                 Err(err) => self.push_toast(
@@ -142,6 +137,91 @@ impl AninekoApp {
                 self.settings.start_minimized = minimized;
                 self.persist_settings_quiet();
             }
+            SettingsAction::ExportBackup(path) => match self.export_backup(Path::new(&path)) {
+                Ok(()) => self.push_toast("已导出备份", Some(path), ToastSeverity::Success),
+                Err(err) => self.push_toast("导出备份失败", Some(err), ToastSeverity::Error),
+            },
+            SettingsAction::ImportBackup(path) => match self.import_backup(Path::new(&path)) {
+                Ok(count) => self.push_toast(
+                    "已从备份恢复",
+                    Some(format!("设置已生效，更新了 {count} 条观看记录")),
+                    ToastSeverity::Success,
+                ),
+                Err(err) => self.push_toast("恢复备份失败", Some(err), ToastSeverity::Error),
+            },
+            SettingsAction::SetCheckUpdatesOnStart(enabled) => {
+                self.settings.check_updates_on_start = enabled;
+                self.persist_settings_quiet();
+            }
+            SettingsAction::CheckForUpdates => {
+                if !self.update_state.is_busy() {
+                    self.update_state = UpdateState::Checking;
+                    self.update_rx = Some(updater::spawn_check(
+                        self.settings.proxy.effective_http_proxy_url(),
+                    ));
+                }
+            }
+            SettingsAction::DownloadUpdate => {
+                if let UpdateState::Available(update) = self.update_state.clone() {
+                    self.update_state = UpdateState::Downloading {
+                        version: update.version.clone(),
+                        percent: 0,
+                    };
+                    self.update_rx = Some(updater::spawn_download(
+                        update,
+                        self.paths.data_dir.join("updates"),
+                        self.settings.proxy.effective_http_proxy_url(),
+                    ));
+                }
+            }
+            // The desktop shell starts the installer because it has to exit right after.
+            SettingsAction::InstallUpdate => {}
         }
+    }
+
+    /// Replaces the settings and brings every running service in line with them.
+    pub(crate) fn apply_loaded_settings(&mut self, settings: AppSettings) {
+        self.settings = settings;
+        self.playback.volume = self.settings.player.volume;
+        self.playback.speed = self.settings.player.default_speed.clamp(0.25, 4.0);
+        self.apply_video_enhancement_settings();
+        self.sync_danmaku_engine_settings();
+        self.services
+            .on_streaming_sources_changed(&self.settings.streaming_sources);
+        self.services.on_proxy_changed(&self.settings.proxy);
+        self.services.on_source_preferences_changed(&self.settings);
+        self.services
+            .on_download_speed_settings_changed(&self.settings.download);
+        self.services.on_download_runtime_options_changed(
+            &self.settings.download,
+            self.sequential_download_enabled,
+        );
+        self.request_local_library_rescan(false);
+    }
+
+    /// Applies progress from the update thread. Returns `true` if the state changed.
+    pub(crate) fn poll_update_state(&mut self) -> bool {
+        let Some(rx) = &self.update_rx else {
+            return false;
+        };
+        let Some(state) = rx.try_iter().last() else {
+            return false;
+        };
+        let was_asked = self.update_state == UpdateState::Checking;
+        if !state.is_busy() {
+            self.update_rx = None;
+        }
+        match &state {
+            UpdateState::Available(update) if !was_asked => self.push_toast(
+                format!("发现新版本 {}", update.version),
+                Some("可在「设置 → 高级与系统」下载安装".into()),
+                ToastSeverity::Info,
+            ),
+            // A failed automatic check is not worth interrupting anyone for.
+            UpdateState::Failed(_) if self.update_state == UpdateState::Idle => return false,
+            _ => {}
+        }
+        self.update_state = state;
+        true
     }
 }

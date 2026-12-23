@@ -357,6 +357,8 @@ impl AninekoApp {
             self.playback_bt_stall_since = None;
         }
 
+        changes.settings_changed |= self.poll_update_state();
+
         let mut finished_install_path: Option<String> = None;
         let mut failed_install_err: Option<String> = None;
         let mut clear_install_rx = false;

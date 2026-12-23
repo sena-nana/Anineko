@@ -295,6 +295,15 @@ pub enum DanmakuAction {
     ImportLocalDanmakuFile(String),
     SendLocalDanmaku(String),
     ReloadDanmaku,
+    SetDanmakuRuleDraftKind(DanmakuFilterKind),
+    SetDanmakuRuleDraftPattern(String),
+    /// Adds the drafted rule after checking that it can be applied.
+    AddDanmakuRule,
+    SetDanmakuRuleEnabled {
+        id: String,
+        enabled: bool,
+    },
+    RemoveDanmakuRule(String),
 }
 
 /// Download tasks, transfer limits, storage locations and the shared delete confirmation.
@@ -315,6 +324,16 @@ pub enum DownloadAction {
     PauseDownload(DownloadId),
     ResumeDownload(DownloadId),
     PauseAllDownloads,
+    /// How many library downloads run at once (`0` = no limit).
+    SetMaxActiveDownloads(u32),
+    /// Enters or leaves multi-select; leaving clears the selection.
+    SetDownloadSelecting(bool),
+    ToggleDownloadSelected(DownloadId),
+    /// Selects every task the current filter shows, or none if all of them already are.
+    ToggleAllDownloadsSelected,
+    PauseSelectedDownloads,
+    ResumeSelectedDownloads,
+    OpenDeleteSelectedDownloadsDialog,
     ResumeAllDownloads,
     RemoveDownload {
         id: DownloadId,
@@ -477,4 +496,11 @@ pub enum SettingsAction {
     SetCloseBehavior(CloseBehavior),
     SetAutoStart(bool),
     SetStartMinimized(bool),
+    ExportBackup(String),
+    ImportBackup(String),
+    SetCheckUpdatesOnStart(bool),
+    CheckForUpdates,
+    DownloadUpdate,
+    /// Runs the downloaded installer; the desktop shell then exits.
+    InstallUpdate,
 }

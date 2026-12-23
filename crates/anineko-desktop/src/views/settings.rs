@@ -32,7 +32,10 @@ use crate::design::{
     SUN_ICON, TOOL_ICON, TRASH_ICON, USER_ICON, VSR_ICON, primary_button, quiet_badge,
     secondary_button, styled_text,
 };
-use crate::views::settings_groups::{bandwidth_group, danmaku_provider_group, shortcut_groups};
+use crate::views::settings_groups::{
+    backup_group, bandwidth_group, concurrency_group, danmaku_provider_group, danmaku_rules_group,
+    shortcut_groups, update_group,
+};
 use crate::views::{PickPurpose, UiMsg, page_bottom_padding, send_action, titlebar_clearance};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
@@ -1461,17 +1464,24 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             vec![appearance_group.into_any(), startup_tray_group.into_any()]
         }
         SettingsSection::Playback => {
-            vec![player_group.into_any(), danmaku_provider_group(app)]
+            vec![
+                player_group.into_any(),
+                danmaku_rules_group(app),
+                danmaku_provider_group(app),
+            ]
         }
         SettingsSection::Download => vec![
             download_group.into_any(),
+            concurrency_group(app),
             bandwidth_group(app),
             proxy_group.into_any(),
         ],
         SettingsSection::Sources => vec![sources_group.into_any()],
         SettingsSection::Account => vec![account_group.into_any()],
         SettingsSection::Shortcuts => shortcut_groups(),
-        SettingsSection::Advanced => vec![advanced_group.into_any()],
+        SettingsSection::Advanced => {
+            vec![update_group(app), backup_group(), advanced_group.into_any()]
+        }
     };
 
     let header = view::widget(

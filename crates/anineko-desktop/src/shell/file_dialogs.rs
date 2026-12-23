@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anineko_app::{
-    AppAction, DanmakuAction, DownloadAction, LibraryAction, PlaybackAction, SourceAction,
-    ToastSeverity,
+    AppAction, DanmakuAction, DownloadAction, LibraryAction, PlaybackAction, SettingsAction,
+    SourceAction, ToastSeverity,
 };
 use nana_ui::{
     FileDialogKind, FileDialogRequest, FileDialogResult, FileFilter, RuntimeProgramUpdate,
@@ -77,6 +77,16 @@ const fn picker_spec(purpose: PickPurpose) -> PickerSpec {
             "选择 libmpv-2.dll",
             Some(("Windows 动态链接库", &["dll"])),
         ),
+        PickPurpose::ExportBackup => (
+            FileDialogKind::SaveFile,
+            "导出备份",
+            Some(("Anineko 备份", &["json"])),
+        ),
+        PickPurpose::ImportBackup => (
+            FileDialogKind::OpenFile,
+            "选择要恢复的备份",
+            Some(("Anineko 备份", &["json"])),
+        ),
     };
     PickerSpec {
         kind,
@@ -92,6 +102,11 @@ impl AninekoShell {
             FileDialogRequest::new(self.file_dialogs.begin(purpose), spec.kind).title(spec.title);
         if let Some((label, extensions)) = spec.filter {
             request = request.filters([FileFilter::new(label, extensions.iter().copied())]);
+        }
+        if purpose == PickPurpose::ExportBackup {
+            request = request
+                .file_name("anineko-backup.json")
+                .enforce_extension(true);
         }
         let start_dir = match purpose {
             PickPurpose::StreamCacheDir => Some(&self.app.settings.download.stream_cache_dir),
@@ -147,6 +162,8 @@ impl AninekoShell {
             PickPurpose::CustomLibmpvDll => {
                 AppAction::Playback(PlaybackAction::SetCustomLibmpvPath(Some(path)))
             }
+            PickPurpose::ExportBackup => AppAction::Settings(SettingsAction::ExportBackup(path)),
+            PickPurpose::ImportBackup => AppAction::Settings(SettingsAction::ImportBackup(path)),
             PickPurpose::LocalLibraryFolder | PickPurpose::LocalLibraryFile => {
                 AppAction::Library(LibraryAction::AddUserLibraryPath(path))
             }

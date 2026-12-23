@@ -2165,6 +2165,9 @@ pub struct AppSettings {
     /// Danmaku rendering & DandanPlay-compatible API settings.
     #[serde(default)]
     pub danmaku: DanmakuSettings,
+    /// Look for a newer release once after each start.
+    #[serde(default = "default_true")]
+    pub check_updates_on_start: bool,
     /// Action taken when the main window close button is clicked.
     #[serde(default)]
     pub close_behavior: CloseBehavior,
@@ -2212,6 +2215,7 @@ impl Default for AppSettings {
             source_subscriptions: Vec::new(),
             proxy: NetworkProxySettings::default(),
             danmaku: DanmakuSettings::default(),
+            check_updates_on_start: true,
             close_behavior: CloseBehavior::AskWhenActive,
             auto_start: false,
             start_minimized: false,

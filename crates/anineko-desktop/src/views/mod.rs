@@ -95,6 +95,8 @@ pub(crate) enum PickPurpose {
     ExternalSubtitle,
     LocalDanmakuFile,
     CustomLibmpvDll,
+    ExportBackup,
+    ImportBackup,
 }
 
 /// Program message dispatched from NanaUI view handlers to [`crate::shell::AninekoShell`].

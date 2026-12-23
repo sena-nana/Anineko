@@ -3,6 +3,7 @@
 //! pluggable service hooks, and atomic settings persistence for Anineko.
 
 pub mod actions;
+mod backup;
 pub mod dispatch;
 pub mod formatters;
 pub mod keymap;
@@ -18,6 +19,7 @@ pub mod seed;
 pub mod services;
 pub mod state;
 pub mod types;
+pub mod updater;
 
 pub use actions::{
     AccountAction, AppAction, DanmakuAction, DiscoverAction, DownloadAction, LibraryAction,
@@ -67,18 +69,19 @@ pub use types::{
     WatchViewportMode, current_year_and_quarter_utc, fetch_bangumi_hydration,
     is_synthetic_local_subject_id,
 };
+pub use updater::UpdateState;
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::formatters::synth_episodes_for_subject;
     use anineko_core::{
         AirDay, Anime4kPreset, AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject,
-        CollectionStatus, DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState,
-        DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority, HdrPreference,
-        MediaSourceItem, PieceState, RssRuleAction, RssRuleKind, RssSubscriptionRule, ScheduleDay,
-        ScheduleEntry, SourceProtocol, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
-        SubjectImages, SuperResolutionPreference, ThemePreference, WatchHistoryEntry,
-        WindowMaterialPreference,
+        CollectionStatus, DanmakuFilterKind, DownloadBackendKind, DownloadFileEntry, DownloadId,
+        DownloadState, DownloadTaskSnapshot, EpisodeInfo, EpisodeStatus, FilePriority,
+        HdrPreference, MediaSourceItem, PieceState, RssRuleAction, RssRuleKind,
+        RssSubscriptionRule, ScheduleDay, ScheduleEntry, SourceProtocol, SpeedLimitMode,
+        StorageIntent, StreamingSourceConfig, SubjectImages, SuperResolutionPreference,
+        ThemePreference, WatchHistoryEntry, WindowMaterialPreference,
     };
     use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
     use anineko_media::MediaPlaybackHeaders;
@@ -4536,5 +4539,109 @@ mod tests {
         assert!(app.cache_inspector_open);
         app.dispatch(DownloadAction::SelectDownload(second));
         assert!(!app.cache_inspector_open);
+    }
+
+    #[test]
+    fn backup_round_trip_restores_preferences_and_merges_records() {
+        let root = std::env::temp_dir().join(format!("anineko-backup-{}", std::process::id()));
+        let entry = |id: &str, position_secs: f64, last_watched_unix: u64| WatchHistoryEntry {
+            id: id.into(),
+            subject_id: None,
+            title: id.into(),
+            poster_url: String::new(),
+            episode_id: None,
+            episode_number: 1.0,
+            episode_title: String::new(),
+            position_secs,
+            duration_secs: 1440.0,
+            source_label: String::new(),
+            local_path: None,
+            last_watched_unix,
+        };
+        let file = root.join("backup.json").to_string_lossy().into_owned();
+
+        let mut old = AninekoApp::new(
+            AppPaths::from_root(root.join("old")),
+            Arc::new(NoopServiceHooks),
+        );
+        old.settings.danmaku.opacity = 0.4;
+        old.settings.proxy.password = "proxy-pass".into();
+        old.settings.download.permanent_library_dir = "old-library".into();
+        old.watch_history = vec![entry("shared", 100.0, 10), entry("only-old", 5.0, 5)];
+        old.dispatch(SettingsAction::ExportBackup(file.clone()));
+        let raw = std::fs::read_to_string(&file).expect("backup written");
+        assert!(!raw.contains("proxy-pass"));
+
+        let mut new = AninekoApp::new(
+            AppPaths::from_root(root.join("new")),
+            Arc::new(NoopServiceHooks),
+        );
+        new.settings.download.permanent_library_dir = "new-library".into();
+        new.watch_history = vec![entry("shared", 200.0, 20)];
+        new.dispatch(SettingsAction::ImportBackup(file.clone()));
+        assert_eq!(new.settings.danmaku.opacity, 0.4);
+        assert_eq!(new.settings.download.permanent_library_dir, "new-library");
+        let positions: Vec<_> = new
+            .watch_history
+            .iter()
+            .map(|e| (e.id.as_str(), e.position_secs))
+            .collect();
+        assert_eq!(positions, [("shared", 200.0), ("only-old", 5.0)]);
+
+        // A file that is not a backup changes nothing and stays where it is.
+        std::fs::write(&file, "{}").unwrap();
+        new.dispatch(SettingsAction::ImportBackup(file.clone()));
+        assert_eq!(new.settings.danmaku.opacity, 0.4);
+        assert!(std::path::Path::new(&file).is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn danmaku_rules_are_validated_deduplicated_and_removable() {
+        let mut app = AninekoApp::default();
+        app.settings.danmaku.filter_rules.clear();
+        let mut add = |kind, pattern: &str| {
+            app.dispatch(DanmakuAction::SetDanmakuRuleDraftKind(kind));
+            app.dispatch(DanmakuAction::SetDanmakuRuleDraftPattern(pattern.into()));
+            app.dispatch(DanmakuAction::AddDanmakuRule);
+            (
+                app.settings.danmaku.filter_rules.len(),
+                app.danmaku_rule_error.is_some(),
+            )
+        };
+        assert_eq!(add(DanmakuFilterKind::Keyword, " 剧透 "), (1, false));
+        assert_eq!(add(DanmakuFilterKind::Keyword, "剧透"), (1, true));
+        assert_eq!(add(DanmakuFilterKind::Regex, "(未闭合"), (1, true));
+        assert_eq!(add(DanmakuFilterKind::Regex, r"^\d+$"), (2, false));
+        let id = app.settings.danmaku.filter_rules[0].id.clone();
+        app.dispatch(DanmakuAction::RemoveDanmakuRule(id));
+        assert_eq!(app.settings.danmaku.filter_rules[0].pattern, r"^\d+$");
+    }
+
+    #[test]
+    fn batch_operations_only_touch_selected_tasks() {
+        let mut app = AninekoApp::default();
+        let ids: Vec<_> = app.catalog.downloads.iter().map(|t| t.id.clone()).collect();
+        assert!(ids.len() >= 3);
+        for task in &mut app.catalog.downloads {
+            task.state = DownloadState::Downloading;
+        }
+        app.dispatch(DownloadAction::SetDownloadSelecting(true));
+        app.dispatch(DownloadAction::ToggleDownloadSelected(ids[0].clone()));
+        app.dispatch(DownloadAction::ToggleDownloadSelected(ids[1].clone()));
+        app.dispatch(DownloadAction::PauseSelectedDownloads);
+        let paused = |app: &AninekoApp| {
+            let is_paused = |t: &&DownloadTaskSnapshot| t.state == DownloadState::Paused;
+            app.catalog.downloads.iter().filter(is_paused).count()
+        };
+        assert_eq!(paused(&app), 2);
+        app.dispatch(DownloadAction::ResumeSelectedDownloads);
+        assert_eq!(paused(&app), 0);
+
+        app.dispatch(DownloadAction::OpenDeleteSelectedDownloadsDialog);
+        app.dispatch(DownloadAction::ConfirmDeleteDialog);
+        let left: Vec<_> = app.catalog.downloads.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(left, ids[2..]);
+        assert!(app.download_selection.is_none());
     }
 }

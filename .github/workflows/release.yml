@@ -1,0 +1,53 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds the installer and drafts a release.
+# The in-app updater only sees it once the draft is published.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"$version\"" Cargo.toml || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml"
+            exit 1
+          }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build
+        run: cargo build -p anineko-desktop --profile dist --locked
+      - name: Build installer
+        run: |
+          command -v makensis >/dev/null || export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          command -v makensis >/dev/null || choco install nsis -y --no-progress
+          root="$(pwd -W)"
+          MSYS2_ARG_CONV_EXCL='*' makensis -V2 -INPUTCHARSET UTF8 \
+            "-DVERSION=$VERSION" \
+            "-DEXE=$root/target/dist/anineko-desktop.exe" \
+            "-DOUT=$root/anineko-$VERSION-setup.exe" \
+            packaging/windows/anineko.nsi
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "anineko-$VERSION-setup.exe" \
+            --draft --verify-tag --title "Anineko $VERSION" --generate-notes

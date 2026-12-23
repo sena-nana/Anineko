@@ -1693,9 +1693,10 @@ impl DownloadHooks for LiveServiceHooks {
         let handle = self.downloads.clone();
         let auto_hl = settings.auto_hardlink_on_complete;
         let dht = settings.enable_dht;
+        let max_active = settings.max_active_downloads;
         self.tokio_rt.spawn(async move {
             let _ = handle
-                .set_runtime_options(Some(sequential), Some(auto_hl), Some(dht))
+                .set_runtime_options(Some(sequential), Some(auto_hl), Some(dht), Some(max_active))
                 .await;
         });
     }

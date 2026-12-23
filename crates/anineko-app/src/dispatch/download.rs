@@ -1,5 +1,6 @@
 //! Download tasks, transfer limits, storage locations and the shared delete confirmation.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anineko_core::{
@@ -186,44 +187,82 @@ impl AninekoApp {
                 self.cache_inspector_open = !self.cache_inspector_open;
             }
             DownloadAction::PauseDownload(id) => {
-                if let Some(task) = self.catalog.downloads.iter_mut().find(|t| t.id == id) {
-                    task.state = DownloadState::Paused;
-                    task.download_bps = 0;
-                    task.upload_bps = 0;
-                    task.eta_secs = None;
-                    let name = task.name.clone();
-                    self.services.on_download_paused(&id);
+                if let Some(name) = self.pause_download(&id) {
                     self.push_toast("已暂停任务", Some(name), ToastSeverity::Info);
                 }
             }
             DownloadAction::ResumeDownload(id) => {
-                let is_live = self.services.is_live_runtime();
-                if let Some(task) = self.catalog.downloads.iter_mut().find(|t| t.id == id) {
-                    let was_done = task.progress >= 0.999;
-                    let was_error = task.state == DownloadState::Error;
-                    task.error_message = None;
-                    task.state = if was_done {
-                        DownloadState::Seeding
+                if let Some((name, was_error)) = self.resume_download(&id) {
+                    let title = if was_error {
+                        "正在重试任务"
                     } else {
-                        DownloadState::Downloading
+                        "已恢复任务"
                     };
-                    if !is_live && !was_done && task.download_bps == 0 {
-                        task.download_bps = 5_200_000;
-                        task.upload_bps = 420_000;
-                        let rem = task.total_bytes.saturating_sub(task.downloaded_bytes);
-                        task.eta_secs = Some(rem / task.download_bps.max(1));
-                    }
-                    let name = task.name.clone();
-                    self.services.on_download_resumed(&id);
-                    self.push_toast(
-                        if was_error {
-                            "正在重试任务"
-                        } else {
-                            "已恢复任务"
-                        },
-                        Some(name),
-                        ToastSeverity::Success,
-                    );
+                    self.push_toast(title, Some(name), ToastSeverity::Success);
+                }
+            }
+            DownloadAction::SetMaxActiveDownloads(max) => {
+                self.settings.download.max_active_downloads = max;
+                self.services.on_download_runtime_options_changed(
+                    &self.settings.download,
+                    self.sequential_download_enabled,
+                );
+                self.persist_settings_quiet();
+            }
+            DownloadAction::SetDownloadSelecting(selecting) => {
+                self.download_selection = selecting.then(BTreeSet::new);
+            }
+            DownloadAction::ToggleDownloadSelected(id) => {
+                let selection = self.download_selection.get_or_insert_default();
+                if !selection.remove(&id) {
+                    selection.insert(id);
+                }
+            }
+            DownloadAction::ToggleAllDownloadsSelected => {
+                let visible: BTreeSet<DownloadId> = self
+                    .filtered_downloads()
+                    .into_iter()
+                    .map(|task| task.id.clone())
+                    .collect();
+                let selection = self.download_selection.get_or_insert_default();
+                if visible.is_subset(selection) {
+                    selection.clear();
+                } else {
+                    selection.extend(visible);
+                }
+            }
+            DownloadAction::PauseSelectedDownloads => {
+                let count = self
+                    .selected_downloads(|state| {
+                        !matches!(
+                            state,
+                            DownloadState::Paused | DownloadState::Completed | DownloadState::Error
+                        )
+                    })
+                    .iter()
+                    .filter_map(|id| self.pause_download(id))
+                    .count();
+                self.push_toast(format!("已暂停 {count} 个任务"), None, ToastSeverity::Info);
+            }
+            DownloadAction::ResumeSelectedDownloads => {
+                let count = self
+                    .selected_downloads(|state| {
+                        matches!(state, DownloadState::Paused | DownloadState::Error)
+                    })
+                    .iter()
+                    .filter_map(|id| self.resume_download(id))
+                    .count();
+                self.push_toast(
+                    format!("已开始 {count} 个任务"),
+                    None,
+                    ToastSeverity::Success,
+                );
+            }
+            DownloadAction::OpenDeleteSelectedDownloadsDialog => {
+                let ids = self.selected_downloads(|_| true);
+                if !ids.is_empty() {
+                    self.delete_confirm_target = Some(DeleteConfirmTarget::Downloads(ids));
+                    self.delete_confirm_remove_files = false;
                 }
             }
             DownloadAction::PauseAllDownloads => {
@@ -261,13 +300,7 @@ impl AninekoApp {
                 self.push_toast("已恢复全部已暂停任务", None, ToastSeverity::Success);
             }
             DownloadAction::RemoveDownload { id, delete_files } => {
-                if let Some(pos) = self.catalog.downloads.iter().position(|t| t.id == id) {
-                    let removed = self.catalog.downloads.remove(pos);
-                    self.services.on_download_removed(&id, delete_files);
-                    if self.selected_download_id.as_ref() == Some(&id) {
-                        self.selected_download_id =
-                            self.catalog.downloads.first().map(|t| t.id.clone());
-                    }
+                if let Some(name) = self.remove_download(&id, delete_files) {
                     if delete_files {
                         self.request_local_library_rescan(false);
                     }
@@ -277,7 +310,7 @@ impl AninekoApp {
                         } else {
                             "已移除下载任务（保留本地文件）"
                         },
-                        Some(removed.name),
+                        Some(name),
                         ToastSeverity::Info,
                     );
                 }
@@ -384,6 +417,25 @@ impl AninekoApp {
                     match target {
                         DeleteConfirmTarget::Download { id, .. } => {
                             self.dispatch(DownloadAction::RemoveDownload { id, delete_files });
+                        }
+                        DeleteConfirmTarget::Downloads(ids) => {
+                            let count = ids
+                                .iter()
+                                .filter_map(|id| self.remove_download(id, delete_files))
+                                .count();
+                            if delete_files {
+                                self.request_local_library_rescan(false);
+                            }
+                            self.download_selection = None;
+                            self.push_toast(
+                                if delete_files {
+                                    format!("已移除 {count} 个任务并删除本地文件")
+                                } else {
+                                    format!("已移除 {count} 个任务（保留本地文件）")
+                                },
+                                None,
+                                ToastSeverity::Info,
+                            );
                         }
                         DeleteConfirmTarget::ArchivedFile { file_path, .. } => {
                             self.dispatch(LibraryAction::RemoveLibraryEntry {
@@ -635,5 +687,67 @@ impl AninekoApp {
                 }
             }
         }
+    }
+
+    /// Selected tasks that still exist and whose state passes `filter`, in list order.
+    fn selected_downloads(&self, filter: impl Fn(DownloadState) -> bool) -> Vec<DownloadId> {
+        let Some(selection) = &self.download_selection else {
+            return Vec::new();
+        };
+        self.catalog
+            .downloads
+            .iter()
+            .filter(|task| selection.contains(&task.id) && filter(task.state))
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
+    /// Returns the task name, or `None` if there is no such task.
+    fn pause_download(&mut self, id: &DownloadId) -> Option<String> {
+        let task = self.catalog.downloads.iter_mut().find(|t| &t.id == id)?;
+        task.state = DownloadState::Paused;
+        task.download_bps = 0;
+        task.upload_bps = 0;
+        task.eta_secs = None;
+        let name = task.name.clone();
+        self.services.on_download_paused(id);
+        Some(name)
+    }
+
+    /// Returns the task name and whether it had failed, or `None` if there is no such task.
+    fn resume_download(&mut self, id: &DownloadId) -> Option<(String, bool)> {
+        let is_live = self.services.is_live_runtime();
+        let task = self.catalog.downloads.iter_mut().find(|t| &t.id == id)?;
+        let was_done = task.progress >= 0.999;
+        let was_error = task.state == DownloadState::Error;
+        task.error_message = None;
+        task.state = if was_done {
+            DownloadState::Seeding
+        } else if is_live {
+            // The engine reports back whether it started or waits for a slot.
+            DownloadState::Queued
+        } else {
+            DownloadState::Downloading
+        };
+        if !is_live && !was_done && task.download_bps == 0 {
+            task.download_bps = 5_200_000;
+            task.upload_bps = 420_000;
+            let rem = task.total_bytes.saturating_sub(task.downloaded_bytes);
+            task.eta_secs = Some(rem / task.download_bps.max(1));
+        }
+        let name = task.name.clone();
+        self.services.on_download_resumed(id);
+        Some((name, was_error))
+    }
+
+    /// Returns the name of the removed task.
+    fn remove_download(&mut self, id: &DownloadId, delete_files: bool) -> Option<String> {
+        let pos = self.catalog.downloads.iter().position(|t| &t.id == id)?;
+        let removed = self.catalog.downloads.remove(pos);
+        self.services.on_download_removed(id, delete_files);
+        if self.selected_download_id.as_ref() == Some(id) {
+            self.selected_download_id = self.catalog.downloads.first().map(|t| t.id.clone());
+        }
+        Some(removed.name)
     }
 }

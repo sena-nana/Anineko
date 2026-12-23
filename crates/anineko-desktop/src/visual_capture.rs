@@ -25,11 +25,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_app::{
-    AccountAction, AninekoApp, AppAction, AppServiceHooks, DiscoverAction, DiscoverQuarter,
-    DiscoverSeasonYear, DiscoverTab, DownloadAction, DownloadFilter, EpisodeDisplayMode,
-    LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem, PlaybackAction, Route,
-    ScheduleViewMode, SettingsAction, SettingsSection, ShellAction, TrackingAction,
-    TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode, rich_demo_catalog,
+    AccountAction, AninekoApp, AppAction, AppServiceHooks, DanmakuAction, DiscoverAction,
+    DiscoverQuarter, DiscoverSeasonYear, DiscoverTab, DownloadAction, DownloadFilter,
+    EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem,
+    PlaybackAction, Route, ScheduleViewMode, SettingsAction, SettingsSection, ShellAction,
+    TrackingAction, TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode,
+    rich_demo_catalog,
 };
 use anineko_core::{
     AirDay, AppPaths, AppSettings, CollectionStatus, EpisodeStatus, RssRuleAction, RssRuleKind,
@@ -108,6 +109,8 @@ struct CaptureScenario {
     sidebar_expanded: bool,
     /// Selects the first download so the inspector is open.
     inspect_download: bool,
+    /// Selects the first two downloads for a batch operation.
+    select_downloads: bool,
     settings_section: Option<SettingsSection>,
     logical_size: Size,
     scale_factor: f32,
@@ -281,6 +284,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 open_home_layout_dialog: false,
                 sidebar_expanded: false,
                 inspect_download: false,
+                select_downloads: false,
                 settings_section: None,
                 logical_size: default_size,
                 scale_factor: 1.0,
@@ -617,6 +621,16 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         },
         CaptureScenario {
             download_filter: Some(DownloadFilter::All),
+            select_downloads: true,
+            ..make(
+                "cache-select-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            download_filter: Some(DownloadFilter::All),
             ..make(
                 "cache-light.png",
                 FixtureStage::Populated,
@@ -698,7 +712,21 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
+            settings_section: Some(SettingsSection::Advanced),
+            ..make(
+                "settings-advanced-light.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Light,
+            )
+        },
+        CaptureScenario {
             settings_section: Some(SettingsSection::Playback),
+            // Tall enough to show the danmaku rules below the player options.
+            logical_size: Size {
+                width: 1440,
+                height: 1500,
+            },
             ..make(
                 "settings-playback-dark.png",
                 FixtureStage::Populated,
@@ -817,6 +845,18 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                     shell.apply_action(DownloadAction::SelectDownload(id))?;
                 }
                 _ => shell.apply_action(DownloadAction::ToggleCacheInspector)?,
+            }
+        }
+        if shell.app.download_selection.is_some() != scenario.select_downloads {
+            shell.apply_action(DownloadAction::SetDownloadSelecting(
+                scenario.select_downloads,
+            ))?;
+            if scenario.select_downloads {
+                let ids: Vec<_> = shell.app.catalog.downloads.iter().take(2).collect();
+                let ids: Vec<_> = ids.into_iter().map(|task| task.id.clone()).collect();
+                for id in ids {
+                    shell.apply_action(DownloadAction::ToggleDownloadSelected(id))?;
+                }
             }
         }
         if matches!(scenario.route, Route::Settings) {
@@ -1114,6 +1154,16 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
     app.sources_episode = Some(1.0);
 
     // 4. Populate Local Library with dismissible directory chips + 2 poster groups.
+    if app.settings.danmaku.filter_rules.is_empty() {
+        for (kind, pattern) in [
+            (anineko_core::DanmakuFilterKind::Keyword, "剧透"),
+            (anineko_core::DanmakuFilterKind::Regex, r"^第?\d+$"),
+        ] {
+            app.dispatch(DanmakuAction::SetDanmakuRuleDraftKind(kind));
+            app.dispatch(DanmakuAction::SetDanmakuRuleDraftPattern(pattern.into()));
+            app.dispatch(DanmakuAction::AddDanmakuRule);
+        }
+    }
     if app.settings.user_library_dirs.is_empty() {
         app.settings.user_library_dirs = vec![
             r"D:\Anime\Season2026".into(),

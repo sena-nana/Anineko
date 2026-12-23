@@ -1242,6 +1242,7 @@ pub enum DeleteConfirmTarget {
         intent: StorageIntent,
         save_dir: String,
     },
+    Downloads(Vec<DownloadId>),
     ArchivedFile {
         title: String,
         file_path: String,
@@ -1284,6 +1285,8 @@ pub struct TickChanges {
     pub sources_changed: bool,
     /// Asynchronous local library folder scan results arrived.
     pub library_changed: bool,
+    /// Update progress shown in settings changed.
+    pub settings_changed: bool,
 }
 
 impl TickChanges {
@@ -1297,6 +1300,7 @@ impl TickChanges {
             || self.bangumi_changed
             || self.sources_changed
             || self.library_changed
+            || self.settings_changed
     }
 
     /// Returns `true` when the active page for `route` must be remounted.
@@ -1320,7 +1324,10 @@ impl TickChanges {
                 self.library_changed || self.downloads_changed || self.bangumi_changed
             }
             Route::Settings => {
-                self.bangumi_changed || self.playback_structural || self.sources_changed
+                self.bangumi_changed
+                    || self.playback_structural
+                    || self.sources_changed
+                    || self.settings_changed
             }
         }
     }

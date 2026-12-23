@@ -31,6 +31,12 @@ pub(crate) fn build_delete_dialog_body(
                 true,
             )
         }
+        DeleteConfirmTarget::Downloads(ids) => (
+            format!("移除选中的 {} 个任务", ids.len()),
+            "包含未完成与已完成的任务".to_owned(),
+            "若不勾选删除磁盘文件，已下载的视频与文件夹将保留在硬盘中。",
+            true,
+        ),
         DeleteConfirmTarget::ArchivedFile {
             title,
             file_path,
