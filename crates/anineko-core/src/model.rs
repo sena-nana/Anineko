@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::episodes::SeasonContext;
+
 /// Unique identifier for a download task across backends.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1610,6 +1612,9 @@ pub struct RssSubscriptionRule {
     pub action: RssRuleAction,
     pub created_at_unix: u64,
     pub last_checked_unix: Option<u64>,
+    /// Episode numbering of the followed subject, filled in from the catalog before each check.
+    #[serde(skip)]
+    pub season: SeasonContext,
 }
 
 impl Default for RssSubscriptionRule {
@@ -1627,6 +1632,7 @@ impl Default for RssSubscriptionRule {
             action: RssRuleAction::AutoDownload,
             created_at_unix: 0,
             last_checked_unix: None,
+            season: SeasonContext::default(),
         }
     }
 }

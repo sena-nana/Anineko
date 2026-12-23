@@ -155,10 +155,12 @@ name = "anineko-danmaku"
 version = "0.1.0"
 dependencies = [
  "anineko-core",
+ "base64",
  "md-5",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "ureq",
  "url",

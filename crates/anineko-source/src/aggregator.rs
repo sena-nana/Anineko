@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use anineko_core::{
-    MediaSourceItem, StreamingSourceConfig, StreamingSourceKind, parse_anime_title,
+    MediaSourceItem, SourceProtocol, StreamingSourceConfig, StreamingSourceKind, parse_anime_title,
 };
 
 use crate::animeko::AnimekoJsonApiProvider;
@@ -313,6 +313,21 @@ impl SourceAggregator {
             }
         }
 
+        if let Some(series) = &query.series_keyword {
+            let any_certain = filtered.iter().any(|item| season_is_certain(query, item));
+            if !any_certain {
+                let mut series_query = query.clone();
+                series_query.keyword = series.clone();
+                let mut items = self.query_and_filter(&series_query, &mut failures);
+                items.retain(|item| season_is_certain(query, item));
+                if query.episode.is_some() && !items.is_empty() {
+                    filtered = items;
+                } else {
+                    filtered.extend(items);
+                }
+            }
+        }
+
         let deduped = deduplicate_items(filtered);
         let ranked = rank_source_items(deduped, pref);
 
@@ -364,30 +379,60 @@ impl SourceAggregator {
         }
 
         match query.episode {
-            Some(target_ep) => collected
-                .into_iter()
-                .filter(|item| {
-                    matches_target_episode(item, target_ep, query.allow_unnumbered_episode)
-                })
-                .collect(),
+            Some(target_ep) => {
+                let mut certain = Vec::new();
+                let mut unconfirmed = Vec::new();
+                for item in collected {
+                    match match_release(&item, target_ep, query) {
+                        Some(true) => certain.push(item),
+                        Some(false) => unconfirmed.push(item),
+                        None => {}
+                    }
+                }
+                // A release that may be another season is only offered when nothing better exists.
+                if certain.is_empty() {
+                    unconfirmed
+                } else {
+                    certain
+                }
+            }
             None => collected,
         }
     }
 }
 
-fn matches_target_episode(item: &MediaSourceItem, target: f32, allow_unnumbered: bool) -> bool {
-    if let Some(ep) = item.episode {
-        return (ep - target).abs() < 0.05;
+/// Whether `item` is the subject's episode `target`; `Some(false)` when its season is unconfirmed.
+#[must_use]
+pub fn match_release(item: &MediaSourceItem, target: f32, query: &SourceQuery) -> Option<bool> {
+    // Online and self-hosted providers already resolved the subject and its own episode number.
+    if item.protocol != SourceProtocol::BitTorrent
+        && let Some(ep) = item.episode
+        && (ep - target).abs() < 0.05
+    {
+        return Some(true);
     }
-
     let parsed = parse_anime_title(&item.title);
-    if let Some(ep) = parsed.episode {
-        return (ep - target).abs() < 0.05;
+    if let Some(ep) = item.episode.or(parsed.episode) {
+        return query.season.matches_episode(target, ep, parsed.season);
     }
-    if let Some((start, end)) = parsed.episode_range {
-        return target >= start as f32 && target <= end as f32;
+    if let Some(range) = parsed.episode_range {
+        return query.season.matches_range(target, range, parsed.season);
     }
-    allow_unnumbered
+    query.allow_unnumbered_episode.then_some(true)
+}
+
+/// Whether `item` states enough to place it in the queried season.
+fn season_is_certain(query: &SourceQuery, item: &MediaSourceItem) -> bool {
+    if let Some(target) = query.episode {
+        return match_release(item, target, query) == Some(true);
+    }
+    let parsed = parse_anime_title(&item.title);
+    let last = item
+        .episode
+        .or(parsed.episode)
+        .or(parsed.episode_range.map(|(_, last)| last as f32));
+    last.and_then(|ep| query.season.local_episode(ep, parsed.season))
+        .is_some_and(|local| local.certain)
 }
 
 fn deduplicate_items(items: Vec<MediaSourceItem>) -> Vec<MediaSourceItem> {
@@ -445,5 +490,108 @@ fn merge_duplicate(existing: &mut MediaSourceItem, incoming: MediaSourceItem) {
     // don't require a secondary HTTP fetch.
     if !existing.uri.starts_with("magnet:") && incoming.uri.starts_with("magnet:") {
         existing.uri = incoming.uri;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anineko_core::SeasonContext;
+
+    /// Returns the releases whose title contains the searched keyword, like a BT site does.
+    struct TitleSearch(Vec<&'static str>);
+
+    impl MediaSourceProvider for TitleSearch {
+        fn provider_id(&self) -> &str {
+            "titles"
+        }
+
+        fn search(&self, query: &SourceQuery) -> Result<Vec<MediaSourceItem>, SourceError> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|title| title.contains(&query.keyword))
+                .map(|title| MediaSourceItem {
+                    id: (*title).into(),
+                    provider: "titles".into(),
+                    title: (*title).into(),
+                    protocol: SourceProtocol::BitTorrent,
+                    uri: format!("magnet:?dn={title}"),
+                    info_hash: None,
+                    fansub_group: None,
+                    episode: parse_anime_title(title).episode,
+                    resolution: None,
+                    video_codec: None,
+                    subtitle_tags: Vec::new(),
+                    file_size_bytes: None,
+                    seeders: None,
+                    leechers: None,
+                    published_at: None,
+                    quality_score: 0,
+                    score_reasons: Vec::new(),
+                    referer: None,
+                    user_agent: None,
+                    http_headers: Vec::new(),
+                    tier: None,
+                    tags: Vec::new(),
+                })
+                .collect())
+        }
+    }
+
+    fn found(titles: Vec<&'static str>, query: &SourceQuery) -> Vec<String> {
+        let mut found: Vec<_> = SourceAggregator::new()
+            .with_provider(Box::new(TitleSearch(titles)))
+            .search(query, &SourcePreference::default())
+            .unwrap()
+            .into_iter()
+            .map(|item| item.title)
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn second_season() -> SourceQuery {
+        let mut query = SourceQuery::new("葬送的芙莉莲 第二季").with_episode(1.0);
+        query.season = SeasonContext {
+            season: Some(2),
+            offset: 28,
+            episode_count: 10,
+        };
+        query.series_keyword = Some("葬送的芙莉莲".into());
+        query
+    }
+
+    const S1E01: &str = "[LoliHouse] 葬送的芙莉莲 / Sousou no Frieren - 01 [1080p]";
+    const S2E01_CONTINUED: &str = "[LoliHouse] 葬送的芙莉莲 / Sousou no Frieren - 29 [1080p]";
+    const S2E01_MARKED: &str = "[ANi] 葬送的芙莉莲 第二季 - 01 [1080P]";
+
+    #[test]
+    fn second_season_finds_continued_numbers_and_never_the_first_season() {
+        assert_eq!(
+            found(vec![S1E01, S2E01_CONTINUED], &second_season()),
+            [S2E01_CONTINUED]
+        );
+        assert_eq!(
+            found(vec![S1E01, S2E01_MARKED], &second_season()),
+            [S2E01_MARKED]
+        );
+        assert!(found(vec![S1E01], &second_season()).is_empty());
+    }
+
+    #[test]
+    fn first_season_prefers_its_own_releases() {
+        let query = SourceQuery::new("葬送的芙莉莲").with_episode(1.0);
+        assert_eq!(found(vec![S1E01, S2E01_MARKED], &query), [S1E01]);
+    }
+
+    #[test]
+    fn whole_season_search_adds_continued_releases() {
+        let mut query = second_season();
+        query.episode = None;
+        assert_eq!(
+            found(vec![S1E01, S2E01_CONTINUED], &query),
+            [S2E01_CONTINUED]
+        );
     }
 }

@@ -146,7 +146,23 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
 
     let dir_done = !app.settings.user_library_dirs.is_empty();
     let bangumi_done = app.settings.bangumi.connected;
-    let engine_done = app.player.runtime_info.available || app.enabled_online_source_count() > 0;
+    let runtime_ready = app.player.runtime_info.available;
+    let install = &app.player.install_state;
+    let runtime_label = if runtime_ready {
+        "播放组件已就绪".to_owned()
+    } else if install.is_busy() {
+        install.status_label_zh()
+    } else if matches!(install, anineko_app::LibmpvInstallState::Failed(_)) {
+        "安装失败，重试".to_owned()
+    } else {
+        "安装播放组件".to_owned()
+    };
+    // Once installed the step leads to the player settings instead of downloading again.
+    let runtime_action = if runtime_ready {
+        AppAction::Shell(ShellAction::Navigate(Route::Settings))
+    } else {
+        AppAction::Playback(PlaybackAction::InstallLibmpvRuntime)
+    };
 
     let step_pill = |num: &str, label: &str, done: bool, action: AppAction| -> view::AnyView {
         let dot = view::widget(
@@ -232,16 +248,7 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
     }))
     .children((
         lead_cluster,
-        step_pill(
-            "1",
-            if dir_done {
-                "本地目录已添加"
-            } else {
-                "添加本地目录"
-            },
-            dir_done,
-            AppAction::Library(LibraryAction::OpenAddLibraryDialog),
-        ),
+        step_pill("1", &runtime_label, runtime_ready, runtime_action),
         step_pill(
             "2",
             if bangumi_done {
@@ -254,13 +261,13 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
         ),
         step_pill(
             "3",
-            if engine_done {
-                "播放与源已就绪"
+            if dir_done {
+                "本地目录已添加"
             } else {
-                "检查播放内核与源"
+                "添加本地目录（可选）"
             },
-            engine_done,
-            AppAction::Shell(ShellAction::Navigate(Route::Settings)),
+            dir_done,
+            AppAction::Library(LibraryAction::OpenAddLibraryDialog),
         ),
     ));
 

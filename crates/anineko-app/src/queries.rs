@@ -11,7 +11,7 @@ use crate::types::*;
 use anineko_core::{
     AirDay, BangumiSubject, CollectionStatus, DownloadState, DownloadTaskSnapshot, EpisodeStatus,
     LocalLibraryFilter, LocalLibraryGroup, LocalMediaItem, MediaSourceItem, ScheduleEntry,
-    SourceProtocol, StorageIntent, SubjectImages,
+    SourceProtocol, StorageIntent, SubjectImages, today_unix_day,
 };
 use anineko_tracker::AnimeSubject;
 
@@ -23,6 +23,13 @@ impl AninekoApp {
 
     pub(crate) fn bump_catalog_revision(&mut self) {
         self.catalog_revision = self.catalog_revision.saturating_add(1);
+        // The demo catalog states its own aired episodes.
+        if self.services.is_live_runtime() {
+            self.aired_day = today_unix_day();
+            for subject in &mut self.catalog.subjects {
+                subject.refresh_aired_state(self.aired_day);
+            }
+        }
         if let Ok(mut guard) = self.rec_cache.write() {
             *guard = None;
         }

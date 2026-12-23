@@ -126,6 +126,15 @@ pub fn evaluate_rss_candidates(
     let mut best_by_key: std::collections::HashMap<String, (RssMatchedCandidate, bool)> =
         std::collections::HashMap::new();
 
+    let has_certain = candidates.iter().any(|item| {
+        let parsed = parse_anime_title(&item.title);
+        parsed
+            .episode
+            .or(item.episode)
+            .and_then(|ep| rule.season.local_episode(ep, parsed.season))
+            .is_some_and(|local| local.certain)
+    });
+
     for item in candidates {
         if item.uri.trim().is_empty() {
             continue;
@@ -183,7 +192,21 @@ pub fn evaluate_rss_candidates(
             }
         }
 
-        let ep = parsed.episode.or(item.episode);
+        let mut ep = parsed.episode.or(item.episode);
+        if subject_id_opt.is_some()
+            && let Some(release_ep) = ep
+        {
+            match rule.season.local_episode(release_ep, parsed.season) {
+                // A later season's release may belong to a subtitled sequel, whose title has no
+                // number, but never when this subject's own releases are there as well.
+                Some(local)
+                    if local.certain || !has_certain || parsed.season.is_none_or(|s| s <= 1) =>
+                {
+                    ep = Some(local.number);
+                }
+                _ => continue,
+            }
+        }
         if min_episode > 0.0
             && let Some(ep_num) = ep
             && ep_num + 0.01 < min_episode
@@ -255,6 +278,8 @@ pub fn evaluate_rss_candidates(
 
 #[cfg(test)]
 mod tests {
+    use anineko_core::SeasonContext;
+
     use super::*;
     use anineko_core::SourceProtocol;
 
@@ -420,5 +445,41 @@ mod tests {
             washout_score[0].decision,
             RssMatchDecision::UpgradeWashout { .. }
         ));
+    }
+
+    #[test]
+    fn rss_engine_reports_the_subjects_own_episode_numbers() {
+        let rule = RssSubscriptionRule {
+            id: "r2".into(),
+            kind: RssRuleKind::SingleAnime {
+                subject_id: 515_759,
+                title: "葬送的芙莉莲 第二季".into(),
+                min_episode: 1.0,
+            },
+            season: SeasonContext {
+                season: Some(2),
+                offset: 28,
+                episode_count: 10,
+            },
+            ..Default::default()
+        };
+        let continued = make_item(
+            "[LoliHouse] Sousou no Frieren - 29 [WebRip 1080p HEVC-10bit AAC].mkv",
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            50,
+        );
+        let restarted = make_item(
+            "[ANi] Sousou no Frieren S02E01 [1080P][WEB-DL].mp4",
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            50,
+        );
+        let hits = evaluate_rss_candidates(
+            &rule,
+            &[continued, restarted],
+            &[],
+            &SourcePreference::default(),
+        );
+        assert_eq!(hits.len(), 1, "both numberings are the same episode");
+        assert_eq!(hits[0].episode_number, Some(1.0));
     }
 }

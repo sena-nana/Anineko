@@ -1353,6 +1353,7 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
             action: RssRuleAction::AutoDownload,
             created_at_unix: 1_735_000_000,
             last_checked_unix: Some(1_735_000_600),
+            season: Default::default(),
         });
     }
 

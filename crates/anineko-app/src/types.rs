@@ -1016,12 +1016,12 @@ pub struct CommandEntry {
 }
 
 /// Draft payload for the New Download `Dialog`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewDownloadDraft {
     pub uri: String,
     pub title_hint: String,
     pub subject_id: Option<SubjectId>,
-    pub episode_number: Option<u32>,
+    pub episode_number: Option<f32>,
     pub intent: StorageIntent,
     pub start_paused: bool,
 }
@@ -1287,6 +1287,8 @@ pub struct TickChanges {
     pub library_changed: bool,
     /// Update progress shown in settings changed.
     pub settings_changed: bool,
+    /// Player runtime availability or its install progress changed.
+    pub player_runtime_changed: bool,
 }
 
 impl TickChanges {
@@ -1301,6 +1303,7 @@ impl TickChanges {
             || self.sources_changed
             || self.library_changed
             || self.settings_changed
+            || self.player_runtime_changed
     }
 
     /// Returns `true` when the active page for `route` must be remounted.
@@ -1319,7 +1322,7 @@ impl TickChanges {
             Route::Schedule => self.bangumi_changed || self.discover_changed,
             Route::Cache => self.downloads_changed,
             Route::Discover => self.discover_changed || self.bangumi_changed,
-            Route::Tracking => self.bangumi_changed,
+            Route::Tracking => self.bangumi_changed || self.player_runtime_changed,
             Route::Library => {
                 self.library_changed || self.downloads_changed || self.bangumi_changed
             }

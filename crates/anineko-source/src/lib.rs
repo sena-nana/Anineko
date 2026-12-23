@@ -15,10 +15,13 @@ pub mod rss_engine;
 pub mod scorer;
 pub mod xml;
 
-use anineko_core::{MediaSourceItem, ParsedAnimeTitle, SourceProtocol};
+use anineko_core::{
+    BangumiSubject, MediaSourceItem, ParsedAnimeTitle, SeasonContext, SourceProtocol,
+    title_before_season,
+};
 use thiserror::Error;
 
-pub use aggregator::{AggregatedSources, ProviderFailure, SourceAggregator};
+pub use aggregator::{AggregatedSources, ProviderFailure, SourceAggregator, match_release};
 pub use animeko::{
     AnimekoJsonApiProvider, fetch_animeko_subscription, fetch_animeko_subscription_with_proxy,
     parse_animeko_sources_json,
@@ -67,6 +70,11 @@ pub struct SourceQuery {
     pub subject_id: Option<u64>,
     pub episode: Option<f32>,
     pub allow_unnumbered_episode: bool,
+    /// How the subject's episode numbers map onto release numbers.
+    pub season: SeasonContext,
+    /// Series name without its season, searched last. Only results that provably belong to the
+    /// queried season are kept.
+    pub series_keyword: Option<String>,
 }
 
 impl SourceQuery {
@@ -78,7 +86,20 @@ impl SourceQuery {
             subject_id: None,
             episode: None,
             allow_unnumbered_episode: false,
+            season: SeasonContext::default(),
+            series_keyword: None,
         }
+    }
+
+    /// Query for a Bangumi subject: both titles, its season, and the bare series name last.
+    #[must_use]
+    pub fn for_subject(subject: &BangumiSubject) -> Self {
+        let mut query = Self::new(subject.display_title())
+            .with_subject(subject.id)
+            .with_fallback_keyword(subject.name.clone());
+        query.season = subject.season_context();
+        query.series_keyword = title_before_season(subject.display_title()).map(str::to_owned);
+        query
     }
 
     #[must_use]

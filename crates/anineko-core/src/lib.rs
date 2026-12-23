@@ -1,11 +1,16 @@
 //! Shared domain contracts, anime title parser, Jellyfin/Plex naming utilities,
 //! and versioned atomic JSON storage for the Anineko workspace.
 
+pub mod episodes;
 pub mod model;
 pub mod naming;
 pub mod parser;
 pub mod storage;
 
+pub use episodes::{
+    LocalEpisode, SeasonContext, season_from_title, season_from_titles, title_before_season,
+    today_unix_day,
+};
 pub use model::{
     AirDay, Anime4kPreset, AppSettings, AspectRatioMode, BangumiAccountConfig, BangumiSubject,
     CloseBehavior, CollectionStatus, DanmakuComment, DanmakuFilterKind, DanmakuFilterRule,

@@ -3,10 +3,13 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{DanmakuComment, DanmakuMode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::parser::{
@@ -78,6 +81,12 @@ impl Default for DandanplayConfig {
     }
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn parse_proxy(proxy_url: &str) -> Option<ureq::Proxy> {
     let trimmed = proxy_url.trim();
     if trimmed.is_empty() {
@@ -147,6 +156,27 @@ impl DandanplayClient {
         Self::new(DandanplayConfig::default())
     }
 
+    /// Open-platform authentication for a request to `url`. With both credentials the request is
+    /// signed, so the secret itself never leaves this machine.
+    fn auth_headers(&self, url: &str, unix_secs: u64) -> Vec<(&'static str, String)> {
+        let credential = |value: &Option<String>| {
+            let value = value.as_deref()?.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        let Some(app_id) = credential(&self.config.app_id) else {
+            return Vec::new();
+        };
+        let mut headers = vec![("X-AppId", app_id.clone())];
+        if let Some(secret) = credential(&self.config.app_secret)
+            && let Ok(url) = Url::parse(url)
+        {
+            let digest = Sha256::digest(format!("{app_id}{unix_secs}{}{secret}", url.path()));
+            headers.push(("X-Timestamp", unix_secs.to_string()));
+            headers.push(("X-Signature", BASE64.encode(digest)));
+        }
+        headers
+    }
+
     #[must_use]
     pub fn comment_endpoint_url(&self, episode_id: u64) -> String {
         let base = self.config.base_url.trim_end_matches('/');
@@ -205,20 +235,17 @@ impl DandanplayClient {
             .header("User-Agent", &self.config.user_agent)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json");
-        if let Some(app_id) = self
-            .config
-            .app_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            req = req.header("X-AppId", app_id);
+        for (name, value) in self.auth_headers(&url, now_unix_secs()) {
+            req = req.header(name, value);
         }
         let mut response = req
             .send(body.as_bytes())
             .map_err(|e| DanmakuError::Network(e.to_string()))?;
 
         let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
+            return Err(DanmakuError::Unauthorized);
+        }
         if !(200..300).contains(&status) {
             return Err(DanmakuError::Network(format!(
                 "POST {url} returned HTTP {status}"
@@ -243,20 +270,17 @@ impl DandanplayClient {
             .get(&url)
             .header("User-Agent", &self.config.user_agent)
             .header("Accept", "application/json");
-        if let Some(app_id) = self
-            .config
-            .app_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            req = req.header("X-AppId", app_id);
+        for (name, value) in self.auth_headers(&url, now_unix_secs()) {
+            req = req.header(name, value);
         }
         let mut response = req
             .call()
             .map_err(|e| DanmakuError::Network(e.to_string()))?;
 
         let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
+            return Err(DanmakuError::Unauthorized);
+        }
         if !(200..300).contains(&status) {
             return Err(DanmakuError::Network(format!(
                 "GET {url} returned HTTP {status}"
@@ -476,4 +500,112 @@ pub fn load_local_danmaku_file(path: &Path) -> Result<Vec<DanmakuComment>, Danma
         return Ok(comments);
     }
     parse_bilibili_json(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// Answers one request per response and returns each request's lower-cased headers.
+    fn serve(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            responses
+                .into_iter()
+                .map(|(status, body)| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut head = String::new();
+                    let mut body_len = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        let is_length = line.to_ascii_lowercase().starts_with("content-length:");
+                        if is_length && let Some((_, len)) = line.split_once(':') {
+                            body_len = len.trim().parse().unwrap();
+                        }
+                        head.push_str(&line);
+                    }
+                    reader.read_exact(&mut vec![0; body_len]).unwrap();
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    head.to_ascii_lowercase()
+                })
+                .collect()
+        });
+        (base, handle)
+    }
+
+    fn client(base_url: String) -> DandanplayClient {
+        DandanplayClient::new(DandanplayConfig {
+            base_url,
+            app_id: Some("my-app".into()),
+            app_secret: Some(" my-secret ".into()),
+            ..DandanplayConfig::default()
+        })
+    }
+
+    #[test]
+    fn every_request_is_signed_without_sending_the_secret() {
+        let (base, server) = serve(vec![
+            (200, r#"{"isMatched":false}"#),
+            (200, r#"{"comments":[]}"#),
+        ]);
+        let client = client(base);
+        let query = DanmakuMatchQuery {
+            file_name: "Frieren - 01".into(),
+            file_size_bytes: None,
+            head_16mb_md5: None,
+            subject_id: None,
+            episode: Some(1.0),
+        };
+        client.match_episode(&query).unwrap();
+        client.fetch_episode_comments(1).unwrap();
+        for head in server.join().unwrap() {
+            assert!(head.contains("x-appid: my-app\r\n"), "{head}");
+            assert!(head.contains("x-timestamp: "), "{head}");
+            assert!(head.contains("x-signature: "), "{head}");
+            assert!(!head.contains("my-secret"), "{head}");
+        }
+    }
+
+    #[test]
+    fn signature_follows_the_published_formula() {
+        let client = client("https://api.dandanplay.net".into());
+        let url = client.comment_endpoint_url(123_450_001);
+        assert_eq!(
+            client.auth_headers(&url, 1_735_660_800),
+            [
+                ("X-AppId", "my-app".to_owned()),
+                ("X-Timestamp", "1735660800".to_owned()),
+                (
+                    "X-Signature",
+                    "nybQAxuiPxbKEeDVD4IJg40rpcDJurnMdXDe+0qBi9o=".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_credentials_are_reported_as_such() {
+        let (base, server) = serve(vec![(403, "")]);
+        assert!(matches!(
+            client(base).fetch_episode_comments(1),
+            Err(DanmakuError::Unauthorized)
+        ));
+        server.join().unwrap();
+    }
 }

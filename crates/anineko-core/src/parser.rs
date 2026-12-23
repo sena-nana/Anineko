@@ -118,6 +118,9 @@ pub fn parse_anime_title(input: &str) -> ParsedAnimeTitle {
         .join(" ");
 
     let (primary, alts) = split_multilingual_titles(&combined_title, &mut parsed.season);
+    if parsed.season.is_none() {
+        parsed.season = crate::episodes::season_from_title(&combined_title);
+    }
     parsed.title = primary;
     parsed.alt_titles = alts;
 

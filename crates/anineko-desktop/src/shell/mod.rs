@@ -1475,6 +1475,9 @@ impl AninekoShell {
                 self.mark_cached_page_dirty(CachedPageKey::Settings);
                 self.visible_textures_dirty = true;
             }
+            if changes.player_runtime_changed {
+                self.mark_cached_page_dirty(CachedPageKey::Tracking);
+            }
             if changes.discover_changed {
                 self.mark_cached_page_dirty(CachedPageKey::Discover);
                 self.mark_cached_page_dirty(CachedPageKey::Schedule);

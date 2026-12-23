@@ -6,11 +6,12 @@ use anineko_core::storage::{load_json_versioned, save_json_atomic};
 use anineko_core::{
     DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
     EpisodeInfo, EpisodeStatus, FilePriority, PieceState, RssRuleAction, RssRuleKind,
-    RssSeenEpisodeRecord, RssSubscriptionRule, RssSubscriptionStore, SourceMemoryStore,
-    StorageIntent, StreamingSourceConfig, format_jellyfin_episode_path,
+    RssSeenEpisodeRecord, RssSubscriptionRule, RssSubscriptionStore, SeasonContext,
+    SourceMemoryStore, StorageIntent, StreamingSourceConfig, format_jellyfin_episode_path,
+    season_from_title,
 };
 use anineko_download::{AddDownloadRequest, available_disk_space_bytes};
-use anineko_source::RssMatchDecision;
+use anineko_source::{RssMatchDecision, SourceQuery};
 
 use crate::actions::{
     AccountAction, AppAction, DiscoverAction, DownloadAction, LibraryAction, PlaybackAction,
@@ -126,7 +127,7 @@ impl AninekoApp {
             save_dir: save_dir.clone().into(),
             intent: draft.intent,
             subject_id: draft.subject_id,
-            episode_number: draft.episode_number.map(|n| n as f32),
+            episode_number: draft.episode_number,
             start_paused: draft.start_paused,
             http_headers,
             proxy_url: self.settings.proxy.effective_http_proxy_url(),
@@ -166,11 +167,11 @@ impl AninekoApp {
             } else if let Some(sid) = draft.subject_id
                 && let Some(sub) = self.subject(sid)
             {
-                let ep = draft.episode_number.unwrap_or(1);
+                let ep = draft.episode_number.unwrap_or(1.0);
                 format!(
-                    "[LoliHouse] {} - {:02} [1080p HEVC]",
+                    "[LoliHouse] {} - {:0>2} [1080p HEVC]",
                     sub.display_title(),
-                    ep
+                    format_ep(ep)
                 )
             } else {
                 format!("缓存任务 #{seq}")
@@ -182,7 +183,7 @@ impl AninekoApp {
                         Path::new(&self.settings.download.permanent_library_dir),
                         sub.display_title(),
                         sub.season_number,
-                        draft.episode_number.unwrap_or(1) as f32,
+                        draft.episode_number.unwrap_or(1.0),
                         Some("LoliHouse"),
                         "mkv",
                     )
@@ -204,7 +205,7 @@ impl AninekoApp {
                 intent: draft.intent,
                 state,
                 subject_id: draft.subject_id,
-                episode_number: draft.episode_number.map(|n| n as f32),
+                episode_number: draft.episode_number,
                 info_hash: (backend == DownloadBackendKind::Librqbit)
                     .then(|| format!("{seq:040x}")),
                 source_uri: uri.to_owned(),
@@ -230,7 +231,7 @@ impl AninekoApp {
                     downloaded_bytes: 26_214_400,
                     priority: FilePriority::High,
                     is_video: true,
-                    parsed_episode: draft.episode_number.map(|n| n as f32),
+                    parsed_episode: draft.episode_number,
                 }],
                 trackers: Vec::new(),
                 peers: Vec::new(),
@@ -277,8 +278,7 @@ impl AninekoApp {
         if self.services.is_live_runtime() {
             let episodes: Vec<(u64, f32)> = unwatched.iter().map(|e| (e.id, e.number)).collect();
             if self.services.submit_cache_episodes(
-                subject.id,
-                subject.display_title().to_owned(),
+                SourceQuery::for_subject(&subject),
                 episodes,
                 StorageIntent::PermanentLibrary,
                 PathBuf::from(&self.settings.download.permanent_library_dir),
@@ -311,7 +311,7 @@ impl AninekoApp {
                     ep_num
                 ),
                 subject_id: Some(subject.id),
-                episode_number: Some(ep_num),
+                episode_number: Some(ep.number),
                 intent: StorageIntent::PermanentLibrary,
                 start_paused: false,
             });
@@ -578,6 +578,21 @@ impl AninekoApp {
             .iter()
             .filter(|r| r.enabled)
             .cloned()
+            .map(|mut rule| {
+                if let RssRuleKind::SingleAnime {
+                    subject_id, title, ..
+                } = &rule.kind
+                {
+                    rule.season = match self.subject(*subject_id) {
+                        Some(subject) => subject.season_context(),
+                        None => SeasonContext {
+                            season: season_from_title(title).filter(|&n| n > 1),
+                            ..SeasonContext::default()
+                        },
+                    };
+                }
+                rule
+            })
             .collect();
         if enabled_rules.is_empty() {
             if notify_if_unavailable {
@@ -685,7 +700,7 @@ impl AninekoApp {
                         uri: hit.item.uri.clone(),
                         title_hint: hit.item.title.clone(),
                         subject_id: hit.subject_id,
-                        episode_number: hit.episode_number.map(|e| e.max(0.0).round() as u32),
+                        episode_number: hit.episode_number,
                         intent: StorageIntent::PermanentLibrary,
                         start_paused: false,
                     };

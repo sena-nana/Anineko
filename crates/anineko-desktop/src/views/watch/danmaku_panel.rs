@@ -190,7 +190,7 @@ pub(super) fn danmaku_panel(app: &AninekoApp) -> (&'static str, view::AnyView) {
     ];
 
     let send_sig = signal(String::new());
-    let send_input = view::widget(row_input("发条本地弹幕试试…")).model(send_sig);
+    let send_input = view::widget(row_input("发条弹幕（仅自己可见，不会上传）")).model(send_sig);
     let send_btn = view::widget(primary_button("发送", ControlSize::Small)).on_cx::<Activate>(
         move |_, _, cx| {
             let txt = send_sig.get();

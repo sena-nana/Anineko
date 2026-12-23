@@ -265,7 +265,7 @@ mod tests {
             uri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             title_hint: "[LoliHouse] 葬送的芙莉莲 - 10 [1080p]".into(),
             subject_id: Some(400_602),
-            episode_number: Some(10),
+            episode_number: Some(10.0),
             intent: StorageIntent::PermanentLibrary,
             start_paused: false,
         }));
@@ -1492,7 +1492,7 @@ mod tests {
             uri: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
             title_hint: "异步下载测试".into(),
             subject_id: Some(400_602),
-            episode_number: Some(12),
+            episode_number: Some(12.0),
             intent: StorageIntent::PermanentLibrary,
             start_paused: false,
         }));
@@ -1669,16 +1669,16 @@ mod tests {
 
             fn submit_cache_episodes(
                 &self,
-                subject_id: SubjectId,
-                subject_title: String,
+                query: SourceQuery,
                 episodes: Vec<(u64, f32)>,
                 _intent: StorageIntent,
                 _save_dir: PathBuf,
             ) -> bool {
-                self.cache_requests
-                    .lock()
-                    .unwrap()
-                    .push((subject_id, subject_title, episodes));
+                self.cache_requests.lock().unwrap().push((
+                    query.subject_id.unwrap_or(0),
+                    query.keyword,
+                    episodes,
+                ));
                 true
             }
 
@@ -3164,6 +3164,7 @@ mod tests {
             action: RssRuleAction::NotifyOnly,
             created_at_unix: 0,
             last_checked_unix: None,
+            season: Default::default(),
         };
         app.dispatch(RssAction::SaveRssRule(Box::new(custom_rule)));
         assert_eq!(app.rss.store.rules.len(), 2);
@@ -4362,6 +4363,7 @@ mod tests {
             action: anineko_core::RssRuleAction::NotifyOnly,
             created_at_unix: 0,
             last_checked_unix: None,
+            season: Default::default(),
         });
         app.dispatch(AppAction::Download(
             DownloadAction::OpenDeleteRssRuleDialog("r1".into()),
@@ -4669,5 +4671,78 @@ mod tests {
         let left: Vec<_> = app.catalog.downloads.iter().map(|t| t.id.clone()).collect();
         assert_eq!(left, ids[2..]);
         assert!(app.downloads.selection.is_none());
+    }
+
+    #[test]
+    fn local_files_match_the_right_season_and_episode() {
+        let mut first = test_subject(1, "葬送的芙莉莲", "2023-09-29", 8.4, None, &[], None);
+        first.episodes = synth_episodes_for_subject(&first, 28);
+        let mut second = test_subject(2, "葬送的芙莉莲 第二季", "2026-01-16", 8.4, None, &[], None);
+        second.episodes = synth_episodes_for_subject(&second, 10);
+        for ep in &mut second.episodes {
+            ep.sort_order += 28;
+        }
+        let subjects = [first, second];
+        let matched = |file: &str| {
+            let parsed = anineko_core::parse_anime_title(file);
+            library::match_release_subject(&parsed.title, &parsed, &subjects).map(|s| s.id)
+        };
+        assert_eq!(
+            matched("[LoliHouse] 葬送的芙莉莲 - 05 [1080p].mkv"),
+            Some(1)
+        );
+        assert_eq!(
+            matched("[LoliHouse] 葬送的芙莉莲 - 29 [1080p].mkv"),
+            Some(2)
+        );
+        assert_eq!(matched("葬送的芙莉莲 - S02E01.mkv"), Some(2));
+    }
+
+    #[test]
+    fn unaired_episodes_are_never_offered_for_watching() {
+        struct LiveStub;
+        impl BangumiHooks for LiveStub {
+            fn is_live_runtime(&self) -> bool {
+                true
+            }
+        }
+        impl_noop_services!(LiveStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
+
+        let paths = temp_app_paths("unaired");
+        let mut app = AninekoApp::new(paths.clone(), Arc::new(LiveStub));
+        let mut sub = test_subject(77, "连载中的番", "2020-01-01", 8.0, None, &[], None);
+        sub.collection = Some(CollectionStatus::Watching);
+        sub.episodes = synth_episodes_for_subject(&sub, 3);
+        for (ep, date) in sub
+            .episodes
+            .iter_mut()
+            .zip(["2020-01-01", "2020-01-08", "2999-01-01"])
+        {
+            ep.status = EpisodeStatus::Unwatched;
+            ep.air_date = Some(date.into());
+        }
+        let ids: Vec<u64> = sub.episodes.iter().map(|ep| ep.id).collect();
+        app.push_subject(sub);
+
+        let backlog = |app: &AninekoApp| {
+            app.pending_update_items()
+                .iter()
+                .find(|item| item.subject_id == 77)
+                .map(|item| item.backlog)
+        };
+        assert_eq!(backlog(&app), Some(2));
+
+        app.playback.subject_id = 77;
+        app.playback.episode_id = ids[0];
+        assert_eq!(app.adjacent_episode_target(1), Some((77, ids[1])));
+        app.playback.episode_id = ids[1];
+        assert_eq!(app.adjacent_episode_target(1), None);
+
+        for id in &ids[..2] {
+            app.mutate_episode_status(77, *id, EpisodeStatus::Watched);
+        }
+        assert_eq!(backlog(&app), None);
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

@@ -7,6 +7,7 @@ use anineko_core::{
     DownloadId, DownloadState, EpisodeStatus, LocalLibraryFilter, SpeedLimitMode, StorageIntent,
     format_jellyfin_episode_path, parse_anime_title,
 };
+use anineko_source::SourceQuery;
 
 use crate::actions::{AppAction, DownloadAction, LibraryAction, RssAction, SourceAction};
 use crate::formatters::*;
@@ -81,13 +82,12 @@ impl AninekoApp {
                                 uri: src.uri,
                                 title_hint: src.title,
                                 subject_id: Some(subject.id),
-                                episode_number: Some(ep_num),
+                                episode_number: Some(ep.number),
                                 intent: StorageIntent::PermanentLibrary,
                                 start_paused: false,
                             });
                         } else if self.services.submit_cache_episodes(
-                            subject.id,
-                            subject.display_title().to_owned(),
+                            SourceQuery::for_subject(&subject),
                             vec![(ep.id, ep.number)],
                             StorageIntent::PermanentLibrary,
                             PathBuf::from(&self.settings.download.permanent_library_dir),
@@ -119,7 +119,7 @@ impl AninekoApp {
                                 ep_num
                             ),
                             subject_id: Some(subject.id),
-                            episode_number: Some(ep_num),
+                            episode_number: Some(ep.number),
                             intent: StorageIntent::PermanentLibrary,
                             start_paused: false,
                         });
@@ -598,12 +598,15 @@ impl AninekoApp {
             DownloadAction::HardlinkDownload(id) => {
                 if let Some(task) = self.catalog.downloads.iter().find(|d| d.id == id).cloned() {
                     let parsed = parse_anime_title(&task.name);
-                    let (title, season) = task
-                        .subject_id
-                        .and_then(|sid| self.subject(sid))
-                        .map_or((task.name.clone(), parsed.season.unwrap_or(1)), |s| {
-                            (s.display_title().to_owned(), s.season_number.max(1))
-                        });
+                    let (title, season) = task.subject_id.and_then(|sid| self.subject(sid)).map_or(
+                        (task.name.clone(), parsed.season.unwrap_or(1)),
+                        |s| {
+                            (
+                                s.display_title().to_owned(),
+                                s.season_number.max(s.season_context().season.unwrap_or(1)),
+                            )
+                        },
+                    );
                     self.services.on_hardlink_to_library(
                         &id,
                         0,

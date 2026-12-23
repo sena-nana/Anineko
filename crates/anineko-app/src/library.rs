@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use anineko_core::{
     AppSettings, BangumiSubject, DemoCatalog, DownloadState, EpisodeStatus, LibraryEntry,
-    LocalEpisodeFile, LocalLibraryGroup, LocalLibraryOrigin, LocalMediaItem, StorageIntent,
-    parse_anime_title,
+    LocalEpisodeFile, LocalLibraryGroup, LocalLibraryOrigin, LocalMediaItem, ParsedAnimeTitle,
+    StorageIntent, parse_anime_title, season_from_title,
 };
 use anineko_download::is_ntfs_hardlinked;
 
@@ -200,8 +200,8 @@ pub fn build_cached_local_items_strict(
             .or_else(|| {
                 match_subject_id(&entry.subject_title, &parsed.alt_titles, &catalog.subjects)
             });
-        let title = subject_id
-            .and_then(|sid| catalog.subjects.iter().find(|s| s.id == sid))
+        let subject = subject_id.and_then(|sid| catalog.subjects.iter().find(|s| s.id == sid));
+        let title = subject
             .map(|s| s.display_title().to_owned())
             .unwrap_or_else(|| {
                 if !entry.subject_title.trim().is_empty() {
@@ -210,7 +210,11 @@ pub fn build_cached_local_items_strict(
                     parsed.title.clone()
                 }
             });
-        let ep_num = entry.episode.or(parsed.episode).unwrap_or(1.0);
+        let ep_num = local_episode_number(
+            subject,
+            entry.episode.or(parsed.episode).unwrap_or(1.0),
+            parsed.season,
+        );
         if let Some(sid) = subject_id {
             seen_subject_eps.insert((sid, (ep_num * 10.0).round() as i32));
         }
@@ -261,7 +265,7 @@ pub fn build_cached_local_items_strict(
 
         for file in completed_files {
             let parsed_file = parse_anime_title(&file.relative_path);
-            let ep_num = file
+            let release_ep = file
                 .parsed_episode
                 .or(parsed_file.episode)
                 .or(task.episode_number)
@@ -277,6 +281,12 @@ pub fn build_cached_local_items_strict(
                         &catalog.subjects,
                     )
                 });
+
+            let ep_num = local_episode_number(
+                subject_id.and_then(|sid| catalog.subjects.iter().find(|s| s.id == sid)),
+                release_ep,
+                parsed_file.season.or(parsed_task.season),
+            );
 
             if let Some(sid) = subject_id
                 && seen_subject_eps.contains(&(sid, (ep_num * 10.0).round() as i32))
@@ -490,9 +500,9 @@ pub fn scan_archived_library_entries(
             } else {
                 parsed.title.clone()
             };
-            let subject_id = match_subject_id(&raw_title, &parsed.alt_titles, subjects);
-            let subject_title = subject_id
-                .and_then(|sid| subjects.iter().find(|s| s.id == sid))
+            let matched = match_release_subject(&raw_title, &parsed, subjects);
+            let subject_id = matched.map(|s| s.id);
+            let subject_title = matched
                 .map(|s| s.display_title().to_owned())
                 .unwrap_or(raw_title);
             let meta = std::fs::metadata(&file_path).ok();
@@ -612,11 +622,9 @@ pub fn resolve_library_entry_matches_with_bindings(
         } else {
             parsed.title.as_str()
         };
-        if let Some(sid) = match_subject_id(candidate_title, &parsed.alt_titles, subjects) {
-            entry.subject_id = Some(sid);
-            if let Some(sub) = subject_by_id.get(&sid) {
-                entry.subject_title = sub.display_title().to_owned();
-            }
+        if let Some(sub) = match_release_subject(candidate_title, &parsed, subjects) {
+            entry.subject_id = Some(sub.id);
+            entry.subject_title = sub.display_title().to_owned();
         }
     }
 }
@@ -643,6 +651,14 @@ pub fn resolve_subject_matches_with_bindings(
             item.subject_id = Some(bound_sid);
             if let Some(sub) = subject_by_id.get(&bound_sid) {
                 item.title = sub.display_title().to_owned();
+                let filename = Path::new(&item.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&item.path);
+                let parsed = parse_anime_title(filename);
+                if let Some(ep) = parsed.episode {
+                    item.episode_number = local_episode_number(Some(sub), ep, parsed.season);
+                }
             }
             continue;
         }
@@ -665,10 +681,11 @@ pub fn resolve_subject_matches_with_bindings(
         } else {
             parsed.title.as_str()
         };
-        if let Some(sid) = match_subject_id(candidate_title, &parsed.alt_titles, subjects) {
-            item.subject_id = Some(sid);
-            if let Some(sub) = subject_by_id.get(&sid) {
-                item.title = sub.display_title().to_owned();
+        if let Some(sub) = match_release_subject(candidate_title, &parsed, subjects) {
+            item.subject_id = Some(sub.id);
+            item.title = sub.display_title().to_owned();
+            if let Some(ep) = parsed.episode {
+                item.episode_number = local_episode_number(Some(sub), ep, parsed.season);
             }
         }
     }
@@ -746,7 +763,6 @@ pub fn group_local_media_items(items: &[LocalMediaItem]) -> Vec<LocalLibraryGrou
     groups.sort_by_key(|g| usize::from(g.subject_id.is_none()));
     groups
 }
-
 /// Attempts to match a parsed anime title against known Bangumi catalog subjects.
 #[must_use]
 pub fn match_subject_id(
@@ -754,54 +770,88 @@ pub fn match_subject_id(
     alt_titles: &[String],
     subjects: &[BangumiSubject],
 ) -> Option<SubjectId> {
+    title_matches(title, alt_titles, subjects)
+        .first()
+        .map(|s| s.id)
+}
+
+/// Finds the subject a parsed release belongs to. Seasons of one series share most of their title,
+/// so among title matches the one whose season and episode numbers fit the release wins.
+#[must_use]
+pub fn match_release_subject<'a>(
+    title: &str,
+    parsed: &ParsedAnimeTitle,
+    subjects: &'a [BangumiSubject],
+) -> Option<&'a BangumiSubject> {
+    let matches = title_matches(title, &parsed.alt_titles, subjects);
+    let season = parsed.season.or_else(|| season_from_title(title));
+    parsed
+        .episode
+        .and_then(|ep| {
+            matches.iter().find(|subject| {
+                let context = subject.season_context();
+                context.local_episode(ep, season).is_some_and(|local| {
+                    local.certain
+                        && (context.episode_count == 0
+                            || local.number <= context.episode_count as f32)
+                })
+            })
+        })
+        .or_else(|| matches.first())
+        .copied()
+}
+
+/// Converts a release's episode number to `subject`'s own numbering, or keeps it when unknown.
+fn local_episode_number(
+    subject: Option<&BangumiSubject>,
+    episode: f32,
+    release_season: Option<u32>,
+) -> f32 {
+    subject
+        .and_then(|s| s.season_context().local_episode(episode, release_season))
+        .map_or(episode, |local| local.number)
+}
+
+/// Subjects whose title matches, exact matches before partial ones.
+fn title_matches<'a>(
+    title: &str,
+    alt_titles: &[String],
+    subjects: &'a [BangumiSubject],
+) -> Vec<&'a BangumiSubject> {
     let mut candidates = Vec::with_capacity(1 + alt_titles.len());
-    let primary = normalize_title_key(title);
-    if !primary.is_empty() {
-        candidates.push(primary);
-    }
-    for alt in alt_titles {
-        let norm = normalize_title_key(alt);
+    for name in std::iter::once(title).chain(alt_titles.iter().map(String::as_str)) {
+        let norm = normalize_title_key(name);
         if !norm.is_empty() && !candidates.contains(&norm) {
             candidates.push(norm);
         }
     }
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
     if candidates.is_empty() {
-        return None;
+        return exact;
     }
-
-    // Pass 1: exact normalized title match.
     for sub in subjects {
-        let cn = normalize_title_key(&sub.name_cn);
-        let jp = normalize_title_key(&sub.name);
-        if candidates
+        let names = [
+            normalize_title_key(&sub.name_cn),
+            normalize_title_key(&sub.name),
+        ];
+        if candidates.iter().any(|c| names.contains(c)) {
+            exact.push(sub);
+        } else if candidates
             .iter()
-            .any(|c| (!cn.is_empty() && c == &cn) || (!jp.is_empty() && c == &jp))
+            .filter(|c| c.chars().count() >= 3)
+            .any(|c| {
+                names.iter().any(|name| {
+                    name.chars().count() >= 3
+                        && (name.contains(c.as_str()) || c.contains(name.as_str()))
+                })
+            })
         {
-            return Some(sub.id);
+            partial.push(sub);
         }
     }
-
-    // Pass 2: substring match for sufficiently descriptive titles (>= 3 chars).
-    for sub in subjects {
-        let cn = normalize_title_key(&sub.name_cn);
-        let jp = normalize_title_key(&sub.name);
-        for cand in &candidates {
-            if cand.chars().count() < 3 {
-                continue;
-            }
-            if (!cn.is_empty()
-                && cn.chars().count() >= 3
-                && (cn.contains(cand.as_str()) || cand.contains(cn.as_str())))
-                || (!jp.is_empty()
-                    && jp.chars().count() >= 3
-                    && (jp.contains(cand.as_str()) || cand.contains(jp.as_str())))
-            {
-                return Some(sub.id);
-            }
-        }
-    }
-
-    None
+    exact.append(&mut partial);
+    exact
 }
 
 fn collect_video_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -859,9 +909,9 @@ fn build_item_from_disk_file(
         parsed.title.clone()
     };
 
-    let subject_id = match_subject_id(&raw_title, &parsed.alt_titles, subjects);
-    let display_title = subject_id
-        .and_then(|sid| subjects.iter().find(|s| s.id == sid))
+    let matched = match_release_subject(&raw_title, &parsed, subjects);
+    let subject_id = matched.map(|s| s.id);
+    let display_title = matched
         .map(|s| s.display_title().to_owned())
         .unwrap_or(raw_title);
 
@@ -886,7 +936,7 @@ fn build_item_from_disk_file(
         origin,
         path: path_str,
         directory,
-        episode_number: parsed.episode.unwrap_or(1.0),
+        episode_number: local_episode_number(matched, parsed.episode.unwrap_or(1.0), parsed.season),
         resolution: parsed.resolution,
         codec: parsed.video_codec,
         fansub_group: parsed.fansub_group,

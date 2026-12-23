@@ -25,6 +25,8 @@ pub struct AninekoApp {
     pub catalog: DemoCatalog,
     pub(crate) subject_index: HashMap<SubjectId, usize>,
     pub(crate) catalog_revision: u64,
+    /// Day (UTC+8, since 1970-01-01) the aired state of the catalog was last derived for.
+    pub(crate) aired_day: i64,
     pub(crate) rec_cache: RwLock<Option<RecommendationCache>>,
     pub local_tracking: LocalTrackingState,
     pub watch_history: Vec<WatchHistoryEntry>,
@@ -272,6 +274,7 @@ impl AninekoApp {
             catalog,
             subject_index,
             catalog_revision: 1,
+            aired_day: 0,
             rec_cache: RwLock::new(None),
             local_tracking: LocalTrackingState::default(),
             watch_history: Vec::new(),

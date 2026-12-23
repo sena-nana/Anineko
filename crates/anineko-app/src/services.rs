@@ -497,8 +497,7 @@ pub trait DownloadHooks: Send + Sync {
     /// and enqueues real downloads off the UI thread.
     fn submit_cache_episodes(
         &self,
-        _subject_id: SubjectId,
-        _subject_title: String,
+        _query: SourceQuery,
         _episodes: Vec<(u64, f32)>,
         _intent: StorageIntent,
         _save_dir: PathBuf,

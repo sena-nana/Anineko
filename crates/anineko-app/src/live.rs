@@ -20,11 +20,11 @@ use anineko_core::{
     DownloadId, DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
     MediaSourceItem, NetworkProxySettings, PlayerSettings, RssRuleKind, RssSeenEpisodeRecord,
     RssSubscriptionRule, ScheduleDay, StorageIntent, StreamingSourceConfig, StreamingSourceKind,
-    SuperResolutionPreference, parse_anime_title,
+    SuperResolutionPreference, title_before_season,
 };
 use anineko_danmaku::{
-    DandanplayClient, DandanplayConfig, DanmakuMatchQuery, DanmakuProvider, DemoDanmakuProvider,
-    compute_dandanplay_hash,
+    DandanplayClient, DandanplayConfig, DanmakuError, DanmakuMatchQuery, DanmakuProvider,
+    DemoDanmakuProvider, compute_dandanplay_hash,
 };
 use anineko_download::{
     AddDownloadRequest, DownloadHandle, DownloadManager, DownloadManagerConfig,
@@ -38,7 +38,7 @@ use anineko_media::{
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
     default_source_agent_with_proxy, evaluate_rss_candidates,
-    fetch_animeko_subscription_with_proxy, fetch_rss_feed_with_agent,
+    fetch_animeko_subscription_with_proxy, fetch_rss_feed_with_agent, match_release,
 };
 use anineko_tracker::{
     AniSkipCacheStore, BangumiClient, BangumiClientConfig, BangumiSort, BangumiTracker,
@@ -1304,7 +1304,9 @@ impl SourceHooks for LiveServiceHooks {
                     subject_id, title, ..
                 } = &rule.kind
                 {
-                    let query = SourceQuery::new(title.clone()).with_subject(*subject_id);
+                    let mut query = SourceQuery::new(title.clone()).with_subject(*subject_id);
+                    query.season = rule.season;
+                    query.series_keyword = title_before_season(title).map(str::to_owned);
                     let report = bt_agg.search_with_report(&query, &prefs);
                     let err = if report.items.is_empty() && !report.failures.is_empty() {
                         Some(
@@ -1477,8 +1479,7 @@ impl DownloadHooks for LiveServiceHooks {
 
     fn submit_cache_episodes(
         &self,
-        subject_id: SubjectId,
-        subject_title: String,
+        query: SourceQuery,
         episodes: Vec<(u64, f32)>,
         intent: StorageIntent,
         save_dir: PathBuf,
@@ -1505,10 +1506,10 @@ impl DownloadHooks for LiveServiceHooks {
         };
 
         self.tokio_rt.spawn(async move {
-            let query_title = subject_title.clone();
+            let subject_title = query.keyword.clone();
+            let search_query = query.clone();
             let search_res = tokio::task::spawn_blocking(move || {
-                let query = SourceQuery::new(&query_title).with_subject(subject_id);
-                sources.search(&query, &pref)
+                sources.search(&search_query, &pref)
             })
             .await;
 
@@ -1531,9 +1532,12 @@ impl DownloadHooks for LiveServiceHooks {
             let mut queued_uris = HashSet::new();
             let mut matched_requests: Vec<AddDownloadRequest> = Vec::new();
             for (_ep_id, ep_num) in &episodes {
-                let matched = candidates
-                    .iter()
-                    .find(|item| source_matches_episode(item, *ep_num));
+                // Prefer a release whose season is certain over one where only the number agrees.
+                let matched = [true, false].into_iter().find_map(|certain| {
+                    candidates
+                        .iter()
+                        .find(|item| match_release(item, *ep_num, &query) == Some(certain))
+                });
                 if let Some(src) = matched {
                     let uri_key = src.uri.trim().to_owned();
                     if queued_uris.insert(uri_key.clone()) {
@@ -1552,7 +1556,7 @@ impl DownloadHooks for LiveServiceHooks {
                             uri: uri_key,
                             save_dir: save_dir.clone(),
                             intent,
-                            subject_id: Some(subject_id),
+                            subject_id: query.subject_id,
                             episode_number: Some(*ep_num),
                             start_paused: false,
                             http_headers: hdrs,
@@ -2095,7 +2099,14 @@ impl DanmakuHooks for LiveServiceHooks {
                         episode_id: request.episode_id,
                         comments: Vec::new(),
                         source_label,
-                        error: Some(err.to_string()),
+                        error: Some(match err {
+                            DanmakuError::Unauthorized => {
+                                "弹幕服务拒绝访问，请在「设置 → 播放与字幕 → 弹幕服务」检查 AppId 和 AppSecret"
+                                    .to_owned()
+                            }
+                            DanmakuError::NoMatch => "没有找到这一话的弹幕".to_owned(),
+                            err => err.to_string(),
+                        }),
                     });
                 }
             }
@@ -2487,22 +2498,6 @@ fn enhancement_telemetry_from_media(
         hdr_effective_label,
         fallback_reason: status.fallback_reason.clone(),
     }
-}
-
-fn source_matches_episode(item: &MediaSourceItem, target_ep: f32) -> bool {
-    if let Some(ep) = item.episode
-        && (ep - target_ep).abs() < 0.05
-    {
-        return true;
-    }
-    let parsed = parse_anime_title(&item.title);
-    if let Some(ep) = parsed.episode {
-        return (ep - target_ep).abs() < 0.05;
-    }
-    if let Some((start, end)) = parsed.episode_range {
-        return target_ep >= start as f32 && target_ep <= end as f32;
-    }
-    false
 }
 
 fn now_unix_secs() -> u64 {

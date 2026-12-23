@@ -384,6 +384,7 @@ impl AninekoApp {
                     let mut query = SourceQuery::new(&keyword).with_subject(sid);
                     if let Some(sub) = self.subject(sid) {
                         query = query.with_fallback_keyword(sub.display_title().to_owned());
+                        query.season = sub.season_context();
                     }
                     if let Some(e) = ep {
                         query = query.with_episode(e);

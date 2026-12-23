@@ -400,18 +400,24 @@ pub(super) fn danmaku_provider_group(app: &AninekoApp) -> view::AnyView {
                         |value| AppAction::Danmaku(DanmakuAction::SetDanmakuApiBaseUrl(value)),
                     )),
             ),
-            group_row_on_line(settings_row("AppId").control(field(
-                danmaku.app_id.clone().unwrap_or_default(),
-                "可选",
-                false,
-                |value| AppAction::Danmaku(DanmakuAction::SetDanmakuAppId(value)),
-            ))),
+            group_row_on_line(
+                settings_row("AppId")
+                    .hint(Some(Arc::from(
+                        "弹弹play 官方接口需要在其开放平台申请，AppId 与 AppSecret 缺一不可",
+                    )))
+                    .control(field(
+                        danmaku.app_id.clone().unwrap_or_default(),
+                        "自建接口可留空",
+                        false,
+                        |value| AppAction::Danmaku(DanmakuAction::SetDanmakuAppId(value)),
+                    )),
+            ),
             group_row_on_line(
                 settings_row("AppSecret")
                     .hint(Some(Arc::from("保存在 Windows 凭据管理器中")))
                     .control(field(
                         danmaku.app_secret.clone().unwrap_or_default(),
-                        "可选",
+                        "自建接口可留空",
                         true,
                         |value| AppAction::Danmaku(DanmakuAction::SetDanmakuAppSecret(value)),
                     )),

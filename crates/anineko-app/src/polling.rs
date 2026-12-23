@@ -12,7 +12,7 @@ use crate::state::AninekoApp;
 use crate::types::*;
 use anineko_core::{
     BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadState, EpisodeStatus,
-    LocalLibraryFilter,
+    LocalLibraryFilter, today_unix_day,
 };
 use anineko_download::DownloadManagerSnapshot;
 use anineko_media::{MediaPlaybackHeaders, PlaybackState};
@@ -117,6 +117,12 @@ impl AninekoApp {
     /// shell can perform zero-remount in-place progress updates when only playback time advanced.
     pub fn tick_live_services_detailed(&mut self) -> TickChanges {
         let mut changes = TickChanges::default();
+
+        // Past midnight, episodes airing today become watchable.
+        if self.services.is_live_runtime() && self.aired_day != today_unix_day() {
+            self.bump_catalog_revision();
+            changes.bangumi_changed = true;
+        }
 
         if let Some(dl_snap) = self.services.poll_download_manager_snapshot() {
             let dl_changes = self.apply_download_manager_snapshot(dl_snap);
@@ -381,6 +387,7 @@ impl AninekoApp {
                 }
                 if self.player.install_state != state {
                     self.player.install_state = state;
+                    changes.player_runtime_changed = true;
                     changes.playback_structural = true;
                     changes.downloads_changed = true;
                 }
@@ -510,6 +517,7 @@ impl AninekoApp {
         {
             self.player.unavailable_reason = runtime_info.unavailable_reason.clone();
             self.player.runtime_info = runtime_info;
+            changes.player_runtime_changed = true;
             changes.playback_structural = true;
         }
 
@@ -780,7 +788,7 @@ impl AninekoApp {
         let Some(subject) = self.subject(subject_id) else {
             return 0;
         };
-        let mut query = SourceQuery::new(subject.display_title()).with_subject(subject_id);
+        let mut query = SourceQuery::for_subject(subject);
         if let Some(ep) = episode {
             query = query.with_episode(ep);
         }
@@ -797,13 +805,10 @@ impl AninekoApp {
     /// (falling back to synchronous [`AppServiceHooks::query_sources`] only when the active
     /// hooks do not support async source queries). Returns `true` if queued asynchronously.
     pub fn request_episode_sources(&mut self, subject_id: SubjectId, episode: Option<f32>) -> bool {
-        let Some((title, orig_name, total_episodes)) = self.subject(subject_id).map(|s| {
-            (
-                s.display_title().to_owned(),
-                s.name.clone(),
-                s.total_episodes,
-            )
-        }) else {
+        let Some((query, total_episodes)) = self
+            .subject(subject_id)
+            .map(|s| (SourceQuery::for_subject(s), s.total_episodes))
+        else {
             return false;
         };
         let ep_num = episode.unwrap_or(self.playback.episode_number);
@@ -818,12 +823,7 @@ impl AninekoApp {
             self.sources.subject_id = Some(subject_id);
             self.sources.episode = Some(ep_num);
         }
-        let mut query = SourceQuery::new(&title)
-            .with_subject(subject_id)
-            .with_allow_unnumbered_episode(total_episodes == 1 && ep_num <= 1.0);
-        if !orig_name.trim().is_empty() && orig_name.trim() != title.trim() {
-            query = query.with_fallback_keyword(orig_name);
-        }
+        let mut query = query.with_allow_unnumbered_episode(total_episodes == 1 && ep_num <= 1.0);
         if let Some(mem) = self.source_memory.subjects.get(&subject_id) {
             for alias in &mem.custom_search_aliases {
                 let trimmed = alias.trim();

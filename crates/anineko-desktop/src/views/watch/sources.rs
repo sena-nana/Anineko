@@ -481,7 +481,7 @@ pub(crate) fn build_sources_tab(
                                 uri: src_uri.clone(),
                                 title_hint: src_title.clone(),
                                 subject_id: Some(subject_id),
-                                episode_number: Some(ep_num.round() as u32),
+                                episode_number: Some(ep_num),
                                 intent: StorageIntent::PermanentLibrary,
                                 start_paused: false,
                             }),

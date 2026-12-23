@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
     AirDay, BangumiAccountConfig, BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus,
-    ScheduleDay, ScheduleEntry, SubjectImages,
+    ScheduleDay, ScheduleEntry, SubjectImages, season_from_titles,
 };
 use serde::{Deserialize, Serialize};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -1650,6 +1650,8 @@ impl RawSubject {
 
         let images = self.images.unwrap_or_default().into_domain(self.image);
 
+        let season_number = season_from_titles(&self.name_cn, &self.name).unwrap_or(1);
+
         BangumiSubject {
             id: self.id,
             name: self.name,
@@ -1663,7 +1665,7 @@ impl RawSubject {
             total_episodes,
             aired_episodes: total_episodes,
             watched_episodes: 0,
-            season_number: 1,
+            season_number,
             studio,
             tags: tag_names,
             images,

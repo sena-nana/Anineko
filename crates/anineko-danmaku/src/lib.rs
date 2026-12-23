@@ -34,6 +34,8 @@ pub use provider::{
 pub enum DanmakuError {
     #[error("danmaku network request failed: {0}")]
     Network(String),
+    #[error("danmaku service rejected the credentials")]
+    Unauthorized,
     #[error("I/O error while hashing video file: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to parse danmaku payload: {0}")]

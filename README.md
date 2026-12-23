@@ -209,7 +209,7 @@ cargo run -p anineko-desktop --features visual-capture -- --visual-capture visua
 - [x] 安装包构建与应用内更新
 - [ ] 安装包代码签名
 
-更完整的检查结论与待办见 [整体检查：架构、产品与交互](./docs/design/product-architecture-review.md)。
+产品定位、用户故事与后续计划见 [产品定位](./docs/design/product-positioning.md)。更完整的检查结论与待办见 [整体检查：架构、产品与交互](./docs/design/product-architecture-review.md)。
 
 ---
 

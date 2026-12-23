@@ -13,7 +13,7 @@ mod shell;
 mod source;
 mod tracking;
 
-use anineko_core::{RssRuleAction, RssRuleKind, RssSubscriptionRule};
+use anineko_core::{EpisodeStatus, RssRuleAction, RssRuleKind, RssSubscriptionRule};
 use anineko_media::PlaybackState;
 
 use crate::actions::AppAction;
@@ -131,6 +131,7 @@ impl AninekoApp {
             action: RssRuleAction::AutoDownload,
             created_at_unix: now_unix_secs(),
             last_checked_unix: None,
+            season: subject.season_context(),
         };
         self.rss.store.rules.insert(0, rule);
         self.save_rss_store();
@@ -258,7 +259,10 @@ impl AninekoApp {
                     .position(|ep| (ep.number - self.playback.episode_number).abs() < 0.01)
             })?;
         let target_idx = cur_idx.checked_add_signed(delta)?;
-        let target_ep = subject.episodes.get(target_idx)?;
+        let target_ep = subject
+            .episodes
+            .get(target_idx)
+            .filter(|ep| ep.status != EpisodeStatus::Unaired)?;
         Some((subject.id, target_ep.id))
     }
 
