@@ -1080,6 +1080,9 @@ impl AninekoApp {
             }
             AppAction::SelectDownload(id) => {
                 if self.catalog.downloads.iter().any(|d| d.id == id) {
+                    // Selecting opens the inspector; selecting the same task again closes it.
+                    self.cache_inspector_open = !(self.cache_inspector_open
+                        && self.selected_download_id.as_ref() == Some(&id));
                     self.selected_download_id = Some(id);
                 }
             }

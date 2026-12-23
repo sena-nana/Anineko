@@ -4295,4 +4295,78 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
+
+    #[test]
+    fn home_focus_moves_on_to_the_next_episode_once_one_is_finished() {
+        let mut app = AninekoApp::default();
+        let subject = app
+            .catalog
+            .subjects
+            .iter()
+            .find(|s| {
+                s.episodes
+                    .iter()
+                    .filter(|e| {
+                        !matches!(e.status, EpisodeStatus::Watched | EpisodeStatus::Unaired)
+                    })
+                    .count()
+                    >= 2
+            })
+            .expect("seeded show with a backlog")
+            .clone();
+        let pending: Vec<_> = subject
+            .episodes
+            .iter()
+            .filter(|e| !matches!(e.status, EpisodeStatus::Watched | EpisodeStatus::Unaired))
+            .collect();
+        let entry = WatchHistoryEntry {
+            id: "recent".into(),
+            subject_id: Some(subject.id),
+            title: subject.display_title().to_owned(),
+            poster_url: String::new(),
+            episode_id: Some(pending[0].id),
+            episode_number: pending[0].number,
+            episode_title: String::new(),
+            position_secs: 600.0,
+            duration_secs: 1440.0,
+            source_label: String::new(),
+            local_path: None,
+            last_watched_unix: 0,
+        };
+        app.watch_history = vec![entry];
+        let focus = app.home_focus_item().expect("resume");
+        assert_eq!(focus.episode_number, pending[0].number);
+
+        app.watch_history[0].position_secs = 1430.0;
+        let focus = app.home_focus_item().expect("next episode");
+        assert_eq!(focus.episode_number, pending[1].number);
+        assert!(focus.position_secs < 1.0);
+    }
+
+    #[test]
+    fn speed_caps_edit_the_limit_of_the_active_mode() {
+        let mut app = AninekoApp::default();
+        let manual = app.settings.download.manual_max_download_kib_s;
+        app.dispatch(AppAction::SetSpeedLimitMode(SpeedLimitMode::Scheduled));
+        app.dispatch(AppAction::SetSpeedCaps {
+            download_kib_s: 2048,
+            upload_kib_s: 128,
+        });
+        assert_eq!(app.settings.download.schedule.max_download_kib_s, 2048);
+        assert_eq!(app.settings.download.manual_max_download_kib_s, manual);
+    }
+
+    #[test]
+    fn selecting_a_download_toggles_its_inspector() {
+        let mut app = AninekoApp::default();
+        let first = app.catalog.downloads[0].id.clone();
+        let second = app.catalog.downloads[1].id.clone();
+        app.cache_inspector_open = false;
+        app.dispatch(AppAction::SelectDownload(first.clone()));
+        assert!(app.cache_inspector_open);
+        app.dispatch(AppAction::SelectDownload(second.clone()));
+        assert!(app.cache_inspector_open);
+        app.dispatch(AppAction::SelectDownload(second));
+        assert!(!app.cache_inspector_open);
+    }
 }

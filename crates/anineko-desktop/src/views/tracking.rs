@@ -506,8 +506,20 @@ pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyVi
         )
     });
 
-    let mut meta_children: Vec<view::AnyView> =
-        vec![view::widget(muted_text(left_meta)).into_any()];
+    let mut left_txt = styled_text(
+        left_meta,
+        TypeRole::Meta,
+        TextWeight::Medium,
+        Some(SemanticColorRole::Muted),
+        Some(1),
+    );
+    {
+        let l = Arc::make_mut(&mut left_txt.style.layout);
+        l.min_width = Some(LengthSpec::Px(0.0));
+        l.flex_shrink = Some(1.0);
+        l.overflow_x = nana_ui::runtime::OverflowSpec::Hidden;
+    }
+    let mut meta_children: Vec<view::AnyView> = vec![view::widget(left_txt).into_any()];
     if let Some(dur) = right_meta {
         let mut dur_txt = muted_text(dur);
         {

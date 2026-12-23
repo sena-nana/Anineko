@@ -1,42 +1,39 @@
-//! View 3: 缓存 (Pro PC Download Center, Local Media Library & View-Local Bottom Status Bar).
+//! 媒体库的「下载任务」与「自动追新」两个标签页。
 //!
-//! All pure-Rust `librqbit` + HTTP/HLS transfer controls, Piece Map, Speed Chart,
-//! NTFS Hardlink archiving, LRU stream cache quota management, and the view-local bottom
-//! transfer status bar live cleanly inside this view — never cluttering `我的追番`, `找番`, or `Watch`.
+//! The task list keeps to what decides the next step (state, progress, speed, ETA); protocol,
+//! upload and peer figures live in the inspector, which opens when a task is selected.
 
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, CacheViewSection, DownloadFilter, DownloadInspectorTab,
-    backend_short_label, compact_display_path, format_bytes, format_ep, format_eta, format_speed,
-    resolve_task_local_video_path,
+    AninekoApp, AppAction, CacheViewSection, DownloadFilter, DownloadInspectorTab, Route,
+    SettingsSection, backend_short_label, compact_display_path, format_bytes, format_ep,
+    format_eta, format_speed, resolve_task_local_video_path, speed_limit_summary,
 };
-use anineko_core::{
-    DownloadState, DownloadTaskSnapshot, FilePriority, RssRuleKind, SpeedLimitMode, StorageIntent,
-};
+use anineko_core::{DownloadState, DownloadTaskSnapshot, FilePriority, RssRuleKind, StorageIntent};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, LineSeries};
 use nana_ui::runtime::view::{self, IntoView, callout, empty_state, progress, signal, switch};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Chart, ControlSize, DisplaySpec, Divider, FlexDirection, GpuTextureView,
-    IconButton, JustifySpec, LengthSpec, NodeStyle, OverflowSpec, PointerEventsSpec, PositionSpec,
-    PropertyGrid, PropertyRow, PropertySection, RadiusTier, ScrollAxes, ScrollView, Select,
-    SelectChanged, SelectOption, SemanticColorRole, Stack, StatusBar, StatusTone, Table, TableCell,
-    TableRow, TextChanged, TextInput, ToggleChanged, Toolbar, WhiteSpaceSpec,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Chart, ControlSize, DisplaySpec, Divider,
+    FlexDirection, FlexWrap, GpuTextureView, IconButton, JustifySpec, LengthSpec, NodeStyle,
+    OverflowSpec, PointerEventsSpec, PopoverPlacement, PositionSpec, PropertyGrid, PropertyRow,
+    PropertySection, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusBar,
+    StatusTone, Table, TableCell, TableRow, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     BorderWidth, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
 };
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, framed_surface_card, status_dot,
-    subtle_row, surface_card,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, framed_surface_card, library_hub_tabs,
+    status_dot, subtle_row, surface_card,
 };
 use crate::design::{
-    ALERT_CIRCLE_ICON, CHART_LINE_ICON, FILES_ICON, FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON,
-    PAUSE_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON, RSS_ICON, TRASH_ICON, USERS_ICON, body_text,
-    ghost_button, hairline_divider, legend_dot_item, meta_text, muted_text, overlay_hit_button,
-    page_header, primary_button, quiet_badge, secondary_button, styled_text,
+    ALERT_CIRCLE_ICON, CHART_LINE_ICON, CLOSE_ICON, DOTS_ICON, FILES_ICON, FOLDER_OPEN_ICON,
+    HAIRLINE, LINK_ICON, PAUSE_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON, SETTINGS_ICON, TRASH_ICON,
+    USERS_ICON, body_text, ghost_button, hairline_divider, legend_dot_item, meta_text, muted_text,
+    overlay_hit_button, page_header, primary_button, quiet_badge, secondary_button, styled_text,
 };
 use crate::textures::PIECE_MAP_SLOT;
 use crate::views::{UiMsg, send_action, titlebar_clearance};
@@ -45,33 +42,11 @@ use crate::views::{UiMsg, send_action, titlebar_clearance};
 /// BT Piece Map, and PropertyGrid sit snugly without empty void while the
 /// task table above dynamically absorbs all remaining vertical height.
 const INSPECTOR_HEIGHT: f32 = 286.0;
+const ROW_ACTIONS_WIDTH: f32 = 128.0;
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let is_rss = app.cache_section == CacheViewSection::RssSubscriptions;
-    let section_tabs = capsule_tab_bar(vec![
-        CapsuleTabItem {
-            label: "下载任务".into(),
-            icon: None,
-            active: !is_rss,
-            on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetCacheSection(CacheViewSection::Tasks));
-            }),
-        },
-        CapsuleTabItem {
-            label: format!("RSS 追新 ({})", app.rss_store.rules.len()),
-            icon: Some(RSS_ICON),
-            active: is_rss,
-            on_select: Box::new(|cx| {
-                send_action(
-                    cx,
-                    AppAction::SetCacheSection(CacheViewSection::RssSubscriptions),
-                );
-            }),
-        },
-    ]);
-    let header = page_header("缓存与下载", None, section_tabs);
-    let toolbar = build_toolbar(app);
-    let filter_bar = build_filter_tabs(app);
+    let header = page_header("媒体库", None, library_hub_tabs(app));
 
     let main_area: view::AnyView = if is_rss {
         build_rss_subscriptions_body(app)
@@ -118,8 +93,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         root.children((
             titlebar_clearance(),
             header,
-            toolbar,
-            filter_bar,
+            build_toolbar(app),
             main_area,
             status_bar,
         ))
@@ -128,56 +102,34 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_toolbar(app: &AninekoApp) -> view::AnyView {
-    let (_, cache_bytes) = app.library_storage_usage();
-    let quota_gib = app.settings.download.stream_cache_quota_gib;
+    let filters = capsule_tab_bar(
+        DownloadFilter::task_filters()
+            .into_iter()
+            .map(|f| CapsuleTabItem {
+                label: format!("{} ({})", f.label_zh(), app.download_count(f)),
+                icon: None,
+                active: app.download_filter == f,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AppAction::SetDownloadFilter(f));
+                }),
+            })
+            .collect(),
+    );
 
-    let speed_value: Arc<str> = match app.settings.download.speed_limit_mode {
-        SpeedLimitMode::Unlimited => "unlimited".into(),
-        SpeedLimitMode::Manual => "manual".into(),
-        SpeedLimitMode::Scheduled => "scheduled".into(),
-    };
-    let speed_sig = signal(Some(speed_value));
-    let mut speed_widget = Select::new(None::<Arc<str>>)
-        .label("限速模式")
-        .size(ControlSize::Small)
-        .fit_options(true)
-        .options(vec![
-            SelectOption::new("unlimited", "限速: 全速"),
-            SelectOption::new("manual", "限速: 4 MB/s"),
-            SelectOption::new("scheduled", "限速: 定时计划"),
-        ]);
-    {
-        let l = Arc::make_mut(&mut speed_widget.style.layout);
-        l.width = Some(LengthSpec::Shrink);
-        l.flex_shrink = Some(0.0);
-    }
-    let speed_select = view::widget(speed_widget)
-        .model(speed_sig)
-        .on_cx::<SelectChanged>(|_, ev, cx| {
-            let mode = match ev.value.as_ref() {
-                "manual" => SpeedLimitMode::Manual,
-                "scheduled" => SpeedLimitMode::Scheduled,
-                _ => SpeedLimitMode::Unlimited,
-            };
-            send_action(cx, AppAction::SetSpeedLimitMode(mode));
-        });
-
-    let search_sig = signal(app.download_search.clone());
     let mut search_input = TextInput::new("")
-        .placeholder("过滤任务名 / 字幕组…")
+        .placeholder("筛选任务名 / 字幕组…")
         .size(ControlSize::Small);
     search_input.style.radius = Some(RadiusTier::Full);
     search_input.style.background = Some(SemanticColorRole::Subtle);
     search_input.style.border = Some(SemanticColorRole::BorderSoft);
-
     let search_box = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(152.0));
+        l.width = Some(LengthSpec::Px(180.0));
         l.min_width = Some(LengthSpec::Px(110.0));
         l.flex_shrink = Some(1.0);
         l.align_items = AlignSpec::Center;
     }))
     .children((view::widget(search_input)
-        .model(search_sig)
+        .model(signal(app.download_search.clone()))
         .on_cx::<TextChanged>(|_, ev, cx| {
             send_action(
                 cx,
@@ -185,79 +137,61 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             );
         }),));
 
-    let mut bar = Toolbar::new().label("缓存工具栏");
-    bar.style.radius = Some(RadiusTier::Lg);
-
-    view::widget(bar)
-        .children((
-            view::widget(primary_button("新建任务", ControlSize::Small).icon(PLUS_ICON))
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::OpenNewDownloadDialog(None));
-                }),
-            view::widget(secondary_button("全部开始", ControlSize::Small).icon(PLAY_ICON))
-                .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ResumeAllDownloads)),
-            view::widget(secondary_button("全部暂停", ControlSize::Small).icon(PAUSE_ICON))
-                .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::PauseAllDownloads)),
-            compact_v_divider(),
-            speed_select,
-            view::widget(ghost_button("清理流缓存", ControlSize::Small).icon(TRASH_ICON))
-                .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ClearStreamCache)),
-            accent_pill_badge(
-                format!("{} / {} GiB", format_bytes(cache_bytes), quota_gib),
-                false,
-            ),
-            view::widget(ghost_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
-                .on_cx::<Activate>({
-                let dir = app.settings.download.stream_cache_dir.clone();
-                move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
+    let cache_dir = app.settings.download.stream_cache_dir.clone();
+    let more = view::widget(
+        ActionMenu::new()
+            .trigger_icon(DOTS_ICON, "更多操作")
+            .compact_trigger(true)
+            .trigger_kind(ButtonKind::Ghost)
+            .placement(PopoverPlacement::Bottom),
+    )
+    .children((
+        view::widget(ActionMenuItem::new("全部开始").leading(PLAY_ICON))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ResumeAllDownloads)),
+        view::widget(ActionMenuItem::new("全部暂停").leading(PAUSE_ICON))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::PauseAllDownloads)),
+        view::widget(ActionMenuItem::new("限速设置").leading(SETTINGS_ICON)).on_cx::<Activate>(
+            |_, _, cx| {
+                send_action(cx, AppAction::SetSettingsSection(SettingsSection::Download));
+                send_action(cx, AppAction::Navigate(Route::Settings));
+            },
+        ),
+        view::widget(ActionMenuItem::new("打开缓存目录").leading(FOLDER_OPEN_ICON))
+            .on_cx::<Activate>(move |_, _, cx| {
+                cx.dispatch_program_all(UiMsg::OpenLocalPath(cache_dir.clone()));
             }),
-            view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))),
-            search_box,
-        ))
-        .into_any()
-}
+        view::widget(ActionMenuItem::new("清理流缓存").leading(TRASH_ICON))
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ClearStreamCache)),
+    ));
 
-fn build_filter_tabs(app: &AninekoApp) -> view::AnyView {
-    let tabs = capsule_tab_bar(
-        DownloadFilter::task_filters()
-            .into_iter()
-            .map(|f| {
-                let cnt = app.download_count(f);
-                CapsuleTabItem {
-                    label: format!("{} ({cnt})", f.label_zh()),
-                    icon: None,
-                    active: app.download_filter == f,
-                    on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetDownloadFilter(f));
-                    }),
-                }
-            })
-            .collect(),
-    );
-
-    let row = view::widget(
+    let cluster = || {
+        view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.min_width = Some(LengthSpec::Px(0.0));
+        }))
+    };
+    view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
                 l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::SpaceBetween;
+                l.flex_wrap = FlexWrap::Wrap;
                 l.flex_shrink = Some(0.0);
             }),
-    );
-
-    if app.download_filter == DownloadFilter::RssSubscriptions {
-        row.children((tabs,)).into_any()
-    } else {
-        let toggle_label = if app.cache_inspector_open {
-            "收起底部检视器"
-        } else {
-            "展开底部检视器"
-        };
-        let toggle_btn = view::widget(secondary_button(toggle_label, ControlSize::Small))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleCacheInspector));
-        row.children((tabs, toggle_btn)).into_any()
-    }
+    )
+    .children((
+        cluster().children((filters, search_box)),
+        cluster().children((
+            view::widget(primary_button("新建任务", ControlSize::Small).icon(PLUS_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AppAction::OpenNewDownloadDialog(None));
+                }),
+            more,
+        )),
+    ))
+    .into_any()
 }
 
 fn table_row_style(is_header: bool) -> NodeStyle {
@@ -303,10 +237,13 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
     let win_toast_sig = signal(app.rss_store.windows_notifications_enabled);
 
     let header_bar = view::widget(surface_card(SpacingStep::Md)).children((view::widget(
-        Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.justify_content = JustifySpec::SpaceBetween;
-        }),
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.justify_content = JustifySpec::SpaceBetween;
+            }),
     )
     .children((
         view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
@@ -349,16 +286,16 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                 .icon(REFRESH_ICON),
             )
             .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::TriggerRssCheckNow)),
-            view::widget(primary_button("新建 RSS 规则", ControlSize::Small).icon(PLUS_ICON))
+            view::widget(primary_button("新建规则", ControlSize::Small).icon(PLUS_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenRssRuleDialog(None));
-            }),
+                    send_action(cx, AppAction::OpenRssRuleDialog(None));
+                }),
         )),
     )),));
 
     let rules_panel = if app.rss_store.rules.is_empty() {
-        empty_state("暂无 RSS 自动追新规则")
-            .message("可在番剧观看页点击「自动追新」一键订阅，或点击右上角「新建 RSS 规则」添加全局或单番订阅。")
+        empty_state("还没有自动追新规则")
+            .message("可在番剧观看页点击「自动追新」一键订阅，或点击右上角「新建规则」添加全局或单番订阅。")
             .icon(REFRESH_ICON)
             .into_any()
     } else {
@@ -569,19 +506,20 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
 
 fn build_task_table(app: &AninekoApp) -> view::AnyView {
     let tasks = app.filtered_downloads();
-    let selected_id = app.selected_download_id.as_ref();
+    // The highlight marks the task shown in the inspector, so it goes away with it.
+    let selected_id = app
+        .selected_download_id
+        .as_ref()
+        .filter(|_| app.cache_inspector_open);
 
     let header_row = view::widget(TableRow::new().style(table_row_style(true))).children((
-        table_header_cell("任务名称 / 字幕组 / 存储域", None),
-        table_header_cell("协议", Some(40.0)),
-        table_header_cell("状态", Some(52.0)),
-        table_header_cell("进度", Some(84.0)),
-        table_header_cell("大小", Some(66.0)),
-        table_header_cell("下载速率", Some(68.0)),
-        table_header_cell("上传速率", Some(68.0)),
-        table_header_cell("Peers", Some(44.0)),
-        table_header_cell("ETA", Some(52.0)),
-        table_header_cell("操作", Some(144.0)),
+        table_header_cell("任务", None),
+        table_header_cell("状态", Some(56.0)),
+        table_header_cell("进度", Some(120.0)),
+        table_header_cell("大小", Some(72.0)),
+        table_header_cell("速度", Some(80.0)),
+        table_header_cell("剩余时间", Some(64.0)),
+        table_header_cell("操作", Some(ROW_ACTIONS_WIDTH)),
     ));
 
     let mut table_widget = Table::new().label("缓存任务列表");
@@ -621,7 +559,6 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 StorageIntent::PermanentLibrary => "永久库",
             };
             let pct = format!("{:.0}%", task.progress * 100.0);
-            let peers = format!("{}/{}", task.connected_peers, task.connected_seeds);
 
             let local_video_path = resolve_task_local_video_path(task);
             let open_target = local_video_path
@@ -728,7 +665,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             }
             let progress_cell = view::widget(
                 Stack::row(6.0)
-                    .width(LengthSpec::Px(84.0))
+                    .width(LengthSpec::Px(120.0))
                     .with_layout(|l| {
                         l.flex_shrink = Some(0.0);
                         l.align_items = AlignSpec::Center;
@@ -748,6 +685,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             let is_error = task.state == DownloadState::Error;
             let is_paused = task.state == DownloadState::Paused;
             let is_completed = task.state == DownloadState::Completed;
+            let is_finished = is_completed || task.state == DownloadState::Seeding;
             let mut toggle_btn = IconButton::new(
                 if is_error {
                     REFRESH_ICON
@@ -780,22 +718,41 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 toggle_btn.disabled = true;
             }
 
-            let mut open_dir_btn = IconButton::new(FOLDER_OPEN_ICON, "打开所在目录")
-                .kind(ButtonKind::Ghost)
-                .size(ControlSize::Small)
-                .with_tooltip("打开所在文件夹");
-            open_dir_btn.icon_size = Some(15.0);
-
-            let mut delete_btn = IconButton::new(TRASH_ICON, "删除任务")
-                .kind(ButtonKind::Ghost)
-                .size(ControlSize::Small)
-                .with_tooltip("移除或删除任务");
-            delete_btn.icon_size = Some(15.0);
-            delete_btn.style.foreground = Some(SemanticColorRole::Danger);
+            let more = view::widget(
+                ActionMenu::new()
+                    .trigger_icon(DOTS_ICON, "更多任务操作")
+                    .compact_trigger(true)
+                    .trigger_kind(ButtonKind::Ghost)
+                    .placement(PopoverPlacement::Bottom),
+            )
+            .with(|menu| {
+                menu.add(
+                    view::widget(ActionMenuItem::new("打开所在目录").leading(FOLDER_OPEN_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            cx.dispatch_program_all(UiMsg::OpenLocalPath(open_target.clone()));
+                        }),
+                );
+                if task.intent == StorageIntent::StreamCache && is_finished {
+                    let tid = tid.clone();
+                    menu.add(
+                        view::widget(ActionMenuItem::new("归档到永久库").leading(LINK_ICON))
+                            .on_cx::<Activate>(move |_, _, cx| {
+                                send_action(cx, AppAction::HardlinkDownload(tid.clone()));
+                            }),
+                    );
+                }
+                let tid = tid.clone();
+                menu.add(
+                    view::widget(ActionMenuItem::new("删除任务…").leading(TRASH_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, AppAction::OpenDeleteDownloadDialog(tid.clone()));
+                        }),
+                );
+            });
 
             let actions_wrap = view::widget(
                 Stack::row(2.0)
-                    .width(LengthSpec::Px(144.0))
+                    .width(LengthSpec::Px(ROW_ACTIONS_WIDTH))
                     .with_layout(|l| {
                         l.flex_shrink = Some(0.0);
                         l.align_items = AlignSpec::Center;
@@ -816,15 +773,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                         }
                     }
                 }),
-                view::widget(open_dir_btn).on_cx::<Activate>(move |_, _, cx| {
-                    cx.dispatch_program_all(UiMsg::OpenLocalPath(open_target.clone()));
-                }),
-                view::widget(delete_btn).on_cx::<Activate>({
-                    let tid = tid.clone();
-                    move |_, _, cx| {
-                        send_action(cx, AppAction::OpenDeleteDownloadDialog(tid.clone()));
-                    }
-                }),
+                more,
             ));
 
             let row = view::widget(
@@ -838,14 +787,11 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                     move |_, _, cx| send_action(cx, AppAction::SelectDownload(tid.clone()))
                 }),
                 name_col,
-                table_passive_cell(backend_short_label(task.backend), 40.0, None),
-                table_passive_cell(task.state.label_zh(), 52.0, state_color),
+                table_passive_cell(task.state.label_zh(), 56.0, state_color),
                 progress_cell,
-                table_passive_cell(format_bytes(task.total_bytes), 66.0, None),
-                table_passive_cell(format_speed(task.download_bps), 68.0, None),
-                table_passive_cell(format_speed(task.upload_bps), 68.0, None),
-                table_passive_cell(peers, 44.0, None),
-                table_passive_cell(format_eta(task.eta_secs), 52.0, None),
+                table_passive_cell(format_bytes(task.total_bytes), 72.0, None),
+                table_passive_cell(format_speed(task.download_bps), 80.0, None),
+                table_passive_cell(format_eta(task.eta_secs), 64.0, None),
                 actions_wrap,
             ));
             tbl.add(row);
@@ -883,6 +829,8 @@ fn table_header_cell(label: &str, width_px: Option<f32>) -> view::El<TableCell> 
     cell.style.foreground = Some(SemanticColorRole::Muted);
     let l = Arc::make_mut(&mut cell.style.layout);
     l.white_space = WhiteSpaceSpec::Nowrap;
+    l.padding_left = Some(LengthSpec::Px(0.0));
+    l.padding_right = Some(LengthSpec::Px(0.0));
     if let Some(w) = width_px {
         l.width = Some(LengthSpec::Px(w));
         l.flex_shrink = Some(0.0);
@@ -945,73 +893,13 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
             .collect(),
     );
 
-    let quick_actions: view::AnyView = if let Some(t) = task {
-        let tid = t.id.clone();
-        let is_paused = t.state == DownloadState::Paused;
-        let is_error = t.state == DownloadState::Error;
-        let is_completed = t.state == DownloadState::Completed;
-        let open_target = resolve_task_local_video_path(t).unwrap_or_else(|| t.save_dir.clone());
-        let mut toggle_btn = secondary_button(
-            if is_error {
-                "重试"
-            } else if is_paused {
-                "恢复"
-            } else {
-                "暂停"
-            },
-            ControlSize::Small,
-        );
-        Arc::make_mut(&mut toggle_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-        if is_completed {
-            toggle_btn.disabled = true;
-        }
-
-        let mut watch_btn = ghost_button("播放", ControlSize::Small);
-        Arc::make_mut(&mut watch_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-
-        let mut open_dir_btn = IconButton::new(FOLDER_OPEN_ICON, "打开所在目录")
+    let close_btn = view::widget(
+        IconButton::new(CLOSE_ICON, "收起任务详情")
             .kind(ButtonKind::Ghost)
             .size(ControlSize::Small)
-            .with_tooltip("打开所在文件夹");
-        open_dir_btn.icon_size = Some(15.0);
-
-        let mut del_btn = IconButton::new(TRASH_ICON, "删除任务")
-            .kind(ButtonKind::Ghost)
-            .size(ControlSize::Small)
-            .with_tooltip("移除或删除任务");
-        del_btn.icon_size = Some(15.0);
-        del_btn.style.foreground = Some(SemanticColorRole::Danger);
-
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
-        .children((
-            view::widget(toggle_btn).on_cx::<Activate>({
-                let tid = tid.clone();
-                move |_, _, cx| {
-                    if is_paused || is_error {
-                        send_action(cx, AppAction::ResumeDownload(tid.clone()));
-                    } else {
-                        send_action(cx, AppAction::PauseDownload(tid.clone()));
-                    }
-                }
-            }),
-            view::widget(watch_btn).on_cx::<Activate>({
-                let tid = tid.clone();
-                move |_, _, cx| send_action(cx, AppAction::PlayDownloadTask(tid.clone()))
-            }),
-            view::widget(open_dir_btn).on_cx::<Activate>(move |_, _, cx| {
-                cx.dispatch_program_all(UiMsg::OpenLocalPath(open_target.clone()));
-            }),
-            view::widget(del_btn).on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::OpenDeleteDownloadDialog(tid.clone()));
-            }),
-        ))
-        .into_any()
-    } else {
-        view::widget(Stack::row(0.0)).into_any()
-    };
+            .with_tooltip("收起"),
+    )
+    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleCacheInspector));
 
     let mut title_txt = styled_text(
         title_str,
@@ -1055,8 +943,9 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
             l.min_width = Some(LengthSpec::Px(0.0));
             l.overflow_x = OverflowSpec::Hidden;
         }))
-        .children((view::widget(title_txt), quick_actions)),
+        .children((view::widget(title_txt),)),
         insp_tabs,
+        close_btn,
     ));
 
     let body: view::AnyView = if let Some(t) = task {
@@ -1254,7 +1143,8 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
                 PropertyRow::new("engine", "引擎"),
                 PropertyRow::new("intent", "存储域"),
                 PropertyRow::new("hash", "InfoHash"),
-                PropertyRow::new("ratio", "分享率"),
+                PropertyRow::new("peers", "连接"),
+                PropertyRow::new("upload", "上传"),
                 PropertyRow::new("save", "保存目录"),
             ],
         )])
@@ -1264,7 +1154,17 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
         view::widget(body_text(backend_short_label(task.backend))).key("engine"),
         view::widget(body_text(intent_str)).key("intent"),
         view::widget(body_text(hash_short)).key("hash"),
-        view::widget(body_text(format!("{:.2}", task.ratio))).key("ratio"),
+        view::widget(body_text(format!(
+            "{} 节点 · {} 做种",
+            task.connected_peers, task.connected_seeds
+        )))
+        .key("peers"),
+        view::widget(body_text(format!(
+            "{} · 分享率 {:.2}",
+            format_speed(task.upload_bps),
+            task.ratio
+        )))
+        .key("upload"),
         view::widget(body_text(save_dir_display)).key("save"),
     ));
 
@@ -1591,11 +1491,8 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool
 /// Clean view-local bottom transfer status bar backed by NanaUI [`StatusBar`] (present ONLY inside `缓存`).
 fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
     let (dl, ul) = app.global_transfer_rates();
-    let speed_label = match app.settings.download.speed_limit_mode {
-        SpeedLimitMode::Unlimited => "限速: 全速",
-        SpeedLimitMode::Manual => "限速: 4 MB/s",
-        SpeedLimitMode::Scheduled => "限速: 定时计划",
-    };
+    let speed_label = format!("限速 {}", speed_limit_summary(&app.settings.download));
+    let (_, cache_bytes) = app.library_storage_usage();
 
     let nowrap = |mut t: nana_ui::runtime::Text| {
         Arc::make_mut(&mut t.style.layout).white_space = WhiteSpaceSpec::Nowrap;
@@ -1616,6 +1513,11 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
             app.active_download_count()
         ))),
         nowrap(muted_text(speed_label)),
+        nowrap(muted_text(format!(
+            "流缓存 {} / {} GiB",
+            format_bytes(cache_bytes),
+            app.settings.download.stream_cache_quota_gib
+        ))),
     ));
 
     let right_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {

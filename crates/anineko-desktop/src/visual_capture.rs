@@ -25,12 +25,13 @@ use std::time::Duration;
 use anineko_app::{
     AninekoApp, AppAction, AppServiceHooks, DiscoverQuarter, DiscoverSeasonYear, DiscoverTab,
     DownloadFilter, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin,
-    LocalMediaItem, Route, ScheduleViewMode, TrackingViewMode, WatchOverlayPanel, WatchSideTab,
-    WatchViewportMode, rich_demo_catalog,
+    LocalMediaItem, Route, ScheduleViewMode, SettingsSection, TrackingViewMode, WatchOverlayPanel,
+    WatchSideTab, WatchViewportMode, rich_demo_catalog,
 };
 use anineko_core::{
-    AirDay, AppPaths, AppSettings, CollectionStatus, RssRuleAction, RssRuleKind,
-    RssSubscriptionRule, ScheduleDay, ScheduleEntry, ThemePreference, WatchHistoryEntry,
+    AirDay, AppPaths, AppSettings, CollectionStatus, EpisodeStatus, RssRuleAction, RssRuleKind,
+    RssSubscriptionRule, ScheduleDay, ScheduleEntry, SpeedLimitMode, ThemePreference,
+    WatchHistoryEntry,
 };
 use anineko_media::{RenderPipelineMode, SimulatedFrameGenerator, VideoFrameSlot};
 use nana_ui::NanaTextShaper;
@@ -100,6 +101,9 @@ struct CaptureScenario {
     open_bangumi_dialog: bool,
     open_home_layout_dialog: bool,
     sidebar_expanded: bool,
+    /// Selects the first download so the inspector is open.
+    inspect_download: bool,
+    settings_section: Option<SettingsSection>,
     logical_size: Size,
     scale_factor: f32,
     theme_pref: ThemePreference,
@@ -271,6 +275,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 open_bangumi_dialog: false,
                 open_home_layout_dialog: false,
                 sidebar_expanded: false,
+                inspect_download: false,
+                settings_section: None,
                 logical_size: default_size,
                 scale_factor: 1.0,
                 theme_pref,
@@ -624,6 +630,16 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
+            download_filter: Some(DownloadFilter::All),
+            inspect_download: true,
+            ..make(
+                "cache-inspector-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
             download_filter: Some(DownloadFilter::RssSubscriptions),
             ..make(
                 "cache-rss-dark.png",
@@ -658,6 +674,33 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             Route::Settings,
             ThemePreference::Light,
         ),
+        CaptureScenario {
+            settings_section: Some(SettingsSection::Download),
+            ..make(
+                "settings-download-dark.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            settings_section: Some(SettingsSection::Shortcuts),
+            ..make(
+                "settings-shortcuts-light.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Light,
+            )
+        },
+        CaptureScenario {
+            settings_section: Some(SettingsSection::Playback),
+            ..make(
+                "settings-playback-dark.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Dark,
+            )
+        },
         CaptureScenario {
             scale_factor: 1.5,
             ..make(
@@ -762,6 +805,28 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         }
         if let Some(filter) = scenario.download_filter {
             shell.apply_action(AppAction::SetDownloadFilter(filter))?;
+        }
+        if shell.app.cache_inspector_open != scenario.inspect_download {
+            match shell.app.catalog.downloads.first().map(|t| t.id.clone()) {
+                Some(id) if scenario.inspect_download => {
+                    shell.apply_action(AppAction::SelectDownload(id))?;
+                }
+                _ => shell.apply_action(AppAction::ToggleCacheInspector)?,
+            }
+        }
+        if matches!(scenario.route, Route::Settings) {
+            shell.apply_action(AppAction::SetSettingsSection(
+                scenario.settings_section.unwrap_or_default(),
+            ))?;
+            shell.app.settings.download.speed_limit_mode =
+                if scenario.settings_section == Some(SettingsSection::Download) {
+                    SpeedLimitMode::Scheduled
+                } else {
+                    SpeedLimitMode::Unlimited
+                };
+            shell.apply_action(AppAction::SetSettingsSection(
+                scenario.settings_section.unwrap_or_default(),
+            ))?;
         }
         if let Some(mode) = scenario.episode_mode {
             shell.apply_action(AppAction::SetEpisodeDisplayMode(mode))?;
@@ -952,14 +1017,19 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
     }
     if app.watch_history.is_empty() {
         for (idx, sub) in app.catalog.subjects.iter().take(3).enumerate() {
+            // Resume at the first episode that is not finished, as real history would.
+            let next = sub
+                .episodes
+                .iter()
+                .find(|e| !matches!(e.status, EpisodeStatus::Watched | EpisodeStatus::Unaired));
             app.watch_history.push(WatchHistoryEntry {
                 id: format!("fixture-hist-{idx}"),
                 subject_id: Some(sub.id),
                 title: sub.display_title().to_owned(),
                 poster_url: sub.cover_url().to_owned(),
-                episode_id: sub.episodes.first().map(|e| e.id),
-                episode_number: (idx as f32) + 1.0,
-                episode_title: format!("第 {} 话", idx + 1),
+                episode_id: next.map(|e| e.id),
+                episode_number: next.map_or((idx as f32) + 1.0, |e| e.number),
+                episode_title: next.map_or_else(String::new, |e| e.display_title().to_owned()),
                 position_secs: 425.0,
                 duration_secs: 1440.0,
                 source_label: "LoliHouse · 1080p".into(),

@@ -193,7 +193,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             group_row_on_line(
                 settings_row("首页模块布局")
                     .hint(Some(Arc::from(
-                        "自定义首页推荐横幅、继续观看、追番墙、今日放送与本地库模块的显隐和顺序",
+                        "自定义首页的接着看与待看更新、继续观看、追番墙、今日放送与本地库模块的显隐和顺序",
                     )))
                     .control(home_layout_btn),
             ),

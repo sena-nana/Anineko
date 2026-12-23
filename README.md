@@ -25,12 +25,12 @@
 
 ## 界面预览
 
-### 我的追番（深色 / 浅色自适应）
+### 首页（深色 / 浅色自适应）
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/tracking-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/tracking-light.png" />
-  <img src="docs/screenshots/tracking-dark.png" alt="Anineko 我的追番" width="100%" />
+  <img src="docs/screenshots/tracking-dark.png" alt="Anineko 首页" width="100%" />
 </picture>
 
 ### 核心视图一览
@@ -38,7 +38,7 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <b>流媒体风格找番（精选推荐 / 按季度 / 放送表 / 索引）</b><br />
+      <b>流媒体风格找番（精选推荐 / 按季度 / 分类索引）</b><br />
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/discover-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/discover-light.png" />
@@ -52,11 +52,11 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>纯 Rust 缓存与下载管理（速率曲线 · 分片位图）</b><br />
-      <img src="docs/screenshots/cache-dark.png" alt="纯 Rust 缓存与下载管理" width="100%" />
+      <b>媒体库 · 下载任务（选中任务查看速率曲线与分片位图）</b><br />
+      <img src="docs/screenshots/cache-dark.png" alt="媒体库的下载任务" width="100%" />
     </td>
     <td width="50%" align="center">
-      <b>本地媒体库（已缓存汇聚 · 本地目录扫描）</b><br />
+      <b>媒体库 · 本地番剧（已缓存汇聚 · 本地目录扫描）</b><br />
       <img src="docs/screenshots/library-dark.png" alt="本地媒体库" width="100%" />
     </td>
   </tr>
@@ -66,7 +66,8 @@
 
 ## 核心特性
 
-### 1. Bangumi 追番管理
+### 1. 首页与 Bangumi 追番管理
+- **接着看**：一键续播最近看到的位置，看完后自动指向下一话；**待看更新** 列出已放送但还没看的番剧，可直接播放或标记看过。
 - 支持 **在看 / 想看 / 看过 / 搁置 / 抛弃** 五类追番状态分组与实时筛选。
 - 提供 **海报网格** 与 **追番条** 双视图切换，直连 Bangumi 在线条目、评分、简介与高清封面。
 - 追番同步凭据安全托管于 Windows OS 凭据存储。
@@ -78,7 +79,7 @@
 ### 3. 统一观影与数据源
 - **详情与播放合一**：集选集导航、数据源选择、追番操作与作品元信息于同一页面，告别多级页面跳转。
 - **双模式选集**：右上角一键切换单行状态图标 **列表** 与胶囊 **格子** 视图。
-- **流媒体与多协议数据源聚合**：支持 Animeko 订阅源（`web-selector` / `json-api` / `rss`）、Kazumi JSON 规则、自建媒体库（Jellyfin / Emby / WebDAV / Alist）、自定义 HTTP API，以及 Mikan / Mikanime / DMHY / Animes.Garden / ACG.RIP / Nyaa / 萌番组 / 爱恋漫猫等多站磁力源并发聚合与智能评分排序。
+- **流媒体与多协议数据源聚合**：支持 Animeko 订阅源（`json-api` / `rss`）、自建媒体库（Jellyfin / Emby / WebDAV / Alist）、自定义 HTTP API，以及 Mikan / Mikanime / DMHY / Animes.Garden / ACG.RIP / Nyaa / 萌番组 / 爱恋漫猫等多站磁力源并发聚合与智能评分排序。
 
 ### 4. 原生 `libmpv` 播放管线
 - **零编译期强依赖**：运行时动态探测并加载 `libmpv-2.dll` / `mpv-2.dll`，未安装时亦可降级预览。
@@ -90,6 +91,7 @@
 
 ### 6. 本地媒体库与 Windows 原生体验
 - 默认汇聚已缓存完结的番剧文件，同时支持通过 Windows 原生文件夹选择器添加本地目录并递归扫描解析剧名与话数（移除目录仅清理索引，不删除磁盘文件）。
+- 快捷键可在「设置 → 快捷键」查看，按 `Ctrl+K` 搜索番剧与命令。
 - 原生支持 **晴空蓝浅色** / **深石板深色** 主题即时切换，以及 Windows 11 **Mica / Acrylic / 纯色** 窗口材质。
 
 ---
@@ -102,7 +104,7 @@ Anineko 采用清晰的多 Crate 分层架构，将核心契约、Bangumi 追踪
 flowchart TD
     UI["anineko-desktop (NanaUI 桌面界面与视图)"] --> APP["anineko-app (状态机 / Action / 在线服务调度)"]
     APP --> TRACKER["anineko-tracker (Bangumi API & Windows 凭据)"]
-    APP --> SOURCE["anineko-source (Animeko / Kazumi / 自建库 / RSS 流媒体聚合)"]
+    APP --> SOURCE["anineko-source (Animeko / 自建库 / RSS 流媒体聚合)"]
     APP --> DOWNLOAD["anineko-download (librqbit / HTTP Range / NTFS 硬链接)"]
     APP --> MEDIA["anineko-media (libmpv 动态加载 & DX12 零拷贝)"]
     TRACKER --> CORE["anineko-core (领域模型 / 剧名解析 / 原子 JSON 存储)"]
@@ -116,7 +118,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | `anineko-core` | [crates/anineko-core](./crates/anineko-core) | 领域模型、番剧标题解析、Jellyfin 命名规范、版本化原子 JSON 存储 | `serde`, `directories`, `thiserror` |
 | `anineko-tracker` | [crates/anineko-tracker](./crates/anineko-tracker) | Bangumi 搜索、季度与每日放送抓取、账号状态与凭据管理 | `ureq`, Windows Credential Store |
-| `anineko-source` | [crates/anineko-source](./crates/anineko-source) | Animeko 协议 / Kazumi / Jellyfin / Emby / WebDAV / Alist / HTTP API / Mikan·DMHY·ACG.RIP·Nyaa·萌番组·爱恋 多源聚合与评分 | `ureq`, `url`, `regex`, `base64` |
+| `anineko-source` | [crates/anineko-source](./crates/anineko-source) | Animeko 协议 / Jellyfin / Emby / WebDAV / Alist / HTTP API / Mikan·DMHY·ACG.RIP·Nyaa·萌番组·爱恋 多源聚合与评分 | `ureq`, `url`, `regex`, `base64` |
 | `anineko-download` | [crates/anineko-download](./crates/anineko-download) | BT / HTTP 下载引擎、速率限制、LRU 流缓存、Range 本地服务与 NTFS 硬链接 | `librqbit`, `tokio`, `CreateHardLinkW` |
 | `anineko-media` | [crates/anineko-media](./crates/anineko-media) | `libmpv` 运行时动态加载、DX12/ANGLE 共享表面零拷贝与 CPU 回退 | `libmpv`, `ANGLE` / `DX12` |
 | `anineko-app` | [crates/anineko-app](./crates/anineko-app) | 跨视图应用状态、Action 处理、异步任务桥接与在线数据集成 | `tokio`, `anineko-*` |
@@ -194,10 +196,13 @@ cargo run -p anineko-desktop --features visual-capture -- --visual-capture visua
 - [x] **M2**：纯 Rust `librqbit` 下载引擎、速率曲线、LRU 流缓存、HTTP Range 桥接与 NTFS 硬链接归档
 - [x] **M3**：动态 `libmpv` + DX12/ANGLE 零拷贝播放管线
 - [x] 晴空蓝胶囊桌面 UI、统一观影页、流媒体风格找番与本地媒体库
-- [x] Animeko 协议订阅 / Web Selector / JSON API / Kazumi / 自建媒体库流媒体源聚合
+- [x] Animeko 协议订阅 / JSON API / 自建媒体库流媒体源聚合
 - [ ] Bangumi 观看进度自动回传与完整 OAuth2 登录向导
-- [ ] 自动追新订阅与定时 RSS 下载规则
+- [x] 自动追新订阅与定时 RSS 下载规则
+- [ ] 持续集成（Windows）
 - [ ] MSIX / 安装包构建与自动更新流水线
+
+更完整的检查结论与待办见 [整体检查：架构、产品与交互](./docs/design/product-architecture-review.md)。
 
 ---
 

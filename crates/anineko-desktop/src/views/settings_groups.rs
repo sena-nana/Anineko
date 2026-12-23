@@ -40,7 +40,7 @@ fn number_select(
         values.push(current);
         values.sort_unstable();
     }
-    select()
+    let picker = select()
         .label(label)
         .fit_options(true)
         .options(
@@ -54,8 +54,13 @@ fn number_select(
             if let Ok(value) = ev.value.as_ref().parse() {
                 send_action(cx, action(value));
             }
-        })
-        .into_any()
+        });
+    view::widget(Stack::row(0.0).with_layout(|l| {
+        l.width = Some(LengthSpec::Px(132.0));
+        l.flex_shrink = Some(0.0);
+    }))
+    .children((picker,))
+    .into_any()
 }
 
 /// `限速`: mode, caps of the active mode, and the window of the scheduled mode.

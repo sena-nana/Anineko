@@ -690,6 +690,20 @@ impl AninekoApp {
             } else {
                 0.0
             };
+            if ratio >= FINISHED_RATIO {
+                // A finished episode has nothing left to continue; offer the next aired one instead.
+                if let Some(next) = entry
+                    .subject_id
+                    .and_then(|sid| self.subject(sid))
+                    .and_then(|sub| next_unwatched_after(sub, entry.episode_number))
+                {
+                    items.push(next);
+                    if items.len() >= 8 {
+                        return items;
+                    }
+                }
+                continue;
+            }
             let file_path = entry.local_path.clone().filter(|p| !p.trim().is_empty());
             items.push(ContinueWatchingItem {
                 subject_id: entry.subject_id.unwrap_or(0),
@@ -712,18 +726,16 @@ impl AninekoApp {
             if !seen_subjects.insert(sub.id) {
                 continue;
             }
-            let target_ep = sub
-                .episodes
-                .iter()
-                .find(|ep| {
-                    matches!(
-                        ep.status,
-                        EpisodeStatus::Cached
-                            | EpisodeStatus::Downloading
-                            | EpisodeStatus::Unwatched
-                    )
-                })
-                .or_else(|| sub.episodes.first());
+            let target_ep = sub.episodes.iter().find(|ep| {
+                matches!(
+                    ep.status,
+                    EpisodeStatus::Cached | EpisodeStatus::Downloading | EpisodeStatus::Unwatched
+                )
+            });
+            if target_ep.is_none() && !sub.episodes.is_empty() {
+                // Caught up with everything that has aired.
+                continue;
+            }
             let (ep_id, ep_num, ep_title, pos, dur) = match target_ep {
                 Some(ep) => (
                     ep.id,
@@ -767,17 +779,10 @@ impl AninekoApp {
         items
     }
 
-    /// The single item the Home focus card should resume: the most recent unfinished episode, falling
-    /// back to the next episode of whatever is being followed.
+    /// The single item the Home focus card should resume: whatever was watched most recently.
     #[must_use]
     pub fn home_focus_item(&self) -> Option<ContinueWatchingItem> {
-        const FINISHED_RATIO: f32 = 0.95;
-        let items = self.continue_watching_items();
-        items
-            .iter()
-            .find(|item| item.progress_ratio < FINISHED_RATIO)
-            .or_else(|| items.first())
-            .cloned()
+        self.continue_watching_items().into_iter().next()
     }
 
     /// Followed anime that have aired episodes the user has not watched yet (`待看更新`).
@@ -1524,6 +1529,28 @@ impl AninekoApp {
     // -------------------------------------------------------------------------
     // Internal Helpers
     // -------------------------------------------------------------------------
+}
+
+/// Progress from which an episode counts as finished (the rest is the ending and previews).
+const FINISHED_RATIO: f32 = 0.95;
+
+/// The first aired, unwatched episode after `number`, ready to start from the beginning.
+fn next_unwatched_after(subject: &BangumiSubject, number: f32) -> Option<ContinueWatchingItem> {
+    let next = subject.episodes.iter().find(|ep| {
+        ep.number > number && !matches!(ep.status, EpisodeStatus::Watched | EpisodeStatus::Unaired)
+    })?;
+    Some(ContinueWatchingItem {
+        subject_id: subject.id,
+        title: subject.display_title().to_owned(),
+        episode_id: next.id,
+        episode_number: next.number,
+        episode_title: next.display_title().to_owned(),
+        position_secs: 0.0,
+        duration_secs: f64::from(next.duration_secs.unwrap_or(1440)),
+        progress_ratio: 0.0,
+        source_label: "下一话".into(),
+        file_path: next.local_path.clone(),
+    })
 }
 
 /// Next unwatched aired episode of one followed subject, or `None` when the user is caught up.

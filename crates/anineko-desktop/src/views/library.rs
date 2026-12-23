@@ -31,8 +31,8 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, subtle_row,
-    surface_card, warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, library_hub_tabs,
+    subtle_row, surface_card, warning_pill_badge,
 };
 use crate::design::{
     DOTS_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LINK_ICON, LIST_ICON, PLAY_ICON, PLUS_ICON,
@@ -109,6 +109,12 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     )
     .with(|root| {
         root.add(titlebar_clearance());
+        // Aligns the shared header with the downloads tab, so it does not jump between tabs.
+        root.add(view::widget(
+            Stack::row(0.0)
+                .height(LengthSpec::Px(10.0))
+                .with_layout(|l| l.flex_shrink = Some(0.0)),
+        ));
         root.add(header_row);
         root.add(control_row);
         root.add(view::widget(scroll).children((body,)));
@@ -179,15 +185,31 @@ fn build_top_header_row(app: &AninekoApp) -> view::AnyView {
     ));
 
     view::widget(
-        Stack::row(0.0)
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
             .padding_step(SpacingStep::Page, SpacingStep::Sm)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
+                l.align_items = AlignSpec::Stretch;
                 l.flex_shrink = Some(0.0);
             }),
     )
-    .children((page_header("本地库", Some(kpi_pill), right_controls),))
+    .with(|col| {
+        col.add(page_header("媒体库", None, library_hub_tabs(app)));
+        col.add(
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Center;
+                        l.justify_content = JustifySpec::SpaceBetween;
+                        l.flex_wrap = FlexWrap::Wrap;
+                    }),
+            )
+            .children((kpi_pill, right_controls)),
+        );
+    })
     .into_any()
 }
 

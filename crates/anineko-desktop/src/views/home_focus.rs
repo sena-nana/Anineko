@@ -178,7 +178,7 @@ fn inbox(updates: &[PendingUpdateItem]) -> view::AnyView {
         view::widget(muted_text(if count > INBOX_ROWS {
             format!("前 {INBOX_ROWS} 部，共 {count} 部")
         } else if count > 0 {
-            format!("{count} 部")
+            format!("还有 {count} 部")
         } else {
             String::new()
         })),

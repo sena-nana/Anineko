@@ -150,9 +150,11 @@ mod tests {
 
     #[test]
     fn confirmation_closes_before_the_surface_beneath_it() {
-        let mut app = AninekoApp::default();
-        app.local_episodes_drawer_group = Some("g".into());
-        app.bangumi_bind_dialog_group = Some("g".into());
+        let app = AninekoApp {
+            local_episodes_drawer_group: Some("g".into()),
+            bangumi_bind_dialog_group: Some("g".into()),
+            ..AninekoApp::default()
+        };
         assert_eq!(app.active_modal(), Some(ModalKind::BangumiBind));
     }
 }

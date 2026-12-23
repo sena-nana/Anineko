@@ -17,8 +17,8 @@ use anineko_app::{
     format_episode_compact_label, format_episode_heading, format_speed,
 };
 use anineko_core::{
-    Anime4kPreset, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol, StorageIntent,
-    SuperResolutionPreference,
+    Anime4kPreset, AspectRatioMode, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol,
+    StorageIntent, SuperResolutionPreference,
 };
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, Signal, callout, empty_state, signal};
@@ -1378,6 +1378,42 @@ fn build_skip_op_ed_banner(app: &AninekoApp) -> Option<view::AnyView> {
     )
 }
 
+/// Selectable pill used by the settings panel (`Selected` when active, `Subtle` otherwise).
+fn choice_pill(label: impl Into<String>, active: bool, action: AppAction) -> view::AnyView {
+    let label = label.into();
+    let button = if active {
+        Button::new(label)
+            .kind(ButtonKind::Selected)
+            .size(ControlSize::Small)
+    } else {
+        secondary_button(label, ControlSize::Small)
+    };
+    view::widget(button)
+        .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
+        .into_any()
+}
+
+/// `label  [−] value [+]`, where pressing the value restores the default.
+fn stepper_row(
+    label: &'static str,
+    value: String,
+    is_default: bool,
+    [less, reset, more]: [AppAction; 3],
+) -> view::AnyView {
+    let mut caption = muted_text(label);
+    {
+        let l = Arc::make_mut(&mut caption.style.layout);
+        l.width = Some(LengthSpec::Px(72.0));
+        l.flex_shrink = Some(0.0);
+    }
+    pill_rows(vec![
+        view::widget(caption).into_any(),
+        choice_pill("−", false, less),
+        choice_pill(value, !is_default, reset),
+        choice_pill("+", false, more),
+    ])
+}
+
 fn pill_rows(items: Vec<view::AnyView>) -> view::AnyView {
     view::widget(
         Stack::row(0.0)
@@ -1881,6 +1917,50 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     None,
                 )));
                 col.add(pill_rows(sub_btns));
+                if app.playback.active_subtitle_track.is_some() {
+                    let delay = app.playback.subtitle_delay_secs;
+                    let scale = app.playback.subtitle_scale;
+                    col.add(stepper_row(
+                        "字幕延迟",
+                        format!("{delay:+.1} 秒"),
+                        delay.abs() < 0.05,
+                        [
+                            AppAction::SetSubtitleDelay(delay - 0.5),
+                            AppAction::SetSubtitleDelay(0.0),
+                            AppAction::SetSubtitleDelay(delay + 0.5),
+                        ],
+                    ));
+                    col.add(stepper_row(
+                        "字幕大小",
+                        format!("{:.0}%", scale * 100.0),
+                        (scale - 1.0).abs() < 0.01,
+                        [
+                            AppAction::SetSubtitleScale(scale - 0.1),
+                            AppAction::SetSubtitleScale(1.0),
+                            AppAction::SetSubtitleScale(scale + 0.1),
+                        ],
+                    ));
+                }
+                col.add(hairline_divider());
+                col.add(view::widget(styled_text(
+                    "画面比例",
+                    TypeRole::Meta,
+                    TextWeight::Semibold,
+                    None,
+                    None,
+                )));
+                col.add(pill_rows(
+                    AspectRatioMode::all()
+                        .into_iter()
+                        .map(|mode| {
+                            choice_pill(
+                                mode.short_label_zh(),
+                                app.playback.aspect_ratio == mode,
+                                AppAction::SetAspectRatio(mode),
+                            )
+                        })
+                        .collect(),
+                ));
                 col.add(hairline_divider());
                 col.add(view::widget(styled_text(
                     "画质增强",
