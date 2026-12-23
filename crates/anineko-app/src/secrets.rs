@@ -293,20 +293,22 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn plain_secrets_move_through_the_windows_vault_and_back() {
-        let mut original = AppSettings::default();
-        original.streaming_sources = vec![anineko_core::StreamingSourceConfig {
-            id: format!("vault-test-{}", std::process::id()),
-            name: "test".into(),
-            enabled: true,
-            tier: 0,
-            tags: Vec::new(),
-            subscription_url: None,
-            kind: StreamingSourceKind::Jellyfin {
-                server_url: "https://media.example".into(),
-                api_key: "密钥-secret".into(),
-                user_id: None,
-            },
-        }];
+        let original = AppSettings {
+            streaming_sources: vec![anineko_core::StreamingSourceConfig {
+                id: format!("vault-test-{}", std::process::id()),
+                name: "test".into(),
+                enabled: true,
+                tier: 0,
+                tags: Vec::new(),
+                subscription_url: None,
+                kind: StreamingSourceKind::Jellyfin {
+                    server_url: "https://media.example".into(),
+                    api_key: "密钥-secret".into(),
+                    user_id: None,
+                },
+            }],
+            ..AppSettings::default()
+        };
         let mut on_disk = original.clone();
         assert!(unseal(Some(&WindowsVault), &mut on_disk), "old plain file");
         seal(&WindowsVault, &mut on_disk, None);
