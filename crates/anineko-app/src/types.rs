@@ -1,5 +1,6 @@
 use crate::formatters::{parse_air_month, parse_air_year};
 use crate::services::AppServiceHooks;
+use crate::services::BangumiHooks;
 use anineko_core::*;
 use anineko_media::{MediaChapter, MediaTrack, PlaybackState, VideoBackendKind};
 use anineko_tracker::{

@@ -16,6 +16,8 @@
 //!   StatusBar <= 44px, 16:9 stage ratio, finite bounds), non-degenerate pixel checks, and
 //!   real `pixel_diff` hover state checks on every run.
 
+use anineko_app::impl_noop_services;
+use anineko_app::services::PlaybackHooks;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -54,11 +56,13 @@ impl OfflineCaptureServiceHooks {
     }
 }
 
-impl AppServiceHooks for OfflineCaptureServiceHooks {
+impl PlaybackHooks for OfflineCaptureServiceHooks {
     fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
         Some(Arc::clone(&self.frame_slot))
     }
 }
+
+impl_noop_services!(OfflineCaptureServiceHooks: BangumiHooks, SourceHooks, DownloadHooks, LibraryHooks, DanmakuHooks, NetworkHooks);
 
 struct TempWorkspaceGuard {
     root: Option<PathBuf>,

@@ -1,5 +1,6 @@
 //! Local library folders, grouping and Bangumi binding.
 
+use crate::services::BangumiHooks;
 use anineko_core::LocalLibraryFilter;
 
 use crate::actions::LibraryAction;

@@ -1,5 +1,6 @@
 //! Navigation, home layout, command palette, toasts and window-close confirmation.
 
+use crate::services::BangumiHooks;
 use anineko_core::normalize_home_sections;
 use anineko_media::PlaybackState;
 

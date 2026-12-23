@@ -1,3 +1,4 @@
+use crate::services::BangumiHooks;
 use std::path::Path;
 
 use anineko_core::storage::{load_json_versioned, save_json_atomic};

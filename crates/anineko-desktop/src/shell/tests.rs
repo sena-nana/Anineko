@@ -3,6 +3,8 @@
 use super::visible_textures::collect_visible_subjects;
 use super::*;
 use crate::views::PickPurpose;
+use anineko_app::impl_noop_services;
+use anineko_app::services::BangumiHooks;
 use anineko_app::{
     AccountAction, BangumiAuthMethod, DiscoverTab, DownloadAction, LibraryAction, ModalKind,
     RssAction, ScheduleViewMode, SourceAction, TrackingAction,
@@ -566,17 +568,21 @@ fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_
         events: Mutex<Vec<BangumiAsyncEvent>>,
     }
 
-    impl AppServiceHooks for StartupRestoreStub {
+    impl BangumiHooks for StartupRestoreStub {
         fn is_live_bangumi_service(&self) -> bool {
             true
         }
+
         fn request_restore_bangumi_session(&self) -> bool {
             true
         }
+
         fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
             std::mem::take(&mut *self.events.lock().unwrap())
         }
     }
+
+    impl_noop_services!(StartupRestoreStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
     let stub = Arc::new(StartupRestoreStub {
         events: Mutex::new(Vec::new()),

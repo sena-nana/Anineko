@@ -46,11 +46,12 @@ pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use runtime_installer::LibmpvInstallState;
 pub use seed::rich_demo_catalog;
 pub use services::{
-    AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DanmakuFetchRequest,
-    DanmakuFetchResult, DiscoverQueryRequest, DiscoverQueryResponse, DiscoverQueryTarget,
-    DownloadAsyncEvent, LocalLibraryScanResult, NoopServiceHooks, PendingSystemNotification,
-    PlayerRuntimeInfo, ProxyTestResult, RssPollResult, SkipSegmentsResponse, SourcesQueryResponse,
-    SubscriptionAsyncEvent,
+    AppServiceHooks, BangumiAsyncEvent, BangumiHooks, CachedBangumiStartupState,
+    DanmakuFetchRequest, DanmakuFetchResult, DanmakuHooks, DiscoverQueryRequest,
+    DiscoverQueryResponse, DiscoverQueryTarget, DownloadAsyncEvent, DownloadHooks, LibraryHooks,
+    LocalLibraryScanResult, NetworkHooks, NoopServiceHooks, PendingSystemNotification,
+    PlaybackHooks, PlayerRuntimeInfo, ProxyTestResult, RssPollResult, SkipSegmentsResponse,
+    SourceHooks, SourcesQueryResponse, SubscriptionAsyncEvent,
 };
 pub use state::{AninekoApp, AppState};
 pub use types::{
@@ -106,10 +107,11 @@ mod tests {
         }
     }
 
-    impl AppServiceHooks for CountingHooks {
+    impl BangumiHooks for CountingHooks {
         fn on_collection_updated(&self, _subject_id: u64, _status: CollectionStatus) {
             self.collection_updates.fetch_add(1, Ordering::SeqCst);
         }
+
         fn on_episode_status_updated(
             &self,
             _subject_id: u64,
@@ -118,18 +120,27 @@ mod tests {
         ) {
             self.episode_updates.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    impl DownloadHooks for CountingHooks {
         fn on_download_paused(&self, _id: &DownloadId) {
             self.downloads_paused.fetch_add(1, Ordering::SeqCst);
         }
+
         fn on_download_promoted(&self, _id: &DownloadId, _target_intent: StorageIntent) {
             self.downloads_promoted.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    impl PlaybackHooks for CountingHooks {
         fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
             if let Ok(mut guard) = self.last_opened_uri.lock() {
                 *guard = Some(uri.to_owned());
             }
         }
     }
+
+    impl_noop_services!(CountingHooks: SourceHooks, LibraryHooks, DanmakuHooks, NetworkHooks);
 
     fn temp_app_paths(label: &str) -> AppPaths {
         let nanos = SystemTime::now()
@@ -786,15 +797,18 @@ mod tests {
             ready: std::sync::Mutex<Vec<DiscoverQueryResponse>>,
         }
 
-        impl AppServiceHooks for AsyncDiscoverMock {
+        impl BangumiHooks for AsyncDiscoverMock {
             fn submit_discover_query(&self, query: DiscoverQueryRequest) -> bool {
                 self.pending.lock().unwrap().push(query);
                 true
             }
+
             fn poll_discover_responses(&self) -> Vec<DiscoverQueryResponse> {
                 std::mem::take(&mut *self.ready.lock().unwrap())
             }
         }
+
+        impl_noop_services!(AsyncDiscoverMock: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let hooks = Arc::new(AsyncDiscoverMock {
             pending: std::sync::Mutex::new(Vec::new()),
@@ -1060,30 +1074,38 @@ mod tests {
             detail_requests: std::sync::Mutex<Vec<u64>>,
         }
 
-        impl AppServiceHooks for LiveStub {
+        impl BangumiHooks for LiveStub {
             fn is_live_bangumi_service(&self) -> bool {
                 true
             }
+
             fn submit_bangumi_token_login(&self, _access_token: &str) -> bool {
                 true
             }
+
             fn start_bangumi_oauth_login(&self, _client_id: &str, _client_secret: &str) -> bool {
                 true
             }
+
             fn cancel_bangumi_oauth_login(&self) {
                 self.cancelled.fetch_add(1, Ordering::SeqCst);
             }
+
             fn request_sync_bangumi_collections(&self) -> bool {
                 true
             }
+
             fn request_refresh_subject_detail(&self, subject_id: u64) -> bool {
                 self.detail_requests.lock().unwrap().push(subject_id);
                 true
             }
+
             fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
                 std::mem::take(&mut *self.events.lock().unwrap())
             }
         }
+
+        impl_noop_services!(LiveStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let stub = Arc::new(LiveStub {
             events: std::sync::Mutex::new(Vec::new()),
@@ -1262,11 +1284,13 @@ mod tests {
         struct PlaybackSnapStub {
             snap: std::sync::Mutex<Option<anineko_media::PlaybackSnapshot>>,
         }
-        impl AppServiceHooks for PlaybackSnapStub {
+        impl PlaybackHooks for PlaybackSnapStub {
             fn poll_playback_snapshot(&self) -> Option<anineko_media::PlaybackSnapshot> {
                 self.snap.lock().unwrap().clone()
             }
         }
+
+        impl_noop_services!(PlaybackSnapStub: BangumiHooks, SourceHooks, DownloadHooks, LibraryHooks, DanmakuHooks, NetworkHooks);
 
         let stub = Arc::new(PlaybackSnapStub {
             snap: std::sync::Mutex::new(None),
@@ -1338,7 +1362,7 @@ mod tests {
             scans_out: std::sync::Mutex<Vec<Vec<LocalMediaItem>>>,
         }
 
-        impl AppServiceHooks for AsyncIoStub {
+        impl SourceHooks for AsyncIoStub {
             fn submit_sources_query(
                 &self,
                 _subject_id: SubjectId,
@@ -1347,12 +1371,17 @@ mod tests {
             ) -> bool {
                 true
             }
+
             fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
                 std::mem::take(&mut *self.sources_out.lock().unwrap())
             }
+        }
+
+        impl DownloadHooks for AsyncIoStub {
             fn submit_download_enqueue(&self, _request: &AddDownloadRequest) -> bool {
                 true
             }
+
             fn submit_start_streaming(
                 &self,
                 _id: &DownloadId,
@@ -1362,22 +1391,33 @@ mod tests {
             ) -> bool {
                 true
             }
+
             fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
                 std::mem::take(&mut *self.dl_events.lock().unwrap())
             }
+        }
+
+        impl LibraryHooks for AsyncIoStub {
             fn submit_local_library_scan(&self, _user_dirs: Vec<String>) -> bool {
                 true
             }
+
             fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
                 std::mem::take(&mut *self.scans_out.lock().unwrap())
             }
+        }
+
+        impl PlaybackHooks for AsyncIoStub {
             fn set_watch_surface_active(&self, active: bool) {
                 self.watch_active_log.lock().unwrap().push(active);
             }
+
             fn on_playback_open(&self, uri: &str, _subject_id: u64, _episode_id: u64) {
                 self.opened_uris.lock().unwrap().push(uri.to_owned());
             }
         }
+
+        impl_noop_services!(AsyncIoStub: BangumiHooks, DanmakuHooks, NetworkHooks);
 
         let stub = Arc::new(AsyncIoStub {
             watch_active_log: std::sync::Mutex::new(Vec::new()),
@@ -1602,10 +1642,13 @@ mod tests {
             enqueued_uris: std::sync::Mutex<Vec<String>>,
         }
 
-        impl AppServiceHooks for LiveVerifyStub {
+        impl BangumiHooks for LiveVerifyStub {
             fn is_live_bangumi_service(&self) -> bool {
                 true
             }
+        }
+
+        impl DownloadHooks for LiveVerifyStub {
             fn poll_download_manager_snapshot(&self) -> Option<DownloadManagerSnapshot> {
                 let mut guard = self.snapshots.lock().unwrap();
                 if guard.is_empty() {
@@ -1614,6 +1657,7 @@ mod tests {
                     Some(guard.remove(0))
                 }
             }
+
             fn submit_cache_episodes(
                 &self,
                 subject_id: SubjectId,
@@ -1628,11 +1672,14 @@ mod tests {
                     .push((subject_id, subject_title, episodes));
                 true
             }
+
             fn submit_download_enqueue(&self, request: &AddDownloadRequest) -> bool {
                 self.enqueued_uris.lock().unwrap().push(request.uri.clone());
                 true
             }
         }
+
+        impl_noop_services!(LiveVerifyStub: SourceHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let paths = temp_app_paths("live-no-mock");
         let stub = Arc::new(LiveVerifyStub {
@@ -1766,11 +1813,17 @@ mod tests {
             opened: std::sync::Mutex<Vec<(String, SubjectId, u64)>>,
         }
 
-        impl AppServiceHooks for AutoPlayStub {
+        impl BangumiHooks for AutoPlayStub {
             fn is_live_bangumi_service(&self) -> bool {
                 true
             }
 
+            fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
+                std::mem::take(&mut *self.bangumi_events.lock().unwrap())
+            }
+        }
+
+        impl SourceHooks for AutoPlayStub {
             fn submit_sources_query(
                 &self,
                 subject_id: SubjectId,
@@ -1787,11 +1840,9 @@ mod tests {
             fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
                 std::mem::take(&mut *self.sources_out.lock().unwrap())
             }
+        }
 
-            fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
-                std::mem::take(&mut *self.bangumi_events.lock().unwrap())
-            }
-
+        impl DownloadHooks for AutoPlayStub {
             fn submit_download_enqueue(&self, request: &AddDownloadRequest) -> bool {
                 self.enqueued.lock().unwrap().push(request.clone());
                 true
@@ -1816,7 +1867,9 @@ mod tests {
             fn poll_download_events(&self) -> Vec<DownloadAsyncEvent> {
                 std::mem::take(&mut *self.dl_events.lock().unwrap())
             }
+        }
 
+        impl PlaybackHooks for AutoPlayStub {
             fn on_playback_open(&self, uri: &str, subject_id: SubjectId, episode_id: u64) {
                 self.opened
                     .lock()
@@ -1824,6 +1877,8 @@ mod tests {
                     .push((uri.to_owned(), subject_id, episode_id));
             }
         }
+
+        impl_noop_services!(AutoPlayStub: LibraryHooks, DanmakuHooks, NetworkHooks);
 
         let paths = temp_app_paths("live-autoplay");
         let stub = Arc::new(AutoPlayStub {
@@ -2151,18 +2206,22 @@ mod tests {
             restore_calls: AtomicUsize,
         }
 
-        impl AppServiceHooks for RestoreStub {
+        impl BangumiHooks for RestoreStub {
             fn is_live_bangumi_service(&self) -> bool {
                 true
             }
+
             fn request_restore_bangumi_session(&self) -> bool {
                 self.restore_calls.fetch_add(1, Ordering::SeqCst);
                 true
             }
+
             fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
                 std::mem::take(&mut *self.events.lock().unwrap())
             }
         }
+
+        impl_noop_services!(RestoreStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let stub = Arc::new(RestoreStub {
             events: std::sync::Mutex::new(Vec::new()),
@@ -2271,10 +2330,11 @@ mod tests {
             cached_subject: BangumiSubject,
         }
 
-        impl AppServiceHooks for CachedStub {
+        impl BangumiHooks for CachedStub {
             fn is_live_bangumi_service(&self) -> bool {
                 true
             }
+
             fn load_cached_bangumi_state(&self) -> Option<CachedBangumiStartupState> {
                 Some(CachedBangumiStartupState {
                     account: BangumiAccountConfig {
@@ -2301,11 +2361,14 @@ mod tests {
                     }],
                 })
             }
+
             fn request_restore_bangumi_session(&self) -> bool {
                 self.restore_calls.fetch_add(1, Ordering::SeqCst);
                 true
             }
         }
+
+        impl_noop_services!(CachedStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let mut subject = rich_demo_catalog().subjects.into_iter().next().unwrap();
         subject.collection = Some(CollectionStatus::Watching);
@@ -2353,7 +2416,7 @@ mod tests {
         struct DeleteHook {
             removed: std::sync::Mutex<Vec<(DownloadId, bool)>>,
         }
-        impl AppServiceHooks for DeleteHook {
+        impl DownloadHooks for DeleteHook {
             fn on_download_removed(&self, id: &DownloadId, delete_files: bool) {
                 self.removed
                     .lock()
@@ -2361,6 +2424,8 @@ mod tests {
                     .push((id.clone(), delete_files));
             }
         }
+
+        impl_noop_services!(DeleteHook: BangumiHooks, SourceHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let hook = Arc::new(DeleteHook::default());
         let mut app = AninekoApp::new(paths.clone(), hook.clone());
@@ -2474,7 +2539,7 @@ mod tests {
         struct StorageHook {
             updates: std::sync::Mutex<Vec<(String, String, u32)>>,
         }
-        impl AppServiceHooks for StorageHook {
+        impl DownloadHooks for StorageHook {
             fn on_storage_domains_changed(
                 &self,
                 stream_cache_dir: &str,
@@ -2488,6 +2553,8 @@ mod tests {
                 ));
             }
         }
+
+        impl_noop_services!(StorageHook: BangumiHooks, SourceHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let hook = Arc::new(StorageHook::default());
         let mut app = AninekoApp::new(paths.clone(), hook.clone());
@@ -2634,16 +2701,20 @@ mod tests {
             sources_out: std::sync::Mutex<Vec<SourcesQueryResponse>>,
         }
 
-        impl AppServiceHooks for SourceStub {
+        impl BangumiHooks for SourceStub {
             fn is_live_bangumi_service(&self) -> bool {
                 true
             }
+        }
+
+        impl SourceHooks for SourceStub {
             fn on_streaming_sources_changed(&self, configs: &[StreamingSourceConfig]) {
                 self.reloaded_counts
                     .lock()
                     .unwrap()
                     .push(configs.iter().filter(|c| c.enabled).count());
             }
+
             fn submit_fetch_source_subscription(
                 &self,
                 subscription_id: String,
@@ -2655,9 +2726,11 @@ mod tests {
                     .push((subscription_id, url));
                 true
             }
+
             fn poll_subscription_events(&self) -> Vec<SubscriptionAsyncEvent> {
                 std::mem::take(&mut *self.sub_events.lock().unwrap())
             }
+
             fn submit_sources_query(
                 &self,
                 _subject_id: SubjectId,
@@ -2666,9 +2739,13 @@ mod tests {
             ) -> bool {
                 true
             }
+
             fn poll_sources_responses(&self) -> Vec<SourcesQueryResponse> {
                 std::mem::take(&mut *self.sources_out.lock().unwrap())
             }
+        }
+
+        impl PlaybackHooks for SourceStub {
             fn on_playback_open_with_headers(
                 &self,
                 uri: &str,
@@ -2682,6 +2759,8 @@ mod tests {
                     .push((uri.to_owned(), headers.clone()));
             }
         }
+
+        impl_noop_services!(SourceStub: DownloadHooks, LibraryHooks, DanmakuHooks, NetworkHooks);
 
         let paths = temp_app_paths("streaming-sources-app");
         let stub = Arc::new(SourceStub::default());
@@ -3217,11 +3296,13 @@ mod tests {
         struct SkipStubHooks {
             snap: std::sync::Mutex<Option<anineko_media::PlaybackSnapshot>>,
         }
-        impl AppServiceHooks for SkipStubHooks {
+        impl PlaybackHooks for SkipStubHooks {
             fn poll_playback_snapshot(&self) -> Option<anineko_media::PlaybackSnapshot> {
                 self.snap.lock().unwrap().clone()
             }
         }
+
+        impl_noop_services!(SkipStubHooks: BangumiHooks, SourceHooks, DownloadHooks, LibraryHooks, DanmakuHooks, NetworkHooks);
 
         let stub = Arc::new(SkipStubHooks {
             snap: std::sync::Mutex::new(None),
@@ -3559,10 +3640,11 @@ mod tests {
             cached_subject: BangumiSubject,
         }
 
-        impl AppServiceHooks for PublicCacheStub {
+        impl BangumiHooks for PublicCacheStub {
             fn is_live_bangumi_service(&self) -> bool {
                 true
             }
+
             fn load_cached_bangumi_state(&self) -> Option<CachedBangumiStartupState> {
                 Some(CachedBangumiStartupState {
                     account: BangumiAccountConfig::default(),
@@ -3584,6 +3666,8 @@ mod tests {
                 })
             }
         }
+
+        impl_noop_services!(PublicCacheStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let mut cached_subject = rich_demo_catalog().subjects.into_iter().next().unwrap();
         cached_subject.collection = Some(CollectionStatus::Done);
@@ -3611,10 +3695,13 @@ mod tests {
             source_queries: AtomicUsize,
         }
 
-        impl AppServiceHooks for LocalFileLiveStub {
+        impl BangumiHooks for LocalFileLiveStub {
             fn is_live_runtime(&self) -> bool {
                 true
             }
+        }
+
+        impl SourceHooks for LocalFileLiveStub {
             fn submit_sources_query(
                 &self,
                 _subject_id: SubjectId,
@@ -3625,6 +3712,8 @@ mod tests {
                 true
             }
         }
+
+        impl_noop_services!(LocalFileLiveStub: DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let dir = std::env::temp_dir().join(format!(
             "anineko-app-local-play-{}",
@@ -3784,10 +3873,13 @@ mod tests {
             source_queries: AtomicUsize,
         }
 
-        impl AppServiceHooks for QueryCountingStub {
+        impl BangumiHooks for QueryCountingStub {
             fn is_live_runtime(&self) -> bool {
                 true
             }
+        }
+
+        impl SourceHooks for QueryCountingStub {
             fn submit_sources_query(
                 &self,
                 _subject_id: SubjectId,
@@ -3798,6 +3890,8 @@ mod tests {
                 true
             }
         }
+
+        impl_noop_services!(QueryCountingStub: DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let dir = std::env::temp_dir().join(format!(
             "anineko-app-resume-local-{}",
@@ -3858,10 +3952,18 @@ mod tests {
             detail_refreshes: AtomicUsize,
         }
 
-        impl AppServiceHooks for DetailLiveStub {
+        impl BangumiHooks for DetailLiveStub {
             fn is_live_runtime(&self) -> bool {
                 true
             }
+
+            fn request_refresh_subject_detail(&self, _subject_id: SubjectId) -> bool {
+                self.detail_refreshes.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        impl SourceHooks for DetailLiveStub {
             fn submit_sources_query(
                 &self,
                 _subject_id: SubjectId,
@@ -3871,11 +3973,9 @@ mod tests {
                 self.source_queries.fetch_add(1, Ordering::SeqCst);
                 true
             }
-            fn request_refresh_subject_detail(&self, _subject_id: SubjectId) -> bool {
-                self.detail_refreshes.fetch_add(1, Ordering::SeqCst);
-                true
-            }
         }
+
+        impl_noop_services!(DetailLiveStub: DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let dir = std::env::temp_dir().join(format!(
             "anineko-app-detail-local-{}",
@@ -3928,10 +4028,13 @@ mod tests {
             clear_calls: AtomicUsize,
         }
 
-        impl AppServiceHooks for DanmakuHookStub {
+        impl BangumiHooks for DanmakuHookStub {
             fn is_live_runtime(&self) -> bool {
                 true
             }
+        }
+
+        impl DanmakuHooks for DanmakuHookStub {
             fn on_playback_set_danmaku_overlay(
                 &self,
                 _res_x: u32,
@@ -3941,10 +4044,13 @@ mod tests {
                 assert!(ass_events.contains("本地弹幕测试"));
                 self.set_calls.fetch_add(1, Ordering::SeqCst);
             }
+
             fn on_playback_clear_danmaku_overlay(&self) {
                 self.clear_calls.fetch_add(1, Ordering::SeqCst);
             }
         }
+
+        impl_noop_services!(DanmakuHookStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, NetworkHooks);
 
         let dir = std::env::temp_dir().join(format!(
             "anineko-app-danmaku-{}",
@@ -3994,10 +4100,11 @@ mod tests {
             detail_calls: AtomicUsize,
         }
 
-        impl AppServiceHooks for ReviewRetryStub {
+        impl BangumiHooks for ReviewRetryStub {
             fn is_live_runtime(&self) -> bool {
                 true
             }
+
             fn on_subject_review_updated(
                 &self,
                 subject_id: u64,
@@ -4013,15 +4120,19 @@ mod tests {
                 assert_eq!(tags, vec!["百合".to_owned(), "原创".to_owned()]);
                 self.review_calls.fetch_add(1, Ordering::SeqCst);
             }
+
             fn submit_discover_query(&self, _query: DiscoverQueryRequest) -> bool {
                 self.discover_calls.fetch_add(1, Ordering::SeqCst);
                 true
             }
+
             fn request_refresh_subject_detail(&self, _subject_id: u64) -> bool {
                 self.detail_calls.fetch_add(1, Ordering::SeqCst);
                 true
             }
         }
+
+        impl_noop_services!(ReviewRetryStub: SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);
 
         let stub = Arc::new(ReviewRetryStub {
             review_calls: AtomicUsize::new(0),
@@ -4074,22 +4185,29 @@ mod tests {
             collection_updates: AtomicUsize,
         }
 
-        impl AppServiceHooks for GuardStub {
+        impl BangumiHooks for GuardStub {
             fn is_live_runtime(&self) -> bool {
                 true
             }
+
             fn request_refresh_subject_detail(&self, _subject_id: u64) -> bool {
                 self.bangumi_syncs.fetch_add(1, Ordering::SeqCst);
                 true
             }
-            fn submit_aniskip_query(&self, _subject_id: SubjectId, _episode_number: f32) -> bool {
-                self.aniskip_queries.fetch_add(1, Ordering::SeqCst);
-                true
-            }
+
             fn on_collection_updated(&self, _subject_id: u64, _status: CollectionStatus) {
                 self.collection_updates.fetch_add(1, Ordering::SeqCst);
             }
         }
+
+        impl PlaybackHooks for GuardStub {
+            fn submit_aniskip_query(&self, _subject_id: SubjectId, _episode_number: f32) -> bool {
+                self.aniskip_queries.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        impl_noop_services!(GuardStub: SourceHooks, DownloadHooks, LibraryHooks, DanmakuHooks, NetworkHooks);
 
         let dir = std::env::temp_dir().join(format!(
             "anineko-app-stage5c-{}",

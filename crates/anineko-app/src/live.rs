@@ -4,6 +4,10 @@
 //! - [`anineko_download::DownloadManager`] (`librqbit` + HTTP/HLS + speed limiter + NTFS hardlink + local HTTP Range stream bridge)
 //! - [`anineko_media::MediaPlayer`] (dynamic `libmpv` + DX12/ANGLE zero-copy / CPU RGBA / simulated preview + [`VideoFrameSlot`])
 
+use crate::services::{
+    BangumiHooks, DanmakuHooks, DownloadHooks, LibraryHooks, NetworkHooks, PlaybackHooks,
+    SourceHooks,
+};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -45,10 +49,10 @@ use anineko_tracker::{
 use crate::SubjectId;
 use crate::is_synthetic_local_subject_id;
 use crate::services::{
-    AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DanmakuFetchRequest,
-    DanmakuFetchResult, DiscoverQueryRequest, DiscoverQueryResponse, DownloadAsyncEvent,
-    LocalLibraryScanResult, PlayerRuntimeInfo, ProxyTestResult, RssPollResult,
-    SkipSegmentsResponse, SourcesQueryResponse, SubscriptionAsyncEvent,
+    BangumiAsyncEvent, CachedBangumiStartupState, DanmakuFetchRequest, DanmakuFetchResult,
+    DiscoverQueryRequest, DiscoverQueryResponse, DownloadAsyncEvent, LocalLibraryScanResult,
+    PlayerRuntimeInfo, ProxyTestResult, RssPollResult, SkipSegmentsResponse, SourcesQueryResponse,
+    SubscriptionAsyncEvent,
 };
 
 /// Target cadence for the dedicated background video playback pump (~60 FPS).
@@ -547,7 +551,7 @@ impl Drop for LiveServiceHooks {
     }
 }
 
-impl AppServiceHooks for LiveServiceHooks {
+impl BangumiHooks for LiveServiceHooks {
     fn is_live_bangumi_service(&self) -> bool {
         !self.offline_mode
     }
@@ -1028,7 +1032,9 @@ impl AppServiceHooks for LiveServiceHooks {
     fn fetch_subject_detail(&self, subject_id: u64) -> Option<BangumiSubject> {
         self.tracker.fetch_subject(subject_id).ok()
     }
+}
 
+impl SourceHooks for LiveServiceHooks {
     fn query_sources(&self, query: &SourceQuery) -> Option<Vec<MediaSourceItem>> {
         let pref = self
             .source_pref
@@ -1144,6 +1150,204 @@ impl AppServiceHooks for LiveServiceHooks {
         out
     }
 
+    fn submit_source_connectivity_test(
+        &self,
+        source_id: &str,
+        url: &str,
+        proxy: &NetworkProxySettings,
+    ) -> bool {
+        let trimmed = url.trim().to_owned();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let sid = source_id.to_owned();
+        let proxy_url = proxy.effective_http_proxy_url();
+        let tx = self.source_test_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let proxy_cfg = proxy_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| ureq::Proxy::new(raw).ok());
+            let agent = ureq::Agent::config_builder()
+                .timeout_connect(Some(std::time::Duration::from_secs(5)))
+                .timeout_global(Some(std::time::Duration::from_secs(8)))
+                .http_status_as_error(false)
+                .proxy(proxy_cfg)
+                .build()
+                .new_agent();
+            let start = std::time::Instant::now();
+            let result = match agent.head(&trimmed).call() {
+                Ok(resp) => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let code = resp.status().as_u16();
+                    if code < 500 {
+                        ProxyTestResult {
+                            success: true,
+                            latency_ms: Some(ms),
+                            message: format!("可用 · {ms} ms (HTTP {code})"),
+                        }
+                    } else {
+                        ProxyTestResult {
+                            success: false,
+                            latency_ms: Some(ms),
+                            message: format!("服务端返回异常状态 ({code})"),
+                        }
+                    }
+                }
+                Err(_) => match agent.get(&trimmed).call() {
+                    Ok(resp) => {
+                        let ms = start.elapsed().as_millis() as u64;
+                        let code = resp.status().as_u16();
+                        ProxyTestResult {
+                            success: code < 500,
+                            latency_ms: Some(ms),
+                            message: if code < 500 {
+                                format!("可用 · {ms} ms (HTTP {code})")
+                            } else {
+                                format!("服务端返回异常状态 ({code})")
+                            },
+                        }
+                    }
+                    Err(err) => ProxyTestResult {
+                        success: false,
+                        latency_ms: None,
+                        message: format!("连接失败：{err}"),
+                    },
+                },
+            };
+            let _ = tx.send((sid, result));
+        });
+        true
+    }
+
+    fn poll_source_test_results(&self) -> Vec<(String, ProxyTestResult)> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.source_test_rx.lock() {
+            while let Ok(item) = rx.try_recv() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn on_source_preferences_changed(&self, settings: &AppSettings) {
+        self.update_source_preferences(settings);
+    }
+
+    fn submit_rss_poll(
+        &self,
+        rules: Vec<RssSubscriptionRule>,
+        seen: Vec<RssSeenEpisodeRecord>,
+        settings: AppSettings,
+    ) -> bool {
+        if self.offline_mode || rules.is_empty() {
+            return false;
+        }
+        let bt_configs: Vec<StreamingSourceConfig> = self
+            .streaming_sources_cache
+            .read()
+            .map(|list| {
+                list.iter()
+                    .filter(|c| {
+                        c.enabled
+                            && matches!(
+                                c.kind,
+                                StreamingSourceKind::Mikan { .. }
+                                    | StreamingSourceKind::Dmhy { .. }
+                                    | StreamingSourceKind::BangumiMoe { .. }
+                                    | StreamingSourceKind::AcgRip { .. }
+                                    | StreamingSourceKind::Nyaa { .. }
+                                    | StreamingSourceKind::AnimesGarden { .. }
+                                    | StreamingSourceKind::Kisssub { .. }
+                                    | StreamingSourceKind::GenericRss { .. }
+                            )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tx = self.rss_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let proxy_url = settings.proxy.effective_http_proxy_url();
+            let prefs = SourcePreference::from_app_settings(&settings);
+            let agent = default_source_agent_with_proxy(proxy_url.as_deref());
+            let bt_agg =
+                SourceAggregator::from_configs_with_proxy(&bt_configs, proxy_url.as_deref());
+            let checked_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let mut results = Vec::with_capacity(rules.len());
+            for rule in rules {
+                if !rule.enabled {
+                    continue;
+                }
+                let seen_for_rule: Vec<RssSeenEpisodeRecord> = seen
+                    .iter()
+                    .filter(|s| s.rule_id == rule.id)
+                    .cloned()
+                    .collect();
+
+                let (raw_items, error) = if let Some(url) = rule
+                    .rss_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match fetch_rss_feed_with_agent(url, &rule.id, &rule.name, &agent) {
+                        Ok(items) => (items, None),
+                        Err(err) => (Vec::new(), Some(err.to_string())),
+                    }
+                } else if let RssRuleKind::SingleAnime {
+                    subject_id, title, ..
+                } = &rule.kind
+                {
+                    let query = SourceQuery::new(title.clone()).with_subject(*subject_id);
+                    let report = bt_agg.search_with_report(&query, &prefs);
+                    let err = if report.items.is_empty() && !report.failures.is_empty() {
+                        Some(
+                            report
+                                .failures
+                                .iter()
+                                .map(|f| format!("{}: {}", f.provider_id, f.error))
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        )
+                    } else {
+                        None
+                    };
+                    (report.items, err)
+                } else {
+                    (Vec::new(), Some("未指定 RSS 地址".to_owned()))
+                };
+
+                let matched = evaluate_rss_candidates(&rule, &raw_items, &seen_for_rule, &prefs);
+                results.push(RssPollResult {
+                    rule_id: rule.id.clone(),
+                    checked_at_unix: checked_at,
+                    matched,
+                    error,
+                });
+            }
+            let _ = tx.send(results);
+        });
+        true
+    }
+
+    fn poll_rss_results(&self) -> Vec<RssPollResult> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.rss_rx.lock() {
+            while let Ok(mut batch) = rx.try_recv() {
+                out.append(&mut batch);
+            }
+        }
+        out
+    }
+}
+
+impl DownloadHooks for LiveServiceHooks {
     fn on_download_enqueued(&self, request: &AddDownloadRequest) -> Option<DownloadTaskSnapshot> {
         let _ = self.submit_download_enqueue(request);
         None
@@ -1462,62 +1666,6 @@ impl AppServiceHooks for LiveServiceHooks {
         out
     }
 
-    fn submit_local_library_scan(&self, user_dirs: Vec<String>) -> bool {
-        let tx = self.library_scan_tx.clone();
-        self.tokio_rt.spawn_blocking(move || {
-            let items = crate::library::scan_user_library_dirs(&user_dirs, &[]);
-            let _ = tx.send(items);
-        });
-        true
-    }
-
-    fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
-        let Ok(rx) = self.library_scan_rx.lock() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        while let Ok(items) = rx.try_recv() {
-            out.push(items);
-        }
-        out
-    }
-
-    fn submit_local_library_scan_full(
-        &self,
-        user_dirs: Vec<String>,
-        permanent_dir: String,
-        stream_cache_dir: String,
-    ) -> bool {
-        let tx = self.library_scan_full_tx.clone();
-        self.tokio_rt.spawn_blocking(move || {
-            let user_items = crate::library::scan_user_library_dirs(&user_dirs, &[]);
-            let cached_disk_items =
-                crate::library::scan_cached_storage_dirs(&permanent_dir, &stream_cache_dir, &[]);
-            let archived_entries = crate::library::scan_archived_library_entries(
-                &permanent_dir,
-                &stream_cache_dir,
-                &[],
-            );
-            let _ = tx.send(LocalLibraryScanResult {
-                user_items,
-                cached_disk_items,
-                archived_entries,
-            });
-        });
-        true
-    }
-
-    fn poll_local_library_scan_results(&self) -> Vec<LocalLibraryScanResult> {
-        let Ok(rx) = self.library_scan_full_rx.lock() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        while let Ok(res) = rx.try_recv() {
-            out.push(res);
-        }
-        out
-    }
-
     fn on_file_priority_changed(&self, id: &DownloadId, file_index: usize, priority: FilePriority) {
         let handle = self.downloads.clone();
         let id = id.clone();
@@ -1573,7 +1721,67 @@ impl AppServiceHooks for LiveServiceHooks {
         let mut last_rev = self.last_dl_revision.lock().ok()?;
         self.downloads.latest_snapshot_if_newer(&mut last_rev)
     }
+}
 
+impl LibraryHooks for LiveServiceHooks {
+    fn submit_local_library_scan(&self, user_dirs: Vec<String>) -> bool {
+        let tx = self.library_scan_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let items = crate::library::scan_user_library_dirs(&user_dirs, &[]);
+            let _ = tx.send(items);
+        });
+        true
+    }
+
+    fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
+        let Ok(rx) = self.library_scan_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(items) = rx.try_recv() {
+            out.push(items);
+        }
+        out
+    }
+
+    fn submit_local_library_scan_full(
+        &self,
+        user_dirs: Vec<String>,
+        permanent_dir: String,
+        stream_cache_dir: String,
+    ) -> bool {
+        let tx = self.library_scan_full_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let user_items = crate::library::scan_user_library_dirs(&user_dirs, &[]);
+            let cached_disk_items =
+                crate::library::scan_cached_storage_dirs(&permanent_dir, &stream_cache_dir, &[]);
+            let archived_entries = crate::library::scan_archived_library_entries(
+                &permanent_dir,
+                &stream_cache_dir,
+                &[],
+            );
+            let _ = tx.send(LocalLibraryScanResult {
+                user_items,
+                cached_disk_items,
+                archived_entries,
+            });
+        });
+        true
+    }
+
+    fn poll_local_library_scan_results(&self) -> Vec<LocalLibraryScanResult> {
+        let Ok(rx) = self.library_scan_full_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(res) = rx.try_recv() {
+            out.push(res);
+        }
+        out
+    }
+}
+
+impl PlaybackHooks for LiveServiceHooks {
     fn on_playback_open(&self, uri: &str, subject_id: u64, episode_id: u64) {
         self.on_playback_open_at(
             uri,
@@ -1643,265 +1851,6 @@ impl AppServiceHooks for LiveServiceHooks {
 
     fn on_playback_add_external_subtitle(&self, path_or_url: &str) {
         self.enqueue_player_command(PlayerCommand::AddExternalSubtitle(path_or_url.to_owned()));
-    }
-
-    fn on_proxy_changed(&self, proxy: &NetworkProxySettings) {
-        if let Ok(mut guard) = self.proxy.write() {
-            *guard = proxy.clone();
-        }
-        if self.offline_mode {
-            return;
-        }
-        let http_proxy = proxy.effective_http_proxy_url();
-        let socks5_proxy = proxy.effective_bt_socks5_url();
-        self.tracker.set_proxy(http_proxy.clone());
-        if let Ok(configs) = self.streaming_sources_cache.read() {
-            let updated = Arc::new(SourceAggregator::from_configs_with_proxy(
-                &configs,
-                http_proxy.as_deref(),
-            ));
-            if let Ok(mut guard) = self.sources.write() {
-                *guard = updated;
-            }
-        }
-        let dl_handle = self.downloads.clone();
-        self.tokio_rt.spawn(async move {
-            let _ = dl_handle.update_proxy(http_proxy, socks5_proxy).await;
-        });
-    }
-
-    fn submit_proxy_test(&self, proxy: NetworkProxySettings) -> bool {
-        let tx = self.proxy_test_tx.clone();
-        self.tokio_rt.spawn_blocking(move || {
-            let proxy_url = proxy.effective_http_proxy_url();
-            let client = BangumiClient::new(BangumiClientConfig {
-                proxy_url: proxy_url.clone(),
-                timeout: Duration::from_secs(8),
-                ..BangumiClientConfig::default()
-            });
-            let start = Instant::now();
-            let result = match client.fetch_calendar() {
-                Ok(days) => {
-                    let ms = start.elapsed().as_millis() as u64;
-                    let total: usize = days.iter().map(|(_, list)| list.len()).sum();
-                    let route_label = proxy_url.as_deref().unwrap_or("直连 (未启用代理)");
-                    ProxyTestResult {
-                        success: true,
-                        latency_ms: Some(ms),
-                        message: format!(
-                            "Bangumi 连通成功 ({ms} ms · {total} 部放送 · {route_label})"
-                        ),
-                    }
-                }
-                Err(err) => ProxyTestResult {
-                    success: false,
-                    latency_ms: None,
-                    message: format!("探测失败：{}", tracker_error_zh(&err)),
-                },
-            };
-            let _ = tx.send(result);
-        });
-        true
-    }
-
-    fn poll_proxy_test_result(&self) -> Option<ProxyTestResult> {
-        self.proxy_test_rx.lock().ok()?.try_recv().ok()
-    }
-
-    fn submit_source_connectivity_test(
-        &self,
-        source_id: &str,
-        url: &str,
-        proxy: &NetworkProxySettings,
-    ) -> bool {
-        let trimmed = url.trim().to_owned();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let sid = source_id.to_owned();
-        let proxy_url = proxy.effective_http_proxy_url();
-        let tx = self.source_test_tx.clone();
-        self.tokio_rt.spawn_blocking(move || {
-            let proxy_cfg = proxy_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|raw| ureq::Proxy::new(raw).ok());
-            let agent = ureq::Agent::config_builder()
-                .timeout_connect(Some(std::time::Duration::from_secs(5)))
-                .timeout_global(Some(std::time::Duration::from_secs(8)))
-                .http_status_as_error(false)
-                .proxy(proxy_cfg)
-                .build()
-                .new_agent();
-            let start = std::time::Instant::now();
-            let result = match agent.head(&trimmed).call() {
-                Ok(resp) => {
-                    let ms = start.elapsed().as_millis() as u64;
-                    let code = resp.status().as_u16();
-                    if code < 500 {
-                        ProxyTestResult {
-                            success: true,
-                            latency_ms: Some(ms),
-                            message: format!("可用 · {ms} ms (HTTP {code})"),
-                        }
-                    } else {
-                        ProxyTestResult {
-                            success: false,
-                            latency_ms: Some(ms),
-                            message: format!("服务端返回异常状态 ({code})"),
-                        }
-                    }
-                }
-                Err(_) => match agent.get(&trimmed).call() {
-                    Ok(resp) => {
-                        let ms = start.elapsed().as_millis() as u64;
-                        let code = resp.status().as_u16();
-                        ProxyTestResult {
-                            success: code < 500,
-                            latency_ms: Some(ms),
-                            message: if code < 500 {
-                                format!("可用 · {ms} ms (HTTP {code})")
-                            } else {
-                                format!("服务端返回异常状态 ({code})")
-                            },
-                        }
-                    }
-                    Err(err) => ProxyTestResult {
-                        success: false,
-                        latency_ms: None,
-                        message: format!("连接失败：{err}"),
-                    },
-                },
-            };
-            let _ = tx.send((sid, result));
-        });
-        true
-    }
-
-    fn poll_source_test_results(&self) -> Vec<(String, ProxyTestResult)> {
-        let mut out = Vec::new();
-        if let Ok(rx) = self.source_test_rx.lock() {
-            while let Ok(item) = rx.try_recv() {
-                out.push(item);
-            }
-        }
-        out
-    }
-
-    fn on_source_preferences_changed(&self, settings: &AppSettings) {
-        self.update_source_preferences(settings);
-    }
-
-    fn submit_rss_poll(
-        &self,
-        rules: Vec<RssSubscriptionRule>,
-        seen: Vec<RssSeenEpisodeRecord>,
-        settings: AppSettings,
-    ) -> bool {
-        if self.offline_mode || rules.is_empty() {
-            return false;
-        }
-        let bt_configs: Vec<StreamingSourceConfig> = self
-            .streaming_sources_cache
-            .read()
-            .map(|list| {
-                list.iter()
-                    .filter(|c| {
-                        c.enabled
-                            && matches!(
-                                c.kind,
-                                StreamingSourceKind::Mikan { .. }
-                                    | StreamingSourceKind::Dmhy { .. }
-                                    | StreamingSourceKind::BangumiMoe { .. }
-                                    | StreamingSourceKind::AcgRip { .. }
-                                    | StreamingSourceKind::Nyaa { .. }
-                                    | StreamingSourceKind::AnimesGarden { .. }
-                                    | StreamingSourceKind::Kisssub { .. }
-                                    | StreamingSourceKind::GenericRss { .. }
-                            )
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let tx = self.rss_tx.clone();
-        self.tokio_rt.spawn_blocking(move || {
-            let proxy_url = settings.proxy.effective_http_proxy_url();
-            let prefs = SourcePreference::from_app_settings(&settings);
-            let agent = default_source_agent_with_proxy(proxy_url.as_deref());
-            let bt_agg =
-                SourceAggregator::from_configs_with_proxy(&bt_configs, proxy_url.as_deref());
-            let checked_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let mut results = Vec::with_capacity(rules.len());
-            for rule in rules {
-                if !rule.enabled {
-                    continue;
-                }
-                let seen_for_rule: Vec<RssSeenEpisodeRecord> = seen
-                    .iter()
-                    .filter(|s| s.rule_id == rule.id)
-                    .cloned()
-                    .collect();
-
-                let (raw_items, error) = if let Some(url) = rule
-                    .rss_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    match fetch_rss_feed_with_agent(url, &rule.id, &rule.name, &agent) {
-                        Ok(items) => (items, None),
-                        Err(err) => (Vec::new(), Some(err.to_string())),
-                    }
-                } else if let RssRuleKind::SingleAnime {
-                    subject_id, title, ..
-                } = &rule.kind
-                {
-                    let query = SourceQuery::new(title.clone()).with_subject(*subject_id);
-                    let report = bt_agg.search_with_report(&query, &prefs);
-                    let err = if report.items.is_empty() && !report.failures.is_empty() {
-                        Some(
-                            report
-                                .failures
-                                .iter()
-                                .map(|f| format!("{}: {}", f.provider_id, f.error))
-                                .collect::<Vec<_>>()
-                                .join("; "),
-                        )
-                    } else {
-                        None
-                    };
-                    (report.items, err)
-                } else {
-                    (Vec::new(), Some("未指定 RSS 地址".to_owned()))
-                };
-
-                let matched = evaluate_rss_candidates(&rule, &raw_items, &seen_for_rule, &prefs);
-                results.push(RssPollResult {
-                    rule_id: rule.id.clone(),
-                    checked_at_unix: checked_at,
-                    matched,
-                    error,
-                });
-            }
-            let _ = tx.send(results);
-        });
-        true
-    }
-
-    fn poll_rss_results(&self) -> Vec<RssPollResult> {
-        let mut out = Vec::new();
-        if let Ok(rx) = self.rss_rx.lock() {
-            while let Ok(mut batch) = rx.try_recv() {
-                out.append(&mut batch);
-            }
-        }
-        out
     }
 
     fn submit_aniskip_query(&self, subject_id: SubjectId, episode_number: f32) -> bool {
@@ -2020,6 +1969,30 @@ impl AppServiceHooks for LiveServiceHooks {
         self.enqueue_player_command(PlayerCommand::SetDx12ZeroCopy(enabled));
     }
 
+    fn set_watch_surface_active(&self, active: bool) {
+        let (queue_lock, cvar) = &*self.player_pump;
+        if let Ok(mut queue) = queue_lock.lock() {
+            let changed = queue.watch_active != active;
+            queue.watch_active = active;
+            if changed && active {
+                cvar.notify_one();
+            }
+        }
+    }
+
+    fn poll_playback_snapshot(&self) -> Option<PlaybackSnapshot> {
+        self.latest_playback_snapshot
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
+        Some(Arc::clone(&self.frame_slot))
+    }
+}
+
+impl DanmakuHooks for LiveServiceHooks {
     fn on_playback_set_danmaku_overlay(&self, res_x: u32, res_y: u32, ass_events: String) {
         self.enqueue_player_command(PlayerCommand::SetAssOverlay {
             res_x,
@@ -2138,27 +2111,70 @@ impl AppServiceHooks for LiveServiceHooks {
         }
         out
     }
+}
 
-    fn set_watch_surface_active(&self, active: bool) {
-        let (queue_lock, cvar) = &*self.player_pump;
-        if let Ok(mut queue) = queue_lock.lock() {
-            let changed = queue.watch_active != active;
-            queue.watch_active = active;
-            if changed && active {
-                cvar.notify_one();
+impl NetworkHooks for LiveServiceHooks {
+    fn on_proxy_changed(&self, proxy: &NetworkProxySettings) {
+        if let Ok(mut guard) = self.proxy.write() {
+            *guard = proxy.clone();
+        }
+        if self.offline_mode {
+            return;
+        }
+        let http_proxy = proxy.effective_http_proxy_url();
+        let socks5_proxy = proxy.effective_bt_socks5_url();
+        self.tracker.set_proxy(http_proxy.clone());
+        if let Ok(configs) = self.streaming_sources_cache.read() {
+            let updated = Arc::new(SourceAggregator::from_configs_with_proxy(
+                &configs,
+                http_proxy.as_deref(),
+            ));
+            if let Ok(mut guard) = self.sources.write() {
+                *guard = updated;
             }
         }
+        let dl_handle = self.downloads.clone();
+        self.tokio_rt.spawn(async move {
+            let _ = dl_handle.update_proxy(http_proxy, socks5_proxy).await;
+        });
     }
 
-    fn poll_playback_snapshot(&self) -> Option<PlaybackSnapshot> {
-        self.latest_playback_snapshot
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
+    fn submit_proxy_test(&self, proxy: NetworkProxySettings) -> bool {
+        let tx = self.proxy_test_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let proxy_url = proxy.effective_http_proxy_url();
+            let client = BangumiClient::new(BangumiClientConfig {
+                proxy_url: proxy_url.clone(),
+                timeout: Duration::from_secs(8),
+                ..BangumiClientConfig::default()
+            });
+            let start = Instant::now();
+            let result = match client.fetch_calendar() {
+                Ok(days) => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let total: usize = days.iter().map(|(_, list)| list.len()).sum();
+                    let route_label = proxy_url.as_deref().unwrap_or("直连 (未启用代理)");
+                    ProxyTestResult {
+                        success: true,
+                        latency_ms: Some(ms),
+                        message: format!(
+                            "Bangumi 连通成功 ({ms} ms · {total} 部放送 · {route_label})"
+                        ),
+                    }
+                }
+                Err(err) => ProxyTestResult {
+                    success: false,
+                    latency_ms: None,
+                    message: format!("探测失败：{}", tracker_error_zh(&err)),
+                },
+            };
+            let _ = tx.send(result);
+        });
+        true
     }
 
-    fn video_frame_slot(&self) -> Option<Arc<VideoFrameSlot>> {
-        Some(Arc::clone(&self.frame_slot))
+    fn poll_proxy_test_result(&self) -> Option<ProxyTestResult> {
+        self.proxy_test_rx.lock().ok()?.try_recv().ok()
     }
 }
 

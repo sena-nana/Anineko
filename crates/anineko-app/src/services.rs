@@ -224,10 +224,8 @@ pub struct CachedBangumiStartupState {
     pub schedule: Vec<ScheduleDay>,
 }
 
-/// Clean service integration boundary connecting all 4 real backend crates
-/// (`TrackerService`, `SourceAggregator`, `DownloadManager`, `MediaPlayer`)
-/// into [`crate::AninekoApp`].
-pub trait AppServiceHooks: Send + Sync {
+/// Bangumi account, catalog, search and check-in sync.
+pub trait BangumiHooks: Send + Sync {
     /// Returns `true` when backed by a real live Bangumi tracker runtime (as opposed to
     /// offline deterministic `NoopServiceHooks` or unit test stubs).
     fn is_live_bangumi_service(&self) -> bool {
@@ -376,7 +374,10 @@ pub trait AppServiceHooks: Send + Sync {
     fn fetch_subject_detail(&self, _subject_id: u64) -> Option<BangumiSubject> {
         None
     }
+}
 
+/// Episode sources, source subscriptions and RSS polling.
+pub trait SourceHooks: Send + Sync {
     /// Queries aggregated media sources (Mikan / DMHY / online HLS) ranked `0..=100`.
     /// Returning `None` keeps cached/local results.
     fn query_sources(&self, _query: &SourceQuery) -> Option<Vec<MediaSourceItem>> {
@@ -413,6 +414,42 @@ pub trait AppServiceHooks: Send + Sync {
         Vec::new()
     }
 
+    /// Submits a non-blocking HTTP reachability probe for a configured streaming source.
+    fn submit_source_connectivity_test(
+        &self,
+        _source_id: &str,
+        _url: &str,
+        _proxy: &NetworkProxySettings,
+    ) -> bool {
+        false
+    }
+
+    /// Polls completed per-source connectivity probe results as `(source_id, result)`.
+    fn poll_source_test_results(&self) -> Vec<(String, ProxyTestResult)> {
+        Vec::new()
+    }
+
+    /// Updates runtime source ranking preferences (preferred fansub groups / subtitle languages).
+    fn on_source_preferences_changed(&self, _settings: &anineko_core::AppSettings) {}
+
+    /// Submits a non-blocking RSS subscription poll across enabled rules. Returns `true` if queued.
+    fn submit_rss_poll(
+        &self,
+        _rules: Vec<RssSubscriptionRule>,
+        _seen: Vec<RssSeenEpisodeRecord>,
+        _settings: AppSettings,
+    ) -> bool {
+        false
+    }
+
+    /// Polls completed asynchronous RSS subscription poll batches.
+    fn poll_rss_results(&self) -> Vec<RssPollResult> {
+        Vec::new()
+    }
+}
+
+/// Download engine, streaming bridge and storage domains.
+pub trait DownloadHooks: Send + Sync {
     /// Enqueues a download task into the live `DownloadManager` (`librqbit` / HTTP / HLS).
     /// Returning `Some(snapshot)` lets the engine supply the authoritative task snapshot.
     fn on_download_enqueued(&self, _request: &AddDownloadRequest) -> Option<DownloadTaskSnapshot> {
@@ -504,34 +541,6 @@ pub trait AppServiceHooks: Send + Sync {
         Vec::new()
     }
 
-    /// Submits a non-blocking background scan of user-added local library directories.
-    /// Returns `true` if queued asynchronously (results arrive via [`Self::poll_local_library_scans`]);
-    /// returns `false` to let callers fall back to synchronous local scanning.
-    fn submit_local_library_scan(&self, _user_dirs: Vec<String>) -> bool {
-        false
-    }
-
-    /// Non-blocking drain of completed asynchronous local library directory scans.
-    fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
-        Vec::new()
-    }
-
-    /// Submits a non-blocking full scan of user-added local directories as well as
-    /// `permanent_dir` / `stream_cache_dir` on disk.
-    fn submit_local_library_scan_full(
-        &self,
-        _user_dirs: Vec<String>,
-        _permanent_dir: String,
-        _stream_cache_dir: String,
-    ) -> bool {
-        false
-    }
-
-    /// Non-blocking drain of completed full local library & archive scans.
-    fn poll_local_library_scan_results(&self) -> Vec<LocalLibraryScanResult> {
-        Vec::new()
-    }
-
     /// Updates a torrent file priority.
     fn on_file_priority_changed(
         &self,
@@ -565,7 +574,41 @@ pub trait AppServiceHooks: Send + Sync {
     fn poll_download_manager_snapshot(&self) -> Option<DownloadManagerSnapshot> {
         None
     }
+}
 
+/// Local folder scanning.
+pub trait LibraryHooks: Send + Sync {
+    /// Submits a non-blocking background scan of user-added local library directories.
+    /// Returns `true` if queued asynchronously (results arrive via [`Self::poll_local_library_scans`]);
+    /// returns `false` to let callers fall back to synchronous local scanning.
+    fn submit_local_library_scan(&self, _user_dirs: Vec<String>) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed asynchronous local library directory scans.
+    fn poll_local_library_scans(&self) -> Vec<Vec<LocalMediaItem>> {
+        Vec::new()
+    }
+
+    /// Submits a non-blocking full scan of user-added local directories as well as
+    /// `permanent_dir` / `stream_cache_dir` on disk.
+    fn submit_local_library_scan_full(
+        &self,
+        _user_dirs: Vec<String>,
+        _permanent_dir: String,
+        _stream_cache_dir: String,
+    ) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed full local library & archive scans.
+    fn poll_local_library_scan_results(&self) -> Vec<LocalLibraryScanResult> {
+        Vec::new()
+    }
+}
+
+/// `libmpv` playback, picture enhancement and skip segments.
+pub trait PlaybackHooks: Send + Sync {
     /// Starts or switches media playback in `libmpv` (DX12 zero-copy, CPU fallback, or simulated).
     fn on_playback_open(&self, _uri: &str, _subject_id: u64, _episode_id: u64) {}
 
@@ -612,52 +655,6 @@ pub trait AppServiceHooks: Send + Sync {
 
     /// Loads and selects an external subtitle file path (`.ass`, `.srt`, `.vtt`).
     fn on_playback_add_external_subtitle(&self, _path_or_url: &str) {}
-
-    /// Applies updated network proxy settings across Bangumi, media sources, and cover loader.
-    fn on_proxy_changed(&self, _proxy: &NetworkProxySettings) {}
-
-    /// Submits a non-blocking proxy connectivity probe. Returns `true` if queued asynchronously.
-    fn submit_proxy_test(&self, _proxy: NetworkProxySettings) -> bool {
-        false
-    }
-
-    /// Polls a completed proxy connectivity probe result.
-    fn poll_proxy_test_result(&self) -> Option<ProxyTestResult> {
-        None
-    }
-
-    /// Submits a non-blocking HTTP reachability probe for a configured streaming source.
-    fn submit_source_connectivity_test(
-        &self,
-        _source_id: &str,
-        _url: &str,
-        _proxy: &NetworkProxySettings,
-    ) -> bool {
-        false
-    }
-
-    /// Polls completed per-source connectivity probe results as `(source_id, result)`.
-    fn poll_source_test_results(&self) -> Vec<(String, ProxyTestResult)> {
-        Vec::new()
-    }
-
-    /// Updates runtime source ranking preferences (preferred fansub groups / subtitle languages).
-    fn on_source_preferences_changed(&self, _settings: &anineko_core::AppSettings) {}
-
-    /// Submits a non-blocking RSS subscription poll across enabled rules. Returns `true` if queued.
-    fn submit_rss_poll(
-        &self,
-        _rules: Vec<RssSubscriptionRule>,
-        _seen: Vec<RssSeenEpisodeRecord>,
-        _settings: AppSettings,
-    ) -> bool {
-        false
-    }
-
-    /// Polls completed asynchronous RSS subscription poll batches.
-    fn poll_rss_results(&self) -> Vec<RssPollResult> {
-        Vec::new()
-    }
 
     /// Queries AniSkip (via ARM `bangumi->mal` mapping) for `(subject_id, episode_number)`.
     fn submit_aniskip_query(&self, _subject_id: SubjectId, _episode_number: f32) -> bool {
@@ -710,22 +707,6 @@ pub trait AppServiceHooks: Send + Sync {
     /// Updates the DX12/ANGLE zero-copy backend preference on the media player.
     fn on_playback_set_dx12_zero_copy(&self, _enabled: bool) {}
 
-    /// Pushes formatted ASS danmaku overlay events to the media player (`osd-overlay`).
-    fn on_playback_set_danmaku_overlay(&self, _res_x: u32, _res_y: u32, _ass_events: String) {}
-
-    /// Clears any active ASS danmaku overlay on the media player.
-    fn on_playback_clear_danmaku_overlay(&self) {}
-
-    /// Submits a non-blocking episode danmaku fetch off the UI thread.
-    fn submit_danmaku_fetch(&self, _request: DanmakuFetchRequest) -> bool {
-        false
-    }
-
-    /// Non-blocking drain of completed episode danmaku fetch results.
-    fn poll_danmaku_results(&self) -> Vec<DanmakuFetchResult> {
-        Vec::new()
-    }
-
     /// Notifies the media playback pump whether the `Route::Watch(_)` video surface is active.
     /// When `false`, the background playback pump thread parks with zero CPU usage.
     fn set_watch_surface_active(&self, _active: bool) {}
@@ -741,8 +722,77 @@ pub trait AppServiceHooks: Send + Sync {
     }
 }
 
+/// Danmaku fetching and the subtitle overlay it is drawn with.
+pub trait DanmakuHooks: Send + Sync {
+    /// Pushes formatted ASS danmaku overlay events to the media player (`osd-overlay`).
+    fn on_playback_set_danmaku_overlay(&self, _res_x: u32, _res_y: u32, _ass_events: String) {}
+
+    /// Clears any active ASS danmaku overlay on the media player.
+    fn on_playback_clear_danmaku_overlay(&self) {}
+
+    /// Submits a non-blocking episode danmaku fetch off the UI thread.
+    fn submit_danmaku_fetch(&self, _request: DanmakuFetchRequest) -> bool {
+        false
+    }
+
+    /// Non-blocking drain of completed episode danmaku fetch results.
+    fn poll_danmaku_results(&self) -> Vec<DanmakuFetchResult> {
+        Vec::new()
+    }
+}
+
+/// Outbound proxy settings and connectivity tests.
+pub trait NetworkHooks: Send + Sync {
+    /// Applies updated network proxy settings across Bangumi, media sources, and cover loader.
+    fn on_proxy_changed(&self, _proxy: &NetworkProxySettings) {}
+
+    /// Submits a non-blocking proxy connectivity probe. Returns `true` if queued asynchronously.
+    fn submit_proxy_test(&self, _proxy: NetworkProxySettings) -> bool {
+        false
+    }
+
+    /// Polls a completed proxy connectivity probe result.
+    fn poll_proxy_test_result(&self) -> Option<ProxyTestResult> {
+        None
+    }
+}
+
+/// Everything [`crate::AninekoApp`] needs from the backend crates.
+///
+/// Implemented automatically by any type that implements all service traits. Use
+/// [`impl_noop_services!`](crate::impl_noop_services) for the traits a type does not care about.
+pub trait AppServiceHooks:
+    BangumiHooks
+    + SourceHooks
+    + DownloadHooks
+    + LibraryHooks
+    + PlaybackHooks
+    + DanmakuHooks
+    + NetworkHooks
+{
+}
+
+impl<S> AppServiceHooks for S where
+    S: BangumiHooks
+        + SourceHooks
+        + DownloadHooks
+        + LibraryHooks
+        + PlaybackHooks
+        + DanmakuHooks
+        + NetworkHooks
+{
+}
+
+/// Implements the listed service traits with their inert defaults.
+#[macro_export]
+macro_rules! impl_noop_services {
+    ($ty:ty: $($service:ident),+ $(,)?) => {
+        $(impl $crate::services::$service for $ty {})+
+    };
+}
+
 /// Default deterministic no-op hooks used in offline mode, tests, and `--visual-capture`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopServiceHooks;
 
-impl AppServiceHooks for NoopServiceHooks {}
+impl_noop_services!(NoopServiceHooks: BangumiHooks, SourceHooks, DownloadHooks, LibraryHooks, PlaybackHooks, DanmakuHooks, NetworkHooks);

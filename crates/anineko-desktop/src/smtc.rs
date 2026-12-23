@@ -557,7 +557,7 @@ mod imp {
 mod imp {
     use std::sync::Arc;
 
-    use anineko_app::{AppAction, PlaybackAction};
+    use anineko_app::AppAction;
 
     use super::SmtcSnapshot;
 

@@ -1,5 +1,6 @@
 //! Collections, episode check-ins, reviews and watch history.
 
+use crate::services::BangumiHooks;
 use std::path::Path;
 
 use anineko_core::EpisodeStatus;
