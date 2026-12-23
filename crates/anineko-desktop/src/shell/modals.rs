@@ -490,7 +490,12 @@ fn style_delete_confirm(
         d.confirm_label = Some(Arc::clone(&label));
     })?;
     cx.assemble_confirm_dialog(dialog)?;
-    if let Some(confirm_id) = cx.read(dialog, |d| d.confirm_slots().map(|s| s.confirm))? {
+    if let Some((cancel_id, confirm_id)) =
+        cx.read(dialog, |d| d.confirm_slots().map(|s| (s.cancel, s.confirm)))?
+    {
+        cx.update_component(Entity::<Button>::from_stable_id(cancel_id), |btn, _| {
+            *btn = btn.clone().kind(ButtonKind::Subtle);
+        })?;
         cx.update_component(Entity::<Button>::from_stable_id(confirm_id), |btn, _| {
             *btn = btn.clone().kind(if remove_files {
                 ButtonKind::Danger

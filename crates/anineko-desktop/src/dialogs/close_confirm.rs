@@ -1,13 +1,10 @@
 use anineko_app::{AninekoApp, ShellAction};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, Signal, switch};
-use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, RadiusTier,
-    SemanticColorRole, Stack, ToggleChanged,
-};
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::runtime::{Activate, Button, ControlSize, ToggleChanged};
 
-use crate::design::{muted_text, primary_button, secondary_button, styled_text};
+use crate::design::{body_text, primary_button, secondary_button};
+use crate::layout::{dialog_body, dialog_footer, info_block, split_row};
 use crate::views::send_action;
 
 pub(crate) fn build_close_confirm_dialog_body(
@@ -23,57 +20,19 @@ pub(crate) fn build_close_confirm_dialog_body(
         (false, false) => "你可以选择最小化到系统托盘以保持后台 RSS 追新与快速唤醒。".to_owned(),
     };
 
-    let info_card = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Md, SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .surface(SemanticColorRole::Subtle)
-            .radius(RadiusTier::Md)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-            }),
-    )
-    .children((
-        view::widget(styled_text(
-            "选择关闭主窗口后的行为",
-            TypeRole::Body,
-            TextWeight::Semibold,
-            None,
-            Some(1),
-        )),
-        view::widget(muted_text(status_summary)),
-    ));
-
-    let remember_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Md, SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .surface(SemanticColorRole::Surface)
-            .radius(RadiusTier::Md)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-            }),
-    )
-    .children((
-        view::widget(muted_text("记住我的选择（可在「设置 → 常规」中随时修改）")),
-        switch("")
-            .model(remember_sig)
-            .on_cx::<ToggleChanged>(move |_, ev, _| {
-                remember_sig.set(ev.checked);
-            }),
-    ));
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .children((info_card, remember_row))
-    .into_any()
+    view::widget(dialog_body())
+        .children((
+            info_block("选择关闭主窗口后的行为", status_summary),
+            split_row(
+                view::widget(body_text("记住我的选择（可在「设置 → 常规」中随时修改）")),
+                switch("")
+                    .model(remember_sig)
+                    .on_cx::<ToggleChanged>(move |_, ev, _| {
+                        remember_sig.set(ev.checked);
+                    }),
+            ),
+        ))
+        .into_any()
 }
 
 pub(crate) fn build_close_confirm_dialog_footer(remember_sig: Signal<bool>) -> view::AnyView {
@@ -97,15 +56,12 @@ pub(crate) fn build_close_confirm_dialog_footer(remember_sig: Signal<bool>) -> v
             send_action(cx, ShellAction::ConfirmMinimizeToTray { remember });
         });
 
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingRole::Buttons)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::End;
-            }),
+    dialog_footer(
+        None,
+        vec![
+            cancel_btn.into_any(),
+            exit_btn.into_any(),
+            tray_btn.into_any(),
+        ],
     )
-    .children((cancel_btn, exit_btn, tray_btn))
-    .into_any()
 }

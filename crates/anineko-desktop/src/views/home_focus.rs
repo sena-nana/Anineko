@@ -13,7 +13,7 @@ use nana_ui::runtime::{
     Activate, AlignSpec, ContentFit, ControlSize, IconButton, JustifySpec, LengthSpec, RadiusTier,
     SemanticColorRole, Stack, Thumbnail,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::framed_surface_card;
 use crate::design::{
@@ -21,6 +21,7 @@ use crate::design::{
     media_secondary_button, meta_text, muted_text, overlay_hit_button, primary_button,
     secondary_button, section_title, styled_text,
 };
+use crate::layout::{GRID_GAP, LIST_GAP, TITLE_GAP, buttons, cluster, column};
 use crate::textures::poster_slot;
 use crate::views::tracking::continue_watching_card;
 use crate::views::{hero_banner_card, send_action};
@@ -30,6 +31,8 @@ const PANEL_HEIGHT: f32 = 304.0;
 const INBOX_WIDTH: f32 = 372.0;
 /// Rows that fit `PANEL_HEIGHT` below the inbox title.
 const INBOX_ROWS: usize = 4;
+/// 2:3 cover; four rows plus title and insets add up to `PANEL_HEIGHT`.
+const INBOX_THUMB_WIDTH: f32 = 36.0;
 /// Below this content width the inbox moves under the focus card.
 const STACK_BELOW_WIDTH: f32 = 900.0;
 
@@ -50,14 +53,9 @@ pub(super) fn section(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let focus = focus_card(app, &focus);
     let inbox = inbox(&updates);
     if content_width < STACK_BELOW_WIDTH {
-        return view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Lg)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| l.align_items = AlignSpec::Stretch),
-        )
-        .children((focus, inbox))
-        .into_any();
+        return view::widget(column(GRID_GAP))
+            .children((focus, inbox))
+            .into_any();
     }
 
     let focus = view::widget(Stack::column(0.0).with_layout(|l| {
@@ -78,7 +76,7 @@ pub(super) fn section(app: &AninekoApp, content_width: f32) -> view::AnyView {
     .children((inbox,));
     view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Lg)
+            .gap_step(GRID_GAP)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Start;
@@ -184,12 +182,9 @@ fn inbox(updates: &[PendingUpdateItem]) -> view::AnyView {
         })),
     ));
 
-    let mut card = framed_surface_card(SpacingStep::Sm);
-    {
-        card.style = std::mem::take(&mut card.style).padding_step(SpacingStep::Lg, SpacingStep::Md);
-        let l = Arc::make_mut(&mut card.style.layout);
-        l.min_height = Some(LengthSpec::Px(PANEL_HEIGHT));
-    }
+    let mut card = framed_surface_card(TITLE_GAP.step());
+    card.style = std::mem::take(&mut card.style).padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl);
+    Arc::make_mut(&mut card.style.layout).min_height = Some(LengthSpec::Px(PANEL_HEIGHT));
     view::widget(card)
         .with(|list| {
             list.add(heading);
@@ -209,8 +204,16 @@ fn inbox(updates: &[PendingUpdateItem]) -> view::AnyView {
                         ),
                 );
             }
-            for item in updates.iter().take(INBOX_ROWS) {
-                list.add(inbox_row(item));
+            if !updates.is_empty() {
+                list.add(
+                    view::widget(column(LIST_GAP)).children(
+                        updates
+                            .iter()
+                            .take(INBOX_ROWS)
+                            .map(inbox_row)
+                            .collect::<Vec<_>>(),
+                    ),
+                );
             }
         })
         .into_any()
@@ -227,8 +230,8 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
     thumb.style.radius = Some(RadiusTier::Sm);
     {
         let l = Arc::make_mut(&mut thumb.style.layout);
-        l.width = Some(LengthSpec::Px(36.0));
-        l.height = Some(LengthSpec::Px(50.0));
+        l.width = Some(LengthSpec::Px(INBOX_THUMB_WIDTH));
+        l.height = Some(LengthSpec::Px(INBOX_THUMB_WIDTH * 1.5));
         l.flex_shrink = Some(0.0);
     }
 
@@ -248,7 +251,7 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
     );
     let info = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
+            .gap_step(SpacingRole::Copy)
             .with_layout(|l| {
                 l.position = nana_ui::runtime::PositionSpec::Relative;
                 l.flex_grow = Some(1.0);
@@ -300,14 +303,18 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
 
     view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children((view::widget(thumb), info, play, check_in))
+    .children((
+        view::widget(thumb),
+        info,
+        view::widget(cluster(SpacingRole::IconTools)).children((play, check_in)),
+    ))
     .into_any()
 }
 
@@ -315,21 +322,15 @@ fn empty_focus() -> view::AnyView {
     view::empty_state("还没有在追的番剧")
         .message("去找番挑一部加入「在看」，或添加本地目录直接播放")
         .icon(DISCOVER_ICON)
-        .action(
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .with_layout(|l| l.align_items = AlignSpec::Center),
-            )
-            .children((
-                view::widget(primary_button("去找番", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| send_action(cx, ShellAction::Navigate(Route::Discover)),
-                ),
-                view::widget(secondary_button("添加本地目录", ControlSize::Small))
-                    .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, LibraryAction::OpenAddLibraryDialog);
-                    }),
-            )),
-        )
+        .action(view::widget(buttons()).children((
+            view::widget(primary_button("去找番", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| send_action(cx, ShellAction::Navigate(Route::Discover)),
+            ),
+            view::widget(secondary_button("添加本地目录", ControlSize::Small)).on_cx::<Activate>(
+                |_, _, cx| {
+                    send_action(cx, LibraryAction::OpenAddLibraryDialog);
+                },
+            ),
+        )))
         .into_any()
 }

@@ -8,20 +8,33 @@ use anineko_app::{
 
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
-use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FlexWrap, JustifySpec, LengthSpec, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack,
-};
-use nana_ui::theme::{ElevationRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::runtime::{Activate, Button, ControlSize, LengthSpec, SemanticColorRole, TextInput};
+use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{status_dot, surface_card};
-use crate::design::{
-    CHECK_ICON, CLOSE_ICON, hairline_divider, muted_text, secondary_button, styled_text,
-};
+use crate::design::{CHECK_ICON, CLOSE_ICON, muted_text, secondary_button, styled_text};
 
+use crate::layout::{TITLE_GAP, capped_scroll, cluster, column, labelled_row, split_row, wrap_row};
 use crate::views::send_action;
 
 use super::*;
+
+/// Fits above the transport bar in the smallest window.
+pub(super) const PANEL_BODY_MAX_HEIGHT: f32 = 340.0;
+/// Four CJK characters of `Meta` text.
+pub(super) const PANEL_LABEL_WIDTH: f32 = 56.0;
+
+/// Input that shares its row with buttons: it takes what they leave.
+pub(super) fn row_input(placeholder: &'static str) -> TextInput {
+    let mut input = TextInput::new("")
+        .placeholder(placeholder)
+        .size(ControlSize::Small);
+    let l = Arc::make_mut(&mut input.style.layout);
+    l.width = Some(LengthSpec::Px(0.0));
+    l.min_width = Some(LengthSpec::Px(0.0));
+    l.flex_grow = Some(1.0);
+    input
+}
 
 /// Selectable pill used by the settings panel (`Selected` when active, `Subtle` otherwise).
 pub(super) fn choice_pill(
@@ -49,32 +62,21 @@ pub(super) fn stepper_row(
     is_default: bool,
     [less, reset, more]: [AppAction; 3],
 ) -> view::AnyView {
-    let mut caption = muted_text(label);
-    {
-        let l = Arc::make_mut(&mut caption.style.layout);
-        l.width = Some(LengthSpec::Px(72.0));
-        l.flex_shrink = Some(0.0);
-    }
-    pill_rows(vec![
-        view::widget(caption).into_any(),
-        choice_pill("−", false, less),
-        choice_pill(value, !is_default, reset),
-        choice_pill("+", false, more),
-    ])
+    labelled_row(
+        label,
+        PANEL_LABEL_WIDTH,
+        vec![
+            choice_pill("−", false, less),
+            choice_pill(value, !is_default, reset),
+            choice_pill("+", false, more),
+        ],
+    )
 }
 
 pub(super) fn pill_rows(items: Vec<view::AnyView>) -> view::AnyView {
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .children(items)
-    .into_any()
+    view::widget(wrap_row(SpacingRole::Cluster))
+        .children(items)
+        .into_any()
 }
 
 pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView> {
@@ -84,39 +86,27 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
 
     let (title, body): (&str, view::AnyView) = match app.watch_overlay_panel {
         WatchOverlayPanel::None => return None,
-        WatchOverlayPanel::Episodes => {
-            let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("悬浮选集列表");
-            {
-                let l = Arc::make_mut(&mut scroll.style.layout);
-                l.width = Some(LengthSpec::Fill);
-                l.max_height = Some(LengthSpec::Px(340.0));
-            }
-            (
-                "选集切换",
-                view::widget(scroll)
-                    .children((build_episodes_tab(app),))
-                    .into_any(),
-            )
-        }
-        WatchOverlayPanel::Sources => {
-            let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("悬浮数据源列表");
-            {
-                let l = Arc::make_mut(&mut scroll.style.layout);
-                l.width = Some(LengthSpec::Fill);
-                l.max_height = Some(LengthSpec::Px(430.0));
-            }
-            (
-                "切换数据源",
-                view::widget(scroll)
-                    .children((build_sources_tab(
-                        app,
-                        app.active_watch_subject().id,
-                        app.playback.episode_id,
-                        app.playback.episode_number,
-                    ),))
-                    .into_any(),
-            )
-        }
+        WatchOverlayPanel::Episodes => (
+            "选集切换",
+            capped_scroll(
+                "悬浮选集列表",
+                PANEL_BODY_MAX_HEIGHT,
+                build_episodes_tab(app),
+            ),
+        ),
+        WatchOverlayPanel::Sources => (
+            "切换数据源",
+            capped_scroll(
+                "悬浮数据源列表",
+                PANEL_BODY_MAX_HEIGHT,
+                build_sources_tab(
+                    app,
+                    app.active_watch_subject().id,
+                    app.playback.episode_id,
+                    app.playback.episode_number,
+                ),
+            ),
+        ),
         WatchOverlayPanel::Speed => {
             let mut pills = Vec::new();
             for &preset in &PLAYBACK_SPEED_PRESETS {
@@ -138,15 +128,11 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                         .into_any(),
                 );
             }
-            let row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-            }))
-            .children(pills);
             let hint = muted_text("快捷键：[ / ] 步进变速，Backspace 恢复 1.0x");
             (
                 "播放倍速",
-                view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm))
-                    .children((row, view::widget(hint)))
+                view::widget(column(SpacingRole::Label))
+                    .children((pill_rows(pills), view::widget(hint)))
                     .into_any(),
             )
         }
@@ -157,44 +143,28 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
     let close_btn = transport_icon_button(CLOSE_ICON, "关闭面板", false, |cx| {
         send_action(cx, PlaybackAction::CloseWatchOverlayPanel)
     });
-    let header = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
-            }),
-    )
-    .children((
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Xs)
-                .with_layout(|l| l.align_items = AlignSpec::Center),
-        )
-        .children((
-            status_dot(SemanticColorRole::Accent),
-            view::widget(styled_text(
-                title,
-                TypeRole::CardTitle,
-                TextWeight::Semibold,
-                None,
-                None,
-            )),
+    let title = view::widget(cluster(SpacingRole::Attach)).children((
+        status_dot(SemanticColorRole::Accent),
+        view::widget(styled_text(
+            title,
+            TypeRole::CardTitle,
+            TextWeight::Semibold,
+            None,
+            None,
         )),
-        close_btn,
     ));
+    let header = split_row(title, close_btn);
 
-    let mut overlay_card = surface_card(SpacingStep::Sm);
+    let mut overlay_card = surface_card(TITLE_GAP.step());
     overlay_card.style = overlay_card
         .style
-        .padding_step(SpacingStep::Md, SpacingStep::Sm);
+        .padding_step(SpacingStep::Xxxl, SpacingStep::Xl);
     overlay_card
         .style
         .set_elevation(Some(ElevationRole::Overlay));
     Some(
         view::widget(overlay_card)
-            .children((header, hairline_divider(), body))
+            .children((header, body))
             .into_any(),
     )
 }

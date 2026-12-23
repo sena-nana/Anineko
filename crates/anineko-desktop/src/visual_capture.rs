@@ -27,10 +27,11 @@ use std::time::Duration;
 use anineko_app::{
     AccountAction, AninekoApp, AppAction, AppServiceHooks, DanmakuAction, DiscoverAction,
     DiscoverQuarter, DiscoverSeasonYear, DiscoverTab, DownloadAction, DownloadFilter,
-    EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem,
-    PlaybackAction, Route, ScheduleViewMode, SettingsAction, SettingsSection, ShellAction,
-    TrackingAction, TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode,
-    rich_demo_catalog,
+    EpisodeDisplayMode, LibraryAction, LiveRuntimeConfig, LiveServiceHooks,
+    LocalBangumiMergeSummary, LocalLibraryFilter, LocalLibraryOrigin, LocalMediaItem,
+    PlaybackAction, Route, RssAction, ScheduleViewMode, SettingsAction, SettingsSection,
+    ShellAction, SourceAction, SourceDialogTab, TrackingAction, TrackingViewMode,
+    WatchOverlayPanel, WatchSideTab, WatchViewportMode, rich_demo_catalog,
 };
 use anineko_core::{
     AirDay, AppPaths, AppSettings, CollectionStatus, EpisodeStatus, RssRuleAction, RssRuleKind,
@@ -89,6 +90,73 @@ enum FixtureStage {
     Populated,
 }
 
+/// A dialog in the state a scenario shows it in.
+#[derive(Clone, Copy)]
+enum DialogCase {
+    BangumiAccount,
+    HomeLayout,
+    NewDownload,
+    AddLibrary,
+    DeleteDownload,
+    SourceSubscription,
+    SourceJson,
+    SourceServer,
+    RssRule,
+    MergeLocal,
+    LocalEpisodes,
+    BangumiBind,
+    CloseConfirm,
+}
+
+impl DialogCase {
+    fn open(self, shell: &mut AninekoShell) -> Result<(), Box<dyn Error>> {
+        let group = shell
+            .app
+            .local_library_groups_for_filter(LocalLibraryFilter::All)
+            .into_iter()
+            .max_by_key(|group| group.episode_count)
+            .and_then(|group| group.subject_id)
+            .map(|subject_id| format!("sid:{subject_id}"))
+            .unwrap_or_default();
+        let action: AppAction = match self {
+            Self::BangumiAccount => AccountAction::OpenBangumiAccountDialog.into(),
+            Self::HomeLayout => ShellAction::OpenHomeLayoutDialog.into(),
+            Self::NewDownload => DownloadAction::OpenNewDownloadDialog(None).into(),
+            Self::AddLibrary => LibraryAction::OpenAddLibraryDialog.into(),
+            Self::DeleteDownload => {
+                let task = shell.app.catalog.downloads.first();
+                let id = task.ok_or("no download fixture")?.id.clone();
+                DownloadAction::OpenDeleteDownloadDialog(id).into()
+            }
+            Self::SourceSubscription => {
+                SourceAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription).into()
+            }
+            Self::SourceJson => SourceAction::OpenSourceDialog(SourceDialogTab::RuleJson).into(),
+            Self::SourceServer => {
+                SourceAction::OpenSourceDialog(SourceDialogTab::CustomServer).into()
+            }
+            Self::RssRule => RssAction::OpenRssRuleDialog(None).into(),
+            Self::MergeLocal => {
+                shell.app.pending_local_bangumi_merge = Some(LocalBangumiMergeSummary {
+                    collection_count: 4,
+                    watched_episode_count: 27,
+                });
+                // Any action brings the dialogs in line with the state above.
+                TrackingAction::SetTrackingViewMode(shell.app.tracking_view_mode).into()
+            }
+            Self::LocalEpisodes => LibraryAction::OpenLocalEpisodesDrawer(group).into(),
+            Self::BangumiBind => LibraryAction::OpenBangumiBindDialog {
+                group_key: group,
+                initial_query: String::new(),
+            }
+            .into(),
+            Self::CloseConfirm => ShellAction::OpenCloseConfirmDialog.into(),
+        };
+        shell.apply_action(action)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct CaptureScenario {
     filename: &'static str,
@@ -104,8 +172,8 @@ struct CaptureScenario {
     viewport_mode: Option<WatchViewportMode>,
     watch_playing: bool,
     watch_hovered: bool,
-    open_bangumi_dialog: bool,
-    open_home_layout_dialog: bool,
+    /// Dialog to open over the route.
+    dialog: Option<DialogCase>,
     sidebar_expanded: bool,
     /// Selects the first download so the inspector is open.
     inspect_download: bool,
@@ -280,8 +348,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 viewport_mode: None,
                 watch_playing: false,
                 watch_hovered: false,
-                open_bangumi_dialog: false,
-                open_home_layout_dialog: false,
+                dialog: None,
                 sidebar_expanded: false,
                 inspect_download: false,
                 select_downloads: false,
@@ -305,7 +372,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             ThemePreference::Dark,
         ),
         CaptureScenario {
-            open_bangumi_dialog: true,
+            dialog: Some(DialogCase::BangumiAccount),
             ..make(
                 "bangumi-login-dark.png",
                 FixtureStage::UnauthenticatedEmpty,
@@ -314,7 +381,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
-            open_bangumi_dialog: true,
+            dialog: Some(DialogCase::BangumiAccount),
             ..make(
                 "bangumi-login-light.png",
                 FixtureStage::UnauthenticatedEmpty,
@@ -363,7 +430,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
-            open_home_layout_dialog: true,
+            dialog: Some(DialogCase::HomeLayout),
             ..make(
                 "home-layout-dialog-dark.png",
                 FixtureStage::Populated,
@@ -752,6 +819,159 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 ThemePreference::Light,
             )
         },
+        // Remaining dialogs, one theme each
+        CaptureScenario {
+            dialog: Some(DialogCase::NewDownload),
+            ..make(
+                "dialog-new-download-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::AddLibrary),
+            ..make(
+                "dialog-add-library-dark.png",
+                FixtureStage::Populated,
+                Route::Library,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::DeleteDownload),
+            ..make(
+                "dialog-delete-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::SourceSubscription),
+            ..make(
+                "dialog-source-subscription-dark.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::SourceJson),
+            ..make(
+                "dialog-source-json-dark.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::SourceServer),
+            ..make(
+                "dialog-source-server-light.png",
+                FixtureStage::Populated,
+                Route::Settings,
+                ThemePreference::Light,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::RssRule),
+            ..make(
+                "dialog-rss-rule-dark.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::RssRule),
+            ..make(
+                "dialog-rss-rule-light.png",
+                FixtureStage::Populated,
+                Route::Cache,
+                ThemePreference::Light,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::MergeLocal),
+            ..make(
+                "dialog-merge-local-dark.png",
+                FixtureStage::Populated,
+                Route::Tracking,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::LocalEpisodes),
+            ..make(
+                "dialog-local-episodes-dark.png",
+                FixtureStage::Populated,
+                Route::Library,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::BangumiBind),
+            ..make(
+                "dialog-bangumi-bind-dark.png",
+                FixtureStage::Populated,
+                Route::Library,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            dialog: Some(DialogCase::CloseConfirm),
+            ..make(
+                "dialog-close-confirm-light.png",
+                FixtureStage::Populated,
+                Route::Tracking,
+                ThemePreference::Light,
+            )
+        },
+        CaptureScenario {
+            watch_overlay: Some(WatchOverlayPanel::Tracks),
+            watch_hovered: true,
+            watch_playing: true,
+            ..make(
+                "watch-panel-settings-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            watch_overlay: Some(WatchOverlayPanel::Danmaku),
+            watch_hovered: true,
+            watch_playing: true,
+            ..make(
+                "watch-panel-danmaku-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            watch_overlay: Some(WatchOverlayPanel::Episodes),
+            watch_hovered: true,
+            watch_playing: true,
+            ..make(
+                "watch-panel-episodes-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
+            watch_overlay: Some(WatchOverlayPanel::Sources),
+            watch_hovered: true,
+            watch_playing: true,
+            ..make(
+                "watch-panel-sources-dark.png",
+                FixtureStage::Populated,
+                Route::Watch(watch_subject_id),
+                ThemePreference::Dark,
+            )
+        },
     ];
 
     let mut saved_collections: Option<Vec<(u64, Option<CollectionStatus>, u32)>> = None;
@@ -802,11 +1022,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             seeded_populated = true;
         }
 
-        if shell.app.bangumi_dialog_open && !scenario.open_bangumi_dialog {
-            shell.apply_action(AccountAction::CloseBangumiAccountDialog)?;
-        }
-        if shell.app.home_layout_dialog_open && !scenario.open_home_layout_dialog {
-            shell.apply_action(ShellAction::CloseHomeLayoutDialog)?;
+        while let Some(open) = shell.app.active_modal() {
+            shell.apply_action(open.close_action())?;
         }
         if shell.app.settings.sidebar_expanded != scenario.sidebar_expanded {
             shell.apply_action(ShellAction::ToggleSidebarExpanded)?;
@@ -949,11 +1166,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             shell.apply_action(PlaybackAction::CloseWatchOverlayPanel)?;
         }
         shell.apply_action(PlaybackAction::SetWatchStageHovered(scenario.watch_hovered))?;
-        if scenario.open_bangumi_dialog {
-            shell.apply_action(AccountAction::OpenBangumiAccountDialog)?;
-        }
-        if scenario.open_home_layout_dialog {
-            shell.apply_action(ShellAction::OpenHomeLayoutDialog)?;
+        if let Some(dialog) = scenario.dialog {
+            dialog.open(&mut shell)?;
         }
         shell.sync_textures(&gpu.gpu);
 

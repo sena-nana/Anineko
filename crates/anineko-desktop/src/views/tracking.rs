@@ -17,12 +17,12 @@ use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, progress};
 use nana_ui::runtime::{
     Activate, AlignSpec, ContentFit, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec,
-    OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, ScrollAxes, ScrollView,
-    SemanticColorRole, Skeleton, Stack, Thumbnail, WhiteSpaceSpec,
+    OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier, SemanticColorRole, Skeleton, Stack,
+    Thumbnail, WhiteSpaceSpec,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
-use crate::capsule::{CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_card};
+use crate::capsule::{CapsuleTabItem, capsule_tab_bar, list_card, list_row, status_dot};
 use crate::design::{
     ADJUSTMENTS_ICON, CALENDAR_ICON, CHECK_ICON, CLOCK_ICON, CLOSE_ICON, FOLDER_OPEN_ICON,
     LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, SPARKLES_ICON, TRASH_ICON,
@@ -30,15 +30,17 @@ use crate::design::{
     muted_text, on_media_text, overlay_hit_button, page_header, poster_bottom_scrim,
     primary_button, secondary_button, section_header, styled_text,
 };
+use crate::layout::{
+    GRID_GAP, buttons, cluster, column, page, page_scroll, section, split_row, with_load_more,
+};
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::{
-    POSTER_GAP_X, POSTER_GAP_Y, continue_watching_cols_for_width, grid_filler, home_focus,
-    page_bottom_padding, poster_cols_for_width, poster_rows, poster_tile, poster_tile_with_action,
-    send_action, titlebar_clearance,
+    ART_LABEL_INSET, continue_watching_cols_for_width, grid_filler, home_focus,
+    poster_cols_for_width, poster_rows, poster_tile, poster_tile_with_action, send_action,
 };
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
-    let mut section_views = vec![build_dashboard_header(app)];
+    let mut section_views = Vec::new();
     if let Some(onboarding) = build_onboarding_strip(app) {
         section_views.push(onboarding);
     }
@@ -86,42 +88,10 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         );
     }
 
-    let padded_sections = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xxxl)
-            .padding_step(SpacingStep::Page, SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                page_bottom_padding(l);
-            }),
+    page(
+        vec![build_dashboard_header(app)],
+        page_scroll("首页与我的追番", section_views),
     )
-    .children(section_views)
-    .into_any();
-
-    let body = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((titlebar_clearance(), padded_sections));
-
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("首页与我的追番");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Fill);
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(0.0));
-        l.flex_grow = Some(1.0);
-    }
-
-    view::widget(scroll).children((body,)).into_any()
 }
 
 fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
@@ -162,14 +132,12 @@ fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
     page_header(
         "首页",
         Some(view::widget(muted_text(summary.join(" · "))).into_any()),
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Sm)
-                .with_layout(|l| l.align_items = AlignSpec::Center),
-        )
-        .children(right),
+        view::widget(buttons()).children(right),
     )
 }
+
+/// Cover in the row views, 2:3 like every other poster.
+const ROW_THUMB_WIDTH: f32 = 48.0;
 
 fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
     if app.settings.onboarding_completed || app.bangumi_session_checking {
@@ -256,10 +224,9 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
     }))
     .children((lead_icon, view::widget(lead_title)));
 
-    let left_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+    let left_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xl).with_layout(|l| {
         l.align_items = AlignSpec::Center;
         l.flex_wrap = FlexWrap::Wrap;
-        l.row_gap = Some(LengthSpec::Px(8.0));
         l.flex_grow = Some(1.0);
         l.min_width = Some(LengthSpec::Px(0.0));
     }))
@@ -308,9 +275,9 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
         view::widget(
             Stack::row(0.0)
                 .gap_step(SpacingStep::Md)
-                .padding_step(SpacingStep::Md, SpacingStep::Sm)
+                .padding_step(SpacingStep::Xl, SpacingStep::Md)
                 .width(LengthSpec::Fill)
-                .radius(RadiusTier::Md)
+                .radius(RadiusTier::Lg)
                 .surface(SemanticColorRole::Subtle)
                 .with_layout(|l| {
                     l.align_items = AlignSpec::Center;
@@ -357,7 +324,7 @@ fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Opti
     let missing = cols.saturating_sub(cards.len());
     let row = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Lg)
+            .gap_step(GRID_GAP)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Start;
@@ -373,16 +340,7 @@ fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Opti
         }
     });
 
-    Some(
-        view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Md)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| l.align_items = AlignSpec::Stretch),
-        )
-        .children((section_header("继续观看", "", ()), row))
-        .into_any(),
-    )
+    Some(section(section_header("继续观看", "", ()), row))
 }
 
 pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
@@ -458,8 +416,8 @@ pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyVi
             .radius(RadiusTier::Full)
             .with_layout(|l| {
                 l.position = PositionSpec::Absolute;
-                l.offset_left = Some(LengthSpec::Px(10.0));
-                l.offset_top = Some(LengthSpec::Px(10.0));
+                l.offset_left = Some(LengthSpec::Px(ART_LABEL_INSET));
+                l.offset_top = Some(LengthSpec::Px(ART_LABEL_INSET));
                 l.pointer_events = Some(PointerEventsSpec::None);
                 apply_badge_dark_scrim_style(l);
             }),
@@ -544,7 +502,7 @@ pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyVi
 
     view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(SpacingRole::Attach)
             .with_layout(|l| {
                 l.flex_grow = Some(1.0);
                 l.flex_basis = Some(LengthSpec::Px(0.0));
@@ -554,14 +512,16 @@ pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyVi
     )
     .children((
         art,
-        view::widget(styled_text(
-            ep_heading,
-            TypeRole::CardTitle,
-            TextWeight::Semibold,
-            None,
-            Some(1),
+        view::widget(column(SpacingRole::Copy)).children((
+            view::widget(styled_text(
+                ep_heading,
+                TypeRole::Body,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            )),
+            meta_row,
         )),
-        meta_row,
     ))
     .into_any()
 }
@@ -640,25 +600,8 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
     } else {
         right_items.push(mode_capsule);
     }
-    let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children(right_items);
-
-    let bar = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-                l.row_gap = Some(LengthSpec::Px(8.0));
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((state_tabs, right_controls));
+    let right_controls = view::widget(cluster(SpacingStep::Md)).children(right_items);
+    let bar = split_row(state_tabs, right_controls);
 
     let cols = poster_cols_for_width(content_width);
     let subjects = app.subjects_in_collection(app.selected_collection_tab);
@@ -676,13 +619,9 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
                 .on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AccountAction::OpenBangumiAccountDialog)
             });
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingRole::Buttons)
-                    .with_layout(|l| l.align_items = AlignSpec::Center),
-            )
-            .children((discover_btn, login_btn))
-            .into_any()
+            view::widget(buttons())
+                .children((discover_btn, login_btn))
+                .into_any()
         };
         empty_state(format!(
             "「{}」暂无番剧",
@@ -709,52 +648,25 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
                         tracking_poster_tile(s, sub_line)
                     })
                     .collect();
-                poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
+                poster_rows(tiles, cols)
             }
             TrackingViewMode::TrackingRows => build_tracking_rows(visible_slice),
         };
         if total > shown {
-            let load_more_bar =
-                view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
-                    l.padding_top = Some(LengthSpec::Px(12.0));
-                    l.padding_bottom = Some(LengthSpec::Px(12.0));
-                    l.justify_content = JustifySpec::Center;
-                    l.align_items = AlignSpec::Center;
-                }))
-                .children((view::widget(secondary_button(
-                    format!("加载更多（已显示 {shown} / {total} 部）"),
-                    ControlSize::Small,
-                ))
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, TrackingAction::LoadMoreTracking);
-                }),));
-            view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Stretch;
-                        l.min_width = Some(LengthSpec::Px(0.0));
-                    }),
-            )
-            .children((list_view, load_more_bar))
-            .into_any()
+            let load_more = view::widget(secondary_button(
+                format!("加载更多（已显示 {shown} / {total} 部）"),
+                ControlSize::Small,
+            ))
+            .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, TrackingAction::LoadMoreTracking);
+            });
+            with_load_more(list_view, load_more)
         } else {
             list_view
         }
     };
 
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((bar, content))
-    .into_any()
+    section(bar, content)
 }
 
 /// Collection poster with a one-click "play next episode" button over the artwork.
@@ -778,8 +690,8 @@ fn tracking_poster_tile(subject: &BangumiSubject, sub_line: String) -> view::Any
     {
         let l = Arc::make_mut(&mut btn.style.layout);
         l.position = PositionSpec::Absolute;
-        l.offset_top = Some(LengthSpec::Px(8.0));
-        l.offset_right = Some(LengthSpec::Px(8.0));
+        l.offset_top = Some(LengthSpec::Px(ART_LABEL_INSET));
+        l.offset_right = Some(LengthSpec::Px(ART_LABEL_INSET));
         apply_badge_dark_scrim_style(l);
     }
     let play = view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
@@ -827,23 +739,14 @@ fn build_today_schedule_section(app: &AninekoApp, content_width: f32) -> Option<
         view::widget(secondary_button("完整 7 日日历 →", ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::Navigate(Route::Schedule)));
 
-    Some(
-        view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Md)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| l.align_items = AlignSpec::Stretch),
-        )
-        .children((
-            section_header(
-                &format!("今日放送 · {}", today.label_zh()),
-                "",
-                full_cal_btn,
-            ),
-            poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y),
-        ))
-        .into_any(),
-    )
+    Some(section(
+        section_header(
+            &format!("今日放送 · {}", today.label_zh()),
+            "",
+            full_cal_btn,
+        ),
+        poster_rows(tiles, cols),
+    ))
 }
 
 fn build_local_library_quick_section(
@@ -874,19 +777,10 @@ fn build_local_library_quick_section(
         view::widget(secondary_button("打开媒体库 →", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::Navigate(Route::Library)));
 
-    Some(
-        view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Md)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| l.align_items = AlignSpec::Stretch),
-        )
-        .children((
-            section_header("本地番剧", "", open_lib_btn),
-            poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y),
-        ))
-        .into_any(),
-    )
+    Some(section(
+        section_header("本地番剧", "", open_lib_btn),
+        poster_rows(tiles, cols),
+    ))
 }
 
 fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
@@ -928,8 +822,8 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 t.style.radius = Some(RadiusTier::Sm);
                 {
                     let l = Arc::make_mut(&mut t.style.layout);
-                    l.width = Some(LengthSpec::Px(48.0));
-                    l.height = Some(LengthSpec::Px(66.0));
+                    l.width = Some(LengthSpec::Px(ROW_THUMB_WIDTH));
+                    l.height = Some(LengthSpec::Px(ROW_THUMB_WIDTH * 1.5));
                     l.flex_shrink = Some(0.0);
                 }
                 Some(view::widget(t).into_any())
@@ -961,30 +855,21 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 bar,
             ));
 
-            let actions =
-                view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.flex_shrink = Some(0.0);
-                }))
-                .children((
-                    view::widget(secondary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
-                        .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, TrackingAction::ResumeWatchHistory(resume_id.clone()));
-                    }),
-                    view::widget(secondary_button("移除", ControlSize::Small).icon(CLOSE_ICON))
-                        .on_cx::<Activate>(move |_, _, cx| {
+            let actions = view::widget(buttons()).children((
+                view::widget(secondary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
+                    send_action(cx, TrackingAction::ResumeWatchHistory(resume_id.clone()));
+                }),
+                view::widget(secondary_button("移除", ControlSize::Small).icon(CLOSE_ICON))
+                    .on_cx::<Activate>(move |_, _, cx| {
                         send_action(
                             cx,
                             TrackingAction::RemoveWatchHistoryEntry(remove_id.clone()),
                         );
                     }),
-                ));
-
-            let row = view::widget(subtle_row(
-                SpacingStep::Lg,
-                SpacingStep::Lg,
-                SpacingStep::Md,
             ));
+
+            let row = view::widget(list_row(SpacingStep::Xl));
             match thumb {
                 Some(t) => row.children((t, info_col, actions)).into_any(),
                 None => row.children((info_col, actions)).into_any(),
@@ -992,22 +877,11 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
         })
         .collect();
 
-    view::widget(surface_card(SpacingStep::Md))
-        .children(rows)
-        .into_any()
+    view::widget(list_card()).children(rows).into_any()
 }
 
 fn build_loading_placeholder(mode: TrackingViewMode, cols: usize) -> view::AnyView {
-    let status_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.padding_bottom = Some(LengthSpec::Px(14.0));
-            }),
-    )
-    .children((
+    let status_row = view::widget(cluster(SpacingRole::Label)).children((
         status_dot(SemanticColorRole::Accent),
         view::widget(muted_text("正在同步 Bangumi 追番列表…")),
     ));
@@ -1015,17 +889,12 @@ fn build_loading_placeholder(mode: TrackingViewMode, cols: usize) -> view::AnyVi
     let body = match mode {
         TrackingViewMode::PosterGrid => {
             let tiles = (0..(cols * 2)).map(|_| placeholder_poster_tile()).collect();
-            poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
+            poster_rows(tiles, cols)
         }
         TrackingViewMode::TrackingRows => build_placeholder_rows(),
     };
 
-    view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Stretch;
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
-    .children((status_row, body))
-    .into_any()
+    section(status_row, body)
 }
 
 fn skeleton_bar(width: LengthSpec, height: f32) -> view::AnyView {
@@ -1065,9 +934,6 @@ pub(crate) fn placeholder_poster_tile() -> view::AnyView {
             .with_layout(|l| {
                 l.align_items = AlignSpec::Start;
                 l.min_width = Some(LengthSpec::Px(0.0));
-                l.padding_left = Some(LengthSpec::Px(2.0));
-                l.padding_right = Some(LengthSpec::Px(2.0));
-                l.padding_top = Some(LengthSpec::Px(4.0));
             }),
     )
     .children((
@@ -1090,10 +956,11 @@ pub(crate) fn placeholder_poster_tile() -> view::AnyView {
 }
 
 fn build_placeholder_rows() -> view::AnyView {
-    view::widget(surface_card(SpacingStep::Sm))
+    view::widget(list_card())
         .with(|list| {
             for _ in 0..5 {
-                let mut thumb_skel = Skeleton::new(LengthSpec::Px(54.0), 80.0);
+                let mut thumb_skel =
+                    Skeleton::new(LengthSpec::Px(ROW_THUMB_WIDTH), ROW_THUMB_WIDTH * 1.5);
                 thumb_skel.style.radius = Some(RadiusTier::Sm);
                 Arc::make_mut(&mut thumb_skel.style.layout).flex_shrink = Some(0.0);
                 let thumb = view::widget(thumb_skel);
@@ -1124,21 +991,14 @@ fn build_placeholder_rows() -> view::AnyView {
                     skeleton_bar(LengthSpec::Px(68.0), 28.0),
                 ));
 
-                list.add(
-                    view::widget(subtle_row(
-                        SpacingStep::Lg,
-                        SpacingStep::Md,
-                        SpacingStep::Md,
-                    ))
-                    .children((thumb, mid, right)),
-                );
+                list.add(view::widget(list_row(SpacingStep::Xl)).children((thumb, mid, right)));
             }
         })
         .into_any()
 }
 
 fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
-    view::widget(surface_card(SpacingStep::Sm))
+    view::widget(list_card())
         .with(|list| {
             for subject in subjects {
                 let sid = subject.id;
@@ -1156,8 +1016,8 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                     .label(subject.display_title());
                 {
                     let l = Arc::make_mut(&mut thumb.style.layout);
-                    l.width = Some(LengthSpec::Px(54.0));
-                    l.height = Some(LengthSpec::Px(80.0));
+                    l.width = Some(LengthSpec::Px(ROW_THUMB_WIDTH));
+                    l.height = Some(LengthSpec::Px(ROW_THUMB_WIDTH * 1.5));
                     l.flex_shrink = Some(0.0);
                     thumb.style.radius = Some(RadiusTier::Sm);
                 }
@@ -1206,12 +1066,7 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                 ));
 
                 let row =
-                    view::widget(subtle_row(
-                        SpacingStep::Lg,
-                        SpacingStep::Md,
-                        SpacingStep::Md,
-                    ))
-                    .children((
+                    view::widget(list_row(SpacingStep::Xl)).children((
                         view::widget(thumb),
                         mid,
                         view::widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).with_layout(

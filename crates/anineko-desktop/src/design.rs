@@ -6,9 +6,9 @@ use std::sync::Arc;
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, css, heading_row};
 use nana_ui::runtime::{
-    AlignSpec, Button, ControlSize, Divider, LayoutStyle, LengthSpec, MediaTransportIcons,
-    NodeStyle, PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, StatusBadge,
-    StatusTone, Text, ViewContext, WhiteSpaceSpec, WordBreakSpec,
+    AlignSpec, Button, ControlSize, LayoutStyle, LengthSpec, MediaTransportIcons, NodeStyle,
+    PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, StatusBadge, StatusTone,
+    Text, ViewContext, WhiteSpaceSpec, WordBreakSpec,
 };
 use nana_ui::theme::{SemanticColorMix, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
@@ -66,6 +66,17 @@ pub(crate) fn body_text(value: impl Into<String>) -> Text {
     styled_text(value, TypeRole::Body, TextWeight::Regular, None, None)
 }
 
+/// Explanatory sentence that wraps in full; [`muted_text`] is the one-line variant.
+pub(crate) fn prose_text(value: impl Into<String>) -> Text {
+    styled_text(
+        value,
+        TypeRole::Meta,
+        TextWeight::Regular,
+        Some(SemanticColorRole::Muted),
+        None,
+    )
+}
+
 pub(crate) fn muted_text(value: impl Into<String>) -> Text {
     styled_text(
         value,
@@ -113,11 +124,6 @@ pub(crate) fn on_media_text(
     )
 }
 
-/// 1px horizontal hairline divider separating sections or rows.
-pub(crate) fn hairline_divider() -> view::El<Divider> {
-    view::widget(Divider::horizontal())
-}
-
 /// Clean editorial section header backed by NanaUI `heading_row` (no decorative underline;
 /// omits subtitle completely when empty for Seanime-level breathing room).
 pub(crate) fn section_header(
@@ -125,13 +131,7 @@ pub(crate) fn section_header(
     subtitle: &str,
     trailing: impl IntoView + 'static,
 ) -> view::AnyView {
-    let title_view = view::widget(styled_text(
-        title,
-        TypeRole::Heading,
-        TextWeight::Bold,
-        None,
-        Some(1),
-    ));
+    let title_view = view::widget(section_title(title));
     let left: view::AnyView = if subtitle.trim().is_empty() {
         title_view.into_any()
     } else {
