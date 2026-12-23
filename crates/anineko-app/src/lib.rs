@@ -5,8 +5,10 @@
 pub mod actions;
 pub mod dispatch;
 pub mod formatters;
+pub mod keymap;
 pub mod library;
 pub mod live;
+pub mod modal;
 pub mod persistence;
 pub mod polling;
 pub mod queries;
@@ -30,15 +32,16 @@ pub use anineko_tracker::{
     AnimeSubject, BangumiSort, SkipSegment, SkipSegmentKind, SkipSegmentSource,
 };
 pub use formatters::{
-    backend_short_label, compact_display_path, file_priority_label, format_bytes, format_clock,
-    format_ep, format_episode_compact_label, format_episode_heading, format_eta, format_mm_ss,
-    format_speed, resolve_task_local_video_path,
+    backend_short_label, compact_display_path, format_bytes, format_ep,
+    format_episode_compact_label, format_episode_heading, format_eta, format_mm_ss, format_speed,
+    format_speed_cap, resolve_task_local_video_path, speed_limit_summary,
 };
 pub use library::{LocalBindingStore, local_group_binding_key};
 pub use live::{LiveRuntimeConfig, LiveServiceHooks};
+pub use modal::ModalKind;
 pub use persistence::{SETTINGS_SCHEMA_VERSION, load_settings, save_settings};
 pub use runtime_installer::LibmpvInstallState;
-pub use seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
+pub use seed::rich_demo_catalog;
 pub use services::{
     AppServiceHooks, BangumiAsyncEvent, CachedBangumiStartupState, DanmakuFetchRequest,
     DanmakuFetchResult, DiscoverQueryRequest, DiscoverQueryResponse, DiscoverQueryTarget,
@@ -52,11 +55,12 @@ pub use types::{
     ContinueWatchingItem, DISCOVER_GENRES, DeleteConfirmTarget, DetailEpisodeMode, DiscoverQuarter,
     DiscoverSeasonYear, DiscoverSort, DiscoverTab, DownloadFilter, DownloadInspectorTab,
     EnhancementTelemetry, EpisodeDisplayMode, LibraryKpiSummary, LocalBangumiMergeSummary,
-    LocalLibrarySort, NavRoute, NewDownloadDraft, PLAYBACK_SPEED_PRESETS, PlaybackSession,
-    PlaybackViewState, Route, SYNTHETIC_LOCAL_SUBJECT_ID_BASE, ScheduleViewMode, SettingsSection,
-    SourceDialogTab, SubjectId, TickChanges, ToastMessage, ToastSeverity, TrackingViewMode,
-    WatchOverlayPanel, WatchSideTab, WatchSourceProtocolFilter, WatchViewportMode,
-    current_year_and_quarter_utc, fetch_bangumi_hydration, is_synthetic_local_subject_id,
+    LocalLibrarySort, NavRoute, NewDownloadDraft, PLAYBACK_SPEED_PRESETS, PendingUpdateItem,
+    PlaybackSession, PlaybackViewState, Route, SYNTHETIC_LOCAL_SUBJECT_ID_BASE, ScheduleViewMode,
+    SettingsSection, SourceDialogTab, SubjectId, TickChanges, ToastMessage, ToastSeverity,
+    TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchSourceProtocolFilter,
+    WatchViewportMode, current_year_and_quarter_utc, fetch_bangumi_hydration,
+    is_synthetic_local_subject_id,
 };
 #[cfg(test)]
 mod tests {
@@ -290,7 +294,7 @@ mod tests {
         assert_eq!(app.route, Route::Discover);
         assert_eq!(app.discover_tab, DiscoverTab::Index);
         assert!(
-            app.discover_index_subjects()
+            app.filtered_index_subjects()
                 .iter()
                 .any(|s| s.id == 400_602)
         );
@@ -1615,13 +1619,12 @@ mod tests {
         });
         let mut app = AninekoApp::new(paths.clone(), stub.clone());
 
-        // 1. Live mode starts completely clean: no mock downloads, library, local items, sources, or heatmap.
+        // 1. Live mode starts completely clean: no mock downloads, library, local items, or sources.
         assert!(app.catalog.subjects.is_empty());
         assert!(app.catalog.downloads.is_empty());
         assert!(app.catalog.library.is_empty());
         assert!(app.catalog.sources.is_empty());
         assert!(app.local_media_items.is_empty());
-        assert!(app.activity_heatmap.is_empty());
         assert_eq!(app.dht_nodes, 0);
         assert_eq!(app.playback.state, PlaybackState::Idle);
         assert!(app.playback.stream_uri.is_empty());
@@ -3423,9 +3426,88 @@ mod tests {
             kpi.anime_count,
             app.local_library_group_count(LocalLibraryFilter::All)
         );
-        assert!(!app.home_hero_subjects().is_empty());
+        assert!(app.home_focus_item().is_some());
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn pending_updates_list_unwatched_aired_episodes_smallest_backlog_first() {
+        let mut app = AninekoApp::default();
+        let items = app.pending_update_items();
+        assert!(!items.is_empty());
+        assert!(items.windows(2).all(|w| w[0].backlog <= w[1].backlog));
+        let frieren = items.iter().find(|i| i.subject_id == 400_602).unwrap();
+        assert_eq!(frieren.episode_id, Some(1_200_008));
+        assert_eq!(frieren.backlog, 3);
+
+        // Checking an episode in advances the entry instead of leaving it stale.
+        app.dispatch(AppAction::QuickCheckInNext(400_602));
+        let items = app.pending_update_items();
+        let frieren = items.iter().find(|i| i.subject_id == 400_602).unwrap();
+        assert_eq!((frieren.episode_id, frieren.backlog), (Some(1_200_009), 2));
+
+        // Without a loaded episode list the aggregate counters still surface the backlog.
+        let sub = app.subject_mut(400_602).unwrap();
+        sub.episodes.clear();
+        sub.watched_episodes = 8;
+        sub.aired_episodes = 10;
+        let items = app.pending_update_items();
+        let frieren = items.iter().find(|i| i.subject_id == 400_602).unwrap();
+        assert_eq!((frieren.episode_id, frieren.backlog), (None, 2));
+        assert_eq!(frieren.episode_number, 9.0);
+    }
+
+    #[test]
+    fn home_focus_skips_finished_history_entries() {
+        let mut app = AninekoApp::default();
+        app.watch_history.clear();
+        let entry = |id: &str, sid: u64, position_secs: f64| WatchHistoryEntry {
+            id: id.into(),
+            subject_id: Some(sid),
+            episode_id: Some(1),
+            title: id.into(),
+            poster_url: String::new(),
+            episode_number: 1.0,
+            episode_title: String::new(),
+            duration_secs: 1000.0,
+            position_secs,
+            source_label: String::new(),
+            local_path: None,
+            last_watched_unix: 0,
+        };
+        app.watch_history.push(entry("finished", 1, 1000.0));
+        app.watch_history.push(entry("halfway", 2, 500.0));
+        assert_eq!(app.home_focus_item().unwrap().title, "halfway");
+    }
+
+    #[test]
+    fn speed_limit_modes_always_produce_an_effective_limit() {
+        let mut app = AninekoApp::default();
+        assert_eq!(app.settings.download.manual_max_download_kib_s, 0);
+        app.dispatch(AppAction::SetSpeedLimitMode(SpeedLimitMode::Manual));
+        assert_eq!(app.settings.download.manual_max_download_kib_s, 4096);
+        assert_eq!(speed_limit_summary(&app.settings.download), "↓ 4 MB/s");
+
+        app.dispatch(AppAction::SetSpeedCaps {
+            download_kib_s: 1536,
+            upload_kib_s: 0,
+        });
+        // Re-selecting the mode keeps the user's own numbers.
+        app.dispatch(AppAction::SetSpeedLimitMode(SpeedLimitMode::Manual));
+        assert_eq!(speed_limit_summary(&app.settings.download), "↓ 1.5 MB/s");
+        assert_eq!(app.settings.download.manual_max_upload_kib_s, 0);
+
+        app.dispatch(AppAction::SetSpeedLimitMode(SpeedLimitMode::Scheduled));
+        app.dispatch(AppAction::SetSpeedScheduleHours {
+            start_hour: 22,
+            end_hour: 40,
+        });
+        let schedule = &app.settings.download.schedule;
+        assert!(schedule.enabled);
+        assert_eq!((schedule.start_hour, schedule.end_hour), (22, 23));
+        app.dispatch(AppAction::SetSpeedLimitMode(SpeedLimitMode::Unlimited));
+        assert!(!app.settings.download.schedule.enabled);
     }
 
     #[test]

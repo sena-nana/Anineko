@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use anineko_core::WindowMaterialPreference;
+use anineko_core::{ThemePreference, WindowMaterialPreference};
 use nana_ui::runtime::{Easing, SemanticColorRole as Role};
 use nana_ui::theme::{
     CornerShape, DialogInsets, DialogMotion, DialogRecipe, DialogTransition, ElevationRole,
@@ -475,6 +475,33 @@ pub(crate) fn build_theme_registry() -> nana_ui::theme::ThemeRegistry {
     let _ =
         registry.register_with_label(anineko_definition(ThemeAppearance::Dark), "NanaDesign 深色");
     registry
+}
+
+/// Resolves the preference to a concrete appearance, reading the Windows setting for `System`.
+pub(crate) fn resolve_theme(pref: ThemePreference) -> ThemeAppearance {
+    match pref {
+        ThemePreference::Light => ThemeAppearance::Light,
+        ThemePreference::Dark => ThemeAppearance::Dark,
+        ThemePreference::System => {
+            #[cfg(windows)]
+            {
+                use winreg::RegKey;
+                use winreg::enums::HKEY_CURRENT_USER;
+                let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+                if let Ok(key) = hkcu
+                    .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+                    && let Ok(val) = key.get_value::<u32, _>("AppsUseLightTheme")
+                {
+                    return if val == 0 {
+                        ThemeAppearance::Dark
+                    } else {
+                        ThemeAppearance::Light
+                    };
+                }
+            }
+            ThemeAppearance::Dark
+        }
+    }
 }
 
 #[cfg(test)]

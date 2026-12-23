@@ -11,9 +11,11 @@
 pub(crate) mod cache;
 pub(crate) mod detail;
 pub(crate) mod discover;
+pub(crate) mod home_focus;
 pub(crate) mod library;
 pub(crate) mod schedule;
 pub(crate) mod settings;
+pub(crate) mod settings_groups;
 pub(crate) mod tracking;
 pub(crate) mod watch;
 
@@ -33,9 +35,8 @@ use nana_ui::theme::{
 };
 
 use crate::design::{
-    STAR_ICON, apply_badge_dark_scrim_style, apply_media_poster_border_style, hero_bottom_fade,
-    hero_left_scrim, hero_top_scrim, muted_text, on_media_text, overlay_hit_button,
-    poster_bottom_scrim, styled_text,
+    STAR_ICON, apply_badge_dark_scrim_style, apply_media_poster_border_style, hero_left_scrim,
+    muted_text, on_media_text, overlay_hit_button, poster_bottom_scrim, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::theme::NANA_SETTLE;
@@ -83,19 +84,24 @@ pub(crate) fn titlebar_clearance() -> view::AnyView {
     .into_any()
 }
 
+/// Why a native file picker is opened; decides its filters and what happens with the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickPurpose {
+    LocalLibraryFolder,
+    LocalLibraryFile,
+    StreamCacheDir,
+    PermanentLibraryDir,
+    SourceJsonFile,
+    ExternalSubtitle,
+    LocalDanmakuFile,
+    CustomLibmpvDll,
+}
+
 /// Program message dispatched from NanaUI view handlers to [`crate::shell::AninekoShell`].
 #[derive(Debug, Clone)]
 pub(crate) enum UiMsg {
     Action(AppAction),
-    ToggleThemeQuick,
-    PickLocalLibraryFolder,
-    PickLocalLibraryFile,
-    PickStreamCacheDir,
-    PickPermanentLibraryDir,
-    PickSourceJsonFile,
-    PickExternalSubtitle,
-    PickLocalDanmakuFile,
-    PickCustomLibmpvDll,
+    PickFile(PickPurpose),
     OpenLibmpvRuntimeDir,
     OpenLocalPath(String),
     OpenExternalUrl(String),
@@ -205,6 +211,16 @@ pub(crate) fn poster_tile(
     subtitle_override: Option<String>,
     show_tracking_badge: bool,
 ) -> view::AnyView {
+    poster_tile_with_action(subject, subtitle_override, show_tracking_badge, None)
+}
+
+/// [`poster_tile`] with an extra control layered above the artwork's own click target.
+pub(crate) fn poster_tile_with_action(
+    subject: &BangumiSubject,
+    subtitle_override: Option<String>,
+    show_tracking_badge: bool,
+    art_action: Option<view::AnyView>,
+) -> view::AnyView {
     let subject_id = subject.id;
 
     let sub_line = subtitle_override.unwrap_or_else(|| {
@@ -310,6 +326,9 @@ pub(crate) fn poster_tile(
         box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
             send_action(cx, AppAction::OpenAnimeDetail(subject_id));
         }));
+        if let Some(action) = art_action {
+            box_el.add(action);
+        }
     });
 
     let title_hit = poster_title_hit_button(format!("查看 {} 详情", subject.display_title()));
@@ -433,25 +452,19 @@ pub(crate) fn filter_row_label(label: &str) -> view::AnyView {
     .into_any()
 }
 
-/// Shared Seanime-inspired full-bleed atmospheric Hero Banner (zero outer border/radius,
-/// stretching edge-to-edge under the floating `36px` titlebar) with `backdrop:{subject_id}`,
-/// layered top/left/bottom gradients seamlessly melting into `Background`, optional 2:3 mini
-/// poster, `Display` title, synopsis, CTA buttons, top-right utility tools, and footer controls.
-#[allow(clippy::too_many_arguments)]
+/// Rounded banner over `backdrop:{subject_id}` with a 2:3 poster, title, synopsis and actions.
 pub(crate) fn hero_banner_card(
     subject: &BangumiSubject,
     eyebrow: &str,
     extra_meta: Option<String>,
     height: f32,
     actions: Vec<view::AnyView>,
-    top_right: Option<view::AnyView>,
-    footer_controls: Option<view::AnyView>,
-    show_mini_poster: bool,
-    full_bleed: bool,
+    footer: Option<view::AnyView>,
 ) -> view::AnyView {
     let mut bd_thumb = Thumbnail::new(backdrop_slot(subject.id))
         .fit(ContentFit::Cover)
         .label(format!("{} 背景", subject.display_title()));
+    bd_thumb.style.radius = Some(RadiusTier::Lg);
     {
         let l = Arc::make_mut(&mut bd_thumb.style.layout);
         l.position = PositionSpec::Absolute;
@@ -543,63 +556,44 @@ pub(crate) fn hero_banner_card(
     )
     .children((top_meta_row, title, synopsis_view, cta_row));
 
-    let main_row = if show_mini_poster {
-        let mut mini_poster = Thumbnail::new(poster_slot(subject.id))
-            .fit(ContentFit::Cover)
-            .label(subject.display_title());
-        mini_poster.style.radius = Some(RadiusTier::Lg);
-        {
-            let l = Arc::make_mut(&mut mini_poster.style.layout);
-            l.width = Some(LengthSpec::Px(112.0));
-            l.height = Some(LengthSpec::Px(168.0));
-            l.min_width = Some(LengthSpec::Px(112.0));
-            l.min_height = Some(LengthSpec::Px(168.0));
-            l.flex_shrink = Some(0.0);
-        }
-        let poster_box = view::widget(
-            Stack::column(0.0)
-                .width(LengthSpec::Px(112.0))
-                .height(LengthSpec::Px(168.0))
-                .radius(RadiusTier::Lg)
-                .elevation(ElevationRole::Overlay)
-                .with_layout(|l| {
-                    l.overflow_x = OverflowSpec::Hidden;
-                    l.overflow_y = OverflowSpec::Hidden;
-                    l.flex_shrink = Some(0.0);
-                    apply_media_poster_border_style(l);
-                }),
-        )
-        .children((view::widget(mini_poster),));
-
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Xl)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::End;
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.flex_grow = Some(1.0);
-                }),
-        )
-        .children((poster_box, info_col))
-        .into_any()
-    } else {
-        view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
-            l.align_items = AlignSpec::End;
-            l.min_width = Some(LengthSpec::Px(0.0));
-            l.flex_grow = Some(1.0);
-        }))
-        .children((info_col,))
-        .into_any()
-    };
-
-    let mut header_bar = Vec::new();
-    let has_top_right = top_right.is_some();
-    header_bar
-        .push(view::widget(Stack::row(0.0).with_layout(|l| l.flex_grow = Some(1.0))).into_any());
-    if let Some(tr) = top_right {
-        header_bar.push(tr);
+    let mut mini_poster = Thumbnail::new(poster_slot(subject.id))
+        .fit(ContentFit::Cover)
+        .label(subject.display_title());
+    mini_poster.style.radius = Some(RadiusTier::Lg);
+    {
+        let l = Arc::make_mut(&mut mini_poster.style.layout);
+        l.width = Some(LengthSpec::Px(112.0));
+        l.height = Some(LengthSpec::Px(168.0));
+        l.min_width = Some(LengthSpec::Px(112.0));
+        l.min_height = Some(LengthSpec::Px(168.0));
+        l.flex_shrink = Some(0.0);
     }
+    let poster_box = view::widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Px(112.0))
+            .height(LengthSpec::Px(168.0))
+            .radius(RadiusTier::Lg)
+            .elevation(ElevationRole::Overlay)
+            .with_layout(|l| {
+                l.overflow_x = OverflowSpec::Hidden;
+                l.overflow_y = OverflowSpec::Hidden;
+                l.flex_shrink = Some(0.0);
+                apply_media_poster_border_style(l);
+            }),
+    )
+    .children((view::widget(mini_poster),));
+
+    let main_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xl)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::End;
+                l.min_width = Some(LengthSpec::Px(0.0));
+                l.flex_grow = Some(1.0);
+            }),
+    )
+    .children((poster_box, info_col));
 
     let foreground_col = view::widget(
         Stack::column(0.0)
@@ -610,48 +604,22 @@ pub(crate) fn hero_banner_card(
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
                 page_bottom_padding(l);
-                l.justify_content = JustifySpec::SpaceBetween;
+                l.justify_content = JustifySpec::End;
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
     .with(|col| {
-        let mut top_slot_children: Vec<view::AnyView> = Vec::new();
-        if full_bleed {
-            top_slot_children.push(titlebar_clearance());
-        }
-        if has_top_right {
-            top_slot_children.push(
-                view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.justify_content = JustifySpec::End;
-                    l.flex_shrink = Some(0.0);
-                }))
-                .children(header_bar)
-                .into_any(),
-            );
-        }
-        col.add(
-            view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Stretch;
-                        l.flex_shrink = Some(0.0);
-                    }),
-            )
-            .children(top_slot_children),
-        );
         col.add(main_row);
-        if let Some(footer) = footer_controls {
+        if let Some(footer) = footer {
             col.add(footer);
         }
     });
 
-    let mut container = Stack::column(0.0)
+    let container = Stack::column(0.0)
         .width(LengthSpec::Fill)
         .height(LengthSpec::Px(height))
+        .radius(RadiusTier::Lg)
         .with_layout(|l| {
             l.position = PositionSpec::Relative;
             l.overflow_x = OverflowSpec::Hidden;
@@ -659,23 +627,15 @@ pub(crate) fn hero_banner_card(
             l.min_width = Some(LengthSpec::Px(0.0));
             l.flex_shrink = Some(0.0);
         });
-    if !full_bleed {
-        container = container.radius(RadiusTier::Lg);
-        bd_thumb.style.radius = Some(RadiusTier::Lg);
-    }
 
-    let mut layers: Vec<view::AnyView> = vec![view::widget(bd_thumb).into_any()];
-    if full_bleed {
-        layers.push(hero_top_scrim());
-        layers.push(hero_left_scrim());
-        layers.push(hero_bottom_fade());
-    } else {
-        layers.push(hero_left_scrim());
-        layers.push(poster_bottom_scrim());
-    }
-    layers.push(foreground_col.into_any());
-
-    view::widget(container).children(layers).into_any()
+    view::widget(container)
+        .children((
+            view::widget(bd_thumb),
+            hero_left_scrim(),
+            poster_bottom_scrim(),
+            foreground_col,
+        ))
+        .into_any()
 }
 
 /// Shared crisp 6px-tall Seanime-style capsule dot strip for Hero / Spotlight carousels.

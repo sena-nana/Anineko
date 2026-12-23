@@ -25,7 +25,6 @@ pub enum AppAction {
         before: Option<HomeSectionKind>,
     },
     ResetHomeSections,
-    SetHeroCarouselIndex(usize),
     SetDiscoverHeroIndex(usize),
     SetScheduleWatchingOnly(bool),
     SetScheduleSelectedDay(AirDay),
@@ -168,6 +167,16 @@ pub enum AppAction {
         priority: FilePriority,
     },
     SetSpeedLimitMode(SpeedLimitMode),
+    /// Fixed transfer caps used by [`SpeedLimitMode::Manual`] in KiB/s (`0` = uncapped direction).
+    SetSpeedCaps {
+        download_kib_s: u32,
+        upload_kib_s: u32,
+    },
+    /// Local-time hour window `[start, end)` used by [`SpeedLimitMode::Scheduled`].
+    SetSpeedScheduleHours {
+        start_hour: u8,
+        end_hour: u8,
+    },
     EnqueueDownload(NewDownloadDraft),
     BatchCacheUnwatched(SubjectId),
     ClearStreamCache,
@@ -258,7 +267,6 @@ pub enum AppAction {
 
     // Settings & Persistence
     SetTheme(ThemePreference),
-    SetColorfulDomains(bool),
     SetWindowMaterial(WindowMaterialPreference),
     SetAutoHardlink(bool),
     SetDx12ZeroCopy(bool),

@@ -5,22 +5,18 @@ use crate::design::{
     ALERT_CIRCLE_ICON, INFO_CIRCLE_ICON, LINK_ICON, REFRESH_ICON, body_text, muted_text,
     primary_button, quiet_badge, secondary_button, styled_text,
 };
+use crate::dialogs::forms::BangumiForm;
 use crate::views::{UiMsg, send_action};
 use anineko_app::{AninekoApp, AppAction, BangumiAuthMethod};
 use anineko_core::CollectionStatus;
-use nana_ui::runtime::view::{self, IntoView, Signal, callout, footer_bar, text_input};
+use nana_ui::runtime::view::{self, IntoView, callout, footer_bar, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, RadiusTier, SemanticColorRole,
     Stack, StatusTone, TextChanged, TextInput, TextSubmitted,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
-pub(crate) fn build_bangumi_dialog_body(
-    app: &AninekoApp,
-    token_sig: Signal<String>,
-    oauth_id_sig: Signal<String>,
-    oauth_secret_sig: Signal<String>,
-) -> view::AnyView {
+pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> view::AnyView {
     if app.settings.bangumi.connected {
         let nickname = app
             .settings
@@ -245,7 +241,7 @@ pub(crate) fn build_bangumi_dialog_body(
                 .secure(true)
                 .placeholder("粘贴 Bangumi Personal Access Token…");
             let token_input = view::widget(token_ti)
-                .model(token_sig)
+                .model(form.token)
                 .on_cx::<TextChanged>(|_, ev, cx| {
                     send_action(cx, AppAction::SetBangumiTokenInput(ev.value.to_string()));
                 })
@@ -310,7 +306,7 @@ pub(crate) fn build_bangumi_dialog_body(
 
             let id_input = text_input()
                 .placeholder("Bangumi OAuth2 App ID (client_id)")
-                .model(oauth_id_sig)
+                .model(form.oauth_id)
                 .on_cx::<TextChanged>(|_, ev, cx| {
                     send_action(cx, AppAction::SetBangumiOAuthClientId(ev.value.to_string()));
                 });
@@ -320,7 +316,7 @@ pub(crate) fn build_bangumi_dialog_body(
                     .secure(true)
                     .placeholder("Bangumi 授权应用密钥"),
             )
-            .model(oauth_secret_sig)
+            .model(form.oauth_secret)
             .on_cx::<TextChanged>(|_, ev, cx| {
                 send_action(
                     cx,

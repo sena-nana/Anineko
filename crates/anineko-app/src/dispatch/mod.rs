@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use anineko_core::{
     BangumiAccountConfig, DownloadId, DownloadState, EpisodeStatus, LocalLibraryFilter, ProxyMode,
     RssRuleAction, RssRuleKind, RssSubscriptionRule, SourceSubscriptionConfig, SpeedLimitMode,
-    StorageIntent, SubjectSourceMemory, ThemePreference, default_streaming_sources,
-    format_jellyfin_episode_path, normalize_home_sections, parse_anime_title,
-    resolve_system_proxy_url,
+    StorageIntent, StreamingSourceKind, SubjectSourceMemory, ThemePreference,
+    default_streaming_sources, format_jellyfin_episode_path, normalize_home_sections,
+    parse_anime_title, resolve_system_proxy_url,
 };
 use anineko_media::{MediaTrack, PlaybackState, TrackKind, VideoBackendKind};
 use anineko_source::{SourceQuery, parse_animeko_sources_json};
@@ -207,9 +207,6 @@ impl AninekoApp {
             AppAction::ResetHomeSections => {
                 self.settings.home_sections = anineko_core::default_home_sections();
                 let _ = save_settings(&self.paths, &self.settings);
-            }
-            AppAction::SetHeroCarouselIndex(idx) => {
-                self.hero_carousel_index = idx;
             }
             AppAction::SetDiscoverHeroIndex(idx) => {
                 self.discover_hero_index = idx;
@@ -1440,16 +1437,49 @@ impl AninekoApp {
                 }
             }
             AppAction::SetSpeedLimitMode(mode) => {
-                self.settings.download.speed_limit_mode = mode;
-                self.services
-                    .on_download_speed_settings_changed(&self.settings.download);
-                self.persist_settings_quiet();
-                let label = match mode {
-                    SpeedLimitMode::Unlimited => "全速不限速",
-                    SpeedLimitMode::Manual => "手动限速 (4 MB/s)",
-                    SpeedLimitMode::Scheduled => "定时限速计划",
+                let download = &mut self.settings.download;
+                download.speed_limit_mode = mode;
+                // Both caps at 0 means "uncapped", which would make manual mode a silent no-op.
+                if mode == SpeedLimitMode::Manual
+                    && download.manual_max_download_kib_s == 0
+                    && download.manual_max_upload_kib_s == 0
+                {
+                    download.manual_max_download_kib_s = DEFAULT_MANUAL_DOWNLOAD_KIB_S;
+                    download.manual_max_upload_kib_s = DEFAULT_MANUAL_UPLOAD_KIB_S;
+                }
+                // Choosing the mode is the opt-in; the engine ignores a disabled schedule.
+                download.schedule.enabled = mode == SpeedLimitMode::Scheduled;
+                self.apply_speed_settings();
+                let label = speed_limit_summary(&self.settings.download);
+                self.push_toast(format!("下载限速：{label}"), None, ToastSeverity::Info);
+            }
+            AppAction::SetSpeedCaps {
+                download_kib_s,
+                upload_kib_s,
+            } => {
+                let download = &mut self.settings.download;
+                let (down, up) = match download.speed_limit_mode {
+                    SpeedLimitMode::Scheduled => (
+                        &mut download.schedule.max_download_kib_s,
+                        &mut download.schedule.max_upload_kib_s,
+                    ),
+                    SpeedLimitMode::Unlimited | SpeedLimitMode::Manual => (
+                        &mut download.manual_max_download_kib_s,
+                        &mut download.manual_max_upload_kib_s,
+                    ),
                 };
-                self.push_toast(format!("下载限速模式：{label}"), None, ToastSeverity::Info);
+                *down = download_kib_s.min(MAX_SPEED_LIMIT_KIB_S);
+                *up = upload_kib_s.min(MAX_SPEED_LIMIT_KIB_S);
+                self.apply_speed_settings();
+            }
+            AppAction::SetSpeedScheduleHours {
+                start_hour,
+                end_hour,
+            } => {
+                let schedule = &mut self.settings.download.schedule;
+                schedule.start_hour = start_hour.min(23);
+                schedule.end_hour = end_hour.min(23);
+                self.apply_speed_settings();
             }
             AppAction::EnqueueDownload(draft) => {
                 self.enqueue_download(draft);
@@ -1869,10 +1899,6 @@ impl AninekoApp {
             }
             AppAction::SetTheme(theme) => {
                 self.settings.theme = theme;
-                self.persist_settings_quiet();
-            }
-            AppAction::SetColorfulDomains(enabled) => {
-                self.settings.colorful_domains = enabled;
                 self.persist_settings_quiet();
             }
             AppAction::SetWindowMaterial(material) => {
@@ -2344,7 +2370,10 @@ impl AninekoApp {
                 self.source_dialog_tab = tab;
             }
             AppAction::EditStreamingSource(id) => {
-                if self.settings.streaming_sources.iter().any(|s| s.id == id) {
+                // JSON-API sources have a free-form payload the field editor cannot represent.
+                if self.settings.streaming_sources.iter().any(|s| {
+                    s.id == id && !matches!(s.kind, StreamingSourceKind::AnimekoJsonApi { .. })
+                }) {
                     self.source_editing_id = Some(id);
                     self.source_dialog_tab = SourceDialogTab::CustomServer;
                     self.source_dialog_open = true;
@@ -2452,6 +2481,17 @@ impl AninekoApp {
                     .iter_mut()
                     .find(|s| s.id == cfg.id)
                 {
+                    // The form only edits name, protocol and credentials; keep everything else.
+                    cfg.enabled = existing.enabled;
+                    cfg.tags = std::mem::take(&mut existing.tags);
+                    cfg.subscription_url = existing.subscription_url.take();
+                    if let (
+                        StreamingSourceKind::CustomHttpApi { headers: new, .. },
+                        StreamingSourceKind::CustomHttpApi { headers: old, .. },
+                    ) = (&mut cfg.kind, &mut existing.kind)
+                    {
+                        *new = std::mem::take(old);
+                    }
                     *existing = cfg;
                 } else {
                     self.settings.streaming_sources.push(cfg);
@@ -2942,6 +2982,12 @@ impl AninekoApp {
         let _ = save_settings(&self.paths, &self.settings);
     }
 
+    fn apply_speed_settings(&mut self) {
+        self.services
+            .on_download_speed_settings_changed(&self.settings.download);
+        self.persist_settings_quiet();
+    }
+
     pub(crate) fn quick_follow_anime_rss(&mut self, subject_id: SubjectId, episode_hint: f32) {
         let Some(subject) = self.subject(subject_id).cloned() else {
             return;
@@ -2958,7 +3004,7 @@ impl AninekoApp {
             self.download_filter = DownloadFilter::RssSubscriptions;
             self.push_toast(
                 format!("已开启「{name}」RSS 自动追新"),
-                Some("可在「缓存 → RSS 追新」查看或编辑规则".into()),
+                Some("可在「媒体库 → 自动追新」查看或编辑规则".into()),
                 ToastSeverity::Info,
             );
             return;

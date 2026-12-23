@@ -190,6 +190,7 @@ name = "anineko-download"
 version = "0.1.0"
 dependencies = [
  "anineko-core",
+ "chrono",
  "librqbit",
  "serde",
  "serde_json",

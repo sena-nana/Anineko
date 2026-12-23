@@ -1,7 +1,7 @@
 use crate::design::{
     FOLDER_OPEN_ICON, VIDEO_ICON, ghost_button, muted_text, primary_button, secondary_button,
 };
-use crate::views::{UiMsg, send_action};
+use crate::views::{PickPurpose, UiMsg, send_action};
 use anineko_app::AppAction;
 use nana_ui::DialogSize;
 use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, text_input};
@@ -25,11 +25,11 @@ pub(crate) fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> v
     .children((
         view::widget(secondary_button("浏览文件夹…", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-            cx.dispatch_program_all(UiMsg::PickLocalLibraryFolder);
+            cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::LocalLibraryFolder));
         }),
         view::widget(ghost_button("选择单个视频文件…", ControlSize::Small).icon(VIDEO_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-            cx.dispatch_program_all(UiMsg::PickLocalLibraryFile);
+            cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::LocalLibraryFile));
         }),
     ));
 

@@ -8,13 +8,6 @@ use anineko_core::{
     SourceProtocol, SpeedSample, StorageIntent, SubjectImages, TrackerInfo, demo_catalog,
 };
 
-/// Single daily activity point for the Bangumi check-in heatmap in My Tracking.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ActivityDay {
-    pub date: String,
-    pub episodes_watched: f32,
-}
-
 /// Builds a rich, deterministic catalog starting from `anineko_core::demo_catalog()`
 /// and augmenting it with a full 7-day schedule, 8 high-rated seasonal subjects,
 /// multi-state download tasks, and 24-point speed curves.
@@ -616,32 +609,6 @@ pub fn rich_demo_catalog() -> DemoCatalog {
     ]);
 
     catalog
-}
-
-/// Deterministic 70-day Bangumi check-in activity dataset for `CalendarHeatmap`.
-#[must_use]
-pub fn demo_activity_heatmap() -> Vec<ActivityDay> {
-    let mut out = Vec::with_capacity(70);
-    // 2026-09-01 through 2026-11-09 (70 consecutive days).
-    let days_in_month = [(9u32, 30u32), (10, 31), (11, 9)];
-    let mut idx: u32 = 0;
-    for (month, count) in days_in_month {
-        for day in 1..=count {
-            let value = match (idx * 7 + day * 3) % 11 {
-                0..=3 => 0.0,
-                4..=6 => 1.0,
-                7..=8 => 2.0,
-                9 => 3.0,
-                _ => 5.0,
-            };
-            out.push(ActivityDay {
-                date: format!("2026-{month:02}-{day:02}"),
-                episodes_watched: value,
-            });
-            idx += 1;
-        }
-    }
-    out
 }
 
 fn build_episodes(

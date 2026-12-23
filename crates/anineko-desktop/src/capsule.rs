@@ -8,11 +8,12 @@
 //! - [`filter_pill`]: backed by NanaUI native `Chip`.
 //! - [`accent_pill_badge`] / [`warning_pill_badge`] / [`emerald_pill_badge`] / [`crimson_pill_badge`]:
 //!   full-pill semantic badges.
-//! - [`build_nav_sidebar`]: NanaUI `SidebarFrame` in both `56px` icon rail and `180px` expanded mode.
+//! - [`mount_nav_sidebar`]: NanaUI `SidebarFrame` in both `56px` icon rail and `180px` expanded mode.
 
 use std::sync::Arc;
 
-use anineko_app::{AppAction, Route};
+use anineko_app::{AninekoApp, AppAction, CacheViewSection, Route};
+use anineko_core::ThemePreference;
 use nana_ui::runtime::view::{self, EntityRef, IntoView};
 use nana_ui::runtime::{
     Activate, AlignSpec, AppContext, Card, Chip, ContentFit, ControlSize, Divider, Entity,
@@ -26,11 +27,11 @@ use nana_ui::{ButtonKind, CardKind, Icon, ThemeAppearance};
 
 use crate::design::{
     CALENDAR_ICON, DISCOVER_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, HAIRLINE, HOME_ICON, MOON_ICON,
-    SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON, USER_ICON,
-    on_media_text, soft_tint_badge, styled_text,
+    RSS_ICON, SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON,
+    USER_ICON, on_media_text, soft_tint_badge, styled_text,
 };
 use crate::textures::APP_BRAND_SLOT;
-use crate::views::{UiMsg, send_action};
+use crate::views::send_action;
 
 /// Collapsed Seanime-inspired icon rail width (`56px`).
 pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 56.0;
@@ -201,6 +202,47 @@ fn capsule_tab_bar_inner(items: Vec<CapsuleTabItem>, fill_width: bool) -> view::
         .into_any()
 }
 
+/// Tabs shared by the three media library surfaces: local shows, downloads and auto-follow rules.
+pub(crate) fn library_hub_tabs(app: &AninekoApp) -> view::AnyView {
+    let count = |label: &str, n: usize| {
+        if n > 0 {
+            format!("{label} ({n})")
+        } else {
+            label.to_owned()
+        }
+    };
+    let on_downloads = matches!(app.route, Route::Cache);
+    let section_tab = |section, label, icon| CapsuleTabItem {
+        label,
+        icon: Some(icon),
+        active: on_downloads && app.cache_section == section,
+        on_select: Box::new(move |cx: &mut ViewContext<'_, _>| {
+            if !on_downloads {
+                send_action(cx, AppAction::Navigate(Route::Cache));
+            }
+            send_action(cx, AppAction::SetCacheSection(section));
+        }),
+    };
+    capsule_tab_bar(vec![
+        CapsuleTabItem {
+            label: "本地番剧".into(),
+            icon: Some(FOLDER_OPEN_ICON),
+            active: !on_downloads,
+            on_select: Box::new(|cx| send_action(cx, AppAction::Navigate(Route::Library))),
+        },
+        section_tab(
+            CacheViewSection::Tasks,
+            count("下载任务", app.catalog.downloads.len()),
+            DOWNLOAD_ICON,
+        ),
+        section_tab(
+            CacheViewSection::RssSubscriptions,
+            count("自动追新", app.rss_store.rules.len()),
+            RSS_ICON,
+        ),
+    ])
+}
+
 /// Selectable filter chip backed by NanaUI native `Chip` (restrained `Selected` vs `Subtle`).
 pub(crate) fn filter_pill(
     label: impl Into<String>,
@@ -244,6 +286,11 @@ impl NavSidebarSnapshot {
             Route::Detail(_) => self.detail_return_route,
             other => other,
         };
+        // Downloads are a tab of the media library, not a destination of their own.
+        let effective = match effective {
+            Route::Cache => Route::Library,
+            other => other,
+        };
         effective == target
     }
 
@@ -261,12 +308,12 @@ impl NavSidebarSnapshot {
     }
 }
 
-/// Mounted entity handles for the 6 primary sidebar route items so switching routes
+/// Mounted entity handles for the 5 primary sidebar route items so switching routes
 /// updates active highlights in-place without unmounting/remounting the sidebar.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SidebarRouteHandles {
-    Collapsed([(Route, Entity<IconButton>, view::Signal<bool>); 6]),
-    Expanded([(Route, Entity<SidebarRow>); 6]),
+    Collapsed([(Route, Entity<IconButton>, view::Signal<bool>); 5]),
+    Expanded([(Route, Entity<SidebarRow>); 5]),
 }
 
 /// Mounts the left navigation rail/sidebar and returns entity handles for in-place route updates.
@@ -281,12 +328,10 @@ pub(crate) fn mount_nav_sidebar(
             view::signal(snap.is_active(Route::Schedule)),
             view::signal(snap.is_active(Route::Discover)),
             view::signal(snap.is_active(Route::Library)),
-            view::signal(snap.is_active(Route::Cache)),
             view::signal(snap.is_active(Route::Settings)),
         ];
-        let (mounted, (r0, r1, r2, r3, r4, r5)) = cx.mount_view(host, || {
+        let (mounted, (r0, r1, r2, r3, r4)) = cx.mount_view(host, || {
             let refs = [
-                view::entity_ref::<IconButton>(),
                 view::entity_ref::<IconButton>(),
                 view::entity_ref::<IconButton>(),
                 view::entity_ref::<IconButton>(),
@@ -294,7 +339,7 @@ pub(crate) fn mount_nav_sidebar(
                 view::entity_ref::<IconButton>(),
             ];
             let root = build_collapsed_rail(snap, Some(refs), Some(ind_sigs));
-            view::with_refs(root, (refs[0], refs[1], refs[2], refs[3], refs[4], refs[5]))
+            view::with_refs(root, (refs[0], refs[1], refs[2], refs[3], refs[4]))
         })?;
         Ok((
             mounted,
@@ -303,14 +348,12 @@ pub(crate) fn mount_nav_sidebar(
                 (Route::Schedule, r1, ind_sigs[1]),
                 (Route::Discover, r2, ind_sigs[2]),
                 (Route::Library, r3, ind_sigs[3]),
-                (Route::Cache, r4, ind_sigs[4]),
-                (Route::Settings, r5, ind_sigs[5]),
+                (Route::Settings, r4, ind_sigs[4]),
             ]),
         ))
     } else {
-        let (mounted, (r0, r1, r2, r3, r4, r5)) = cx.mount_view(host, || {
+        let (mounted, (r0, r1, r2, r3, r4)) = cx.mount_view(host, || {
             let refs = [
-                view::entity_ref::<SidebarRow>(),
                 view::entity_ref::<SidebarRow>(),
                 view::entity_ref::<SidebarRow>(),
                 view::entity_ref::<SidebarRow>(),
@@ -318,7 +361,7 @@ pub(crate) fn mount_nav_sidebar(
                 view::entity_ref::<SidebarRow>(),
             ];
             let root = build_expanded_sidebar(snap, Some(refs));
-            view::with_refs(root, (refs[0], refs[1], refs[2], refs[3], refs[4], refs[5]))
+            view::with_refs(root, (refs[0], refs[1], refs[2], refs[3], refs[4]))
         })?;
         Ok((
             mounted,
@@ -327,14 +370,13 @@ pub(crate) fn mount_nav_sidebar(
                 (Route::Schedule, r1),
                 (Route::Discover, r2),
                 (Route::Library, r3),
-                (Route::Cache, r4),
-                (Route::Settings, r5),
+                (Route::Settings, r4),
             ]),
         ))
     }
 }
 
-/// Updates active route styling across the 6 mounted sidebar items in-place.
+/// Updates active route styling across the 5 mounted sidebar items in-place.
 pub(crate) fn sync_nav_sidebar_active_route(
     cx: &mut AppContext,
     handles: &SidebarRouteHandles,
@@ -362,17 +404,11 @@ pub(crate) fn sync_nav_sidebar_active_route(
     Ok(())
 }
 
-/// Builds Anineko's collapsible Left Navigation Rail inside NanaUI [`SidebarFrame`]:
-/// - Collapsed (`56px`): centered icon rail with brand emblem, routes, Search (`Ctrl+K`),
-///   Bangumi account, theme toggle, expand toggle, and Settings.
-/// - Expanded (`180px`): `SidebarFrame` + `SidebarRow(ControlSize::Small)` (`28px` rows per
-///   NanaUI `look.md`).
-#[allow(dead_code)]
-pub(crate) fn build_nav_sidebar(snap: NavSidebarSnapshot) -> view::AnyView {
-    if !snap.expanded {
-        return build_collapsed_rail(snap, None, None);
+const fn opposite_theme(current: ThemeAppearance) -> ThemePreference {
+    match current {
+        ThemeAppearance::Dark => ThemePreference::Light,
+        _ => ThemePreference::Dark,
     }
-    build_expanded_sidebar(snap, None)
 }
 
 fn brand_emblem_thumb() -> view::AnyView {
@@ -393,10 +429,11 @@ fn brand_emblem_thumb() -> view::AnyView {
 
 fn build_collapsed_rail(
     snap: NavSidebarSnapshot,
-    refs: Option<[EntityRef<IconButton>; 6]>,
-    ind_sigs: Option<[view::Signal<bool>; 6]>,
+    refs: Option<[EntityRef<IconButton>; 5]>,
+    ind_sigs: Option<[view::Signal<bool>; 5]>,
 ) -> view::AnyView {
     let is_dark = snap.appearance == ThemeAppearance::Dark;
+    let opposite_theme = opposite_theme(snap.appearance);
     let top_brand = view::widget(
         Stack::row(0.0)
             .width(LengthSpec::Fill)
@@ -460,26 +497,15 @@ fn build_collapsed_rail(
             ind_sigs.map(|s| s[2]),
         ),
         rail_route_item(
-            "本地库",
+            "媒体库",
             FOLDER_OPEN_ICON,
             Route::Library,
-            &snap,
-            0,
-            false,
-            false,
-            refs.map(|r| r[3]),
-            ind_sigs.map(|s| s[3]),
-        ),
-        rail_route_item(
-            "缓存",
-            DOWNLOAD_ICON,
-            Route::Cache,
             &snap,
             dl_badge_count,
             true,
             dl_badge_danger,
-            refs.map(|r| r[4]),
-            ind_sigs.map(|s| s[4]),
+            refs.map(|r| r[3]),
+            ind_sigs.map(|s| s[3]),
         ),
         view::widget(Divider::horizontal()),
         rail_action_item("搜索番剧或指令 (Ctrl+K)", SEARCH_ICON, |cx| {
@@ -526,8 +552,8 @@ fn build_collapsed_rail(
                 "切换至深色模式"
             },
             if is_dark { SUN_ICON } else { MOON_ICON },
-            |cx| {
-                cx.dispatch_program_all(UiMsg::ToggleThemeQuick);
+            move |cx| {
+                send_action(cx, AppAction::SetTheme(opposite_theme));
             },
         ),
         rail_action_item("展开侧边栏", SIDEBAR_EXPAND_ICON, |cx| {
@@ -541,8 +567,8 @@ fn build_collapsed_rail(
             0,
             false,
             false,
-            refs.map(|r| r[5]),
-            ind_sigs.map(|s| s[5]),
+            refs.map(|r| r[4]),
+            ind_sigs.map(|s| s[4]),
         ),
     ));
 
@@ -732,9 +758,10 @@ fn rail_status_action_item(
 
 fn build_expanded_sidebar(
     snap: NavSidebarSnapshot,
-    refs: Option<[EntityRef<SidebarRow>; 6]>,
+    refs: Option<[EntityRef<SidebarRow>; 5]>,
 ) -> view::AnyView {
     let is_dark = snap.appearance == ThemeAppearance::Dark;
+    let opposite_theme = opposite_theme(snap.appearance);
     let mut wordmark = styled_text(
         "Anineko",
         TypeRole::CardTitle,
@@ -815,24 +842,14 @@ fn build_expanded_sidebar(
             refs.map(|r| r[2]),
         ),
         nav_sidebar_item(
-            "本地库",
+            "媒体库",
             FOLDER_OPEN_ICON,
             Route::Library,
-            &snap,
-            0,
-            false,
-            false,
-            refs.map(|r| r[3]),
-        ),
-        nav_sidebar_item(
-            "缓存",
-            DOWNLOAD_ICON,
-            Route::Cache,
             &snap,
             dl_badge_count,
             true,
             dl_badge_danger,
-            refs.map(|r| r[4]),
+            refs.map(|r| r[3]),
         ),
         view::widget(Divider::horizontal()),
         search_row,
@@ -879,8 +896,8 @@ fn build_expanded_sidebar(
     } else {
         MOON_ICON
     })))
-    .on_cx::<Activate>(|_, _, cx| {
-        cx.dispatch_program_all(UiMsg::ToggleThemeQuick);
+    .on_cx::<Activate>(move |_, _, cx| {
+        send_action(cx, AppAction::SetTheme(opposite_theme));
     })
     .into_any();
 
@@ -916,7 +933,7 @@ fn build_expanded_sidebar(
             0,
             false,
             false,
-            refs.map(|r| r[5]),
+            refs.map(|r| r[4]),
         ),
     ));
 

@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::actions::AppAction;
 use crate::formatters::*;
 use crate::library;
 use crate::state::AninekoApp;
@@ -530,12 +531,6 @@ impl AninekoApp {
         items
     }
 
-    /// Alias for [`Self::filtered_index_subjects`].
-    #[must_use]
-    pub fn discover_index_subjects(&self) -> Vec<&BangumiSubject> {
-        self.filtered_index_subjects()
-    }
-
     /// Subjects matching a specific Bangumi 5-state collection bucket.
     #[must_use]
     pub fn subjects_in_collection(&self, status: CollectionStatus) -> Vec<&BangumiSubject> {
@@ -564,18 +559,6 @@ impl AninekoApp {
             }
         }
         counts
-    }
-
-    /// Allocation-free check whether `home_hero_subjects()` is non-empty.
-    #[must_use]
-    pub fn has_home_hero_subjects(&self) -> bool {
-        !self.catalog.subjects.is_empty()
-    }
-
-    /// Allocation-free check whether Discover's Featured spotlight hero has subjects.
-    #[must_use]
-    pub fn has_discover_featured_hero(&self) -> bool {
-        !self.catalog.subjects.is_empty()
     }
 
     /// Pushes `from` onto navigation back history and clears the forward stack.
@@ -691,44 +674,6 @@ impl AninekoApp {
         self.active_watch_subject()
     }
 
-    /// Ordered Hero subjects for the Home Dashboard carousel (active watching -> recent history -> trending).
-    #[must_use]
-    pub fn home_hero_subjects(&self) -> Vec<&BangumiSubject> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for entry in &self.watch_history {
-            if let Some(sid) = entry.subject_id
-                && seen.insert(sid)
-                && let Some(sub) = self.subject(sid)
-            {
-                out.push(sub);
-            }
-        }
-        for sub in self.subjects_in_collection(CollectionStatus::Watching) {
-            if seen.insert(sub.id) {
-                out.push(sub);
-            }
-        }
-        for sub in self.trending_subjects() {
-            if out.len() >= 5 {
-                break;
-            }
-            if seen.insert(sub.id) {
-                out.push(sub);
-            }
-        }
-        for sub in &self.catalog.subjects {
-            if out.len() >= 5 {
-                break;
-            }
-            if seen.insert(sub.id) {
-                out.push(sub);
-            }
-        }
-        out.truncate(5);
-        out
-    }
-
     /// Resumable 16:9 items for the Home Dashboard `继续观看` shelf.
     #[must_use]
     pub fn continue_watching_items(&self) -> Vec<ContinueWatchingItem> {
@@ -820,6 +765,34 @@ impl AninekoApp {
             }
         }
         items
+    }
+
+    /// The single item the Home focus card should resume: the most recent unfinished episode, falling
+    /// back to the next episode of whatever is being followed.
+    #[must_use]
+    pub fn home_focus_item(&self) -> Option<ContinueWatchingItem> {
+        const FINISHED_RATIO: f32 = 0.95;
+        let items = self.continue_watching_items();
+        items
+            .iter()
+            .find(|item| item.progress_ratio < FINISHED_RATIO)
+            .or_else(|| items.first())
+            .cloned()
+    }
+
+    /// Followed anime that have aired episodes the user has not watched yet (`待看更新`).
+    ///
+    /// Shows with the smallest backlog come first: those are the ones actually being kept up with,
+    /// while long backlogs sink to the end.
+    #[must_use]
+    pub fn pending_update_items(&self) -> Vec<PendingUpdateItem> {
+        let mut out: Vec<PendingUpdateItem> = self
+            .subjects_in_collection(CollectionStatus::Watching)
+            .into_iter()
+            .filter_map(pending_update_for)
+            .collect();
+        out.sort_by_key(|item| item.backlog);
+        out
     }
 
     /// Current local weekday mapped onto [`AirDay`] (UTC+8 fallback via std `SystemTime`).
@@ -1384,47 +1357,46 @@ impl AninekoApp {
             (
                 "route:tracking",
                 "前往 首页 / 我的追番",
-                "Hero 聚光灯、继续观看与 Bangumi 五态海报墙",
-                Some("Alt+1"),
+                "继续观看、待看更新与 Bangumi 追番墙",
             ),
             (
                 "route:schedule",
                 "前往 放送日历",
                 "7 列周一至周日新番放送网格时间表",
-                Some("Alt+2"),
             ),
             (
                 "route:discover",
                 "前往 找番",
                 "精选推荐聚光灯、按季度与分类索引",
-                Some("Alt+3"),
             ),
             (
                 "route:library",
-                "前往 本地库",
-                "已缓存番剧与用户添加本地目录，一键本地播放",
-                Some("Alt+4"),
+                "前往 媒体库 · 本地番剧",
+                "本地库：已缓存番剧与用户添加的本地目录",
             ),
             (
                 "route:cache",
-                "前往 缓存",
-                "纯 Rust librqbit 下载管理、Piece Map 与本地媒体库",
-                Some("Alt+5"),
+                "前往 媒体库 · 下载任务",
+                "查看缓存进度、暂停 / 恢复与限速",
+            ),
+            (
+                "route:rss",
+                "前往 媒体库 · 自动追新",
+                "管理 RSS 追新规则与检查频率",
             ),
             (
                 "route:settings",
                 "前往 设置",
-                "Windows Mica 材质、Bangumi 同步与引擎配置",
-                Some("Ctrl+,"),
+                "外观、播放、下载、数据源与账号",
             ),
         ];
-        for (id, title, sub, shortcut) in routes {
+        for (id, title, sub) in routes {
             all.push(CommandEntry {
                 id: id.into(),
                 title: title.into(),
                 subtitle: sub.into(),
                 category: "页面跳转",
-                shortcut,
+                shortcut: shortcut_for_command(id),
                 kind: CommandKind::Route,
             });
         }
@@ -1435,88 +1407,75 @@ impl AninekoApp {
                 "action:bangumi_account",
                 "登录 / 管理 Bangumi 账号",
                 "配置个人访问令牌或 OAuth2 授权以同步真实追番",
-                None,
             ),
             (
                 "action:sync_bangumi",
                 "立即同步 Bangumi 追番列表",
                 "从 Bangumi 拉取最新五态收藏并推送待同步点格子",
-                None,
             ),
             (
                 "action:new_download",
                 "新建缓存任务",
                 "粘贴磁力链 / HTTP / HLS 并预解析",
-                Some("Ctrl+N"),
             ),
             (
                 "action:add_library_dir",
                 "添加本地番剧目录",
                 "扫描本地动画文件夹或视频文件加入本地库",
-                None,
             ),
             (
                 "action:pause_all",
                 "暂停全部缓存任务",
                 "立即暂停所有活跃 BT/HTTP 任务",
-                None,
             ),
             (
                 "action:resume_all",
                 "恢复全部缓存任务",
                 "恢复所有已暂停的下载队列",
-                None,
             ),
             (
                 "action:toggle_theme",
                 "切换深色 / 浅色主题",
                 "立即切换 NanaUI 主题外观",
-                Some("Ctrl+T"),
             ),
             (
                 "action:mark_watched",
                 "标记当前播放话为已看过",
                 "同步 Bangumi 点格子进度",
-                None,
             ),
             (
                 "action:toggle_page_fullscreen",
                 "切换页面全屏",
                 "在应用窗口内沉浸式铺满播放视口",
-                Some("T"),
             ),
             (
                 "action:toggle_monitor_fullscreen",
                 "切换显示器全屏",
                 "进入或退出无边框原生显示器全屏",
-                Some("F"),
             ),
             (
                 "action:toggle_pip",
                 "切换画中画 (PiP)",
                 "切换为置顶悬浮 16:9 迷你播放窗口",
-                Some("P"),
             ),
             (
                 "action:cycle_vsr",
                 "切换超分辨率 (RTX VSR / 高质量缩放)",
                 "循环切换视频超分增强管线",
-                None,
             ),
             (
                 "action:cycle_hdr",
                 "切换自动 HDR / 色调映射",
                 "循环切换 HDR 输出与色调映射模式",
-                None,
             ),
         ];
-        for (id, title, sub, shortcut) in actions {
+        for (id, title, sub) in actions {
             all.push(CommandEntry {
                 id: id.into(),
                 title: title.into(),
                 subtitle: sub.into(),
                 category: "快捷命令",
-                shortcut,
+                shortcut: shortcut_for_command(id),
                 kind: CommandKind::Action,
             });
         }
@@ -1565,4 +1524,55 @@ impl AninekoApp {
     // -------------------------------------------------------------------------
     // Internal Helpers
     // -------------------------------------------------------------------------
+}
+
+/// Next unwatched aired episode of one followed subject, or `None` when the user is caught up.
+fn pending_update_for(subject: &BangumiSubject) -> Option<PendingUpdateItem> {
+    let pending =
+        |status: EpisodeStatus| !matches!(status, EpisodeStatus::Watched | EpisodeStatus::Unaired);
+    if let Some(next) = subject.episodes.iter().find(|ep| pending(ep.status)) {
+        let backlog = subject
+            .episodes
+            .iter()
+            .filter(|ep| pending(ep.status))
+            .count() as u32;
+        return Some(PendingUpdateItem {
+            subject_id: subject.id,
+            title: subject.display_title().to_owned(),
+            episode_id: Some(next.id),
+            episode_number: next.number,
+            episode_title: next.display_title().to_owned(),
+            backlog,
+            status: next.status,
+        });
+    }
+    // Episode lists load lazily; fall back to the aggregate counters until they arrive.
+    let backlog = subject.unwatched_aired_count();
+    (subject.episodes.is_empty() && backlog > 0).then(|| PendingUpdateItem {
+        subject_id: subject.id,
+        title: subject.display_title().to_owned(),
+        episode_id: None,
+        episode_number: (subject.watched_episodes + 1) as f32,
+        episode_title: String::new(),
+        backlog,
+        status: EpisodeStatus::Unwatched,
+    })
+}
+
+/// Shortcut label for a palette command, looked up in [`crate::keymap`] by the action it runs.
+fn shortcut_for_command(id: &str) -> Option<&'static str> {
+    let action = match id {
+        "route:tracking" => AppAction::Navigate(Route::Tracking),
+        "route:schedule" => AppAction::Navigate(Route::Schedule),
+        "route:discover" => AppAction::Navigate(Route::Discover),
+        "route:library" => AppAction::Navigate(Route::Library),
+        "route:settings" => AppAction::Navigate(Route::Settings),
+        "action:new_download" => AppAction::OpenNewDownloadDialog(None),
+        "action:toggle_theme" => AppAction::CycleTheme,
+        "action:toggle_page_fullscreen" => AppAction::TogglePageFullscreen,
+        "action:toggle_monitor_fullscreen" => AppAction::ToggleMonitorFullscreen,
+        "action:toggle_pip" => AppAction::TogglePip,
+        _ => return None,
+    };
+    crate::keymap::label_for(&action)
 }

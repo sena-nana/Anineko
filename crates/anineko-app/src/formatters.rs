@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
     BangumiSubject, DownloadBackendKind, DownloadFileEntry, DownloadTaskSnapshot, EpisodeInfo,
-    EpisodeStatus, FilePriority, MediaSourceItem,
+    EpisodeStatus, MediaSourceItem,
 };
 use anineko_media::{MediaPlaybackHeaders, MediaTrack, TrackKind};
 
@@ -343,19 +343,6 @@ pub fn format_eta(eta_secs: Option<u64>) -> String {
 }
 
 #[must_use]
-pub fn format_clock(secs: f64) -> String {
-    let total = secs.max(0.0).round() as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
-#[must_use]
 pub fn backend_short_label(kind: DownloadBackendKind) -> &'static str {
     match kind {
         DownloadBackendKind::Librqbit => "BT",
@@ -363,17 +350,6 @@ pub fn backend_short_label(kind: DownloadBackendKind) -> &'static str {
         DownloadBackendKind::Hls => "HLS",
         DownloadBackendKind::ExternalQbittorrent => "qB",
         DownloadBackendKind::ExternalAria2 => "aria2",
-    }
-}
-
-#[must_use]
-pub fn file_priority_label(priority: FilePriority) -> &'static str {
-    match priority {
-        FilePriority::Skip => "跳过",
-        FilePriority::Low => "低",
-        FilePriority::Normal => "正常",
-        FilePriority::High => "高",
-        FilePriority::StreamCritical => "边下边播高优",
     }
 }
 
@@ -457,4 +433,40 @@ pub(crate) fn parse_air_year(air_date: &str) -> Option<u16> {
 }
 pub(crate) fn parse_air_month(air_date: &str) -> Option<u8> {
     air_date.trim().get(5..7)?.parse::<u8>().ok()
+}
+
+/// Download cap applied the first time manual limiting is enabled (4 MB/s).
+pub const DEFAULT_MANUAL_DOWNLOAD_KIB_S: u32 = 4096;
+/// Upload cap applied the first time manual limiting is enabled (512 KB/s).
+pub const DEFAULT_MANUAL_UPLOAD_KIB_S: u32 = 512;
+/// Upper bound accepted for a manual cap (1 GB/s).
+pub const MAX_SPEED_LIMIT_KIB_S: u32 = 1024 * 1024;
+
+/// Formats a KiB/s cap for display (`0` = uncapped).
+#[must_use]
+pub fn format_speed_cap(kib_s: u32) -> String {
+    match kib_s {
+        0 => "不限".to_owned(),
+        n if n >= 1024 && n % 1024 == 0 => format!("{} MB/s", n / 1024),
+        n if n >= 1024 => format!("{:.1} MB/s", f64::from(n) / 1024.0),
+        n => format!("{n} KB/s"),
+    }
+}
+
+/// One-line description of the limit that is actually configured.
+#[must_use]
+pub fn speed_limit_summary(settings: &anineko_core::DownloadSettings) -> String {
+    use anineko_core::SpeedLimitMode;
+    match settings.speed_limit_mode {
+        SpeedLimitMode::Unlimited => "不限速".to_owned(),
+        SpeedLimitMode::Manual => {
+            format!("↓ {}", format_speed_cap(settings.manual_max_download_kib_s))
+        }
+        SpeedLimitMode::Scheduled => format!(
+            "{:02}:00–{:02}:00 ↓ {}",
+            settings.schedule.start_hour,
+            settings.schedule.end_hour,
+            format_speed_cap(settings.schedule.max_download_kib_s)
+        ),
+    }
 }

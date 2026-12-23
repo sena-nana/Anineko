@@ -17,7 +17,7 @@ use anineko_media::{MediaTrack, PlaybackState, TrackKind, VideoBackendKind, Vide
 use crate::formatters::*;
 use crate::library::LocalBindingStore;
 use crate::persistence::{load_local_bindings, load_settings, save_settings};
-use crate::seed::{ActivityDay, demo_activity_heatmap, rich_demo_catalog};
+use crate::seed::rich_demo_catalog;
 use crate::services::{
     AppServiceHooks, NoopServiceHooks, PendingSystemNotification, ProxyTestResult,
 };
@@ -31,7 +31,6 @@ pub struct AninekoApp {
     pub nav_back_stack: Vec<Route>,
     pub nav_forward_stack: Vec<Route>,
     pub detail_subject_id: SubjectId,
-    pub hero_carousel_index: usize,
     pub discover_hero_index: usize,
     pub home_layout_dialog_open: bool,
     pub schedule_watching_only: bool,
@@ -43,7 +42,6 @@ pub struct AninekoApp {
     pub(crate) subject_index: HashMap<SubjectId, usize>,
     pub(crate) catalog_revision: u64,
     pub(crate) rec_cache: RwLock<Option<RecommendationCache>>,
-    pub activity_heatmap: Vec<ActivityDay>,
 
     // Live Bangumi state
     pub bangumi_hydrated: bool,
@@ -231,13 +229,11 @@ impl std::fmt::Debug for AninekoApp {
 
 impl Default for AninekoApp {
     fn default() -> Self {
-        static DEFAULT_APP_SEQ: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static DEFAULT_APP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = DEFAULT_APP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let paths = AppPaths::from_root(std::env::temp_dir().join(format!(
-            "anineko-default-app-{}-{seq}",
-            std::process::id()
-        )));
+        let paths = AppPaths::from_root(
+            std::env::temp_dir().join(format!("anineko-default-app-{}-{seq}", std::process::id())),
+        );
         Self::new(paths, Arc::new(NoopServiceHooks))
     }
 }
@@ -275,19 +271,16 @@ impl AninekoApp {
         settings.bangumi = BangumiAccountConfig::default();
 
         let (cur_year, cur_quarter) = current_year_and_quarter_utc();
-        let (mut catalog, activity_heatmap) = if is_live {
-            (
-                DemoCatalog {
-                    subjects: Vec::new(),
-                    schedule: Vec::new(),
-                    sources: Vec::new(),
-                    downloads: Vec::new(),
-                    library: Vec::new(),
-                },
-                Vec::new(),
-            )
+        let mut catalog = if is_live {
+            DemoCatalog {
+                subjects: Vec::new(),
+                schedule: Vec::new(),
+                sources: Vec::new(),
+                downloads: Vec::new(),
+                library: Vec::new(),
+            }
         } else {
-            (rich_demo_catalog(), demo_activity_heatmap())
+            rich_demo_catalog()
         };
         // In live mode with no connected Bangumi account, clear synthetic demo collection flags
         // so `我的追番` honestly shows the unauthenticated onboarding state instead of fake items.
@@ -441,7 +434,6 @@ impl AninekoApp {
             nav_back_stack: Vec::new(),
             nav_forward_stack: Vec::new(),
             detail_subject_id: default_detail_id,
-            hero_carousel_index: 0,
             discover_hero_index: 0,
             home_layout_dialog_open: false,
             schedule_watching_only: false,
@@ -453,7 +445,6 @@ impl AninekoApp {
             subject_index,
             catalog_revision: 1,
             rec_cache: RwLock::new(None),
-            activity_heatmap,
             bangumi_hydrated: false,
             bangumi_hydrating: false,
             bangumi_hydration_error: None,
@@ -542,7 +533,7 @@ impl AninekoApp {
             download_filter: DownloadFilter::All,
             download_search: String::new(),
             download_inspector_tab: DownloadInspectorTab::Overview,
-            cache_inspector_open: true,
+            cache_inspector_open: false,
             sequential_download_enabled: true,
             delete_confirm_target: None,
             delete_confirm_remove_files: false,
@@ -778,11 +769,6 @@ impl AninekoApp {
         } else {
             false
         }
-    }
-
-    /// Replaces the service hooks implementation.
-    pub fn set_services(&mut self, services: Arc<dyn AppServiceHooks>) {
-        self.services = services;
     }
 
     /// Returns a cloned handle to the active service hooks (for async background hydration).

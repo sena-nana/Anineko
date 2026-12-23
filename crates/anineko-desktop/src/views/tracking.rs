@@ -1,17 +1,14 @@
-//! Default Landing View: 首页 / 我的追番 (Seanime Modular Home Dashboard).
+//! Home dashboard (`Route::Tracking`).
 //!
-//! Renders user-ordered and user-toggled modules from `app.settings.home_sections`:
-//! - `Hero`: Full-bleed atmospheric Hero Carousel with `继续播放`, `查看详情`, Sync & Layout Customizer
-//! - `ContinueWatching`: 4-up 16:9 episode cards with blurred backdrop & resume progress bar
-//! - `TrackingGrid`: 5-state Bangumi collection tabs + 观看历史 + 6-column poster wall / rows
-//! - `TodaySchedule`: Today's airing strip linking to `Route::Schedule`
-//! - `LocalLibraryQuick`: Optional compact row of cached/local anime linking to `Route::Library`
+//! A fixed header (today's summary, sync, layout) followed by the user-ordered modules from
+//! `app.settings.home_sections`: focus + pending updates, continue watching, the five-state
+//! collection wall with history, today's schedule and the local library shortcut.
 
 use std::sync::Arc;
 
 use anineko_app::{
     AninekoApp, AppAction, ContinueWatchingItem, LocalLibraryFilter, Route, TrackingViewMode,
-    format_ep, format_mm_ss, is_synthetic_local_subject_id,
+    format_ep, format_mm_ss,
 };
 use anineko_core::{
     BangumiSubject, CollectionStatus, EpisodeStatus, HomeSectionKind, WatchHistoryEntry,
@@ -27,60 +24,39 @@ use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{CapsuleTabItem, capsule_tab_bar, status_dot, subtle_row, surface_card};
 use crate::design::{
-    ADJUSTMENTS_ICON, CALENDAR_ICON, CHECK_ICON, CHEVRON_LEFT_ICON, CHEVRON_RIGHT_ICON, CLOCK_ICON,
-    CLOSE_ICON, FOLDER_OPEN_ICON, LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON,
-    SPARKLES_ICON, TRASH_ICON, apply_badge_dark_scrim_style, apply_media_progress_track_style,
-    ghost_button, media_primary_button, media_secondary_button, meta_text, muted_text,
-    on_media_text, overlay_hit_button, poster_bottom_scrim, primary_button, secondary_button,
-    section_header, styled_text,
+    ADJUSTMENTS_ICON, CALENDAR_ICON, CHECK_ICON, CLOCK_ICON, CLOSE_ICON, FOLDER_OPEN_ICON,
+    LAYOUT_GRID_ICON, LIST_ICON, PLAY_ICON, REFRESH_ICON, SPARKLES_ICON, TRASH_ICON,
+    apply_badge_dark_scrim_style, apply_media_progress_track_style, ghost_button, meta_text,
+    muted_text, on_media_text, overlay_hit_button, page_header, poster_bottom_scrim,
+    primary_button, secondary_button, section_header, styled_text,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::{
-    POSTER_GAP_X, POSTER_GAP_Y, continue_watching_cols_for_width, grid_filler, hero_banner_card,
-    page_bottom_padding, poster_cols_for_width, poster_rows, poster_tile, send_action,
-    titlebar_clearance,
+    POSTER_GAP_X, POSTER_GAP_Y, continue_watching_cols_for_width, grid_filler, home_focus,
+    page_bottom_padding, poster_cols_for_width, poster_rows, poster_tile, poster_tile_with_action,
+    send_action, titlebar_clearance,
 };
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
-    let heroes = app.home_hero_subjects();
-    let first_visible = app.settings.home_sections.iter().find(|s| s.visible);
-    let hero_is_top =
-        first_visible.is_some_and(|s| s.kind == HomeSectionKind::Hero) && !heroes.is_empty();
-
-    let mut top_hero: Option<view::AnyView> = None;
-    let mut section_views: Vec<view::AnyView> = Vec::new();
-
-    if !hero_is_top {
-        section_views.push(build_compact_dashboard_header(app));
-        if let Some(onboarding) = build_onboarding_strip(app) {
-            section_views.push(onboarding);
-        }
+    let mut section_views = vec![build_dashboard_header(app)];
+    if let Some(onboarding) = build_onboarding_strip(app) {
+        section_views.push(onboarding);
     }
+    let fixed_sections = section_views.len();
 
     for sec in &app.settings.home_sections {
         if !sec.visible {
             continue;
         }
         match sec.kind {
-            HomeSectionKind::Hero => {
-                if !heroes.is_empty() {
-                    if hero_is_top && top_hero.is_none() {
-                        top_hero = Some(build_hero_section(app, &heroes, true));
-                        if let Some(onboarding) = build_onboarding_strip(app) {
-                            section_views.push(onboarding);
-                        }
-                    } else {
-                        section_views.push(build_hero_section(app, &heroes, false));
-                    }
-                }
-            }
+            HomeSectionKind::Hero => section_views.push(home_focus::section(app, content_width)),
             HomeSectionKind::ContinueWatching => {
                 if let Some(v) = build_continue_watching_section(app, content_width) {
                     section_views.push(v);
                 }
             }
             HomeSectionKind::TrackingGrid => {
-                section_views.push(build_tracking_grid_section(app, content_width, hero_is_top));
+                section_views.push(build_tracking_grid_section(app, content_width));
             }
             HomeSectionKind::TodaySchedule => {
                 if let Some(v) = build_today_schedule_section(app, content_width) {
@@ -95,11 +71,10 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         }
     }
 
-    if top_hero.is_none() && section_views.is_empty() {
-        section_views.push(build_compact_dashboard_header(app));
+    if section_views.len() == fixed_sections {
         section_views.push(
             empty_state("首页模块已全部隐藏")
-                .message("点击右上角「首页布局」可重新开启 Hero、继续观看与我的追番模块")
+                .message("点击右上角「首页布局」可重新开启接着看、继续观看与我的追番模块")
                 .icon(ADJUSTMENTS_ICON)
                 .action(
                     view::widget(primary_button("自定义首页布局", ControlSize::Small))
@@ -125,14 +100,6 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     .children(section_views)
     .into_any();
 
-    let mut root_children: Vec<view::AnyView> = Vec::new();
-    if let Some(hero) = top_hero {
-        root_children.push(hero);
-    } else {
-        root_children.push(titlebar_clearance());
-    }
-    root_children.push(padded_sections);
-
     let body = view::widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Md)
@@ -142,7 +109,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                 l.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
-    .children(root_children);
+    .children((titlebar_clearance(), padded_sections));
 
     let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("首页与我的追番");
     {
@@ -157,7 +124,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     view::widget(scroll).children((body,)).into_any()
 }
 
-fn build_compact_dashboard_header(app: &AninekoApp) -> view::AnyView {
+fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
     let mut right = Vec::new();
     if app.settings.bangumi.connected {
         let sync_label = if app.bangumi_sync_busy {
@@ -181,9 +148,20 @@ fn build_compact_dashboard_header(app: &AninekoApp) -> view::AnyView {
             .into_any(),
     );
 
-    section_header(
+    let today = AninekoApp::today_air_day();
+    let airing = app.today_schedule_count();
+    let pending = app.pending_update_items().len();
+    let mut summary = vec![today.label_zh().to_owned()];
+    if airing > 0 {
+        summary.push(format!("今日放送 {airing} 部"));
+    }
+    if pending > 0 {
+        summary.push(format!("{pending} 部有新话待看"));
+    }
+
+    page_header(
         "首页",
-        "我的追番、继续观看与每日更新",
+        Some(view::widget(muted_text(summary.join(" · "))).into_any()),
         view::widget(
             Stack::row(0.0)
                 .gap_step(SpacingStep::Sm)
@@ -350,129 +328,22 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
     )
 }
 
-fn build_hero_section(
-    app: &AninekoApp,
-    heroes: &[&BangumiSubject],
-    full_bleed: bool,
-) -> view::AnyView {
-    if heroes.is_empty() {
-        return build_compact_dashboard_header(app);
-    }
-
-    let len = heroes.len();
-    let idx = app.hero_carousel_index % len;
-    let subject = heroes[idx];
-    let subject_id = subject.id;
-
-    let next_ep = subject
-        .episodes
-        .iter()
-        .find(|e| e.status != EpisodeStatus::Watched && e.status != EpisodeStatus::Unaired)
-        .or_else(|| subject.episodes.first());
-    let next_ep_id = next_ep.map(|e| e.id);
-
-    let play_label = match next_ep {
-        Some(ep) => format!("继续观看 第 {} 话", format_ep(ep.number)),
-        None => "立即观看".to_owned(),
-    };
-    let play_cta =
-        view::widget(media_primary_button(play_label, ControlSize::Medium).icon(PLAY_ICON))
-            .on_cx::<Activate>(move |_, _, cx| {
-                send_action(
-                    cx,
-                    AppAction::PlayEpisode {
-                        subject_id,
-                        episode_id: next_ep_id,
-                        source_id: None,
-                    },
-                );
-            });
-    let detail_cta = view::widget(media_secondary_button("查看详情", ControlSize::Medium))
-        .on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
-        });
-
-    let footer = (len > 1).then(|| {
-        let prev_idx = (idx + len - 1) % len;
-        let next_idx = (idx + 1) % len;
-        let prev_btn = hero_nav_icon_btn(CHEVRON_LEFT_ICON, "上一部", move |cx| {
-            send_action(cx, AppAction::SetHeroCarouselIndex(prev_idx));
-        });
-        let next_btn = hero_nav_icon_btn(CHEVRON_RIGHT_ICON, "下一部", move |cx| {
-            send_action(cx, AppAction::SetHeroCarouselIndex(next_idx));
-        });
-        let dots = super::hero_carousel_dots(len, idx, AppAction::SetHeroCarouselIndex);
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Sm)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.justify_content = JustifySpec::SpaceBetween;
-                    l.align_items = AlignSpec::Center;
-                }),
-        )
-        .children((
-            dots,
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .with_layout(|l| l.align_items = AlignSpec::Center),
-            )
-            .children((prev_btn, next_btn)),
-        ))
-        .into_any()
-    });
-
-    let eyebrow = if subject.collection == Some(CollectionStatus::Watching) {
-        "正在追番"
-    } else {
-        "推荐观看"
-    };
-    let extra_meta = (subject.total_episodes > 0).then(|| {
-        format!(
-            "已看 {}/{} 话",
-            subject.watched_episodes, subject.total_episodes
-        )
-    });
-
-    hero_banner_card(
-        subject,
-        eyebrow,
-        extra_meta,
-        if full_bleed { 350.0 } else { 330.0 },
-        vec![play_cta.into_any(), detail_cta.into_any()],
-        None,
-        footer,
-        true,
-        full_bleed,
-    )
-}
-
-fn hero_nav_icon_btn(
-    icon: nana_ui::Icon,
-    tip: &'static str,
-    on_click: impl Fn(&mut nana_ui::runtime::ViewContext<'_, IconButton>) + Send + 'static,
-) -> view::AnyView {
-    let mut btn = IconButton::new(icon, tip)
-        .kind(ButtonKind::Ghost)
-        .size(ControlSize::Small)
-        .icon_size(14.0)
-        .with_tooltip(tip)
-        .colors_from_style();
-    btn.style.foreground = Some(SemanticColorRole::OnMedia);
-    {
-        let l = Arc::make_mut(&mut btn.style.layout);
-        l.width = Some(LengthSpec::Px(28.0));
-        l.height = Some(LengthSpec::Px(28.0));
-        apply_badge_dark_scrim_style(l);
-    }
-    view::widget(btn)
-        .on_cx::<Activate>(move |_, _, cx| on_click(cx))
-        .into_any()
-}
-
+/// Started episodes other than the one the focus card already offers.
 fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
-    let items = app.continue_watching_items();
+    let focus_visible = app
+        .settings
+        .home_sections
+        .iter()
+        .any(|s| s.visible && s.kind == HomeSectionKind::Hero);
+    let focus = app.home_focus_item().filter(|_| focus_visible);
+    let mut items = app.continue_watching_items();
+    items.retain(|item| {
+        item.progress_ratio > 0.0
+            && focus.as_ref().is_none_or(|f| {
+                (f.subject_id, f.episode_id, &f.title)
+                    != (item.subject_id, item.episode_id, &item.title)
+            })
+    });
     if items.is_empty() {
         return None;
     }
@@ -502,9 +373,6 @@ fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Opti
         }
     });
 
-    let history_btn = view::widget(secondary_button("观看历史 →", ControlSize::Small))
-        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::OpenTrackingHistoryTab));
-
     Some(
         view::widget(
             Stack::column(0.0)
@@ -512,17 +380,14 @@ fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Opti
                 .width(LengthSpec::Fill)
                 .with_layout(|l| l.align_items = AlignSpec::Stretch),
         )
-        .children((section_header("继续观看", "", history_btn), row))
+        .children((section_header("继续观看", "", ()), row))
         .into_any(),
     )
 }
 
-fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
+pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     let subject_id = item.subject_id;
-    let ep_id = item.episode_id;
-    let local_path = item.file_path.clone();
-    let play_title = item.title.clone();
-    let ep_num = item.episode_number;
+    let resume = home_focus::resume_action(item);
 
     let mut bd = Thumbnail::new(backdrop_slot(subject_id))
         .fit(ContentFit::Cover)
@@ -619,27 +484,8 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
         ep_pill,
         progress_track,
         view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
-            if let Some(path) = local_path.as_ref().filter(|p| !p.trim().is_empty())
-                && (subject_id == 0 || is_synthetic_local_subject_id(subject_id))
-            {
-                send_action(
-                    cx,
-                    AppAction::PlayLocalFile {
-                        subject_id: (subject_id > 0).then_some(subject_id),
-                        title: play_title.clone(),
-                        episode_number: ep_num,
-                        path: path.clone(),
-                    },
-                );
-            } else if subject_id > 0 {
-                send_action(
-                    cx,
-                    AppAction::PlayEpisode {
-                        subject_id,
-                        episode_id: Some(ep_id),
-                        source_id: None,
-                    },
-                );
+            if let Some(action) = resume.clone() {
+                send_action(cx, action);
             }
         }),
     ));
@@ -708,11 +554,7 @@ fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     .into_any()
 }
 
-fn build_tracking_grid_section(
-    app: &AninekoApp,
-    content_width: f32,
-    hero_is_top: bool,
-) -> view::AnyView {
+fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let collection_counts = app.collection_counts();
     let mut tabs: Vec<CapsuleTabItem> = CollectionStatus::all()
         .into_iter()
@@ -786,29 +628,6 @@ fn build_tracking_grid_section(
     } else {
         right_items.push(mode_capsule);
     }
-    if hero_is_top {
-        if app.settings.bangumi.connected {
-            let sync_label = if app.bangumi_sync_busy {
-                "同步中…"
-            } else {
-                "同步"
-            };
-            right_items.push(
-                view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
-                    .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AppAction::SyncBangumiCollections);
-                    })
-                    .into_any(),
-            );
-        }
-        right_items.push(
-            view::widget(secondary_button("首页布局", ControlSize::Small).icon(ADJUSTMENTS_ICON))
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::OpenHomeLayoutDialog);
-                })
-                .into_any(),
-        );
-    }
     let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
         l.align_items = AlignSpec::Center;
         l.flex_shrink = Some(0.0);
@@ -875,7 +694,7 @@ fn build_tracking_grid_section(
                         } else {
                             format!("已看 {} 话", s.watched_episodes)
                         };
-                        poster_tile(s, Some(sub_line), true)
+                        tracking_poster_tile(s, sub_line)
                     })
                     .collect();
                 poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
@@ -924,6 +743,44 @@ fn build_tracking_grid_section(
     )
     .children((bar, content))
     .into_any()
+}
+
+/// Collection poster with a one-click "play next episode" button over the artwork.
+fn tracking_poster_tile(subject: &BangumiSubject, sub_line: String) -> view::AnyView {
+    let next = subject
+        .episodes
+        .iter()
+        .find(|e| !matches!(e.status, EpisodeStatus::Watched | EpisodeStatus::Unaired));
+    let Some(next) = next else {
+        return poster_tile(subject, Some(sub_line), true);
+    };
+    let (subject_id, episode_id) = (subject.id, next.id);
+    let tip = format!("播放第 {} 话", format_ep(next.number));
+    let mut btn = IconButton::new(PLAY_ICON, format!("{} · {tip}", subject.display_title()))
+        .kind(ButtonKind::Ghost)
+        .size(ControlSize::Small)
+        .with_tooltip(tip)
+        .colors_from_style();
+    btn.style.foreground = Some(SemanticColorRole::OnMedia);
+    btn.style.radius = Some(RadiusTier::Full);
+    {
+        let l = Arc::make_mut(&mut btn.style.layout);
+        l.position = PositionSpec::Absolute;
+        l.offset_top = Some(LengthSpec::Px(8.0));
+        l.offset_right = Some(LengthSpec::Px(8.0));
+        apply_badge_dark_scrim_style(l);
+    }
+    let play = view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
+        send_action(
+            cx,
+            AppAction::PlayEpisode {
+                subject_id,
+                episode_id: Some(episode_id),
+                source_id: None,
+            },
+        );
+    });
+    poster_tile_with_action(subject, Some(sub_line), true, Some(play.into_any()))
 }
 
 fn build_today_schedule_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
@@ -1002,7 +859,7 @@ fn build_local_library_quick_section(
     }
 
     let open_lib_btn =
-        view::widget(secondary_button("管理本地库 →", ControlSize::Small).icon(FOLDER_OPEN_ICON))
+        view::widget(secondary_button("打开媒体库 →", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Library)));
 
     Some(
@@ -1013,7 +870,7 @@ fn build_local_library_quick_section(
                 .with_layout(|l| l.align_items = AlignSpec::Stretch),
         )
         .children((
-            section_header("本地库", "", open_lib_btn),
+            section_header("本地番剧", "", open_lib_btn),
             poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y),
         ))
         .into_any(),

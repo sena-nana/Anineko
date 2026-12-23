@@ -667,11 +667,6 @@ impl AninekoApp {
         changes
     }
 
-    /// Alias for [`Self::tick_live_services`].
-    pub fn poll_live_updates(&mut self) -> bool {
-        self.tick_live_services()
-    }
-
     /// Returns true while any asynchronous Bangumi Discover query is still in flight.
     #[must_use]
     pub fn has_pending_discover_queries(&self) -> bool {

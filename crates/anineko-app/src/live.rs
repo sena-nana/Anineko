@@ -15,8 +15,8 @@ use anineko_core::{
     AppPaths, AppSettings, AspectRatioMode, BangumiAccountConfig, BangumiSubject, CollectionStatus,
     DownloadId, DownloadTaskSnapshot, EpisodeStatus, FilePriority, HdrPreference, LocalMediaItem,
     MediaSourceItem, NetworkProxySettings, PlayerSettings, RssRuleKind, RssSeenEpisodeRecord,
-    RssSubscriptionRule, ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
-    StreamingSourceKind, SuperResolutionPreference, parse_anime_title,
+    RssSubscriptionRule, ScheduleDay, StorageIntent, StreamingSourceConfig, StreamingSourceKind,
+    SuperResolutionPreference, parse_anime_title,
 };
 use anineko_danmaku::{
     DandanplayClient, DandanplayConfig, DanmakuMatchQuery, DanmakuProvider, DemoDanmakuProvider,
@@ -1523,19 +1523,6 @@ impl AppServiceHooks for LiveServiceHooks {
         let id = id.clone();
         self.tokio_rt.spawn(async move {
             let _ = handle.set_file_priority(id, file_index, priority).await;
-        });
-    }
-
-    fn on_speed_limit_changed(&self, mode: SpeedLimitMode) {
-        let handle = self.downloads.clone();
-        let (manual_dl, manual_ul) = match mode {
-            SpeedLimitMode::Manual => (Some(4096), Some(512)),
-            SpeedLimitMode::Unlimited | SpeedLimitMode::Scheduled => (None, None),
-        };
-        self.tokio_rt.spawn(async move {
-            let _ = handle
-                .set_speed_mode(mode, manual_dl, manual_ul, None)
-                .await;
         });
     }
 

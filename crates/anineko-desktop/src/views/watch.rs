@@ -49,7 +49,7 @@ use crate::design::{
     secondary_button, styled_text, transport_icons,
 };
 use crate::textures::PLAYER_FRAME_SLOT;
-use crate::views::{UiMsg, send_action};
+use crate::views::{PickPurpose, UiMsg, send_action};
 
 /// Entity handles for the 5 Watch transport trailing popover trigger pills, kept synced
 /// in-place whenever `WatchOverlayPanel` changes without remounting the Watch stage.
@@ -1490,7 +1490,9 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
             let import_btn = view::widget(
                 secondary_button("导入本地 XML / JSON", ControlSize::Small).icon(FOLDER_OPEN_ICON),
             )
-            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickLocalDanmakuFile));
+            .on_cx::<Activate>(|_, _, cx| {
+                cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::LocalDanmakuFile))
+            });
 
             let status_text = if app.danmaku_loading {
                 "正在向弹幕源检索匹配剧集…".to_owned()
@@ -1783,7 +1785,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     secondary_button("加载外挂字幕...", ControlSize::Small).icon(FOLDER_OPEN_ICON),
                 )
                 .on_cx::<Activate>(|_, _, cx| {
-                    cx.dispatch_program_all(UiMsg::PickExternalSubtitle);
+                    cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::ExternalSubtitle));
                 })
                 .into_any(),
             );
@@ -1994,7 +1996,7 @@ fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<vie
                     install_widget,
                     view::widget(secondary_button("选择本地 DLL…", ControlSize::Small))
                         .on_cx::<Activate>(|_, _, cx| {
-                            cx.dispatch_program_all(UiMsg::PickCustomLibmpvDll);
+                            cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::CustomLibmpvDll));
                         }),
                     view::widget(
                         media_secondary_button("打开运行目录", ControlSize::Small)

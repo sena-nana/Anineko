@@ -2053,7 +2053,7 @@ impl HomeSectionKind {
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Hero => "顶部聚光灯横幅",
+            Self::Hero => "接着看与待看更新",
             Self::ContinueWatching => "继续观看",
             Self::TrackingGrid => "我的追番墙",
             Self::TodaySchedule => "今日放送预览",
@@ -2064,8 +2064,8 @@ impl HomeSectionKind {
     #[must_use]
     pub const fn description_zh(self) -> &'static str {
         match self {
-            Self::Hero => "展示正在观看的番剧沉浸式背景、简介与一键续播入口",
-            Self::ContinueWatching => "横向 16:9 分集续播卡片，记录最近观看进度",
+            Self::Hero => "一键续播上次看到的位置，并列出已放送但还没看的更新",
+            Self::ContinueWatching => "其余看到一半的番剧，按最近观看排序",
             Self::TrackingGrid => "按 Bangumi 5 态标签与观看历史浏览 6 列海报墙",
             Self::TodaySchedule => "展示今日放送新番条带，并快速跳转 7 日完整周历",
             Self::LocalLibraryQuick => "展示最近已缓存或本地添加的番剧卡片",
@@ -2124,8 +2124,6 @@ pub fn normalize_home_sections(sections: Vec<HomeSectionConfig>) -> Vec<HomeSect
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemePreference,
-    #[serde(default = "default_true")]
-    pub colorful_domains: bool,
     pub window_material: WindowMaterialPreference,
     /// Whether the collapsible left navigation sidebar is expanded (`180px`) or collapsed (`60px` icon rail).
     #[serde(default = "default_true")]
@@ -2191,7 +2189,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::System,
-            colorful_domains: true,
             window_material: WindowMaterialPreference::Mica,
             sidebar_expanded: true,
             onboarding_completed: false,

@@ -130,18 +130,20 @@ pub enum SettingsSection {
     Download,
     Sources,
     Account,
+    Shortcuts,
     Advanced,
 }
 
 impl SettingsSection {
     #[must_use]
-    pub const fn all() -> [Self; 6] {
+    pub const fn all() -> [Self; 7] {
         [
             Self::General,
             Self::Playback,
             Self::Download,
             Self::Sources,
             Self::Account,
+            Self::Shortcuts,
             Self::Advanced,
         ]
     }
@@ -151,9 +153,10 @@ impl SettingsSection {
         match self {
             Self::General => "常规与外观",
             Self::Playback => "播放与字幕",
-            Self::Download => "缓存与网络",
+            Self::Download => "下载与网络",
             Self::Sources => "数据源与订阅",
             Self::Account => "账号与同步",
+            Self::Shortcuts => "快捷键",
             Self::Advanced => "高级与系统",
         }
     }
@@ -498,7 +501,7 @@ impl CacheViewSection {
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::Tasks => "下载任务",
-            Self::RssSubscriptions => "RSS 追新",
+            Self::RssSubscriptions => "自动追新",
         }
     }
 }
@@ -834,6 +837,19 @@ impl BangumiHydrationPayload {
     }
 }
 
+/// The given season and the three before it, newest first.
+fn recent_seasons(year: u16, quarter: u8) -> [(u16, u8); 4] {
+    let mut season = (year, quarter);
+    std::array::from_fn(|_| {
+        let current = season;
+        season = match season {
+            (y, 1) => (y - 1, 4),
+            (y, q) => (y, q - 1),
+        };
+        current
+    })
+}
+
 /// Fetches live Bangumi calendar, trending subjects, seasonal anime, top-ranked masterpieces,
 /// default genre showcase, and optional subject details through a bounded 3-worker pool.
 #[must_use]
@@ -852,16 +868,16 @@ pub fn fetch_bangumi_hydration(
         Detail(SubjectId),
     }
 
-    let mut queue = VecDeque::from([
-        HydrationTask::Calendar,
-        HydrationTask::Trending,
-        HydrationTask::Season(0, 2026, 4, 20),
-        HydrationTask::Season(1, 2026, 3, 15),
-        HydrationTask::Season(2, 2026, 2, 15),
-        HydrationTask::Season(3, 2026, 1, 15),
-        HydrationTask::TopRanked,
-        HydrationTask::Genre,
-    ]);
+    let mut queue = VecDeque::from([HydrationTask::Calendar, HydrationTask::Trending]);
+    let (year, quarter) = current_year_and_quarter_utc();
+    for (slot, (year, quarter)) in recent_seasons(year, quarter.quarter_num().unwrap_or(1))
+        .into_iter()
+        .enumerate()
+    {
+        let limit = if slot == 0 { 20 } else { 15 };
+        queue.push_back(HydrationTask::Season(slot, year, quarter, limit));
+    }
+    queue.extend([HydrationTask::TopRanked, HydrationTask::Genre]);
     for &id in detail_ids {
         queue.push_back(HydrationTask::Detail(id));
     }
@@ -1099,6 +1115,20 @@ impl LocalLibrarySort {
     }
 }
 
+/// Aired-but-unwatched next episode surfaced in the Home Dashboard's `待看更新` list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingUpdateItem {
+    pub subject_id: SubjectId,
+    pub title: String,
+    /// `None` until the subject's episode list has been loaded.
+    pub episode_id: Option<u64>,
+    pub episode_number: f32,
+    pub episode_title: String,
+    /// Aired episodes not watched yet, including this one.
+    pub backlog: u32,
+    pub status: EpisodeStatus,
+}
+
 /// Resumable episode entry surfaced in the Home Dashboard's `继续观看` row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContinueWatchingItem {
@@ -1319,4 +1349,17 @@ pub(crate) struct RecommendationCache {
     pub(crate) reason: String,
     pub(crate) anchor_tags: Vec<String>,
     pub(crate) ranked_ids: Vec<SubjectId>,
+}
+
+#[cfg(test)]
+mod season_tests {
+    use super::recent_seasons;
+
+    #[test]
+    fn recent_seasons_wrap_across_the_year() {
+        assert_eq!(
+            recent_seasons(2027, 2),
+            [(2027, 2), (2027, 1), (2026, 4), (2026, 3)]
+        );
+    }
 }

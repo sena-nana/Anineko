@@ -13,7 +13,7 @@ use anineko_core::{
     AppSettings, AspectRatioMode, BangumiAccountConfig, BangumiSubject, CollectionStatus,
     DanmakuComment, DownloadId, DownloadTaskSnapshot, EpisodeStatus, FilePriority, LibraryEntry,
     LocalMediaItem, MediaSourceItem, NetworkProxySettings, PlayerSettings, RssSeenEpisodeRecord,
-    RssSubscriptionRule, ScheduleDay, SpeedLimitMode, StorageIntent, StreamingSourceConfig,
+    RssSubscriptionRule, ScheduleDay, StorageIntent, StreamingSourceConfig,
 };
 use anineko_download::{AddDownloadRequest, DownloadManagerSnapshot};
 use anineko_media::{MediaPlaybackHeaders, PlaybackSnapshot, VideoFrameSlot};
@@ -541,13 +541,8 @@ pub trait AppServiceHooks: Send + Sync {
     ) {
     }
 
-    /// Updates global download speed limit mode.
-    fn on_speed_limit_changed(&self, _mode: SpeedLimitMode) {}
-
     /// Updates complete download speed limit mode, manual rates, and scheduled window.
-    fn on_download_speed_settings_changed(&self, settings: &anineko_core::DownloadSettings) {
-        self.on_speed_limit_changed(settings.speed_limit_mode);
-    }
+    fn on_download_speed_settings_changed(&self, _settings: &anineko_core::DownloadSettings) {}
 
     /// Updates runtime download options (sequential mode, auto hardlink, DHT preference).
     fn on_download_runtime_options_changed(

@@ -7,7 +7,7 @@ use anineko_core::{
     DownloadBackendKind, DownloadFileEntry, DownloadId, DownloadState, DownloadTaskSnapshot,
     EpisodeInfo, EpisodeStatus, FilePriority, PieceState, RssRuleAction, RssRuleKind,
     RssSeenEpisodeRecord, RssSubscriptionRule, RssSubscriptionStore, SourceMemoryStore,
-    StorageIntent, StreamingSourceConfig, ThemePreference, format_jellyfin_episode_path,
+    StorageIntent, StreamingSourceConfig, format_jellyfin_episode_path,
 };
 use anineko_download::{AddDownloadRequest, available_disk_space_bytes};
 use anineko_source::RssMatchDecision;
@@ -340,6 +340,12 @@ impl AninekoApp {
             "route:schedule" => self.dispatch(AppAction::Navigate(Route::Schedule)),
             "route:discover" => self.dispatch(AppAction::Navigate(Route::Discover)),
             "route:cache" => self.dispatch(AppAction::Navigate(Route::Cache)),
+            "route:rss" => {
+                self.dispatch(AppAction::Navigate(Route::Cache));
+                self.dispatch(AppAction::SetCacheSection(
+                    CacheViewSection::RssSubscriptions,
+                ));
+            }
             "route:library" => self.dispatch(AppAction::Navigate(Route::Library)),
             "route:settings" => self.dispatch(AppAction::Navigate(Route::Settings)),
             "action:bangumi_account" => self.dispatch(AppAction::OpenBangumiAccountDialog),
@@ -351,13 +357,7 @@ impl AninekoApp {
             }
             "action:pause_all" => self.dispatch(AppAction::PauseAllDownloads),
             "action:resume_all" => self.dispatch(AppAction::ResumeAllDownloads),
-            "action:toggle_theme" => {
-                let next = match self.settings.theme {
-                    ThemePreference::Light => ThemePreference::Dark,
-                    ThemePreference::Dark | ThemePreference::System => ThemePreference::Light,
-                };
-                self.dispatch(AppAction::SetTheme(next));
-            }
+            "action:toggle_theme" => self.dispatch(AppAction::CycleTheme),
             "action:mark_watched" => self.dispatch(AppAction::MarkCurrentEpisodeWatched),
             "action:toggle_page_fullscreen" => self.dispatch(AppAction::TogglePageFullscreen),
             "action:toggle_monitor_fullscreen" => self.dispatch(AppAction::ToggleMonitorFullscreen),

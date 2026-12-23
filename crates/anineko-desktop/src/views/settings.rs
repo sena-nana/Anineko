@@ -24,11 +24,13 @@ use crate::capsule::{
     warning_pill_badge,
 };
 use crate::design::{
-    ADJUSTMENTS_ICON, DOTS_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, GPU_ICON, LINK_ICON, MOON_ICON,
-    PALETTE_ICON, PLAY_ICON, REFRESH_ICON, SERVER_ICON, SETTINGS_ICON, SUN_ICON, TOOL_ICON,
-    TRASH_ICON, USER_ICON, VSR_ICON, primary_button, quiet_badge, secondary_button, styled_text,
+    ADJUSTMENTS_ICON, DOTS_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, GPU_ICON, KEYBOARD_ICON,
+    LINK_ICON, MOON_ICON, PALETTE_ICON, PLAY_ICON, REFRESH_ICON, SERVER_ICON, SETTINGS_ICON,
+    SUN_ICON, TOOL_ICON, TRASH_ICON, USER_ICON, VSR_ICON, primary_button, quiet_badge,
+    secondary_button, styled_text,
 };
-use crate::views::{UiMsg, page_bottom_padding, send_action, titlebar_clearance};
+use crate::views::settings_groups::{bandwidth_group, danmaku_provider_group, shortcut_groups};
+use crate::views::{PickPurpose, UiMsg, page_bottom_padding, send_action, titlebar_clearance};
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     // 1. Appearance & Windows Material Group
@@ -302,8 +304,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             let dir = perm_dir.clone();
             move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
         }),
-        view::widget(secondary_button("更改目录", ControlSize::Small))
-            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickPermanentLibraryDir)),
+        view::widget(secondary_button("更改目录", ControlSize::Small)).on_cx::<Activate>(
+            |_, _, cx| cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::PermanentLibraryDir)),
+        ),
     ));
 
     let cache_dir = app.settings.download.stream_cache_dir.clone();
@@ -317,8 +320,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             let dir = cache_dir.clone();
             move |_, _, cx| cx.dispatch_program_all(UiMsg::OpenLocalPath(dir.clone()))
         }),
-        view::widget(secondary_button("更改目录", ControlSize::Small))
-            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickStreamCacheDir)),
+        view::widget(secondary_button("更改目录", ControlSize::Small)).on_cx::<Activate>(
+            |_, _, cx| cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::StreamCacheDir)),
+        ),
     ));
 
     let quota_gib = app.settings.download.stream_cache_quota_gib;
@@ -634,8 +638,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 send_action(cx, AppAction::InstallLibmpvRuntime);
             }
         }),
-        view::widget(secondary_button("选择 DLL…", ControlSize::Small))
-            .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::PickCustomLibmpvDll)),
+        view::widget(secondary_button("选择 DLL…", ControlSize::Small)).on_cx::<Activate>(
+            |_, _, cx| cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::CustomLibmpvDll)),
+        ),
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::OpenLibmpvRuntimeDir)),
     ));
@@ -1076,7 +1081,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         row.add(
             view::widget(secondary_button("本地 .json", ControlSize::Small).icon(FOLDER_OPEN_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
+                    cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::SourceJsonFile));
                 }),
         );
         row.add(
@@ -1424,10 +1429,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         SettingsSection::General => {
             vec![appearance_group.into_any(), startup_tray_group.into_any()]
         }
-        SettingsSection::Playback => vec![player_group.into_any()],
-        SettingsSection::Download => vec![download_group.into_any(), proxy_group.into_any()],
+        SettingsSection::Playback => {
+            vec![player_group.into_any(), danmaku_provider_group(app)]
+        }
+        SettingsSection::Download => vec![
+            download_group.into_any(),
+            bandwidth_group(app),
+            proxy_group.into_any(),
+        ],
         SettingsSection::Sources => vec![sources_group.into_any()],
         SettingsSection::Account => vec![account_group.into_any()],
+        SettingsSection::Shortcuts => shortcut_groups(),
         SettingsSection::Advanced => vec![advanced_group.into_any()],
     };
 
@@ -1478,6 +1490,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 SettingsSection::Download => DOWNLOAD_ICON,
                 SettingsSection::Sources => SERVER_ICON,
                 SettingsSection::Account => USER_ICON,
+                SettingsSection::Shortcuts => KEYBOARD_ICON,
                 SettingsSection::Advanced => TOOL_ICON,
             };
             let row = SidebarRow::new(sec.label_zh())

@@ -27,7 +27,7 @@ pub use organizer::{
 };
 pub use speed::{
     EffectiveRateLimit, SpeedLimitPreset, SpeedLimiter, current_day_and_hour, evaluate_preset,
-    evaluate_speed_mode, evaluate_speed_settings, is_schedule_active_at, unix_secs_to_day_and_hour,
+    evaluate_speed_mode, evaluate_speed_settings, is_schedule_active_at,
 };
 pub use stream_bridge::{
     ByteRange, DEFAULT_HEADER_PIN_BYTES, DEFAULT_LOOKAHEAD_BYTES, DEFAULT_TRAILER_PIN_BYTES,

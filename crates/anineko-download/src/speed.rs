@@ -4,7 +4,7 @@ use anineko_core::{AirDay, DownloadSettings, SpeedLimitMode, SpeedLimitSchedule}
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// High-level speed limit preset selectable from the UI or download manager.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,25 +188,20 @@ pub fn evaluate_preset(preset: &SpeedLimitPreset, day: AirDay, hour: u8) -> Effe
     }
 }
 
-/// Computes the UTC `(AirDay, hour)` for a given Unix timestamp in seconds.
-#[must_use]
-pub fn unix_secs_to_day_and_hour(unix_secs: u64) -> (AirDay, u8) {
-    let days_since_epoch = unix_secs / 86_400;
-    // 1970-01-01 was Thursday (ISO weekday 4).
-    let iso_weekday = ((days_since_epoch + 3) % 7) as u8 + 1;
-    let day = AirDay::from_iso_weekday(iso_weekday).unwrap_or(AirDay::Monday);
-    let hour = ((unix_secs % 86_400) / 3600) as u8;
-    (day, hour)
-}
-
-/// Returns the current `(AirDay, hour)` using the system clock (UTC).
+/// Returns the current `(AirDay, hour)` in the user's local time zone, which is what the schedule's
+/// hours are expressed in.
 #[must_use]
 pub fn current_day_and_hour() -> (AirDay, u8) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    unix_secs_to_day_and_hour(secs)
+    local_day_and_hour(&chrono::Local::now())
+}
+
+fn local_day_and_hour<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> (AirDay, u8) {
+    use chrono::{Datelike, Timelike};
+    let weekday = now.weekday().number_from_monday() as u8;
+    (
+        AirDay::from_iso_weekday(weekday).unwrap_or(AirDay::Monday),
+        now.hour() as u8,
+    )
 }
 
 #[derive(Debug)]
@@ -485,11 +480,15 @@ mod tests {
     }
 
     #[test]
-    fn unix_epoch_weekday_is_thursday() {
-        assert_eq!(unix_secs_to_day_and_hour(0), (AirDay::Thursday, 0));
+    fn schedule_clock_follows_the_local_offset_not_utc() {
+        use chrono::TimeZone;
+        // 1970-01-01 (Thursday) 20:00 UTC is already Friday 04:00 in UTC+8.
+        let utc = chrono::Utc.timestamp_opt(20 * 3600, 0).unwrap();
+        assert_eq!(local_day_and_hour(&utc), (AirDay::Thursday, 20));
+        let east = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
         assert_eq!(
-            unix_secs_to_day_and_hour(86_400 + 13 * 3600),
-            (AirDay::Friday, 13)
+            local_day_and_hour(&utc.with_timezone(&east)),
+            (AirDay::Friday, 4)
         );
     }
 

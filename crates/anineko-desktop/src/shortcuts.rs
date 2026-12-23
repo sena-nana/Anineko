@@ -1,10 +1,10 @@
 use std::time::Instant;
 
-use anineko_app::{AppAction, PlaybackState, Route, WatchOverlayPanel, WatchViewportMode};
+use anineko_app::{AppAction, PlaybackState, Route, WatchOverlayPanel, WatchViewportMode, keymap};
 use nana_ui::runtime::{DocumentId, FrameworkError};
 use nana_ui::{RoutedInput, RuntimeProgramUpdate};
 use nana_ui_platform::host::WindowCommand;
-use nana_ui_platform::{InputPayload, KeyState, PointerPhase, WindowId};
+use nana_ui_platform::{InputPayload, KeyInput, KeyState, PointerPhase, WindowId};
 
 use crate::shell::{
     AninekoShell, DOUBLE_CLICK_MAX_DISTANCE_PX, DOUBLE_CLICK_MAX_INTERVAL, PIP_DRAG_THRESHOLD_PX,
@@ -22,18 +22,7 @@ impl AninekoShell {
             return Ok(RuntimeProgramUpdate::default());
         }
 
-        let modal_open = self.app.command_palette_open
-            || self.app.new_download_dialog_open
-            || self.app.add_library_dialog_open
-            || self.app.bangumi_dialog_open
-            || self.app.delete_confirm_target.is_some()
-            || self.app.source_dialog_open
-            || self.app.rss_rule_dialog_open
-            || self.app.pending_local_bangumi_merge.is_some()
-            || self.app.home_layout_dialog_open
-            || self.app.local_episodes_drawer_group.is_some()
-            || self.app.bangumi_bind_dialog_group.is_some()
-            || self.app.close_confirm_dialog_open;
+        let modal_open = self.app.blocks_shortcuts();
 
         if matches!(self.app.route, Route::Watch(_))
             && !modal_open
@@ -165,270 +154,103 @@ impl AninekoShell {
         if let InputPayload::Key(key) = &input.event.payload
             && key.state == KeyState::Pressed
         {
-            if key.modifiers.control && key.logical.0.eq_ignore_ascii_case("k") {
-                self.apply_action(AppAction::ToggleCommandPalette)?;
-                return Ok(self.redraw_with_viewport_sync());
-            }
-            if key.logical.0.eq_ignore_ascii_case("escape") {
-                if self.app.command_palette_open {
-                    self.apply_action(AppAction::CloseCommandPalette)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.new_download_dialog_open {
-                    self.apply_action(AppAction::CloseNewDownloadDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.add_library_dialog_open {
-                    self.apply_action(AppAction::CloseAddLibraryDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.bangumi_dialog_open {
-                    self.apply_action(AppAction::CloseBangumiAccountDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.delete_confirm_target.is_some() {
-                    self.apply_action(AppAction::CloseDeleteConfirmDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.source_dialog_open {
-                    self.apply_action(AppAction::CloseSourceDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.rss_rule_dialog_open {
-                    self.apply_action(AppAction::CloseRssRuleDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.pending_local_bangumi_merge.is_some() {
-                    self.apply_action(AppAction::DismissLocalBangumiMerge)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.home_layout_dialog_open {
-                    self.apply_action(AppAction::CloseHomeLayoutDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.local_episodes_drawer_group.is_some() {
-                    self.apply_action(AppAction::CloseLocalEpisodesDrawer)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.close_confirm_dialog_open {
-                    self.apply_action(AppAction::CloseCloseConfirmDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.bangumi_bind_dialog_group.is_some() {
-                    self.apply_action(AppAction::CloseBangumiBindDialog)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if matches!(self.app.route, Route::Watch(_))
-                    && self.app.watch_overlay_panel != WatchOverlayPanel::None
-                {
-                    self.apply_action(AppAction::CloseWatchOverlayPanel)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if self.app.is_special_watch_viewport() {
-                    self.apply_action(AppAction::ExitSpecialViewportMode)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-            }
+            return self.handle_key_press(key, input.disposition.prevent_default, now);
+        }
+        Ok(RuntimeProgramUpdate::default())
+    }
 
-            // Watch page playback & global keyboard shortcuts (disabled while typing or inside modals).
-            let doc_id = DocumentId::new(1).expect("non-zero document id");
-            let text_focused = self.document.context().focused_text_input(doc_id).is_some();
-            let plain_key = !key.modifiers.control
-                && !key.modifiers.alt
-                && !key.modifiers.meta
-                && !key.modifiers.shift;
+    /// Resolves a key press through the shared shortcut table (`anineko_app::keymap`).
+    ///
+    /// `claimed` is whether the focused control already used the key.
+    fn handle_key_press(
+        &mut self,
+        key: &KeyInput,
+        claimed: bool,
+        now: Instant,
+    ) -> Result<RuntimeProgramUpdate, FrameworkError> {
+        let logical: &str = &key.logical.0;
+        if logical == "Escape" {
+            return match self.escape_action() {
+                Some(action) => self.apply_shortcut(action),
+                None => Ok(RuntimeProgramUpdate::default()),
+            };
+        }
 
-            if !modal_open && !text_focused {
-                let logical: &str = &key.logical.0;
-                if key.modifiers.alt && !key.modifiers.control && !key.modifiers.meta {
-                    let nav_action = match logical {
-                        "1" => Some(AppAction::Navigate(Route::Tracking)),
-                        "2" => Some(AppAction::Navigate(Route::Discover)),
-                        "3" => Some(AppAction::Navigate(Route::Library)),
-                        "4" => Some(AppAction::Navigate(Route::Cache)),
-                        "5" => Some(AppAction::Navigate(Route::Settings)),
-                        "ArrowLeft" => Some(AppAction::GoBack),
-                        "ArrowRight" => Some(AppAction::GoForward),
-                        _ => None,
-                    };
-                    if let Some(action) = nav_action {
-                        self.apply_action(action)?;
-                        return Ok(self.redraw_with_viewport_sync());
-                    }
-                }
-                if key.modifiers.control && !key.modifiers.alt && !key.modifiers.meta {
-                    let global_action = if logical == "," {
-                        Some(AppAction::Navigate(Route::Settings))
-                    } else if logical.eq_ignore_ascii_case("n") {
-                        Some(AppAction::OpenNewDownloadDialog(None))
-                    } else if logical.eq_ignore_ascii_case("t") {
-                        Some(AppAction::CycleTheme)
-                    } else {
-                        None
-                    };
-                    if let Some(action) = global_action {
-                        self.apply_action(action)?;
-                        return Ok(self.redraw_with_viewport_sync());
-                    }
-                }
-            }
-
-            if matches!(self.app.route, Route::Cache)
-                && !modal_open
-                && !text_focused
-                && plain_key
-                && key.logical.0.eq_ignore_ascii_case("delete")
-                && let Some(selected_id) = self.app.selected_download_id.clone()
-            {
-                self.apply_action(AppAction::OpenDeleteDownloadDialog(selected_id))?;
-                return Ok(self.redraw_with_viewport_sync());
-            }
-
-            if matches!(self.app.route, Route::Watch(_))
-                && !modal_open
-                && !text_focused
-                && key.modifiers.shift
-                && !key.modifiers.control
-                && !key.modifiers.alt
-                && !key.modifiers.meta
-            {
-                let logical: &str = &key.logical.0;
-                if logical.eq_ignore_ascii_case("n") {
-                    self.apply_action(AppAction::PlayPreviousEpisode)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("s") {
-                    self.apply_action(AppAction::TakeScreenshot)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-            }
-
-            if matches!(self.app.route, Route::Watch(_))
-                && !modal_open
-                && !text_focused
-                && plain_key
-            {
-                let logical: &str = &key.logical.0;
-                if logical.eq_ignore_ascii_case("n") {
-                    self.apply_action(AppAction::PlayNextEpisode)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("f") {
-                    self.apply_action(AppAction::ToggleMonitorFullscreen)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("t") || logical.eq_ignore_ascii_case("w") {
-                    self.apply_action(AppAction::TogglePageFullscreen)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("p") {
-                    self.apply_action(AppAction::TogglePip)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("m") {
-                    self.apply_action(AppAction::ToggleMute)?;
-                    if self.app.is_special_watch_viewport() {
+        if !key.modifiers.meta {
+            let modifiers = keymap::Modifiers {
+                ctrl: key.modifiers.control,
+                alt: key.modifiers.alt,
+                shift: key.modifiers.shift,
+            };
+            let shortcut = keymap::resolve(self.app.route, modifiers, logical);
+            let action = shortcut.and_then(|row| match row.action {
+                Some(make) => Some(make()),
+                None if logical.eq_ignore_ascii_case("delete") => self
+                    .app
+                    .selected_download_id
+                    .clone()
+                    .map(AppAction::OpenDeleteDownloadDialog),
+                None => None,
+            });
+            if let (Some(row), Some(action)) = (shortcut, action) {
+                let doc_id = DocumentId::new(1).expect("non-zero document id");
+                let typing = self.document.context().focused_text_input(doc_id).is_some();
+                // Search toggles from anywhere; everything else stays inert while typing or in a modal.
+                let allowed = matches!(action, AppAction::ToggleCommandPalette)
+                    || (!self.app.blocks_shortcuts() && !typing);
+                if allowed && !(row.yields_to_focus && claimed) {
+                    let shows_controls = row.yields_to_focus || action == AppAction::ToggleMute;
+                    let update = self.apply_shortcut(action)?;
+                    if shows_controls && self.app.is_special_watch_viewport() {
                         self.reveal_watch_overlay(now);
-                        let _ = self.sync_watch_playback_in_place();
-                        let _ = self.document.context_mut().flush_reactive();
+                        self.sync_watch_playback_in_place()?;
+                        self.document.context_mut().flush_reactive()?;
                     }
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical == "[" {
-                    self.apply_action(AppAction::CyclePlaybackSpeed(-1))?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical == "]" {
-                    self.apply_action(AppAction::CyclePlaybackSpeed(1))?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical == "Backspace" {
-                    self.apply_action(AppAction::SetPlaybackSpeed(1.0))?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("s") {
-                    self.apply_action(AppAction::CycleSubtitleTrack)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("a") {
-                    self.apply_action(AppAction::CycleAudioTrack)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("d") {
-                    self.apply_action(AppAction::ToggleDanmaku)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if logical.eq_ignore_ascii_case("k") {
-                    self.apply_action(AppAction::SkipOpEd)?;
-                    return Ok(self.redraw_with_viewport_sync());
-                }
-                if !input.disposition.prevent_default {
-                    if logical == " " || logical.eq_ignore_ascii_case("space") {
-                        self.apply_action(AppAction::TogglePlayback)?;
-                        if self.app.is_special_watch_viewport() {
-                            self.reveal_watch_overlay(now);
-                            let _ = self.sync_watch_playback_in_place();
-                            let _ = self.document.context_mut().flush_reactive();
-                        }
-                        return Ok(self.redraw_with_viewport_sync());
-                    }
-                    if logical == "ArrowLeft" {
-                        self.apply_action(AppAction::SeekRelative(-5.0))?;
-                        if self.app.is_special_watch_viewport() {
-                            self.reveal_watch_overlay(now);
-                            let _ = self.sync_watch_playback_in_place();
-                            let _ = self.document.context_mut().flush_reactive();
-                        }
-                        return Ok(self.redraw_with_viewport_sync());
-                    }
-                    if logical == "ArrowRight" {
-                        self.apply_action(AppAction::SeekRelative(5.0))?;
-                        if self.app.is_special_watch_viewport() {
-                            self.reveal_watch_overlay(now);
-                            let _ = self.sync_watch_playback_in_place();
-                            let _ = self.document.context_mut().flush_reactive();
-                        }
-                        return Ok(self.redraw_with_viewport_sync());
-                    }
-                    if logical == "ArrowUp" {
-                        self.apply_action(AppAction::AdjustVolume(0.05))?;
-                        if self.app.is_special_watch_viewport() {
-                            self.reveal_watch_overlay(now);
-                            let _ = self.sync_watch_playback_in_place();
-                            let _ = self.document.context_mut().flush_reactive();
-                        }
-                        return Ok(self.redraw_with_viewport_sync());
-                    }
-                    if logical == "ArrowDown" {
-                        self.apply_action(AppAction::AdjustVolume(-0.05))?;
-                        if self.app.is_special_watch_viewport() {
-                            self.reveal_watch_overlay(now);
-                            let _ = self.sync_watch_playback_in_place();
-                            let _ = self.document.context_mut().flush_reactive();
-                        }
-                        return Ok(self.redraw_with_viewport_sync());
-                    }
-                }
-            }
-
-            // Fallback media key handling when Windows SMTC is unavailable (prevents double-toggle).
-            if self.smtc.is_none() {
-                let logical: &str = &key.logical.0;
-                let media_action = match logical {
-                    "MediaPlayPause" => Some(AppAction::TogglePlayback),
-                    "MediaPlay" => Some(AppAction::SetPlaybackPlaying(true)),
-                    "MediaPause" => Some(AppAction::SetPlaybackPlaying(false)),
-                    "MediaStop" => Some(AppAction::StopPlayback),
-                    "MediaTrackNext" => Some(AppAction::PlayNextEpisode),
-                    "MediaTrackPrevious" => Some(AppAction::PlayPreviousEpisode),
-                    _ => None,
-                };
-                if let Some(action) = media_action {
-                    self.apply_action(action)?;
-                    return Ok(self.redraw_with_viewport_sync());
+                    return Ok(update);
                 }
             }
         }
+
+        // Media keys arrive here only when Windows SMTC is unavailable (prevents double-toggle).
+        if self.smtc.is_none() {
+            let action = match logical {
+                "MediaPlayPause" => Some(AppAction::TogglePlayback),
+                "MediaPlay" => Some(AppAction::SetPlaybackPlaying(true)),
+                "MediaPause" => Some(AppAction::SetPlaybackPlaying(false)),
+                "MediaStop" => Some(AppAction::StopPlayback),
+                "MediaTrackNext" => Some(AppAction::PlayNextEpisode),
+                "MediaTrackPrevious" => Some(AppAction::PlayPreviousEpisode),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return self.apply_shortcut(action);
+            }
+        }
         Ok(RuntimeProgramUpdate::default())
+    }
+
+    /// What Esc dismisses next, topmost surface first.
+    fn escape_action(&self) -> Option<AppAction> {
+        let app = &self.app;
+        if app.command_palette_open {
+            Some(AppAction::CloseCommandPalette)
+        } else if let Some(modal) = app.active_modal() {
+            Some(modal.close_action())
+        } else if matches!(app.route, Route::Watch(_))
+            && app.watch_overlay_panel != WatchOverlayPanel::None
+        {
+            Some(AppAction::CloseWatchOverlayPanel)
+        } else {
+            app.is_special_watch_viewport()
+                .then_some(AppAction::ExitSpecialViewportMode)
+        }
+    }
+
+    fn apply_shortcut(
+        &mut self,
+        action: AppAction,
+    ) -> Result<RuntimeProgramUpdate, FrameworkError> {
+        self.apply_action(action)?;
+        Ok(self.redraw_with_viewport_sync())
     }
 }

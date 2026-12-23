@@ -1205,8 +1205,8 @@ mod tests {
         let empty_slot = anineko_app::VideoFrameSlot::new();
         assert!(!store.has_new_video_frame(&empty_slot));
 
-        let temp_root = std::env::temp_dir()
-            .join(format!("anineko-textures-test-{}", std::process::id()));
+        let temp_root =
+            std::env::temp_dir().join(format!("anineko-textures-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_root);
         let paths = anineko_core::AppPaths::from_root(temp_root.clone());
         let _ = paths.ensure_dirs();

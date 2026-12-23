@@ -5,7 +5,7 @@ use anineko_app::{AninekoApp, AppAction, is_synthetic_local_subject_id};
 use nana_ui::runtime::view::{self, IntoView, empty_state, footer_bar, signal};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, TextChanged, TextInput, WhiteSpaceSpec,
+    SemanticColorRole, Stack, TextInput, TextSubmitted, WhiteSpaceSpec,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
@@ -38,7 +38,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
     .children((
         view::widget(search_input)
             .model(query_sig)
-            .on_cx::<TextChanged>(|_, ev, cx| {
+            .on_cx::<TextSubmitted>(|_, ev, cx| {
                 send_action(cx, AppAction::SetBangumiBindQuery(ev.value.to_string()));
             }),
         view::widget(primary_button("检索", ControlSize::Small).icon(SEARCH_ICON))

@@ -3,31 +3,18 @@ use crate::design::{
     FOLDER_OPEN_ICON, LINK_ICON, body_text, muted_text, primary_button, secondary_button,
     styled_text,
 };
-use crate::views::{UiMsg, send_action};
+use crate::dialogs::forms::{SOURCE_KINDS, SourceForm, source_kind_spec};
+use crate::views::{PickPurpose, UiMsg, send_action};
 use anineko_app::{AninekoApp, AppAction, SourceDialogTab};
-use anineko_core::{StreamingSourceConfig, StreamingSourceKind};
-use nana_ui::runtime::view::{self, IntoView, Signal, footer_bar, signal, text_input};
+use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, RadiusTier, SelectChanged,
     SemanticColorRole, Stack, TextChanged, TextInput,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
-use std::sync::Arc;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_source_dialog_body(
-    app: &AninekoApp,
-    sub_name_sig: Signal<String>,
-    sub_url_sig: Signal<String>,
-    url_err_sig: Signal<bool>,
-    json_sig: Signal<String>,
-    custom_kind_sig: Signal<Option<Arc<str>>>,
-    custom_name_sig: Signal<String>,
-    custom_url_sig: Signal<String>,
-    custom_key_sig: Signal<String>,
-    custom_user_sig: Signal<String>,
-    custom_root_sig: Signal<String>,
-) -> view::AnyView {
+pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> view::AnyView {
+    let url_error = form.url_error;
     let tabs = capsule_tab_bar_fill(
         SourceDialogTab::all()
             .into_iter()
@@ -66,10 +53,10 @@ pub(crate) fn build_source_dialog_body(
 
             let sub_url_input = text_input()
                 .placeholder("https://raw.githubusercontent.com/.../sources.json")
-                .model(sub_url_sig)
+                .model(form.sub_url)
                 .on_cx::<TextChanged>(move |_, ev, _| {
                     if !ev.value.trim().is_empty() {
-                        url_err_sig.set(false);
+                        url_error.set(false);
                     }
                 });
             let sub_url_err_hint = view::widget(styled_text(
@@ -79,7 +66,7 @@ pub(crate) fn build_source_dialog_body(
                 Some(SemanticColorRole::Danger),
                 Some(1),
             ))
-            .visible(url_err_sig);
+            .visible(url_error);
 
             view::widget(
                 Stack::column(0.0)
@@ -93,7 +80,7 @@ pub(crate) fn build_source_dialog_body(
                 view::widget(muted_text("订阅名称（可选）：")),
                 text_input()
                     .placeholder("例如：自建在线源订阅")
-                    .model(sub_name_sig),
+                    .model(form.sub_name),
                 view::widget(muted_text("订阅 JSON URL（必填）：")),
                 sub_url_input,
                 sub_url_err_hint,
@@ -106,7 +93,7 @@ pub(crate) fn build_source_dialog_body(
                     .icon(FOLDER_OPEN_ICON),
             )
             .on_cx::<Activate>(|_, _, cx| {
-                cx.dispatch_program_all(UiMsg::PickSourceJsonFile);
+                cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::SourceJsonFile));
             });
 
             view::widget(
@@ -123,23 +110,17 @@ pub(crate) fn build_source_dialog_body(
                 file_btn,
                 text_input()
                     .placeholder(r#"{"schemaVersion":2,"mediaSources":[...]}"#)
-                    .model(json_sig),
+                    .model(form.json),
             ))
             .into_any()
         }
         SourceDialogTab::CustomServer => {
-            let init_kind = custom_kind_sig
-                .get()
-                .unwrap_or_else(|| Arc::<str>::from("jellyfin"));
-            let show_key_sig = signal(matches!(
-                init_kind.as_ref(),
-                "jellyfin" | "emby" | "webdav" | "alist" | "custom_api"
-            ));
-            let show_user_sig =
-                signal(matches!(init_kind.as_ref(), "jellyfin" | "emby" | "webdav"));
-            let show_root_sig = signal(matches!(init_kind.as_ref(), "webdav" | "alist"));
+            let fields = form.kind_spec().fields;
+            let show_key_sig = signal(fields.key);
+            let show_user_sig = signal(fields.user);
+            let show_root_sig = signal(fields.root);
             let url_warning_sig = signal({
-                let u = custom_url_sig.get();
+                let u = form.url.get();
                 let t = u.trim();
                 !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://")
             });
@@ -147,39 +128,29 @@ pub(crate) fn build_source_dialog_body(
             let kind_select = nana_ui::runtime::view::select()
                 .label("数据源协议类型")
                 .fit_options(true)
-                .options(vec![
-                    nana_ui::runtime::SelectOption::new("jellyfin", "Jellyfin 媒体库"),
-                    nana_ui::runtime::SelectOption::new("emby", "Emby 媒体库"),
-                    nana_ui::runtime::SelectOption::new("webdav", "WebDAV 网盘"),
-                    nana_ui::runtime::SelectOption::new("alist", "Alist 挂载网盘"),
-                    nana_ui::runtime::SelectOption::new("custom_api", "自定义 HTTP 接口"),
-                    nana_ui::runtime::SelectOption::new("rss", "通用 RSS / Atom 订阅"),
-                    nana_ui::runtime::SelectOption::new("mikan", "Mikan 镜像站"),
-                    nana_ui::runtime::SelectOption::new("dmhy", "DMHY 镜像站"),
-                    nana_ui::runtime::SelectOption::new("animes_garden", "Animes.Garden 镜像源"),
-                    nana_ui::runtime::SelectOption::new("acg_rip", "ACG.RIP BT 源"),
-                    nana_ui::runtime::SelectOption::new("nyaa", "Nyaa BT 源"),
-                    nana_ui::runtime::SelectOption::new("bangumi_moe", "萌番组 Bangumi.moe"),
-                    nana_ui::runtime::SelectOption::new("kisssub", "爱恋 / 漫猫 RSS 源"),
-                ])
-                .model(custom_kind_sig)
+                .options(
+                    SOURCE_KINDS
+                        .iter()
+                        .map(|spec| {
+                            nana_ui::runtime::SelectOption::new(spec.code, spec.option_label)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .model(form.kind)
                 .on_cx::<SelectChanged>(move |_, ev, _| {
-                    let k = ev.value.as_ref();
-                    show_key_sig.set(matches!(
-                        k,
-                        "jellyfin" | "emby" | "webdav" | "alist" | "custom_api"
-                    ));
-                    show_user_sig.set(matches!(k, "jellyfin" | "emby" | "webdav"));
-                    show_root_sig.set(matches!(k, "webdav" | "alist"));
+                    let fields = source_kind_spec(ev.value.as_ref()).fields;
+                    show_key_sig.set(fields.key);
+                    show_user_sig.set(fields.user);
+                    show_root_sig.set(fields.root);
                 });
 
             let url_input = text_input()
                 .placeholder("https://nas.example:8096 或 https://api.example/search?q={keyword}&ep={episode}")
-                .model(custom_url_sig)
+                .model(form.url)
                 .on_cx::<TextChanged>(move |_, ev, _| {
                     let t = ev.value.trim();
                     if !t.is_empty() {
-                        url_err_sig.set(false);
+                        url_error.set(false);
                     }
                     url_warning_sig.set(
                         !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://"),
@@ -193,16 +164,15 @@ pub(crate) fn build_source_dialog_body(
                 Some(SemanticColorRole::Danger),
                 Some(1),
             ))
-            .visible(url_err_sig);
+            .visible(url_error);
 
-            let mut url_warn_text = styled_text(
+            let url_warn_text = styled_text(
                 "地址应以 http:// 或 https:// 开头",
                 TypeRole::Meta,
                 TextWeight::Semibold,
                 Some(SemanticColorRole::Warning),
                 Some(1),
             );
-            let _ = &mut url_warn_text;
 
             let key_section = view::widget(
                 Stack::column(0.0)
@@ -217,7 +187,7 @@ pub(crate) fn build_source_dialog_body(
                         .secure(true)
                         .placeholder("Jellyfin/Emby API Key、Alist Token 或 WebDAV 密码"),
                 )
-                .model(custom_key_sig),
+                .model(form.key),
             ))
             .visible(show_key_sig);
 
@@ -233,7 +203,7 @@ pub(crate) fn build_source_dialog_body(
                 )),
                 text_input()
                     .placeholder("WebDAV 用户名 / Jellyfin UserId")
-                    .model(custom_user_sig),
+                    .model(form.user),
             ))
             .visible(show_user_sig);
 
@@ -245,7 +215,7 @@ pub(crate) fn build_source_dialog_body(
             )
             .children((
                 view::widget(muted_text("根目录路径（WebDAV / Alist 可选，默认 /）：")),
-                text_input().placeholder("/Anime").model(custom_root_sig),
+                text_input().placeholder("/Anime").model(form.root),
             ))
             .visible(show_root_sig);
 
@@ -267,7 +237,7 @@ pub(crate) fn build_source_dialog_body(
                 col.add(
                     text_input()
                         .placeholder("例如：我的 Jellyfin / 自建 Alist / 镜像源")
-                        .model(custom_name_sig),
+                        .model(form.name),
                 );
                 col.add(view::widget(muted_text(
                     "服务地址 / 接口模板 URL（支持 {keyword} / {episode}）：",
@@ -284,20 +254,7 @@ pub(crate) fn build_source_dialog_body(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_source_dialog_footer(
-    app: &AninekoApp,
-    sub_name_sig: Signal<String>,
-    sub_url_sig: Signal<String>,
-    url_err_sig: Signal<bool>,
-    json_sig: Signal<String>,
-    custom_kind_sig: Signal<Option<Arc<str>>>,
-    custom_name_sig: Signal<String>,
-    custom_url_sig: Signal<String>,
-    custom_key_sig: Signal<String>,
-    custom_user_sig: Signal<String>,
-    custom_root_sig: Signal<String>,
-) -> view::AnyView {
+pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> view::AnyView {
     let cancel_btn =
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, AppAction::CloseSourceDialog);
@@ -307,20 +264,20 @@ pub(crate) fn build_source_dialog_footer(
         SourceDialogTab::AnimekoSubscription => {
             view::widget(primary_button("拉取并导入订阅", ControlSize::Small).icon(LINK_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
-                let name = sub_name_sig.get();
-                let url = sub_url_sig.get();
+                let name = form.sub_name.get();
+                let url = form.sub_url.get();
                 if url.trim().is_empty() {
-                    url_err_sig.set(true);
+                    form.url_error.set(true);
                     return;
                 }
-                url_err_sig.set(false);
+                form.url_error.set(false);
                 send_action(cx, AppAction::AddSourceSubscription { name, url });
             })
         }
         SourceDialogTab::RuleJson => {
             view::widget(primary_button("解析并导入规则", ControlSize::Small)).on_cx::<Activate>(
                 move |_, _, cx| {
-                    let raw = json_sig.get();
+                    let raw = form.json.get();
                     send_action(cx, AppAction::ImportSourcesFromJson(raw));
                 },
             )
@@ -333,160 +290,9 @@ pub(crate) fn build_source_dialog_footer(
             };
             view::widget(primary_button(save_label, ControlSize::Small)).on_cx::<Activate>(
                 move |_, _, cx| {
-                    let kind_code = custom_kind_sig
-                        .get()
-                        .unwrap_or_else(|| Arc::<str>::from("jellyfin"));
-                    let raw_url = custom_url_sig.get().trim().to_owned();
-                    if raw_url.is_empty() {
-                        url_err_sig.set(true);
-                        return;
+                    if let Some(source) = form.build() {
+                        send_action(cx, AppAction::UpsertStreamingSource(source));
                     }
-                    url_err_sig.set(false);
-                    let raw_name = custom_name_sig.get().trim().to_owned();
-                    let key_val = {
-                        let k = custom_key_sig.get();
-                        let t = k.trim().to_owned();
-                        (!t.is_empty()).then_some(t)
-                    };
-                    let user_val = {
-                        let u = custom_user_sig.get();
-                        let t = u.trim().to_owned();
-                        (!t.is_empty()).then_some(t)
-                    };
-                    let root_val = {
-                        let r = custom_root_sig.get();
-                        let t = r.trim().to_owned();
-                        if t.is_empty() { "/".into() } else { t }
-                    };
-
-                    let (default_name, tier, kind) = match kind_code.as_ref() {
-                        "emby" => (
-                            "Emby 媒体库",
-                            0,
-                            StreamingSourceKind::Emby {
-                                server_url: raw_url.clone(),
-                                api_key: key_val.unwrap_or_default(),
-                                user_id: user_val,
-                            },
-                        ),
-                        "webdav" => (
-                            "WebDAV 网盘",
-                            0,
-                            StreamingSourceKind::WebDav {
-                                base_url: raw_url.clone(),
-                                username: user_val,
-                                password: key_val,
-                                root_path: root_val,
-                            },
-                        ),
-                        "alist" => (
-                            "Alist 网盘",
-                            0,
-                            StreamingSourceKind::Alist {
-                                server_url: raw_url.clone(),
-                                token: key_val,
-                                root_path: root_val,
-                            },
-                        ),
-                        "custom_api" => (
-                            "自定义 HTTP API",
-                            1,
-                            StreamingSourceKind::CustomHttpApi {
-                                endpoint_url: raw_url.clone(),
-                                api_key: key_val,
-                                headers: Vec::new(),
-                            },
-                        ),
-                        "rss" => (
-                            "自定义 RSS 源",
-                            2,
-                            StreamingSourceKind::GenericRss {
-                                feed_url: raw_url.clone(),
-                            },
-                        ),
-                        "mikan" => (
-                            "Mikan 镜像站",
-                            2,
-                            StreamingSourceKind::Mikan {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "dmhy" => (
-                            "DMHY 镜像站",
-                            2,
-                            StreamingSourceKind::Dmhy {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "animes_garden" => (
-                            "Animes.Garden 镜像 API",
-                            2,
-                            StreamingSourceKind::AnimesGarden {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "acg_rip" => (
-                            "ACG.RIP",
-                            2,
-                            StreamingSourceKind::AcgRip {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "nyaa" => (
-                            "Nyaa",
-                            2,
-                            StreamingSourceKind::Nyaa {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "bangumi_moe" => (
-                            "萌番组 (Bangumi.moe)",
-                            2,
-                            StreamingSourceKind::BangumiMoe {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        "kisssub" => (
-                            "爱恋/漫猫 RSS",
-                            2,
-                            StreamingSourceKind::Kisssub {
-                                base_url: raw_url.clone(),
-                            },
-                        ),
-                        _ => (
-                            "Jellyfin 媒体库",
-                            0,
-                            StreamingSourceKind::Jellyfin {
-                                server_url: raw_url.clone(),
-                                api_key: key_val.unwrap_or_default(),
-                                user_id: user_val,
-                            },
-                        ),
-                    };
-
-                    let final_name = if raw_name.is_empty() {
-                        default_name.to_owned()
-                    } else {
-                        raw_name
-                    };
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    let id = format!("custom-{kind_code}-{ts}");
-
-                    send_action(
-                        cx,
-                        AppAction::UpsertStreamingSource(StreamingSourceConfig {
-                            id,
-                            name: final_name,
-                            enabled: true,
-                            tier,
-                            tags: Vec::new(),
-                            subscription_url: None,
-                            kind,
-                        }),
-                    );
                 },
             )
         }

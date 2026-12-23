@@ -341,10 +341,7 @@ fn build_discover_spotlight_hero(
         rank_meta,
         340.0,
         vec![detail_cta.into_any(), play_cta.into_any()],
-        None,
         footer,
-        true,
-        false,
     ))
 }
 
