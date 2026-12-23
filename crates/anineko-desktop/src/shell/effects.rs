@@ -2,7 +2,10 @@
 //!
 //! Kept free of shell state so the rules are unit-testable; `apply_action` only executes them.
 
-use anineko_app::{AppAction, Route};
+use anineko_app::{
+    AccountAction, AppAction, DanmakuAction, DiscoverAction, DownloadAction, LibraryAction,
+    PlaybackAction, Route, RssAction, SettingsAction, ShellAction, SourceAction, TrackingAction,
+};
 
 use super::CachedPageKey;
 
@@ -52,16 +55,20 @@ impl ActionEffects {
             refresh,
             clears_bangumi_secrets: matches!(
                 action,
-                AppAction::SubmitBangumiTokenLogin
-                    | AppAction::StartBangumiOAuthLogin
-                    | AppAction::CancelBangumiOAuthLogin
-                    | AppAction::DisconnectBangumi
+                AppAction::Account(AccountAction::SubmitBangumiTokenLogin)
+                    | AppAction::Account(AccountAction::StartBangumiOAuthLogin)
+                    | AppAction::Account(AccountAction::CancelBangumiOAuthLogin)
+                    | AppAction::Account(AccountAction::DisconnectBangumi)
             ),
             syncs_autostart: matches!(
                 action,
-                AppAction::SetAutoStart(_) | AppAction::SetStartMinimized(_)
+                AppAction::Settings(SettingsAction::SetAutoStart(_))
+                    | AppAction::Settings(SettingsAction::SetStartMinimized(_))
             ),
-            retries_failed_covers: matches!(action, AppAction::SyncBangumiCollections),
+            retries_failed_covers: matches!(
+                action,
+                AppAction::Account(AccountAction::SyncBangumiCollections)
+            ),
         }
     }
 }
@@ -69,101 +76,103 @@ impl ActionEffects {
 fn is_text_field_edit(action: &AppAction) -> bool {
     matches!(
         action,
-        AppAction::SetProxyHost(_)
-            | AppAction::SetProxyPort(_)
-            | AppAction::SetProxyUsername(_)
-            | AppAction::SetProxyPassword(_)
-            | AppAction::SetWatchSourceSearchQuery(_)
-            | AppAction::SetPreferredFansubGroups(_)
-            | AppAction::SetPreferredSubtitleLangs(_)
-            | AppAction::SetDanmakuApiBaseUrl(_)
-            | AppAction::SetDanmakuAppId(_)
-            | AppAction::SetDanmakuAppSecret(_)
-            | AppAction::SetBangumiTokenInput(_)
-            | AppAction::SetBangumiOAuthClientId(_)
-            | AppAction::SetBangumiOAuthClientSecret(_)
+        AppAction::Settings(SettingsAction::SetProxyHost(_))
+            | AppAction::Settings(SettingsAction::SetProxyPort(_))
+            | AppAction::Settings(SettingsAction::SetProxyUsername(_))
+            | AppAction::Settings(SettingsAction::SetProxyPassword(_))
+            | AppAction::Source(SourceAction::SetWatchSourceSearchQuery(_))
+            | AppAction::Source(SourceAction::SetPreferredFansubGroups(_))
+            | AppAction::Source(SourceAction::SetPreferredSubtitleLangs(_))
+            | AppAction::Danmaku(DanmakuAction::SetDanmakuApiBaseUrl(_))
+            | AppAction::Danmaku(DanmakuAction::SetDanmakuAppId(_))
+            | AppAction::Danmaku(DanmakuAction::SetDanmakuAppSecret(_))
+            | AppAction::Account(AccountAction::SetBangumiTokenInput(_))
+            | AppAction::Account(AccountAction::SetBangumiOAuthClientId(_))
+            | AppAction::Account(AccountAction::SetBangumiOAuthClientSecret(_))
     )
 }
 
 fn is_overlay_only(action: &AppAction) -> bool {
     matches!(
         action,
-        AppAction::ToggleCommandPalette
-            | AppAction::CloseCommandPalette
-            | AppAction::SetCommandQuery(_)
-            | AppAction::OpenNewDownloadDialog(_)
-            | AppAction::CloseNewDownloadDialog
-            | AppAction::OpenAddLibraryDialog
-            | AppAction::CloseAddLibraryDialog
-            | AppAction::OpenBangumiAccountDialog
-            | AppAction::CloseBangumiAccountDialog
-            | AppAction::SetBangumiAuthMethod(_)
-            | AppAction::OpenDeleteDownloadDialog(_)
-            | AppAction::OpenDeleteLibraryEntryDialog(_)
-            | AppAction::OpenDeleteUserLibraryDirDialog(_)
-            | AppAction::OpenDeleteRssRuleDialog(_)
-            | AppAction::OpenDeleteStreamingSourceDialog(_)
-            | AppAction::OpenDeleteSourceSubscriptionDialog(_)
-            | AppAction::SetDeleteConfirmRemoveFiles(_)
-            | AppAction::CloseDeleteConfirmDialog
-            | AppAction::OpenSourceDialog(_)
-            | AppAction::EditStreamingSource(_)
-            | AppAction::CloseSourceDialog
-            | AppAction::SetSourceDialogTab(_)
-            | AppAction::OpenRssRuleDialog(_)
-            | AppAction::CloseRssRuleDialog
-            | AppAction::OpenHomeLayoutDialog
-            | AppAction::CloseHomeLayoutDialog
-            | AppAction::OpenLocalEpisodesDrawer(_)
-            | AppAction::CloseLocalEpisodesDrawer
-            | AppAction::OpenBangumiBindDialog { .. }
-            | AppAction::CloseBangumiBindDialog
-            | AppAction::SetBangumiBindQuery(_)
-            | AppAction::DismissLocalBangumiMerge
-            | AppAction::OpenCloseConfirmDialog
-            | AppAction::CloseCloseConfirmDialog
-            | AppAction::ConfirmMinimizeToTray { .. }
-            | AppAction::ConfirmExitApp { .. }
-            | AppAction::DismissToast(_)
+        AppAction::Shell(ShellAction::ToggleCommandPalette)
+            | AppAction::Shell(ShellAction::CloseCommandPalette)
+            | AppAction::Shell(ShellAction::SetCommandQuery(_))
+            | AppAction::Download(DownloadAction::OpenNewDownloadDialog(_))
+            | AppAction::Download(DownloadAction::CloseNewDownloadDialog)
+            | AppAction::Library(LibraryAction::OpenAddLibraryDialog)
+            | AppAction::Library(LibraryAction::CloseAddLibraryDialog)
+            | AppAction::Account(AccountAction::OpenBangumiAccountDialog)
+            | AppAction::Account(AccountAction::CloseBangumiAccountDialog)
+            | AppAction::Account(AccountAction::SetBangumiAuthMethod(_))
+            | AppAction::Download(DownloadAction::OpenDeleteDownloadDialog(_))
+            | AppAction::Download(DownloadAction::OpenDeleteLibraryEntryDialog(_))
+            | AppAction::Download(DownloadAction::OpenDeleteUserLibraryDirDialog(_))
+            | AppAction::Download(DownloadAction::OpenDeleteRssRuleDialog(_))
+            | AppAction::Download(DownloadAction::OpenDeleteStreamingSourceDialog(_))
+            | AppAction::Download(DownloadAction::OpenDeleteSourceSubscriptionDialog(_))
+            | AppAction::Download(DownloadAction::SetDeleteConfirmRemoveFiles(_))
+            | AppAction::Download(DownloadAction::CloseDeleteConfirmDialog)
+            | AppAction::Source(SourceAction::OpenSourceDialog(_))
+            | AppAction::Source(SourceAction::EditStreamingSource(_))
+            | AppAction::Source(SourceAction::CloseSourceDialog)
+            | AppAction::Source(SourceAction::SetSourceDialogTab(_))
+            | AppAction::Rss(RssAction::OpenRssRuleDialog(_))
+            | AppAction::Rss(RssAction::CloseRssRuleDialog)
+            | AppAction::Shell(ShellAction::OpenHomeLayoutDialog)
+            | AppAction::Shell(ShellAction::CloseHomeLayoutDialog)
+            | AppAction::Library(LibraryAction::OpenLocalEpisodesDrawer(_))
+            | AppAction::Library(LibraryAction::CloseLocalEpisodesDrawer)
+            | AppAction::Library(LibraryAction::OpenBangumiBindDialog { .. })
+            | AppAction::Library(LibraryAction::CloseBangumiBindDialog)
+            | AppAction::Library(LibraryAction::SetBangumiBindQuery(_))
+            | AppAction::Tracking(TrackingAction::DismissLocalBangumiMerge)
+            | AppAction::Shell(ShellAction::OpenCloseConfirmDialog)
+            | AppAction::Shell(ShellAction::CloseCloseConfirmDialog)
+            | AppAction::Shell(ShellAction::ConfirmMinimizeToTray { .. })
+            | AppAction::Shell(ShellAction::ConfirmExitApp { .. })
+            | AppAction::Shell(ShellAction::DismissToast(_))
     )
 }
 
 fn watch_update(action: &AppAction) -> Option<WatchUpdate> {
     match action {
-        AppAction::SetWatchStageHovered(hovered) => Some(WatchUpdate::Hover(*hovered)),
-        AppAction::ToggleWatchOverlayPanel(_)
-        | AppAction::CloseWatchOverlayPanel
-        | AppAction::ToggleWatchSourceFilters
-        | AppAction::SetWatchSourceProtocolFilter(_)
-        | AppAction::SetWatchSourceResolutionFilter(_)
-        | AppAction::SetWatchSourceSubtitleFilter(_)
-        | AppAction::SetWatchSourceFansubFilter(_)
-        | AppAction::ClearWatchSourceFilters
-        | AppAction::TriggerWatchSourceCustomSearch
-        | AppAction::SaveWatchSourceAlias
-        | AppAction::ToggleDanmaku
-        | AppAction::SetDanmakuEnabled(_)
-        | AppAction::SetDanmakuOpacity(_)
-        | AppAction::SetDanmakuDensity(_)
-        | AppAction::SetDanmakuFontSize(_)
-        | AppAction::SetDanmakuModeFilter { .. }
-        | AppAction::ImportLocalDanmakuFile(_)
-        | AppAction::SendLocalDanmaku(_)
-        | AppAction::ReloadDanmaku
-        | AppAction::SetEpisodeDisplayMode(_)
-        | AppAction::SelectWatchSideTab(_)
-        | AppAction::SetSubtitleDelay(_)
-        | AppAction::SetSubtitleScale(_)
-        | AppAction::SetAspectRatio(_)
-        | AppAction::CycleAspectRatio => Some(WatchUpdate::Panel),
-        AppAction::SeekPlayback(_)
-        | AppAction::SeekRelative(_)
-        | AppAction::SetVolume(_)
-        | AppAction::AdjustVolume(_)
-        | AppAction::ToggleMute
-        | AppAction::TogglePlayback
-        | AppAction::SetPlaybackPlaying(_)
-        | AppAction::StopPlayback => Some(WatchUpdate::Transport),
+        AppAction::Playback(PlaybackAction::SetWatchStageHovered(hovered)) => {
+            Some(WatchUpdate::Hover(*hovered))
+        }
+        AppAction::Playback(PlaybackAction::ToggleWatchOverlayPanel(_))
+        | AppAction::Playback(PlaybackAction::CloseWatchOverlayPanel)
+        | AppAction::Source(SourceAction::ToggleWatchSourceFilters)
+        | AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(_))
+        | AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(_))
+        | AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(_))
+        | AppAction::Source(SourceAction::SetWatchSourceFansubFilter(_))
+        | AppAction::Source(SourceAction::ClearWatchSourceFilters)
+        | AppAction::Source(SourceAction::TriggerWatchSourceCustomSearch)
+        | AppAction::Source(SourceAction::SaveWatchSourceAlias)
+        | AppAction::Danmaku(DanmakuAction::ToggleDanmaku)
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuEnabled(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuOpacity(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuDensity(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuFontSize(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuModeFilter { .. })
+        | AppAction::Danmaku(DanmakuAction::ImportLocalDanmakuFile(_))
+        | AppAction::Danmaku(DanmakuAction::SendLocalDanmaku(_))
+        | AppAction::Danmaku(DanmakuAction::ReloadDanmaku)
+        | AppAction::Playback(PlaybackAction::SetEpisodeDisplayMode(_))
+        | AppAction::Playback(PlaybackAction::SelectWatchSideTab(_))
+        | AppAction::Playback(PlaybackAction::SetSubtitleDelay(_))
+        | AppAction::Playback(PlaybackAction::SetSubtitleScale(_))
+        | AppAction::Playback(PlaybackAction::SetAspectRatio(_))
+        | AppAction::Playback(PlaybackAction::CycleAspectRatio) => Some(WatchUpdate::Panel),
+        AppAction::Playback(PlaybackAction::SeekPlayback(_))
+        | AppAction::Playback(PlaybackAction::SeekRelative(_))
+        | AppAction::Playback(PlaybackAction::SetVolume(_))
+        | AppAction::Playback(PlaybackAction::AdjustVolume(_))
+        | AppAction::Playback(PlaybackAction::ToggleMute)
+        | AppAction::Playback(PlaybackAction::TogglePlayback)
+        | AppAction::Playback(PlaybackAction::SetPlaybackPlaying(_))
+        | AppAction::Playback(PlaybackAction::StopPlayback) => Some(WatchUpdate::Transport),
         _ => None,
     }
 }
@@ -174,261 +183,266 @@ fn watch_update(action: &AppAction) -> Option<WatchUpdate> {
 pub(super) fn stale_pages(action: &AppAction) -> &'static [CachedPageKey] {
     use CachedPageKey::{Cache, Discover, Library, Schedule, Settings, Tracking};
     match action {
-        AppAction::Navigate(_)
-        | AppAction::GoBack
-        | AppAction::GoForward
-        | AppAction::OpenAnimeDetail(_)
-        | AppAction::ToggleSidebarExpanded
-        | AppAction::CycleTheme
-        | AppAction::OpenHomeLayoutDialog
-        | AppAction::CloseHomeLayoutDialog
-        | AppAction::OpenLocalEpisodesDrawer(_)
-        | AppAction::CloseLocalEpisodesDrawer
-        | AppAction::OpenBangumiBindDialog { .. }
-        | AppAction::CloseBangumiBindDialog
-        | AppAction::SetBangumiBindQuery(_)
-        | AppAction::TogglePlayback
-        | AppAction::SetPlaybackPlaying(_)
-        | AppAction::StopPlayback
-        | AppAction::SeekPlayback(_)
-        | AppAction::SeekRelative(_)
-        | AppAction::SetVolume(_)
-        | AppAction::AdjustVolume(_)
-        | AppAction::ToggleMute
-        | AppAction::SetPlaybackSpeed(_)
-        | AppAction::CyclePlaybackSpeed(_)
-        | AppAction::SelectAudioTrack(_)
-        | AppAction::SelectSubtitleTrack(_)
-        | AppAction::CycleAudioTrack
-        | AppAction::CycleSubtitleTrack
-        | AppAction::AddExternalSubtitle(_)
-        | AppAction::ToggleWatchOverlayPanel(_)
-        | AppAction::CloseWatchOverlayPanel
-        | AppAction::CancelAutoNext
-        | AppAction::TriggerAutoNextNow
-        | AppAction::PlayNextEpisode
-        | AppAction::PlayPreviousEpisode
-        | AppAction::SelectWatchSideTab(_)
-        | AppAction::SetEpisodeDisplayMode(_)
-        | AppAction::SetDetailEpisodeMode(_)
-        | AppAction::SetWatchViewportMode(_)
-        | AppAction::TogglePageFullscreen
-        | AppAction::ToggleMonitorFullscreen
-        | AppAction::TogglePip
-        | AppAction::ExitSpecialViewportMode
-        | AppAction::ClosePipAndPause
-        | AppAction::SetWatchStageHovered(_)
-        | AppAction::SkipOpEd
-        | AppAction::LoadMoreDetailEpisodes
-        | AppAction::OpenAddLibraryDialog
-        | AppAction::CloseAddLibraryDialog
-        | AppAction::OpenBangumiAccountDialog
-        | AppAction::CloseBangumiAccountDialog
-        | AppAction::SetBangumiAuthMethod(_)
-        | AppAction::SetBangumiTokenInput(_)
-        | AppAction::SetBangumiOAuthClientId(_)
-        | AppAction::SetBangumiOAuthClientSecret(_)
-        | AppAction::ToggleCommandPalette
-        | AppAction::CloseCommandPalette
-        | AppAction::SetCommandQuery(_)
-        | AppAction::OpenNewDownloadDialog(_)
-        | AppAction::CloseNewDownloadDialog
-        | AppAction::DismissToast(_)
-        | AppAction::OpenSourceDialog(_)
-        | AppAction::CloseSourceDialog
-        | AppAction::SetSourceDialogTab(_)
-        | AppAction::OpenDeleteDownloadDialog(_)
-        | AppAction::OpenDeleteLibraryEntryDialog(_)
-        | AppAction::OpenDeleteUserLibraryDirDialog(_)
-        | AppAction::OpenDeleteRssRuleDialog(_)
-        | AppAction::OpenDeleteStreamingSourceDialog(_)
-        | AppAction::OpenDeleteSourceSubscriptionDialog(_)
-        | AppAction::SetDeleteConfirmRemoveFiles(_)
-        | AppAction::CloseDeleteConfirmDialog
-        | AppAction::EditStreamingSource(_)
-        | AppAction::OpenRssRuleDialog(_)
-        | AppAction::CloseRssRuleDialog
-        | AppAction::DismissLocalBangumiMerge
-        | AppAction::SetWatchSourceSearchQuery(_)
-        | AppAction::TriggerWatchSourceCustomSearch
-        | AppAction::SaveWatchSourceAlias
-        | AppAction::SetWatchSourceProtocolFilter(_)
-        | AppAction::SetWatchSourceResolutionFilter(_)
-        | AppAction::SetWatchSourceSubtitleFilter(_)
-        | AppAction::SetWatchSourceFansubFilter(_)
-        | AppAction::ClearWatchSourceFilters
-        | AppAction::ToggleWatchSourceFilters
-        | AppAction::RefreshEpisodeSources { .. }
-        | AppAction::SetWatchViewportSize { .. }
-        | AppAction::TakeScreenshot
-        | AppAction::SetSubtitleDelay(_)
-        | AppAction::SetSubtitleScale(_)
-        | AppAction::ToggleDanmaku
-        | AppAction::SetDanmakuEnabled(_)
-        | AppAction::SetDanmakuOpacity(_)
-        | AppAction::SetDanmakuDensity(_)
-        | AppAction::SetDanmakuFontSize(_)
-        | AppAction::SetDanmakuModeFilter { .. }
-        | AppAction::ImportLocalDanmakuFile(_)
-        | AppAction::SendLocalDanmaku(_)
-        | AppAction::ReloadDanmaku
-        | AppAction::RetrySubjectDetail(_)
-        | AppAction::RetryFailedCovers
-        | AppAction::OpenCloseConfirmDialog
-        | AppAction::CloseCloseConfirmDialog => &[],
+        AppAction::Shell(ShellAction::Navigate(_))
+        | AppAction::Shell(ShellAction::GoBack)
+        | AppAction::Shell(ShellAction::GoForward)
+        | AppAction::Shell(ShellAction::OpenAnimeDetail(_))
+        | AppAction::Shell(ShellAction::ToggleSidebarExpanded)
+        | AppAction::Settings(SettingsAction::CycleTheme)
+        | AppAction::Shell(ShellAction::OpenHomeLayoutDialog)
+        | AppAction::Shell(ShellAction::CloseHomeLayoutDialog)
+        | AppAction::Library(LibraryAction::OpenLocalEpisodesDrawer(_))
+        | AppAction::Library(LibraryAction::CloseLocalEpisodesDrawer)
+        | AppAction::Library(LibraryAction::OpenBangumiBindDialog { .. })
+        | AppAction::Library(LibraryAction::CloseBangumiBindDialog)
+        | AppAction::Library(LibraryAction::SetBangumiBindQuery(_))
+        | AppAction::Playback(PlaybackAction::TogglePlayback)
+        | AppAction::Playback(PlaybackAction::SetPlaybackPlaying(_))
+        | AppAction::Playback(PlaybackAction::StopPlayback)
+        | AppAction::Playback(PlaybackAction::SeekPlayback(_))
+        | AppAction::Playback(PlaybackAction::SeekRelative(_))
+        | AppAction::Playback(PlaybackAction::SetVolume(_))
+        | AppAction::Playback(PlaybackAction::AdjustVolume(_))
+        | AppAction::Playback(PlaybackAction::ToggleMute)
+        | AppAction::Playback(PlaybackAction::SetPlaybackSpeed(_))
+        | AppAction::Playback(PlaybackAction::CyclePlaybackSpeed(_))
+        | AppAction::Playback(PlaybackAction::SelectAudioTrack(_))
+        | AppAction::Playback(PlaybackAction::SelectSubtitleTrack(_))
+        | AppAction::Playback(PlaybackAction::CycleAudioTrack)
+        | AppAction::Playback(PlaybackAction::CycleSubtitleTrack)
+        | AppAction::Playback(PlaybackAction::AddExternalSubtitle(_))
+        | AppAction::Playback(PlaybackAction::ToggleWatchOverlayPanel(_))
+        | AppAction::Playback(PlaybackAction::CloseWatchOverlayPanel)
+        | AppAction::Playback(PlaybackAction::CancelAutoNext)
+        | AppAction::Playback(PlaybackAction::TriggerAutoNextNow)
+        | AppAction::Playback(PlaybackAction::PlayNextEpisode)
+        | AppAction::Playback(PlaybackAction::PlayPreviousEpisode)
+        | AppAction::Playback(PlaybackAction::SelectWatchSideTab(_))
+        | AppAction::Playback(PlaybackAction::SetEpisodeDisplayMode(_))
+        | AppAction::Playback(PlaybackAction::SetDetailEpisodeMode(_))
+        | AppAction::Playback(PlaybackAction::SetWatchViewportMode(_))
+        | AppAction::Playback(PlaybackAction::TogglePageFullscreen)
+        | AppAction::Playback(PlaybackAction::ToggleMonitorFullscreen)
+        | AppAction::Playback(PlaybackAction::TogglePip)
+        | AppAction::Playback(PlaybackAction::ExitSpecialViewportMode)
+        | AppAction::Playback(PlaybackAction::ClosePipAndPause)
+        | AppAction::Playback(PlaybackAction::SetWatchStageHovered(_))
+        | AppAction::Playback(PlaybackAction::SkipOpEd)
+        | AppAction::Tracking(TrackingAction::LoadMoreDetailEpisodes)
+        | AppAction::Library(LibraryAction::OpenAddLibraryDialog)
+        | AppAction::Library(LibraryAction::CloseAddLibraryDialog)
+        | AppAction::Account(AccountAction::OpenBangumiAccountDialog)
+        | AppAction::Account(AccountAction::CloseBangumiAccountDialog)
+        | AppAction::Account(AccountAction::SetBangumiAuthMethod(_))
+        | AppAction::Account(AccountAction::SetBangumiTokenInput(_))
+        | AppAction::Account(AccountAction::SetBangumiOAuthClientId(_))
+        | AppAction::Account(AccountAction::SetBangumiOAuthClientSecret(_))
+        | AppAction::Shell(ShellAction::ToggleCommandPalette)
+        | AppAction::Shell(ShellAction::CloseCommandPalette)
+        | AppAction::Shell(ShellAction::SetCommandQuery(_))
+        | AppAction::Download(DownloadAction::OpenNewDownloadDialog(_))
+        | AppAction::Download(DownloadAction::CloseNewDownloadDialog)
+        | AppAction::Shell(ShellAction::DismissToast(_))
+        | AppAction::Source(SourceAction::OpenSourceDialog(_))
+        | AppAction::Source(SourceAction::CloseSourceDialog)
+        | AppAction::Source(SourceAction::SetSourceDialogTab(_))
+        | AppAction::Download(DownloadAction::OpenDeleteDownloadDialog(_))
+        | AppAction::Download(DownloadAction::OpenDeleteLibraryEntryDialog(_))
+        | AppAction::Download(DownloadAction::OpenDeleteUserLibraryDirDialog(_))
+        | AppAction::Download(DownloadAction::OpenDeleteRssRuleDialog(_))
+        | AppAction::Download(DownloadAction::OpenDeleteStreamingSourceDialog(_))
+        | AppAction::Download(DownloadAction::OpenDeleteSourceSubscriptionDialog(_))
+        | AppAction::Download(DownloadAction::SetDeleteConfirmRemoveFiles(_))
+        | AppAction::Download(DownloadAction::CloseDeleteConfirmDialog)
+        | AppAction::Source(SourceAction::EditStreamingSource(_))
+        | AppAction::Rss(RssAction::OpenRssRuleDialog(_))
+        | AppAction::Rss(RssAction::CloseRssRuleDialog)
+        | AppAction::Tracking(TrackingAction::DismissLocalBangumiMerge)
+        | AppAction::Source(SourceAction::SetWatchSourceSearchQuery(_))
+        | AppAction::Source(SourceAction::TriggerWatchSourceCustomSearch)
+        | AppAction::Source(SourceAction::SaveWatchSourceAlias)
+        | AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(_))
+        | AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(_))
+        | AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(_))
+        | AppAction::Source(SourceAction::SetWatchSourceFansubFilter(_))
+        | AppAction::Source(SourceAction::ClearWatchSourceFilters)
+        | AppAction::Source(SourceAction::ToggleWatchSourceFilters)
+        | AppAction::Source(SourceAction::RefreshEpisodeSources { .. })
+        | AppAction::Playback(PlaybackAction::SetWatchViewportSize { .. })
+        | AppAction::Playback(PlaybackAction::TakeScreenshot)
+        | AppAction::Playback(PlaybackAction::SetSubtitleDelay(_))
+        | AppAction::Playback(PlaybackAction::SetSubtitleScale(_))
+        | AppAction::Danmaku(DanmakuAction::ToggleDanmaku)
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuEnabled(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuOpacity(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuDensity(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuFontSize(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuModeFilter { .. })
+        | AppAction::Danmaku(DanmakuAction::ImportLocalDanmakuFile(_))
+        | AppAction::Danmaku(DanmakuAction::SendLocalDanmaku(_))
+        | AppAction::Danmaku(DanmakuAction::ReloadDanmaku)
+        | AppAction::Discover(DiscoverAction::RetrySubjectDetail(_))
+        | AppAction::Discover(DiscoverAction::RetryFailedCovers)
+        | AppAction::Shell(ShellAction::OpenCloseConfirmDialog)
+        | AppAction::Shell(ShellAction::CloseCloseConfirmDialog) => &[],
 
-        AppAction::PlayEpisode { .. }
-        | AppAction::PlayLocalFile { .. }
-        | AppAction::ResumeWatchHistory(_)
-        | AppAction::PlayDownloadTask(_)
-        | AppAction::ToggleHomeSection(_)
-        | AppAction::MoveHomeSection { .. }
-        | AppAction::ReorderHomeSection { .. }
-        | AppAction::ResetHomeSections
-        | AppAction::DismissOnboarding
-        | AppAction::SetCollectionTab(_)
-        | AppAction::OpenTrackingHistoryTab
-        | AppAction::SetTrackingViewMode(_)
-        | AppAction::RemoveWatchHistoryEntry(_)
-        | AppAction::ClearWatchHistory
-        | AppAction::LoadMoreTracking => &[Tracking],
+        AppAction::Playback(PlaybackAction::PlayEpisode { .. })
+        | AppAction::Library(LibraryAction::PlayLocalFile { .. })
+        | AppAction::Tracking(TrackingAction::ResumeWatchHistory(_))
+        | AppAction::Download(DownloadAction::PlayDownloadTask(_))
+        | AppAction::Shell(ShellAction::ToggleHomeSection(_))
+        | AppAction::Shell(ShellAction::MoveHomeSection { .. })
+        | AppAction::Shell(ShellAction::ReorderHomeSection { .. })
+        | AppAction::Shell(ShellAction::ResetHomeSections)
+        | AppAction::Shell(ShellAction::DismissOnboarding)
+        | AppAction::Tracking(TrackingAction::SetCollectionTab(_))
+        | AppAction::Tracking(TrackingAction::OpenTrackingHistoryTab)
+        | AppAction::Tracking(TrackingAction::SetTrackingViewMode(_))
+        | AppAction::Tracking(TrackingAction::RemoveWatchHistoryEntry(_))
+        | AppAction::Tracking(TrackingAction::ClearWatchHistory)
+        | AppAction::Tracking(TrackingAction::LoadMoreTracking) => &[Tracking],
 
-        AppAction::SetScheduleWatchingOnly(_)
-        | AppAction::SetScheduleSelectedDay(_)
-        | AppAction::SetScheduleViewMode(_) => &[Schedule],
+        AppAction::Discover(DiscoverAction::SetScheduleWatchingOnly(_))
+        | AppAction::Discover(DiscoverAction::SetScheduleSelectedDay(_))
+        | AppAction::Discover(DiscoverAction::SetScheduleViewMode(_)) => &[Schedule],
 
-        AppAction::SetDiscoverHeroIndex(_)
-        | AppAction::SetDiscoverTab(_)
-        | AppAction::SearchBangumi(_)
-        | AppAction::LoadMoreDiscover
-        | AppAction::RetryDiscoverQuery
-        | AppAction::SetDiscoverSeasonYear(_)
-        | AppAction::SetDiscoverQuarter(_)
-        | AppAction::SelectFeaturedSeason { .. }
-        | AppAction::BrowseDiscoverSeason { .. }
-        | AppAction::SetFeaturedGenre(_)
-        | AppAction::BrowseDiscoverGenre(_)
-        | AppAction::BrowseDiscoverTopRanked
-        | AppAction::SetDiscoverGenre(_)
-        | AppAction::SetDiscoverIndexYear(_)
-        | AppAction::SetDiscoverIndexQuarter(_)
-        | AppAction::SetDiscoverSort(_) => &[Discover],
+        AppAction::Discover(DiscoverAction::SetDiscoverHeroIndex(_))
+        | AppAction::Discover(DiscoverAction::SetDiscoverTab(_))
+        | AppAction::Discover(DiscoverAction::SearchBangumi(_))
+        | AppAction::Discover(DiscoverAction::LoadMoreDiscover)
+        | AppAction::Discover(DiscoverAction::RetryDiscoverQuery)
+        | AppAction::Discover(DiscoverAction::SetDiscoverSeasonYear(_))
+        | AppAction::Discover(DiscoverAction::SetDiscoverQuarter(_))
+        | AppAction::Discover(DiscoverAction::SelectFeaturedSeason { .. })
+        | AppAction::Discover(DiscoverAction::BrowseDiscoverSeason { .. })
+        | AppAction::Discover(DiscoverAction::SetFeaturedGenre(_))
+        | AppAction::Discover(DiscoverAction::BrowseDiscoverGenre(_))
+        | AppAction::Discover(DiscoverAction::BrowseDiscoverTopRanked)
+        | AppAction::Discover(DiscoverAction::SetDiscoverGenre(_))
+        | AppAction::Discover(DiscoverAction::SetDiscoverIndexYear(_))
+        | AppAction::Discover(DiscoverAction::SetDiscoverIndexQuarter(_))
+        | AppAction::Discover(DiscoverAction::SetDiscoverSort(_)) => &[Discover],
 
-        AppAction::RetryBangumiHydration => &[Discover, Tracking],
+        AppAction::Discover(DiscoverAction::RetryBangumiHydration) => &[Discover, Tracking],
 
-        AppAction::SetSubjectCollection { .. }
-        | AppAction::UpdateSubjectReview { .. }
-        | AppAction::SetEpisodeStatus { .. }
-        | AppAction::QuickCheckInNext(_)
-        | AppAction::MarkCurrentEpisodeWatched
-        | AppAction::ConfirmMergeLocalToBangumi => &[Tracking, Schedule, Discover],
+        AppAction::Tracking(TrackingAction::SetSubjectCollection { .. })
+        | AppAction::Tracking(TrackingAction::UpdateSubjectReview { .. })
+        | AppAction::Tracking(TrackingAction::SetEpisodeStatus { .. })
+        | AppAction::Tracking(TrackingAction::QuickCheckInNext(_))
+        | AppAction::Playback(PlaybackAction::MarkCurrentEpisodeWatched)
+        | AppAction::Tracking(TrackingAction::ConfirmMergeLocalToBangumi) => {
+            &[Tracking, Schedule, Discover]
+        }
 
-        AppAction::SetCacheSection(_)
-        | AppAction::SelectDownload(_)
-        | AppAction::SetDownloadFilter(_)
-        | AppAction::SetDownloadSearch(_)
-        | AppAction::SelectDownloadInspectorTab(_)
-        | AppAction::ToggleCacheInspector
-        | AppAction::PauseDownload(_)
-        | AppAction::ResumeDownload(_)
-        | AppAction::PauseAllDownloads
-        | AppAction::ResumeAllDownloads
-        | AppAction::SetFilePriority { .. }
-        | AppAction::SetSequentialDownload(_)
-        | AppAction::QuickFollowCurrentAnimeRss
-        | AppAction::QuickFollowAnimeRss(_)
-        | AppAction::SaveRssRule(_)
-        | AppAction::DeleteRssRule(_)
-        | AppAction::ToggleRssRuleEnabled(_)
-        | AppAction::TriggerRssCheckNow
-        | AppAction::SetRssPollIntervalMins(_)
-        | AppAction::SetRssWindowsNotifications(_) => &[Cache],
+        AppAction::Download(DownloadAction::SetCacheSection(_))
+        | AppAction::Download(DownloadAction::SelectDownload(_))
+        | AppAction::Download(DownloadAction::SetDownloadFilter(_))
+        | AppAction::Download(DownloadAction::SetDownloadSearch(_))
+        | AppAction::Download(DownloadAction::SelectDownloadInspectorTab(_))
+        | AppAction::Download(DownloadAction::ToggleCacheInspector)
+        | AppAction::Download(DownloadAction::PauseDownload(_))
+        | AppAction::Download(DownloadAction::ResumeDownload(_))
+        | AppAction::Download(DownloadAction::PauseAllDownloads)
+        | AppAction::Download(DownloadAction::ResumeAllDownloads)
+        | AppAction::Download(DownloadAction::SetFilePriority { .. })
+        | AppAction::Download(DownloadAction::SetSequentialDownload(_))
+        | AppAction::Rss(RssAction::QuickFollowCurrentAnimeRss)
+        | AppAction::Rss(RssAction::QuickFollowAnimeRss(_))
+        | AppAction::Rss(RssAction::SaveRssRule(_))
+        | AppAction::Rss(RssAction::DeleteRssRule(_))
+        | AppAction::Rss(RssAction::ToggleRssRuleEnabled(_))
+        | AppAction::Rss(RssAction::TriggerRssCheckNow)
+        | AppAction::Rss(RssAction::SetRssPollIntervalMins(_))
+        | AppAction::Rss(RssAction::SetRssWindowsNotifications(_)) => &[Cache],
 
-        AppAction::RemoveDownload { .. }
-        | AppAction::ConfirmDeleteDialog
-        | AppAction::RemoveLibraryEntry { .. }
-        | AppAction::PromoteDownloadToPermanent(_)
-        | AppAction::EnqueueDownload(_)
-        | AppAction::BatchCacheUnwatched(_)
-        | AppAction::ClearStreamCache
-        | AppAction::HardlinkDownload(_)
-        | AppAction::PromoteActiveStreamToPermanent
-        | AppAction::PromoteSubjectStreamToPermanent(_)
-        | AppAction::CacheSingleEpisode { .. } => &[Cache, Library, Tracking],
+        AppAction::Download(DownloadAction::RemoveDownload { .. })
+        | AppAction::Download(DownloadAction::ConfirmDeleteDialog)
+        | AppAction::Library(LibraryAction::RemoveLibraryEntry { .. })
+        | AppAction::Download(DownloadAction::PromoteDownloadToPermanent(_))
+        | AppAction::Download(DownloadAction::EnqueueDownload(_))
+        | AppAction::Download(DownloadAction::BatchCacheUnwatched(_))
+        | AppAction::Download(DownloadAction::ClearStreamCache)
+        | AppAction::Download(DownloadAction::HardlinkDownload(_))
+        | AppAction::Download(DownloadAction::PromoteActiveStreamToPermanent)
+        | AppAction::Download(DownloadAction::PromoteSubjectStreamToPermanent(_))
+        | AppAction::Download(DownloadAction::CacheSingleEpisode { .. }) => {
+            &[Cache, Library, Tracking]
+        }
 
-        AppAction::SetLibraryFilter(_)
-        | AppAction::SetLibraryViewMode(_)
-        | AppAction::SetLocalLibrarySearch(_)
-        | AppAction::SetLocalLibrarySort(_)
-        | AppAction::AddUserLibraryPath(_)
-        | AppAction::RemoveUserLibraryPath(_)
-        | AppAction::BindLocalGroupToBangumi { .. }
-        | AppAction::UnbindLocalGroup(_)
-        | AppAction::RescanLocalLibrary => &[Library, Tracking],
+        AppAction::Library(LibraryAction::SetLibraryFilter(_))
+        | AppAction::Library(LibraryAction::SetLibraryViewMode(_))
+        | AppAction::Library(LibraryAction::SetLocalLibrarySearch(_))
+        | AppAction::Library(LibraryAction::SetLocalLibrarySort(_))
+        | AppAction::Library(LibraryAction::AddUserLibraryPath(_))
+        | AppAction::Library(LibraryAction::RemoveUserLibraryPath(_))
+        | AppAction::Library(LibraryAction::BindLocalGroupToBangumi { .. })
+        | AppAction::Library(LibraryAction::UnbindLocalGroup(_))
+        | AppAction::Library(LibraryAction::RescanLocalLibrary) => &[Library, Tracking],
 
-        AppAction::SetStreamCacheQuota(_)
-        | AppAction::SetSpeedCaps { .. }
-        | AppAction::SetSpeedScheduleHours { .. }
-        | AppAction::SetSpeedLimitMode(_)
-        | AppAction::SetStreamCacheDir(_)
-        | AppAction::SetPermanentLibraryDir(_)
-        | AppAction::ResetDownloadDirsToDefault
-        | AppAction::SetDhtEnabled(_)
-        | AppAction::SetAutoHardlink(_) => &[Settings, Cache],
+        AppAction::Download(DownloadAction::SetStreamCacheQuota(_))
+        | AppAction::Download(DownloadAction::SetSpeedCaps { .. })
+        | AppAction::Download(DownloadAction::SetSpeedScheduleHours { .. })
+        | AppAction::Download(DownloadAction::SetSpeedLimitMode(_))
+        | AppAction::Download(DownloadAction::SetStreamCacheDir(_))
+        | AppAction::Download(DownloadAction::SetPermanentLibraryDir(_))
+        | AppAction::Download(DownloadAction::ResetDownloadDirsToDefault)
+        | AppAction::Download(DownloadAction::SetDhtEnabled(_))
+        | AppAction::Download(DownloadAction::SetAutoHardlink(_)) => &[Settings, Cache],
 
-        AppAction::SetSettingsSection(_)
-        | AppAction::ToggleStreamingSource { .. }
-        | AppAction::SetDanmakuAppSecret(_)
-        | AppAction::SetDanmakuAppId(_)
-        | AppAction::SetDanmakuApiBaseUrl(_)
-        | AppAction::RemoveStreamingSource(_)
-        | AppAction::TestStreamingSource(_)
-        | AppAction::UpsertStreamingSource(_)
-        | AppAction::ResetDefaultStreamingSources
-        | AppAction::ImportSourcesFromJson(_)
-        | AppAction::AddSourceSubscription { .. }
-        | AppAction::ToggleSourceSubscription { .. }
-        | AppAction::RefreshSourceSubscription(_)
-        | AppAction::RefreshAllSourceSubscriptions
-        | AppAction::RemoveSourceSubscription(_)
-        | AppAction::SetDx12ZeroCopy(_)
-        | AppAction::SetAspectRatio(_)
-        | AppAction::CycleAspectRatio
-        | AppAction::ReloadPlayerRuntime
-        | AppAction::InstallLibmpvRuntime
-        | AppAction::RetryCurrentPlaybackSource
-        | AppAction::SetCustomLibmpvPath(_)
-        | AppAction::SetSuperResolution(_)
-        | AppAction::SetVsrQuality(_)
-        | AppAction::SetAnime4kPreset(_)
-        | AppAction::SetHdrMode(_)
-        | AppAction::CycleSuperResolution
-        | AppAction::CycleHdrMode
-        | AppAction::SetDefaultPlaybackSpeed(_)
-        | AppAction::SetAutoPlayNext(_)
-        | AppAction::SetAutoMarkWatched(_)
-        | AppAction::SetAutoMarkThreshold(_)
-        | AppAction::SetProxyMode(_)
-        | AppAction::SetProxyProtocol(_)
-        | AppAction::SetProxyHost(_)
-        | AppAction::SetProxyPort(_)
-        | AppAction::SetProxyUsername(_)
-        | AppAction::SetProxyPassword(_)
-        | AppAction::SetProxyBtSocks5(_)
-        | AppAction::TestProxyConnectivity
-        | AppAction::SaveSettings
-        | AppAction::SetPreferredFansubGroups(_)
-        | AppAction::SetPreferredSubtitleLangs(_)
-        | AppAction::SetAutoSkipOpEd(_)
-        | AppAction::SetFixedSkipSecs(_)
-        | AppAction::ToggleSettingsShowAllSources
-        | AppAction::SetCloseBehavior(_)
-        | AppAction::SetAutoStart(_)
-        | AppAction::SetStartMinimized(_) => &[Settings],
+        AppAction::Shell(ShellAction::SetSettingsSection(_))
+        | AppAction::Source(SourceAction::ToggleStreamingSource { .. })
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuAppSecret(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuAppId(_))
+        | AppAction::Danmaku(DanmakuAction::SetDanmakuApiBaseUrl(_))
+        | AppAction::Source(SourceAction::RemoveStreamingSource(_))
+        | AppAction::Source(SourceAction::TestStreamingSource(_))
+        | AppAction::Source(SourceAction::UpsertStreamingSource(_))
+        | AppAction::Source(SourceAction::ResetDefaultStreamingSources)
+        | AppAction::Source(SourceAction::ImportSourcesFromJson(_))
+        | AppAction::Source(SourceAction::AddSourceSubscription { .. })
+        | AppAction::Source(SourceAction::ToggleSourceSubscription { .. })
+        | AppAction::Source(SourceAction::RefreshSourceSubscription(_))
+        | AppAction::Source(SourceAction::RefreshAllSourceSubscriptions)
+        | AppAction::Source(SourceAction::RemoveSourceSubscription(_))
+        | AppAction::Playback(PlaybackAction::SetDx12ZeroCopy(_))
+        | AppAction::Playback(PlaybackAction::SetAspectRatio(_))
+        | AppAction::Playback(PlaybackAction::CycleAspectRatio)
+        | AppAction::Playback(PlaybackAction::ReloadPlayerRuntime)
+        | AppAction::Playback(PlaybackAction::InstallLibmpvRuntime)
+        | AppAction::Playback(PlaybackAction::RetryCurrentPlaybackSource)
+        | AppAction::Playback(PlaybackAction::SetCustomLibmpvPath(_))
+        | AppAction::Playback(PlaybackAction::SetSuperResolution(_))
+        | AppAction::Playback(PlaybackAction::SetVsrQuality(_))
+        | AppAction::Playback(PlaybackAction::SetAnime4kPreset(_))
+        | AppAction::Playback(PlaybackAction::SetHdrMode(_))
+        | AppAction::Playback(PlaybackAction::CycleSuperResolution)
+        | AppAction::Playback(PlaybackAction::CycleHdrMode)
+        | AppAction::Playback(PlaybackAction::SetDefaultPlaybackSpeed(_))
+        | AppAction::Playback(PlaybackAction::SetAutoPlayNext(_))
+        | AppAction::Playback(PlaybackAction::SetAutoMarkWatched(_))
+        | AppAction::Playback(PlaybackAction::SetAutoMarkThreshold(_))
+        | AppAction::Settings(SettingsAction::SetProxyMode(_))
+        | AppAction::Settings(SettingsAction::SetProxyProtocol(_))
+        | AppAction::Settings(SettingsAction::SetProxyHost(_))
+        | AppAction::Settings(SettingsAction::SetProxyPort(_))
+        | AppAction::Settings(SettingsAction::SetProxyUsername(_))
+        | AppAction::Settings(SettingsAction::SetProxyPassword(_))
+        | AppAction::Settings(SettingsAction::SetProxyBtSocks5(_))
+        | AppAction::Settings(SettingsAction::TestProxyConnectivity)
+        | AppAction::Settings(SettingsAction::SaveSettings)
+        | AppAction::Source(SourceAction::SetPreferredFansubGroups(_))
+        | AppAction::Source(SourceAction::SetPreferredSubtitleLangs(_))
+        | AppAction::Playback(PlaybackAction::SetAutoSkipOpEd(_))
+        | AppAction::Playback(PlaybackAction::SetFixedSkipSecs(_))
+        | AppAction::Shell(ShellAction::ToggleSettingsShowAllSources)
+        | AppAction::Settings(SettingsAction::SetCloseBehavior(_))
+        | AppAction::Settings(SettingsAction::SetAutoStart(_))
+        | AppAction::Settings(SettingsAction::SetStartMinimized(_)) => &[Settings],
 
-        AppAction::ResetOnboarding => &[Tracking, Settings],
+        AppAction::Shell(ShellAction::ResetOnboarding) => &[Tracking, Settings],
 
-        AppAction::ConfirmMinimizeToTray { remember } | AppAction::ConfirmExitApp { remember } => {
+        AppAction::Shell(ShellAction::ConfirmMinimizeToTray { remember })
+        | AppAction::Shell(ShellAction::ConfirmExitApp { remember }) => {
             if *remember {
                 &[Settings]
             } else {
@@ -436,16 +450,16 @@ pub(super) fn stale_pages(action: &AppAction) -> &'static [CachedPageKey] {
             }
         }
 
-        AppAction::SetTheme(_)
-        | AppAction::SetWindowMaterial(_)
-        | AppAction::ReloadSettings
-        | AppAction::SubmitBangumiTokenLogin
-        | AppAction::StartBangumiOAuthLogin
-        | AppAction::CancelBangumiOAuthLogin
-        | AppAction::SyncBangumiCollections
-        | AppAction::ConnectBangumiToken { .. }
-        | AppAction::DisconnectBangumi
-        | AppAction::ExecuteCommand(_) => &CachedPageKey::ALL,
+        AppAction::Settings(SettingsAction::SetTheme(_))
+        | AppAction::Settings(SettingsAction::SetWindowMaterial(_))
+        | AppAction::Settings(SettingsAction::ReloadSettings)
+        | AppAction::Account(AccountAction::SubmitBangumiTokenLogin)
+        | AppAction::Account(AccountAction::StartBangumiOAuthLogin)
+        | AppAction::Account(AccountAction::CancelBangumiOAuthLogin)
+        | AppAction::Account(AccountAction::SyncBangumiCollections)
+        | AppAction::Account(AccountAction::ConnectBangumiToken { .. })
+        | AppAction::Account(AccountAction::DisconnectBangumi)
+        | AppAction::Shell(ShellAction::ExecuteCommand(_)) => &CachedPageKey::ALL,
     }
 }
 
@@ -475,16 +489,24 @@ mod tests {
     fn watch_controls_update_in_place_only_while_watch_is_mounted() {
         let watch = Route::Watch(1);
         for (action, update) in [
-            (AppAction::SetSubtitleDelay(0.5), WatchUpdate::Panel),
             (
-                AppAction::SetAspectRatio(AspectRatioMode::Ratio16x9),
+                AppAction::Playback(PlaybackAction::SetSubtitleDelay(0.5)),
                 WatchUpdate::Panel,
             ),
             (
-                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Tracks),
+                AppAction::Playback(PlaybackAction::SetAspectRatio(AspectRatioMode::Ratio16x9)),
                 WatchUpdate::Panel,
             ),
-            (AppAction::TogglePlayback, WatchUpdate::Transport),
+            (
+                AppAction::Playback(PlaybackAction::ToggleWatchOverlayPanel(
+                    WatchOverlayPanel::Tracks,
+                )),
+                WatchUpdate::Panel,
+            ),
+            (
+                AppAction::Playback(PlaybackAction::TogglePlayback),
+                WatchUpdate::Transport,
+            ),
         ] {
             assert_eq!(refresh(&action, watch, true), Refresh::WatchInPlace(update));
             assert_eq!(refresh(&action, watch, false), Refresh::Page);
@@ -494,14 +516,14 @@ mod tests {
 
     #[test]
     fn typing_in_settings_never_rebuilds_the_page_but_marks_it_stale() {
-        let action = AppAction::SetDanmakuAppId("id".into());
+        let action = AppAction::Danmaku(DanmakuAction::SetDanmakuAppId("id".into()));
         assert_eq!(refresh(&action, Route::Settings, false), Refresh::TextField);
         assert_eq!(stale_pages(&action), &[CachedPageKey::Settings]);
     }
 
     #[test]
     fn checking_in_an_episode_refreshes_every_page_that_shows_progress() {
-        let pages = stale_pages(&AppAction::QuickCheckInNext(1));
+        let pages = stale_pages(&AppAction::Tracking(TrackingAction::QuickCheckInNext(1)));
         for key in [
             CachedPageKey::Tracking,
             CachedPageKey::Schedule,

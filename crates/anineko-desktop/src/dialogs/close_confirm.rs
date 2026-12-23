@@ -1,4 +1,4 @@
-use anineko_app::{AninekoApp, AppAction};
+use anineko_app::{AninekoApp, ShellAction};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, Signal, switch};
 use nana_ui::runtime::{
@@ -79,7 +79,7 @@ pub(crate) fn build_close_confirm_dialog_body(
 pub(crate) fn build_close_confirm_dialog_footer(remember_sig: Signal<bool>) -> view::AnyView {
     let cancel_btn = view::widget(secondary_button("取消", ControlSize::Medium)).on_cx::<Activate>(
         |_, _, cx| {
-            send_action(cx, AppAction::CloseCloseConfirmDialog);
+            send_action(cx, ShellAction::CloseCloseConfirmDialog);
         },
     );
     let exit_btn = view::widget(
@@ -89,12 +89,12 @@ pub(crate) fn build_close_confirm_dialog_footer(remember_sig: Signal<bool>) -> v
     )
     .on_cx::<Activate>(move |_, _, cx| {
         let remember = remember_sig.get();
-        send_action(cx, AppAction::ConfirmExitApp { remember });
+        send_action(cx, ShellAction::ConfirmExitApp { remember });
     });
     let tray_btn = view::widget(primary_button("最小化到托盘", ControlSize::Medium))
         .on_cx::<Activate>(move |_, _, cx| {
             let remember = remember_sig.get();
-            send_action(cx, AppAction::ConfirmMinimizeToTray { remember });
+            send_action(cx, ShellAction::ConfirmMinimizeToTray { remember });
         });
 
     view::widget(

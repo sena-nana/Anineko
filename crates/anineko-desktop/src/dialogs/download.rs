@@ -1,6 +1,6 @@
 use crate::design::{muted_text, primary_button, secondary_button};
 use crate::views::send_action;
-use anineko_app::{AppAction, NewDownloadDraft};
+use anineko_app::{DownloadAction, NewDownloadDraft};
 use anineko_core::StorageIntent;
 use nana_ui::DialogSize;
 use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, text_input};
@@ -41,7 +41,7 @@ pub(crate) fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> 
     }))
     .children((
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::CloseNewDownloadDialog);
+            send_action(cx, DownloadAction::CloseNewDownloadDialog);
         }),
         view::widget(primary_button("开始缓存", ControlSize::Small)).on_cx::<Activate>(
             move |_, _, cx| {
@@ -51,7 +51,7 @@ pub(crate) fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> 
                 title_sig.set(String::new());
                 send_action(
                     cx,
-                    AppAction::EnqueueDownload(NewDownloadDraft {
+                    DownloadAction::EnqueueDownload(NewDownloadDraft {
                         uri,
                         title_hint,
                         subject_id: None,
@@ -70,7 +70,7 @@ pub(crate) fn build_new_download_dialog(dialog_ref: view::EntityRef<Dialog>) -> 
         .footer(footer)
         .on_cx::<DialogToggled>(|_, ev, cx| {
             if !ev.open {
-                send_action(cx, AppAction::CloseNewDownloadDialog);
+                send_action(cx, DownloadAction::CloseNewDownloadDialog);
             }
         })
         .into_any()

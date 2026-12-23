@@ -140,7 +140,7 @@ mod imp {
     use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
 
-    use anineko_app::AppAction;
+    use anineko_app::{AppAction, PlaybackAction};
     use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::{
         MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
@@ -418,16 +418,20 @@ mod imp {
                 && let Ok(button) = args.Button()
             {
                 let action = match button {
-                    SystemMediaTransportControlsButton::Play => {
-                        Some(AppAction::SetPlaybackPlaying(true))
+                    SystemMediaTransportControlsButton::Play => Some(AppAction::Playback(
+                        PlaybackAction::SetPlaybackPlaying(true),
+                    )),
+                    SystemMediaTransportControlsButton::Pause => Some(AppAction::Playback(
+                        PlaybackAction::SetPlaybackPlaying(false),
+                    )),
+                    SystemMediaTransportControlsButton::Stop => {
+                        Some(AppAction::Playback(PlaybackAction::StopPlayback))
                     }
-                    SystemMediaTransportControlsButton::Pause => {
-                        Some(AppAction::SetPlaybackPlaying(false))
+                    SystemMediaTransportControlsButton::Next => {
+                        Some(AppAction::Playback(PlaybackAction::PlayNextEpisode))
                     }
-                    SystemMediaTransportControlsButton::Stop => Some(AppAction::StopPlayback),
-                    SystemMediaTransportControlsButton::Next => Some(AppAction::PlayNextEpisode),
                     SystemMediaTransportControlsButton::Previous => {
-                        Some(AppAction::PlayPreviousEpisode)
+                        Some(AppAction::Playback(PlaybackAction::PlayPreviousEpisode))
                     }
                     _ => None,
                 };
@@ -448,7 +452,7 @@ mod imp {
                 && let Ok(ts) = args.RequestedPlaybackPosition()
             {
                 let secs = (ts.Duration as f64 / 10_000_000.0).max(0.0);
-                dispatch_action(AppAction::SeekPlayback(secs));
+                dispatch_action(AppAction::Playback(PlaybackAction::SeekPlayback(secs)));
             }
             Ok(())
         });
@@ -553,7 +557,7 @@ mod imp {
 mod imp {
     use std::sync::Arc;
 
-    use anineko_app::AppAction;
+    use anineko_app::{AppAction, PlaybackAction};
 
     use super::SmtcSnapshot;
 

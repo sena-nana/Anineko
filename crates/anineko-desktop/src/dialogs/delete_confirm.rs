@@ -1,6 +1,6 @@
 use crate::design::{muted_text, styled_text};
 use crate::views::send_action;
-use anineko_app::{AninekoApp, AppAction, DeleteConfirmTarget, compact_display_path};
+use anineko_app::{AninekoApp, DeleteConfirmTarget, DownloadAction, compact_display_path};
 use anineko_core::StorageIntent;
 use nana_ui::runtime::view::{self, IntoView, Signal, switch};
 use nana_ui::runtime::{AlignSpec, LengthSpec, RadiusTier, SemanticColorRole, Stack};
@@ -107,7 +107,7 @@ pub(crate) fn build_delete_dialog_body(
             let delete_toggle = switch("同时删除本地磁盘文件（不可恢复）")
                 .model(delete_files_sig)
                 .on_cx::<nana_ui::runtime::ToggleChanged>(|_, ev, cx| {
-                    send_action(cx, AppAction::SetDeleteConfirmRemoveFiles(ev.checked));
+                    send_action(cx, DownloadAction::SetDeleteConfirmRemoveFiles(ev.checked));
                 });
             col.add(delete_toggle);
         }

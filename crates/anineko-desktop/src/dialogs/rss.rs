@@ -1,7 +1,7 @@
 use crate::design::{body_text, muted_text, primary_button, secondary_button, styled_text};
 use crate::dialogs::forms::RssForm;
 use crate::views::send_action;
-use anineko_app::{AninekoApp, AppAction};
+use anineko_app::{AninekoApp, RssAction};
 use nana_ui::runtime::view::{self, IntoView, footer_bar, switch, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, SemanticColorRole, Stack,
@@ -78,12 +78,12 @@ pub(crate) fn build_rss_dialog_footer(app: &AninekoApp, form: RssForm) -> view::
     let existing = app.rss_editing_rule.clone();
     let cancel_btn =
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::CloseRssRuleDialog);
+            send_action(cx, RssAction::CloseRssRuleDialog);
         });
     let save_btn = view::widget(primary_button("保存规则", ControlSize::Small)).on_cx::<Activate>(
         move |_, _, cx| {
             if let Some(rule) = form.build(existing.clone()) {
-                send_action(cx, AppAction::SaveRssRule(Box::new(rule)));
+                send_action(cx, RssAction::SaveRssRule(Box::new(rule)));
             }
         },
     );

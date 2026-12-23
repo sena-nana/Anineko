@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use anineko_app::{AninekoApp, AppAction, CacheViewSection, Route};
+use anineko_app::{
+    AccountAction, AninekoApp, CacheViewSection, DownloadAction, Route, SettingsAction, ShellAction,
+};
 use anineko_core::ThemePreference;
 use nana_ui::runtime::view::{self, EntityRef, IntoView};
 use nana_ui::runtime::{
@@ -218,9 +220,9 @@ pub(crate) fn library_hub_tabs(app: &AninekoApp) -> view::AnyView {
         active: on_downloads && app.cache_section == section,
         on_select: Box::new(move |cx: &mut ViewContext<'_, _>| {
             if !on_downloads {
-                send_action(cx, AppAction::Navigate(Route::Cache));
+                send_action(cx, ShellAction::Navigate(Route::Cache));
             }
-            send_action(cx, AppAction::SetCacheSection(section));
+            send_action(cx, DownloadAction::SetCacheSection(section));
         }),
     };
     capsule_tab_bar(vec![
@@ -228,7 +230,7 @@ pub(crate) fn library_hub_tabs(app: &AninekoApp) -> view::AnyView {
             label: "本地番剧".into(),
             icon: Some(FOLDER_OPEN_ICON),
             active: !on_downloads,
-            on_select: Box::new(|cx| send_action(cx, AppAction::Navigate(Route::Library))),
+            on_select: Box::new(|cx| send_action(cx, ShellAction::Navigate(Route::Library))),
         },
         section_tab(
             CacheViewSection::Tasks,
@@ -509,7 +511,7 @@ fn build_collapsed_rail(
         ),
         view::widget(Divider::horizontal()),
         rail_action_item("搜索番剧或指令 (Ctrl+K)", SEARCH_ICON, |cx| {
-            send_action(cx, AppAction::ToggleCommandPalette);
+            send_action(cx, ShellAction::ToggleCommandPalette);
         }),
     ));
 
@@ -543,7 +545,7 @@ fn build_collapsed_rail(
     .children((
         view::widget(Divider::horizontal()),
         rail_status_action_item(bangumi_tip, USER_ICON, bangumi_dot_color, |cx| {
-            send_action(cx, AppAction::OpenBangumiAccountDialog);
+            send_action(cx, AccountAction::OpenBangumiAccountDialog);
         }),
         rail_action_item(
             if is_dark {
@@ -553,11 +555,11 @@ fn build_collapsed_rail(
             },
             if is_dark { SUN_ICON } else { MOON_ICON },
             move |cx| {
-                send_action(cx, AppAction::SetTheme(opposite_theme));
+                send_action(cx, SettingsAction::SetTheme(opposite_theme));
             },
         ),
         rail_action_item("展开侧边栏", SIDEBAR_EXPAND_ICON, |cx| {
-            send_action(cx, AppAction::ToggleSidebarExpanded);
+            send_action(cx, ShellAction::ToggleSidebarExpanded);
         }),
         rail_route_item(
             "设置",
@@ -633,7 +635,7 @@ fn rail_route_item(
         btn_el = btn_el.entity_ref(r);
     }
     let btn_view =
-        btn_el.on_cx::<Activate>(move |_, _, cx| send_action(cx, AppAction::Navigate(target)));
+        btn_el.on_cx::<Activate>(move |_, _, cx| send_action(cx, ShellAction::Navigate(target)));
 
     let mut indicator = view::widget(
         Stack::row(0.0)
@@ -790,7 +792,7 @@ fn build_expanded_sidebar(
     .leading(view::widget(SidebarRowIcon::new(SEARCH_ICON)))
     .trailing(nana_ui::runtime::view::chord("Ctrl+K"))
     .on_cx::<Activate>(|_, _, cx| {
-        send_action(cx, AppAction::ToggleCommandPalette);
+        send_action(cx, ShellAction::ToggleCommandPalette);
     })
     .into_any();
 
@@ -877,7 +879,7 @@ fn build_expanded_sidebar(
             r = r.trailing(status_dot(SemanticColorRole::Accent));
         }
         r.on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::OpenBangumiAccountDialog);
+            send_action(cx, AccountAction::OpenBangumiAccountDialog);
         })
         .into_any()
     };
@@ -897,7 +899,7 @@ fn build_expanded_sidebar(
         MOON_ICON
     })))
     .on_cx::<Activate>(move |_, _, cx| {
-        send_action(cx, AppAction::SetTheme(opposite_theme));
+        send_action(cx, SettingsAction::SetTheme(opposite_theme));
     })
     .into_any();
 
@@ -907,7 +909,7 @@ fn build_expanded_sidebar(
     let collapse_item = view::widget(collapse_row)
         .leading(view::widget(SidebarRowIcon::new(SIDEBAR_COLLAPSE_ICON)))
         .on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::ToggleSidebarExpanded);
+            send_action(cx, ShellAction::ToggleSidebarExpanded);
         })
         .into_any();
 
@@ -1018,7 +1020,7 @@ fn nav_sidebar_item(
 
     row_el
         .on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::Navigate(target));
+            send_action(cx, ShellAction::Navigate(target));
         })
         .into_any()
 }

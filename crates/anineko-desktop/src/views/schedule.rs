@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use anineko_app::{AninekoApp, AppAction, ScheduleViewMode};
+use anineko_app::{AninekoApp, DiscoverAction, ScheduleViewMode, ShellAction};
 use anineko_core::{AirDay, CollectionStatus, ScheduleEntry};
 use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
@@ -43,7 +43,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             icon: None,
             active: !app.schedule_watching_only,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetScheduleWatchingOnly(false));
+                send_action(cx, DiscoverAction::SetScheduleWatchingOnly(false));
             }),
         },
         CapsuleTabItem {
@@ -51,7 +51,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             icon: None,
             active: app.schedule_watching_only,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetScheduleWatchingOnly(true));
+                send_action(cx, DiscoverAction::SetScheduleWatchingOnly(true));
             }),
         },
     ]);
@@ -64,7 +64,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetScheduleViewMode(ScheduleViewMode::DailyGrid),
+                    DiscoverAction::SetScheduleViewMode(ScheduleViewMode::DailyGrid),
                 );
             }),
         },
@@ -75,7 +75,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetScheduleViewMode(ScheduleViewMode::WeeklyCompact),
+                    DiscoverAction::SetScheduleViewMode(ScheduleViewMode::WeeklyCompact),
                 );
             }),
         },
@@ -167,7 +167,7 @@ fn build_day_selector_bar(app: &AninekoApp, today: AirDay) -> view::AnyView {
                     icon: None,
                     active: app.schedule_selected_day == day,
                     on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetScheduleSelectedDay(day));
+                        send_action(cx, DiscoverAction::SetScheduleSelectedDay(day));
                     }),
                 }
             })
@@ -466,7 +466,7 @@ fn schedule_compact_row(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyVie
     )
     .with(|r| {
         r.add(view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+            send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
         }));
         if is_watching {
             r.add(status_dot(SemanticColorRole::Accent));

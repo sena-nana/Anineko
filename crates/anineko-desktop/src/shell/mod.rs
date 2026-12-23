@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use anineko_app::{
     AninekoApp, AppAction, BangumiHydrationPayload, LiveServiceHooks, NoopServiceHooks,
-    PlaybackState, Route, ToastSeverity, WatchOverlayPanel, WatchViewportMode,
-    fetch_bangumi_hydration,
+    PlaybackAction, PlaybackState, Route, ShellAction, ToastSeverity, WatchOverlayPanel,
+    WatchViewportMode, fetch_bangumi_hydration,
 };
 use anineko_core::{AppPaths, WindowMaterialPreference};
 use nana_ui::runtime::view::{self, IntoView, Signal, signal};
@@ -411,13 +411,16 @@ impl AninekoShell {
             .entity_ref(palette_ref)
             .on_cx::<CommandPaletteEvent>(|_, ev, cx| match ev {
                 CommandPaletteEvent::Select(action_id) => {
-                    send_action(cx, AppAction::ExecuteCommand(action_id.as_str().to_owned()));
+                    send_action(
+                        cx,
+                        ShellAction::ExecuteCommand(action_id.as_str().to_owned()),
+                    );
                 }
                 CommandPaletteEvent::Dismiss => {
-                    send_action(cx, AppAction::CloseCommandPalette);
+                    send_action(cx, ShellAction::CloseCommandPalette);
                 }
                 CommandPaletteEvent::Search(q) => {
-                    send_action(cx, AppAction::SetCommandQuery(q.clone()));
+                    send_action(cx, ShellAction::SetCommandQuery(q.clone()));
                 }
                 CommandPaletteEvent::Navigate(_) => {}
             });
@@ -625,9 +628,13 @@ impl AninekoShell {
 
     /// Applies an [`AppAction`], refreshes chrome, remounts the active page view,
     /// synchronizes overlays & toasts, and installs theme updates immediately.
-    pub(crate) fn apply_action(&mut self, action: AppAction) -> Result<(), FrameworkError> {
+    pub(crate) fn apply_action(
+        &mut self,
+        action: impl Into<AppAction>,
+    ) -> Result<(), FrameworkError> {
+        let action = action.into();
         let prev_route = self.app.route;
-        if matches!(&action, AppAction::Navigate(target) if *target == prev_route && CachedPageKey::from_route(*target).is_some())
+        if matches!(&action, AppAction::Shell(ShellAction::Navigate(target)) if *target == prev_route && CachedPageKey::from_route(*target).is_some())
         {
             return Ok(());
         }
@@ -1067,7 +1074,7 @@ impl AninekoShell {
             .map_or(1.0_f32, |g| g.scale_factor.max(1.0));
         let target_w = (size.0 * scale).round().clamp(320.0, 3840.0) as u32;
         let target_h = (size.1 * scale).round().clamp(180.0, 2160.0) as u32;
-        self.app.dispatch(AppAction::SetWatchViewportSize {
+        self.app.dispatch(PlaybackAction::SetWatchViewportSize {
             width: target_w,
             height: target_h,
         });
@@ -1542,11 +1549,11 @@ impl AninekoShell {
                     .document
                     .context_mut()
                     .remove_toast(self.toast_stack, entity);
-                let _ = self.apply_action(AppAction::DismissToast(id));
+                let _ = self.apply_action(ShellAction::DismissToast(id));
                 return RuntimeProgramUpdate::redraw_all();
             }
             UiMsg::Action(action) => {
-                if let AppAction::SetWatchStageHovered(hovered) = action {
+                if let AppAction::Playback(PlaybackAction::SetWatchStageHovered(hovered)) = action {
                     let now = Instant::now();
                     if self.app.is_special_watch_viewport() {
                         if hovered {
@@ -1562,8 +1569,12 @@ impl AninekoShell {
                         return RuntimeProgramUpdate::default();
                     }
                 }
-                let is_min_to_tray = matches!(action, AppAction::ConfirmMinimizeToTray { .. });
-                let is_confirm_exit = matches!(action, AppAction::ConfirmExitApp { .. });
+                let is_min_to_tray = matches!(
+                    action,
+                    AppAction::Shell(ShellAction::ConfirmMinimizeToTray { .. })
+                );
+                let is_confirm_exit =
+                    matches!(action, AppAction::Shell(ShellAction::ConfirmExitApp { .. }));
                 if let Err(err) = self.apply_action(action) {
                     eprintln!("Anineko UI update error: {err}");
                 }
@@ -1893,9 +1904,10 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
             l.align_items = AlignSpec::Center;
         }))
         .children((
-            view::widget(back_btn).on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::GoBack)),
+            view::widget(back_btn)
+                .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::GoBack)),
             view::widget(fwd_btn)
-                .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::GoForward)),
+                .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::GoForward)),
         ));
 
     if matches!(app.route, Route::Watch(_) | Route::Detail(_)) {
@@ -1932,7 +1944,7 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
         )
         .children((
             view::widget(back_btn).on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::GoBack);
+                send_action(cx, ShellAction::GoBack);
             }),
             view::widget(title_text),
         ))

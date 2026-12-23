@@ -4,7 +4,10 @@
 //! instead of keeping its own list of `*_dialog_open` flags, so adding a dialog only touches this
 //! file and the dialog's view.
 
-use crate::actions::AppAction;
+use crate::actions::{
+    AccountAction, AppAction, DownloadAction, LibraryAction, RssAction, ShellAction, SourceAction,
+    TrackingAction,
+};
 use crate::state::AninekoApp;
 
 /// Every modal dialog rendered above the workspace.
@@ -51,17 +54,17 @@ impl ModalKind {
     #[must_use]
     pub const fn close_action(self) -> AppAction {
         match self {
-            Self::NewDownload => AppAction::CloseNewDownloadDialog,
-            Self::AddLibrary => AppAction::CloseAddLibraryDialog,
-            Self::BangumiAccount => AppAction::CloseBangumiAccountDialog,
-            Self::DeleteConfirm => AppAction::CloseDeleteConfirmDialog,
-            Self::Source => AppAction::CloseSourceDialog,
-            Self::RssRule => AppAction::CloseRssRuleDialog,
-            Self::MergeLocal => AppAction::DismissLocalBangumiMerge,
-            Self::HomeLayout => AppAction::CloseHomeLayoutDialog,
-            Self::LocalEpisodes => AppAction::CloseLocalEpisodesDrawer,
-            Self::BangumiBind => AppAction::CloseBangumiBindDialog,
-            Self::CloseConfirm => AppAction::CloseCloseConfirmDialog,
+            Self::NewDownload => AppAction::Download(DownloadAction::CloseNewDownloadDialog),
+            Self::AddLibrary => AppAction::Library(LibraryAction::CloseAddLibraryDialog),
+            Self::BangumiAccount => AppAction::Account(AccountAction::CloseBangumiAccountDialog),
+            Self::DeleteConfirm => AppAction::Download(DownloadAction::CloseDeleteConfirmDialog),
+            Self::Source => AppAction::Source(SourceAction::CloseSourceDialog),
+            Self::RssRule => AppAction::Rss(RssAction::CloseRssRuleDialog),
+            Self::MergeLocal => AppAction::Tracking(TrackingAction::DismissLocalBangumiMerge),
+            Self::HomeLayout => AppAction::Shell(ShellAction::CloseHomeLayoutDialog),
+            Self::LocalEpisodes => AppAction::Library(LibraryAction::CloseLocalEpisodesDrawer),
+            Self::BangumiBind => AppAction::Library(LibraryAction::CloseBangumiBindDialog),
+            Self::CloseConfirm => AppAction::Shell(ShellAction::CloseCloseConfirmDialog),
         }
     }
 }
@@ -125,7 +128,9 @@ mod tests {
                 ModalKind::BangumiAccount => app.bangumi_dialog_open = true,
                 ModalKind::DeleteConfirm => {
                     let id = app.catalog.downloads[0].id.clone();
-                    app.dispatch(AppAction::OpenDeleteDownloadDialog(id));
+                    app.dispatch(AppAction::Download(
+                        DownloadAction::OpenDeleteDownloadDialog(id),
+                    ));
                 }
                 ModalKind::Source => app.source_dialog_open = true,
                 ModalKind::RssRule => app.rss_rule_dialog_open = true,

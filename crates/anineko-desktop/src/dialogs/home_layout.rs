@@ -4,7 +4,7 @@ use crate::design::{
     styled_text,
 };
 use crate::views::send_action;
-use anineko_app::{AninekoApp, AppAction};
+use anineko_app::{AninekoApp, ShellAction};
 use anineko_core::HomeSectionKind;
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, switch};
@@ -69,7 +69,7 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
             .size(ControlSize::Small);
         up_btn.disabled = idx == 0;
         let up_view = view::widget(up_btn).on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::MoveHomeSection { kind, delta: -1 });
+            send_action(cx, ShellAction::MoveHomeSection { kind, delta: -1 });
         });
 
         let mut down_btn = IconButton::new(ARROW_DOWN_ICON, "下移模块")
@@ -77,14 +77,14 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
             .size(ControlSize::Small);
         down_btn.disabled = idx + 1 >= total;
         let down_view = view::widget(down_btn).on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::MoveHomeSection { kind, delta: 1 });
+            send_action(cx, ShellAction::MoveHomeSection { kind, delta: 1 });
         });
 
         let visible_sig = signal(section.visible);
         let toggle = switch("")
             .model(visible_sig)
             .on_cx::<ToggleChanged>(move |_, _, cx| {
-                send_action(cx, AppAction::ToggleHomeSection(kind));
+                send_action(cx, ShellAction::ToggleHomeSection(kind));
             });
 
         let controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
@@ -123,7 +123,7 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
             let before_kind = before.as_deref().and_then(home_section_from_key);
             send_action(
                 cx,
-                AppAction::ReorderHomeSection {
+                ShellAction::ReorderHomeSection {
                     kind,
                     before: before_kind,
                 },
@@ -150,11 +150,11 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
 pub(crate) fn build_home_layout_dialog_footer() -> view::AnyView {
     let reset_btn = view::widget(secondary_button("恢复默认", ControlSize::Small))
         .on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::ResetHomeSections);
+            send_action(cx, ShellAction::ResetHomeSections);
         });
     let done_btn =
         view::widget(primary_button("完成", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::CloseHomeLayoutDialog);
+            send_action(cx, ShellAction::CloseHomeLayoutDialog);
         });
     view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::SpaceBetween;

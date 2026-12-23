@@ -5,7 +5,7 @@ use crate::design::{
 };
 use crate::dialogs::forms::{SOURCE_KINDS, SourceForm, source_kind_spec};
 use crate::views::{PickPurpose, UiMsg, send_action};
-use anineko_app::{AninekoApp, AppAction, SourceDialogTab};
+use anineko_app::{AninekoApp, SourceAction, SourceDialogTab};
 use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, text_input};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, RadiusTier, SelectChanged,
@@ -23,7 +23,7 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
                 icon: None,
                 active: app.source_dialog_tab == tab,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetSourceDialogTab(tab));
+                    send_action(cx, SourceAction::SetSourceDialogTab(tab));
                 }),
             })
             .collect(),
@@ -257,7 +257,7 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
 pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> view::AnyView {
     let cancel_btn =
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::CloseSourceDialog);
+            send_action(cx, SourceAction::CloseSourceDialog);
         });
 
     let confirm_btn = match app.source_dialog_tab {
@@ -271,14 +271,14 @@ pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> 
                     return;
                 }
                 form.url_error.set(false);
-                send_action(cx, AppAction::AddSourceSubscription { name, url });
+                send_action(cx, SourceAction::AddSourceSubscription { name, url });
             })
         }
         SourceDialogTab::RuleJson => {
             view::widget(primary_button("解析并导入规则", ControlSize::Small)).on_cx::<Activate>(
                 move |_, _, cx| {
                     let raw = form.json.get();
-                    send_action(cx, AppAction::ImportSourcesFromJson(raw));
+                    send_action(cx, SourceAction::ImportSourcesFromJson(raw));
                 },
             )
         }
@@ -291,7 +291,7 @@ pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> 
             view::widget(primary_button(save_label, ControlSize::Small)).on_cx::<Activate>(
                 move |_, _, cx| {
                     if let Some(source) = form.build() {
-                        send_action(cx, AppAction::UpsertStreamingSource(source));
+                        send_action(cx, SourceAction::UpsertStreamingSource(source));
                     }
                 },
             )

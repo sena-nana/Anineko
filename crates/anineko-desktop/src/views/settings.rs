@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use anineko_app::{AninekoApp, AppAction, SettingsSection, SourceDialogTab};
+use anineko_app::{
+    AccountAction, AninekoApp, AppAction, DownloadAction, PlaybackAction, SettingsAction,
+    SettingsSection, ShellAction, SourceAction, SourceDialogTab,
+};
 use anineko_core::{
     Anime4kPreset, CloseBehavior, HdrPreference, ProxyMode, ProxyProtocol,
     SuperResolutionPreference, ThemePreference, WindowMaterialPreference,
@@ -40,7 +43,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             icon: None,
             active: app.settings.theme == ThemePreference::System,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetTheme(ThemePreference::System));
+                send_action(cx, SettingsAction::SetTheme(ThemePreference::System));
             }),
         },
         CapsuleTabItem {
@@ -48,7 +51,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             icon: Some(MOON_ICON),
             active: app.settings.theme == ThemePreference::Dark,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetTheme(ThemePreference::Dark));
+                send_action(cx, SettingsAction::SetTheme(ThemePreference::Dark));
             }),
         },
         CapsuleTabItem {
@@ -56,7 +59,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             icon: Some(SUN_ICON),
             active: app.settings.theme == ThemePreference::Light,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetTheme(ThemePreference::Light));
+                send_action(cx, SettingsAction::SetTheme(ThemePreference::Light));
             }),
         },
     ]);
@@ -86,7 +89,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 "solid" => WindowMaterialPreference::Solid,
                 _ => WindowMaterialPreference::Mica,
             };
-            send_action(cx, AppAction::SetWindowMaterial(mat));
+            send_action(cx, SettingsAction::SetWindowMaterial(mat));
         }),));
 
     let bangumi_row = if app.settings.bangumi.connected {
@@ -117,11 +120,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .children((
             view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::SyncBangumiCollections);
+                send_action(cx, AccountAction::SyncBangumiCollections);
             }),
             view::widget(secondary_button("账号管理", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| {
-                    send_action(cx, AppAction::OpenBangumiAccountDialog);
+                    send_action(cx, AccountAction::OpenBangumiAccountDialog);
                 },
             ),
         ));
@@ -141,7 +144,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     } else {
         let login_btn = view::widget(secondary_button("登录 Bangumi", ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenBangumiAccountDialog);
+                send_action(cx, AccountAction::OpenBangumiAccountDialog);
             });
         group_row_on_line(
             settings_row("Bangumi 账号同步")
@@ -158,12 +161,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .on_cx::<ToggleChanged>(|_, ev, cx| {
             let target = ev.checked;
             let _ = target;
-            send_action(cx, AppAction::ToggleSidebarExpanded);
+            send_action(cx, ShellAction::ToggleSidebarExpanded);
         });
     let home_layout_btn =
         view::widget(secondary_button("自定义布局", ControlSize::Small).icon(ADJUSTMENTS_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::OpenHomeLayoutDialog);
+            send_action(cx, ShellAction::OpenHomeLayoutDialog);
         });
 
     let appearance_group = settings_group(
@@ -205,7 +208,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     .control(
                         view::widget(secondary_button("显示引导", ControlSize::Small))
                             .on_cx::<Activate>(|_, _, cx| {
-                                send_action(cx, AppAction::ResetOnboarding)
+                                send_action(cx, ShellAction::ResetOnboarding)
                             }),
                     ),
             ),
@@ -220,7 +223,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetCloseBehavior(CloseBehavior::AskWhenActive),
+                    SettingsAction::SetCloseBehavior(CloseBehavior::AskWhenActive),
                 );
             }),
         },
@@ -231,7 +234,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
+                    SettingsAction::SetCloseBehavior(CloseBehavior::MinimizeToTray),
                 );
             }),
         },
@@ -242,7 +245,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetCloseBehavior(CloseBehavior::ExitImmediately),
+                    SettingsAction::SetCloseBehavior(CloseBehavior::ExitImmediately),
                 );
             }),
         },
@@ -251,13 +254,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let auto_start_toggle = switch("")
         .model(auto_start_sig)
         .on_cx::<ToggleChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetAutoStart(ev.checked));
+            send_action(cx, SettingsAction::SetAutoStart(ev.checked));
         });
     let start_min_sig = signal(app.settings.start_minimized);
     let start_min_toggle = switch("")
         .model(start_min_sig)
         .on_cx::<ToggleChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetStartMinimized(ev.checked));
+            send_action(cx, SettingsAction::SetStartMinimized(ev.checked));
         });
 
     let startup_tray_group = settings_group(
@@ -352,14 +355,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .model(quota_sig)
         .on_cx::<SelectChanged>(|_, ev, cx| {
             if let Ok(gib) = ev.value.as_ref().parse::<u32>() {
-                send_action(cx, AppAction::SetStreamCacheQuota(gib));
+                send_action(cx, DownloadAction::SetStreamCacheQuota(gib));
             }
         }),));
 
     let reset_dirs_btn =
         view::widget(secondary_button("恢复默认", ControlSize::Small).icon(REFRESH_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::ResetDownloadDirsToDefault);
+                send_action(cx, DownloadAction::ResetDownloadDirsToDefault);
             });
 
     let download_group = settings_group(
@@ -398,7 +401,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         "在同一磁盘分区直接建立文件硬链接归档至媒体库，零重复空间占用且不影响做种",
                     )))
                     .control(switch("").model(hardlink_sig).on_cx::<ToggleChanged>(
-                        |_, ev, cx| send_action(cx, AppAction::SetAutoHardlink(ev.checked)),
+                        |_, ev, cx| send_action(cx, DownloadAction::SetAutoHardlink(ev.checked)),
                     )),
             ),
             group_row_on_line(
@@ -410,7 +413,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         switch("")
                             .model(dht_sig)
                             .on_cx::<ToggleChanged>(|_, ev, cx| {
-                                send_action(cx, AppAction::SetDhtEnabled(ev.checked))
+                                send_action(cx, DownloadAction::SetDhtEnabled(ev.checked))
                             }),
                     ),
             ),
@@ -476,7 +479,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetSuperResolution(SuperResolutionPreference::Off),
+                    PlaybackAction::SetSuperResolution(SuperResolutionPreference::Off),
                 );
             }),
         },
@@ -487,7 +490,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetSuperResolution(SuperResolutionPreference::NvidiaVsr),
+                    PlaybackAction::SetSuperResolution(SuperResolutionPreference::NvidiaVsr),
                 );
             }),
         },
@@ -498,7 +501,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetSuperResolution(SuperResolutionPreference::QualityScaler),
+                    PlaybackAction::SetSuperResolution(SuperResolutionPreference::QualityScaler),
                 );
             }),
         },
@@ -509,7 +512,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetSuperResolution(SuperResolutionPreference::Anime4k),
+                    PlaybackAction::SetSuperResolution(SuperResolutionPreference::Anime4k),
                 );
             }),
         },
@@ -526,7 +529,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 icon: None,
                 active: current_fixed_skip == secs,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetFixedSkipSecs(secs));
+                    send_action(cx, PlaybackAction::SetFixedSkipSecs(secs));
                 }),
             })
             .collect(),
@@ -541,7 +544,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             icon: None,
             active: current_hdr == HdrPreference::Auto,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetHdrMode(HdrPreference::Auto));
+                send_action(cx, PlaybackAction::SetHdrMode(HdrPreference::Auto));
             }),
         },
         CapsuleTabItem {
@@ -549,7 +552,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             icon: None,
             active: current_hdr == HdrPreference::Passthrough,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetHdrMode(HdrPreference::Passthrough));
+                send_action(cx, PlaybackAction::SetHdrMode(HdrPreference::Passthrough));
             }),
         },
         CapsuleTabItem {
@@ -557,7 +560,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             icon: None,
             active: current_hdr == HdrPreference::SdrToneMap,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetHdrMode(HdrPreference::SdrToneMap));
+                send_action(cx, PlaybackAction::SetHdrMode(HdrPreference::SdrToneMap));
             }),
         },
         CapsuleTabItem {
@@ -565,7 +568,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             icon: None,
             active: current_hdr == HdrPreference::Off,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SetHdrMode(HdrPreference::Off));
+                send_action(cx, PlaybackAction::SetHdrMode(HdrPreference::Off));
             }),
         },
     ]);
@@ -585,7 +588,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 icon: None,
                 active: (default_speed - spd).abs() < 0.02,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetDefaultPlaybackSpeed(spd));
+                    send_action(cx, PlaybackAction::SetDefaultPlaybackSpeed(spd));
                 }),
             })
             .collect(),
@@ -633,9 +636,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .children((
         view::widget(install_runtime_btn).on_cx::<Activate>(move |_, _, cx| {
             if runtime_available {
-                send_action(cx, AppAction::ReloadPlayerRuntime);
+                send_action(cx, PlaybackAction::ReloadPlayerRuntime);
             } else {
-                send_action(cx, AppAction::InstallLibmpvRuntime);
+                send_action(cx, PlaybackAction::InstallLibmpvRuntime);
             }
         }),
         view::widget(secondary_button("选择 DLL…", ControlSize::Small)).on_cx::<Activate>(
@@ -645,8 +648,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::OpenLibmpvRuntimeDir)),
     ));
 
-    let mut player_rows =
-        vec![
+    let mut player_rows = vec![
         group_row_on_line(
             settings_row("播放内核状态")
                 .hint(Some(Arc::from(runtime_hint)))
@@ -661,7 +663,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     switch("")
                         .model(dx12_sig)
                         .on_cx::<ToggleChanged>(|_, ev, cx| {
-                            send_action(cx, AppAction::SetDx12ZeroCopy(ev.checked))
+                            send_action(cx, PlaybackAction::SetDx12ZeroCopy(ev.checked))
                         }),
                 ),
         ),
@@ -677,18 +679,26 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .hint(Some(Arc::from(
                     "单集结束时弹出 5 秒倒计时悬浮条，支持取消或立即播放下一话",
                 )))
-                .control(switch("").model(auto_next_sig).on_cx::<ToggleChanged>(
-                    |_, ev, cx| send_action(cx, AppAction::SetAutoPlayNext(ev.checked)),
-                )),
+                .control(
+                    switch("")
+                        .model(auto_next_sig)
+                        .on_cx::<ToggleChanged>(|_, ev, cx| {
+                            send_action(cx, PlaybackAction::SetAutoPlayNext(ev.checked))
+                        }),
+                ),
         ),
         group_row_on_line(
             settings_row("达到阈值自动点格子（标为已看）")
                 .hint(Some(Arc::from(
                     "播放进度达到设定百分比时自动标记本话为已看（同步云端或本地进度）",
                 )))
-                .control(switch("").model(auto_mark_sig).on_cx::<ToggleChanged>(
-                    |_, ev, cx| send_action(cx, AppAction::SetAutoMarkWatched(ev.checked)),
-                )),
+                .control(
+                    switch("")
+                        .model(auto_mark_sig)
+                        .on_cx::<ToggleChanged>(|_, ev, cx| {
+                            send_action(cx, PlaybackAction::SetAutoMarkWatched(ev.checked))
+                        }),
+                ),
         ),
     ];
     if app.settings.player.auto_mark_watched {
@@ -700,7 +710,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     icon: None,
                     active: (current_threshold - th).abs() < 0.02,
                     on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetAutoMarkThreshold(th));
+                        send_action(cx, PlaybackAction::SetAutoMarkThreshold(th));
                     }),
                 })
                 .collect(),
@@ -732,7 +742,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     icon: None,
                     active: current_a4k_preset == preset,
                     on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetAnime4kPreset(preset));
+                        send_action(cx, PlaybackAction::SetAnime4kPreset(preset));
                     }),
                 })
                 .collect(),
@@ -753,7 +763,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     icon: None,
                     active: current_vsr_level == level,
                     on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetVsrQuality(level));
+                        send_action(cx, PlaybackAction::SetVsrQuality(level));
                     }),
                 })
                 .collect(),
@@ -773,7 +783,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     "优先使用 MKV 章节与 AniSkip 社区时间轴，检测到 OP/ED 区间后自动跳转（快捷键 K 手动跳过）",
                 )))
                 .control(switch("").model(auto_skip_sig).on_cx::<ToggleChanged>(
-                    |_, ev, cx| send_action(cx, AppAction::SetAutoSkipOpEd(ev.checked)),
+                    |_, ev, cx| send_action(cx, PlaybackAction::SetAutoSkipOpEd(ev.checked)),
                 )),
         ),
         group_row_on_line(
@@ -804,19 +814,25 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             label: "直连".into(),
             icon: None,
             active: proxy.mode == ProxyMode::Direct,
-            on_select: Box::new(|cx| send_action(cx, AppAction::SetProxyMode(ProxyMode::Direct))),
+            on_select: Box::new(|cx| {
+                send_action(cx, SettingsAction::SetProxyMode(ProxyMode::Direct))
+            }),
         },
         CapsuleTabItem {
             label: "系统代理".into(),
             icon: None,
             active: proxy.mode == ProxyMode::System,
-            on_select: Box::new(|cx| send_action(cx, AppAction::SetProxyMode(ProxyMode::System))),
+            on_select: Box::new(|cx| {
+                send_action(cx, SettingsAction::SetProxyMode(ProxyMode::System))
+            }),
         },
         CapsuleTabItem {
             label: "自定义代理".into(),
             icon: None,
             active: proxy.mode == ProxyMode::Custom,
-            on_select: Box::new(|cx| send_action(cx, AppAction::SetProxyMode(ProxyMode::Custom))),
+            on_select: Box::new(|cx| {
+                send_action(cx, SettingsAction::SetProxyMode(ProxyMode::Custom))
+            }),
         },
     ]);
 
@@ -832,7 +848,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         )
         .icon(REFRESH_ICON),
     )
-    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::TestProxyConnectivity));
+    .on_cx::<Activate>(|_, _, cx| send_action(cx, SettingsAction::TestProxyConnectivity));
 
     let test_status = if app.proxy_test_busy {
         accent_pill_badge("正在探测 Bangumi / AniSkip / RSS 连通性…", false)
@@ -891,7 +907,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 icon: None,
                 active: proxy.protocol == ProxyProtocol::Http,
                 on_select: Box::new(|cx| {
-                    send_action(cx, AppAction::SetProxyProtocol(ProxyProtocol::Http))
+                    send_action(cx, SettingsAction::SetProxyProtocol(ProxyProtocol::Http))
                 }),
             },
             CapsuleTabItem {
@@ -899,7 +915,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 icon: None,
                 active: proxy.protocol == ProxyProtocol::Socks5,
                 on_select: Box::new(|cx| {
-                    send_action(cx, AppAction::SetProxyProtocol(ProxyProtocol::Socks5))
+                    send_action(cx, SettingsAction::SetProxyProtocol(ProxyProtocol::Socks5))
                 }),
             },
         ]);
@@ -916,7 +932,10 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         )
         .model(host_sig)
         .on_cx::<TextChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetProxyHost(ev.value.as_str().to_owned()));
+            send_action(
+                cx,
+                SettingsAction::SetProxyHost(ev.value.as_str().to_owned()),
+            );
         });
         let port_input = view::widget(
             TextInput::new("")
@@ -925,7 +944,10 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         )
         .model(port_sig)
         .on_cx::<TextChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetProxyPort(ev.value.as_str().to_owned()));
+            send_action(
+                cx,
+                SettingsAction::SetProxyPort(ev.value.as_str().to_owned()),
+            );
         });
         let host_port_controls =
             view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
@@ -957,7 +979,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .on_cx::<TextChanged>(|_, ev, cx| {
             send_action(
                 cx,
-                AppAction::SetProxyUsername(ev.value.as_str().to_owned()),
+                SettingsAction::SetProxyUsername(ev.value.as_str().to_owned()),
             );
         });
         let pass_input = view::widget(
@@ -970,7 +992,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .on_cx::<TextChanged>(|_, ev, cx| {
             send_action(
                 cx,
-                AppAction::SetProxyPassword(ev.value.as_str().to_owned()),
+                SettingsAction::SetProxyPassword(ev.value.as_str().to_owned()),
             );
         });
         let auth_controls =
@@ -995,7 +1017,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 switch("")
                     .model(bt_socks_sig)
                     .on_cx::<ToggleChanged>(|_, ev, cx| {
-                        send_action(cx, AppAction::SetProxyBtSocks5(ev.checked))
+                        send_action(cx, SettingsAction::SetProxyBtSocks5(ev.checked))
                     }),
             ),
     ));
@@ -1048,7 +1070,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<Activate>(|_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+                        SourceAction::OpenSourceDialog(SourceDialogTab::CustomServer),
                     );
                 }),
             );
@@ -1058,7 +1080,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<Activate>(|_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+                    SourceAction::OpenSourceDialog(SourceDialogTab::CustomServer),
                 );
             }),
         );
@@ -1067,14 +1089,17 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<Activate>(|_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
+                        SourceAction::OpenSourceDialog(SourceDialogTab::AnimekoSubscription),
                     );
                 }),
         );
         row.add(
             view::widget(secondary_button("导入 JSON API", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| {
-                    send_action(cx, AppAction::OpenSourceDialog(SourceDialogTab::RuleJson));
+                    send_action(
+                        cx,
+                        SourceAction::OpenSourceDialog(SourceDialogTab::RuleJson),
+                    );
                 },
             ),
         );
@@ -1087,13 +1112,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         row.add(
             view::widget(secondary_button("刷新订阅", ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::RefreshAllSourceSubscriptions);
+                send_action(cx, SourceAction::RefreshAllSourceSubscriptions);
             }),
         );
         row.add(
             view::widget(secondary_button("恢复默认", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| {
-                    send_action(cx, AppAction::ResetDefaultStreamingSources);
+                    send_action(cx, SourceAction::ResetDefaultStreamingSources);
                 },
             ),
         );
@@ -1113,7 +1138,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .on_cx::<TextChanged>(|_, ev, cx| {
         send_action(
             cx,
-            AppAction::SetPreferredFansubGroups(ev.value.as_str().to_owned()),
+            SourceAction::SetPreferredFansubGroups(ev.value.as_str().to_owned()),
         );
     }),));
     let pref_sub_input = view::widget(Stack::row(0.0).with_layout(|l| {
@@ -1128,7 +1153,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     .on_cx::<TextChanged>(|_, ev, cx| {
         send_action(
             cx,
-            AppAction::SetPreferredSubtitleLangs(ev.value.as_str().to_owned()),
+            SourceAction::SetPreferredSubtitleLangs(ev.value.as_str().to_owned()),
         );
     }),));
 
@@ -1186,7 +1211,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::RefreshSourceSubscription(sub_id_refresh.clone()),
+                        SourceAction::RefreshSourceSubscription(sub_id_refresh.clone()),
                     );
                 },
             ),
@@ -1194,7 +1219,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::OpenDeleteSourceSubscriptionDialog(sub_id_remove.clone()),
+                        DownloadAction::OpenDeleteSourceSubscriptionDialog(sub_id_remove.clone()),
                     );
                 },
             ),
@@ -1203,7 +1228,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<ToggleChanged>(move |_, ev, cx| {
                     send_action(
                         cx,
-                        AppAction::ToggleSourceSubscription {
+                        SourceAction::ToggleSourceSubscription {
                             id: sub_id_toggle.clone(),
                             enabled: ev.checked,
                         },
@@ -1317,7 +1342,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                             .on_cx::<Activate>(move |_, _, cx| {
                                 send_action(
                                     cx,
-                                    AppAction::TestStreamingSource(src_id_test.clone()),
+                                    SourceAction::TestStreamingSource(src_id_test.clone()),
                                 );
                             }),
                     );
@@ -1325,7 +1350,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 menu.add(
                     view::widget(ActionMenuItem::new("编辑配置").leading(LINK_ICON))
                         .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::EditStreamingSource(src_id_edit.clone()));
+                            send_action(cx, SourceAction::EditStreamingSource(src_id_edit.clone()));
                         }),
                 );
                 menu.add(
@@ -1333,7 +1358,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         .on_cx::<Activate>(move |_, _, cx| {
                             send_action(
                                 cx,
-                                AppAction::OpenDeleteStreamingSourceDialog(src_id_remove.clone()),
+                                AppAction::Download(
+                                    DownloadAction::OpenDeleteStreamingSourceDialog(
+                                        src_id_remove.clone(),
+                                    ),
+                                ),
                             );
                         }),
                 );
@@ -1345,7 +1374,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     .on_cx::<ToggleChanged>(move |_, ev, cx| {
                         send_action(
                             cx,
-                            AppAction::ToggleStreamingSource {
+                            SourceAction::ToggleStreamingSource {
                                 id: src_id_toggle.clone(),
                                 enabled: ev.checked,
                             },
@@ -1377,7 +1406,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         };
         let toggle_btn = view::widget(secondary_button(toggle_label, ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::ToggleSettingsShowAllSources);
+                send_action(cx, ShellAction::ToggleSettingsShowAllSources);
             });
         source_rows.push(group_row_on_line(
             settings_row("更多数据源")
@@ -1419,7 +1448,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         view::widget(
                             secondary_button("立即重载", ControlSize::Small).icon(REFRESH_ICON),
                         )
-                        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ReloadSettings)),
+                        .on_cx::<Activate>(|_, _, cx| {
+                            send_action(cx, SettingsAction::ReloadSettings)
+                        }),
                     ),
             ),
         ],
@@ -1504,7 +1535,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 view::widget(row)
                     .leading(view::widget(SidebarRowIcon::new(icon)))
                     .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, AppAction::SetSettingsSection(sec));
+                        send_action(cx, ShellAction::SetSettingsSection(sec));
                     }),
             );
         }

@@ -7,7 +7,7 @@ use crate::design::{
 };
 use crate::dialogs::forms::BangumiForm;
 use crate::views::{UiMsg, send_action};
-use anineko_app::{AninekoApp, AppAction, BangumiAuthMethod};
+use anineko_app::{AccountAction, AninekoApp, BangumiAuthMethod, TrackingAction};
 use anineko_core::CollectionStatus;
 use nana_ui::runtime::view::{self, IntoView, callout, footer_bar, text_input};
 use nana_ui::runtime::{
@@ -177,7 +177,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetBangumiAuthMethod(BangumiAuthMethod::AccessToken),
+                    AccountAction::SetBangumiAuthMethod(BangumiAuthMethod::AccessToken),
                 );
             }),
         },
@@ -188,7 +188,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetBangumiAuthMethod(BangumiAuthMethod::OAuth2),
+                    AccountAction::SetBangumiAuthMethod(BangumiAuthMethod::OAuth2),
                 );
             }),
         },
@@ -243,11 +243,14 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             let token_input = view::widget(token_ti)
                 .model(form.token)
                 .on_cx::<TextChanged>(|_, ev, cx| {
-                    send_action(cx, AppAction::SetBangumiTokenInput(ev.value.to_string()));
+                    send_action(
+                        cx,
+                        AccountAction::SetBangumiTokenInput(ev.value.to_string()),
+                    );
                 })
                 .on_cx::<TextSubmitted>(|_, ev, cx| {
-                    send_action(cx, AppAction::SetBangumiTokenInput(ev.value.clone()));
-                    send_action(cx, AppAction::SubmitBangumiTokenLogin);
+                    send_action(cx, AccountAction::SetBangumiTokenInput(ev.value.clone()));
+                    send_action(cx, AccountAction::SubmitBangumiTokenLogin);
                 });
 
             view::widget(
@@ -308,7 +311,10 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
                 .placeholder("Bangumi OAuth2 App ID (client_id)")
                 .model(form.oauth_id)
                 .on_cx::<TextChanged>(|_, ev, cx| {
-                    send_action(cx, AppAction::SetBangumiOAuthClientId(ev.value.to_string()));
+                    send_action(
+                        cx,
+                        AccountAction::SetBangumiOAuthClientId(ev.value.to_string()),
+                    );
                 });
 
             let secret_input = view::widget(
@@ -320,12 +326,15 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             .on_cx::<TextChanged>(|_, ev, cx| {
                 send_action(
                     cx,
-                    AppAction::SetBangumiOAuthClientSecret(ev.value.to_string()),
+                    AccountAction::SetBangumiOAuthClientSecret(ev.value.to_string()),
                 );
             })
             .on_cx::<TextSubmitted>(|_, ev, cx| {
-                send_action(cx, AppAction::SetBangumiOAuthClientSecret(ev.value.clone()));
-                send_action(cx, AppAction::StartBangumiOAuthLogin);
+                send_action(
+                    cx,
+                    AccountAction::SetBangumiOAuthClientSecret(ev.value.clone()),
+                );
+                send_action(cx, AccountAction::StartBangumiOAuthLogin);
             });
 
             let waiting_banner = app.bangumi_oauth_waiting.then(|| {
@@ -379,7 +388,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
         }))
         .children((
             view::widget(logout_btn).on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::DisconnectBangumi);
+                send_action(cx, AccountAction::DisconnectBangumi);
             }),
             view::widget(
                 Stack::row(0.0)
@@ -389,12 +398,12 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             .children((
                 view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
                     |_, _, cx| {
-                        send_action(cx, AppAction::CloseBangumiAccountDialog);
+                        send_action(cx, AccountAction::CloseBangumiAccountDialog);
                     },
                 ),
                 view::widget(primary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
                     .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::SyncBangumiCollections);
+                    send_action(cx, AccountAction::SyncBangumiCollections);
                 }),
             )),
         ))
@@ -409,7 +418,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
         .children((
             view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| {
-                    send_action(cx, AppAction::CloseBangumiAccountDialog);
+                    send_action(cx, AccountAction::CloseBangumiAccountDialog);
                 },
             ),
         ))
@@ -430,12 +439,12 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             .children((
                 view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(
                     |_, _, cx| {
-                        send_action(cx, AppAction::CloseBangumiAccountDialog);
+                        send_action(cx, AccountAction::CloseBangumiAccountDialog);
                     },
                 ),
                 view::widget(primary_button(submit_label, ControlSize::Small)).on_cx::<Activate>(
                     |_, _, cx| {
-                        send_action(cx, AppAction::SubmitBangumiTokenLogin);
+                        send_action(cx, AccountAction::SubmitBangumiTokenLogin);
                     },
                 ),
             ))
@@ -450,7 +459,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
                 .children((
                     view::widget(secondary_button("取消授权", ControlSize::Small))
                         .on_cx::<Activate>(|_, _, cx| {
-                            send_action(cx, AppAction::CancelBangumiOAuthLogin);
+                            send_action(cx, AccountAction::CancelBangumiOAuthLogin);
                         }),
                 ))
                 .into_any()
@@ -467,12 +476,12 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
                 .children((
                     view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(
                         |_, _, cx| {
-                            send_action(cx, AppAction::CloseBangumiAccountDialog);
+                            send_action(cx, AccountAction::CloseBangumiAccountDialog);
                         },
                     ),
                     view::widget(primary_button(auth_label, ControlSize::Small).icon(LINK_ICON))
                         .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AppAction::StartBangumiOAuthLogin);
+                        send_action(cx, AccountAction::StartBangumiOAuthLogin);
                     }),
                 ))
                 .into_any()
@@ -527,11 +536,11 @@ pub(crate) fn build_merge_dialog_footer() -> view::AnyView {
     }))
     .children((
         view::widget(secondary_button("暂不", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::DismissLocalBangumiMerge);
+            send_action(cx, TrackingAction::DismissLocalBangumiMerge);
         }),
         view::widget(primary_button("立即合并", ControlSize::Small)).on_cx::<Activate>(
             |_, _, cx| {
-                send_action(cx, AppAction::ConfirmMergeLocalToBangumi);
+                send_action(cx, TrackingAction::ConfirmMergeLocalToBangumi);
             },
         ),
     ))

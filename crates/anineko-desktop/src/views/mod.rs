@@ -22,7 +22,7 @@ pub(crate) mod watch;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anineko_app::{AninekoApp, AppAction, Route};
+use anineko_app::{AninekoApp, AppAction, Route, ShellAction};
 use anineko_core::BangumiSubject;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
@@ -116,9 +116,9 @@ use nana_ui::runtime::Entity;
 /// Dispatches an [`AppAction`] to the runtime program message queue.
 pub(crate) fn send_action<C: nana_ui::runtime::View>(
     cx: &mut ViewContext<'_, C>,
-    action: AppAction,
+    action: impl Into<AppAction>,
 ) {
-    cx.dispatch_program_all(UiMsg::Action(action));
+    cx.dispatch_program_all(UiMsg::Action(action.into()));
 }
 
 /// Builds the active page view for `app.route` tailored to `content_width`.
@@ -324,7 +324,7 @@ pub(crate) fn poster_tile_with_action(
             );
         }
         box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+            send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
         }));
         if let Some(action) = art_action {
             box_el.add(action);
@@ -356,7 +356,7 @@ pub(crate) fn poster_tile_with_action(
     )
     .children((
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+            send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
         }),
         view::widget(title_text),
         view::widget(sub_text),

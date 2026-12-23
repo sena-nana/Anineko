@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, compact_display_path, format_bytes, format_ep, local_group_binding_key,
+    AninekoApp, DownloadAction, LibraryAction, compact_display_path, format_bytes, format_ep,
+    local_group_binding_key,
 };
 use nana_ui::runtime::view::{self, IntoView, empty_state, footer_bar};
 use nana_ui::runtime::{
@@ -83,10 +84,10 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
             .on_cx::<Activate>(move |_, _, cx| {
                 let query = group_title.clone();
                 let key = bind_key.clone();
-                send_action(cx, AppAction::CloseLocalEpisodesDrawer);
+                send_action(cx, LibraryAction::CloseLocalEpisodesDrawer);
                 send_action(
                     cx,
-                    AppAction::OpenBangumiBindDialog {
+                    LibraryAction::OpenBangumiBindDialog {
                         group_key: key,
                         initial_query: query,
                     },
@@ -148,10 +149,10 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
             }))
             .children((
                 view::widget(play_btn).on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::CloseLocalEpisodesDrawer);
+                    send_action(cx, LibraryAction::CloseLocalEpisodesDrawer);
                     send_action(
                         cx,
-                        AppAction::PlayLocalFile {
+                        LibraryAction::PlayLocalFile {
                             subject_id: sid,
                             title: ep_title.clone(),
                             episode_number: ep_num,
@@ -167,7 +168,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
                     .on_cx::<Activate>(move |_, _, cx| {
                         send_action(
                             cx,
-                            AppAction::OpenDeleteLibraryEntryDialog(del_path.clone()),
+                            DownloadAction::OpenDeleteLibraryEntryDialog(del_path.clone()),
                         );
                     }),
             ));
@@ -202,7 +203,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
 
 pub(crate) fn build_local_episodes_dialog_footer() -> view::AnyView {
     let close_btn = view::widget(secondary_button("关闭", ControlSize::Small))
-        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::CloseLocalEpisodesDrawer));
+        .on_cx::<Activate>(|_, _, cx| send_action(cx, LibraryAction::CloseLocalEpisodesDrawer));
     view::widget(footer_bar().with_layout(|l| {
         l.justify_content = JustifySpec::End;
         l.align_items = AlignSpec::Center;

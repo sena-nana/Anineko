@@ -1,10 +1,92 @@
 use crate::types::*;
 use anineko_core::*;
 
-/// All user and system actions dispatched through [`AninekoApp::dispatch`].
+/// All user and system actions dispatched through [`AninekoApp::dispatch`](crate::AninekoApp::dispatch),
+/// grouped by the part of the app that handles them (`dispatch/<domain>.rs`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppAction {
-    // Navigation & Seanime Layout Shell
+    Shell(ShellAction),
+    Discover(DiscoverAction),
+    Tracking(TrackingAction),
+    Account(AccountAction),
+    Playback(PlaybackAction),
+    Danmaku(DanmakuAction),
+    Download(DownloadAction),
+    Library(LibraryAction),
+    Source(SourceAction),
+    Rss(RssAction),
+    Settings(SettingsAction),
+}
+
+impl From<ShellAction> for AppAction {
+    fn from(action: ShellAction) -> Self {
+        Self::Shell(action)
+    }
+}
+
+impl From<DiscoverAction> for AppAction {
+    fn from(action: DiscoverAction) -> Self {
+        Self::Discover(action)
+    }
+}
+
+impl From<TrackingAction> for AppAction {
+    fn from(action: TrackingAction) -> Self {
+        Self::Tracking(action)
+    }
+}
+
+impl From<AccountAction> for AppAction {
+    fn from(action: AccountAction) -> Self {
+        Self::Account(action)
+    }
+}
+
+impl From<PlaybackAction> for AppAction {
+    fn from(action: PlaybackAction) -> Self {
+        Self::Playback(action)
+    }
+}
+
+impl From<DanmakuAction> for AppAction {
+    fn from(action: DanmakuAction) -> Self {
+        Self::Danmaku(action)
+    }
+}
+
+impl From<DownloadAction> for AppAction {
+    fn from(action: DownloadAction) -> Self {
+        Self::Download(action)
+    }
+}
+
+impl From<LibraryAction> for AppAction {
+    fn from(action: LibraryAction) -> Self {
+        Self::Library(action)
+    }
+}
+
+impl From<SourceAction> for AppAction {
+    fn from(action: SourceAction) -> Self {
+        Self::Source(action)
+    }
+}
+
+impl From<RssAction> for AppAction {
+    fn from(action: RssAction) -> Self {
+        Self::Rss(action)
+    }
+}
+
+impl From<SettingsAction> for AppAction {
+    fn from(action: SettingsAction) -> Self {
+        Self::Settings(action)
+    }
+}
+
+/// Navigation, home layout, command palette, toasts and window-close confirmation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShellAction {
     Navigate(Route),
     GoBack,
     GoForward,
@@ -12,7 +94,6 @@ pub enum AppAction {
     ToggleSidebarExpanded,
     DismissOnboarding,
     SetSettingsSection(SettingsSection),
-    CycleTheme,
     OpenHomeLayoutDialog,
     CloseHomeLayoutDialog,
     ToggleHomeSection(HomeSectionKind),
@@ -25,12 +106,30 @@ pub enum AppAction {
         before: Option<HomeSectionKind>,
     },
     ResetHomeSections,
+    ToggleCommandPalette,
+    CloseCommandPalette,
+    SetCommandQuery(String),
+    ExecuteCommand(String),
+    DismissToast(u64),
+    ToggleSettingsShowAllSources,
+    ResetOnboarding,
+    OpenCloseConfirmDialog,
+    CloseCloseConfirmDialog,
+    ConfirmMinimizeToTray {
+        remember: bool,
+    },
+    ConfirmExitApp {
+        remember: bool,
+    },
+}
+
+/// Discover tabs, season/genre browsing and the broadcast schedule.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiscoverAction {
     SetDiscoverHeroIndex(usize),
     SetScheduleWatchingOnly(bool),
     SetScheduleSelectedDay(AirDay),
     SetScheduleViewMode(ScheduleViewMode),
-
-    // 找番 (Discover: Featured / Seasonal / Index)
     SetDiscoverTab(DiscoverTab),
     SearchBangumi(String),
     LoadMoreDiscover,
@@ -38,12 +137,6 @@ pub enum AppAction {
     RetrySubjectDetail(SubjectId),
     RetryBangumiHydration,
     RetryFailedCovers,
-    UpdateSubjectReview {
-        subject_id: SubjectId,
-        rate: Option<u8>,
-        comment: Option<String>,
-        tags: Vec<String>,
-    },
     SetDiscoverSeasonYear(DiscoverSeasonYear),
     SetDiscoverQuarter(DiscoverQuarter),
     SelectFeaturedSeason {
@@ -61,8 +154,17 @@ pub enum AppAction {
     SetDiscoverIndexYear(DiscoverSeasonYear),
     SetDiscoverIndexQuarter(DiscoverQuarter),
     SetDiscoverSort(DiscoverSort),
+}
 
-    // 我的追番 (Tracking)
+/// Collections, episode check-ins, reviews and watch history.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrackingAction {
+    UpdateSubjectReview {
+        subject_id: SubjectId,
+        rate: Option<u8>,
+        comment: Option<String>,
+        tags: Vec<String>,
+    },
     SetCollectionTab(CollectionStatus),
     OpenTrackingHistoryTab,
     SetTrackingViewMode(TrackingViewMode),
@@ -81,8 +183,33 @@ pub enum AppAction {
     ClearWatchHistory,
     ConfirmMergeLocalToBangumi,
     DismissLocalBangumiMerge,
+    LoadMoreTracking,
+    LoadMoreDetailEpisodes,
+}
 
-    // Unified Watch Page
+/// Bangumi sign-in, sync and sign-out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccountAction {
+    OpenBangumiAccountDialog,
+    CloseBangumiAccountDialog,
+    SetBangumiAuthMethod(BangumiAuthMethod),
+    SetBangumiTokenInput(String),
+    SetBangumiOAuthClientId(String),
+    SetBangumiOAuthClientSecret(String),
+    SubmitBangumiTokenLogin,
+    StartBangumiOAuthLogin,
+    CancelBangumiOAuthLogin,
+    SyncBangumiCollections,
+    ConnectBangumiToken {
+        access_token: String,
+        username: Option<String>,
+    },
+    DisconnectBangumi,
+}
+
+/// Watch page transport, tracks, picture and player runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaybackAction {
     PlayEpisode {
         subject_id: SubjectId,
         episode_id: Option<u64>,
@@ -120,18 +247,65 @@ pub enum AppAction {
     ClosePipAndPause,
     SetWatchStageHovered(bool),
     MarkCurrentEpisodeWatched,
+    SetDx12ZeroCopy(bool),
+    SetWatchViewportSize {
+        width: u32,
+        height: u32,
+    },
+    SetAspectRatio(AspectRatioMode),
+    CycleAspectRatio,
+    TakeScreenshot,
+    SetSubtitleDelay(f64),
+    SetSubtitleScale(f64),
+    ReloadPlayerRuntime,
+    InstallLibmpvRuntime,
+    RetryCurrentPlaybackSource,
+    SetCustomLibmpvPath(Option<String>),
+    SetSuperResolution(SuperResolutionPreference),
+    SetVsrQuality(u8),
+    SetAnime4kPreset(Anime4kPreset),
+    SetHdrMode(HdrPreference),
+    CycleSuperResolution,
+    CycleHdrMode,
+    SetDefaultPlaybackSpeed(f64),
+    SetAutoPlayNext(bool),
+    SetAutoMarkWatched(bool),
+    SetAutoMarkThreshold(f32),
+    SkipOpEd,
+    SetAutoSkipOpEd(bool),
+    SetFixedSkipSecs(u32),
+}
+
+/// Danmaku display, provider credentials and local comments.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DanmakuAction {
+    ToggleDanmaku,
+    SetDanmakuEnabled(bool),
+    SetDanmakuOpacity(f32),
+    SetDanmakuDensity(f32),
+    SetDanmakuFontSize(u16),
+    SetDanmakuModeFilter {
+        scroll: Option<bool>,
+        top: Option<bool>,
+        bottom: Option<bool>,
+    },
+    SetDanmakuApiBaseUrl(String),
+    SetDanmakuAppId(String),
+    SetDanmakuAppSecret(String),
+    ImportLocalDanmakuFile(String),
+    SendLocalDanmaku(String),
+    ReloadDanmaku,
+}
+
+/// Download tasks, transfer limits, storage locations and the shared delete confirmation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadAction {
     PromoteActiveStreamToPermanent,
     PromoteSubjectStreamToPermanent(SubjectId),
-    RefreshEpisodeSources {
-        subject_id: SubjectId,
-        episode_number: Option<f32>,
-    },
     CacheSingleEpisode {
         subject_id: SubjectId,
         episode_id: u64,
     },
-
-    // 缓存 (Pro PC Download Manager & Local Media Library)
     SetCacheSection(CacheViewSection),
     SelectDownload(DownloadId),
     SetDownloadFilter(DownloadFilter),
@@ -156,10 +330,6 @@ pub enum AppAction {
     SetDeleteConfirmRemoveFiles(bool),
     CloseDeleteConfirmDialog,
     ConfirmDeleteDialog,
-    RemoveLibraryEntry {
-        file_path: String,
-        delete_file: bool,
-    },
     PromoteDownloadToPermanent(DownloadId),
     SetFilePriority {
         id: DownloadId,
@@ -182,8 +352,23 @@ pub enum AppAction {
     ClearStreamCache,
     HardlinkDownload(DownloadId),
     SetSequentialDownload(bool),
+    OpenNewDownloadDialog(Option<String>),
+    CloseNewDownloadDialog,
+    SetAutoHardlink(bool),
+    SetDhtEnabled(bool),
+    SetStreamCacheQuota(u32),
+    SetStreamCacheDir(String),
+    SetPermanentLibraryDir(String),
+    ResetDownloadDirsToDefault,
+}
 
-    // 本地库 (Local Library: Cached Anime + User-Added Local Folders)
+/// Local library folders, grouping and Bangumi binding.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibraryAction {
+    RemoveLibraryEntry {
+        file_path: String,
+        delete_file: bool,
+    },
     SetLibraryFilter(LocalLibraryFilter),
     SetLibraryViewMode(LocalLibraryViewMode),
     OpenAddLibraryDialog,
@@ -212,34 +397,15 @@ pub enum AppAction {
         episode_number: f32,
         path: String,
     },
+}
 
-    // Bangumi Account
-    OpenBangumiAccountDialog,
-    CloseBangumiAccountDialog,
-    SetBangumiAuthMethod(BangumiAuthMethod),
-    SetBangumiTokenInput(String),
-    SetBangumiOAuthClientId(String),
-    SetBangumiOAuthClientSecret(String),
-    SubmitBangumiTokenLogin,
-    StartBangumiOAuthLogin,
-    CancelBangumiOAuthLogin,
-    SyncBangumiCollections,
-    ConnectBangumiToken {
-        access_token: String,
-        username: Option<String>,
+/// Streaming sources, source subscriptions and watch-page source filters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceAction {
+    RefreshEpisodeSources {
+        subject_id: SubjectId,
+        episode_number: Option<f32>,
     },
-    DisconnectBangumi,
-
-    // Overlays, Command Palette & Toasts
-    ToggleCommandPalette,
-    CloseCommandPalette,
-    SetCommandQuery(String),
-    ExecuteCommand(String),
-    OpenNewDownloadDialog(Option<String>),
-    CloseNewDownloadDialog,
-    DismissToast(u64),
-
-    // Streaming Sources & Animeko Subscriptions
     OpenSourceDialog(SourceDialogTab),
     EditStreamingSource(String),
     CloseSourceDialog,
@@ -264,80 +430,6 @@ pub enum AppAction {
     RefreshSourceSubscription(String),
     RefreshAllSourceSubscriptions,
     RemoveSourceSubscription(String),
-
-    // Settings & Persistence
-    SetTheme(ThemePreference),
-    SetWindowMaterial(WindowMaterialPreference),
-    SetAutoHardlink(bool),
-    SetDx12ZeroCopy(bool),
-    SetWatchViewportSize {
-        width: u32,
-        height: u32,
-    },
-    SetAspectRatio(AspectRatioMode),
-    CycleAspectRatio,
-    TakeScreenshot,
-    SetSubtitleDelay(f64),
-    SetSubtitleScale(f64),
-    ToggleDanmaku,
-    SetDanmakuEnabled(bool),
-    SetDanmakuOpacity(f32),
-    SetDanmakuDensity(f32),
-    SetDanmakuFontSize(u16),
-    SetDanmakuModeFilter {
-        scroll: Option<bool>,
-        top: Option<bool>,
-        bottom: Option<bool>,
-    },
-    SetDanmakuApiBaseUrl(String),
-    SetDanmakuAppId(String),
-    SetDanmakuAppSecret(String),
-    ImportLocalDanmakuFile(String),
-    SendLocalDanmaku(String),
-    ReloadDanmaku,
-    ReloadPlayerRuntime,
-    InstallLibmpvRuntime,
-    RetryCurrentPlaybackSource,
-    SetCustomLibmpvPath(Option<String>),
-    SetSuperResolution(SuperResolutionPreference),
-    SetVsrQuality(u8),
-    SetAnime4kPreset(Anime4kPreset),
-    SetHdrMode(HdrPreference),
-    CycleSuperResolution,
-    CycleHdrMode,
-    SetDefaultPlaybackSpeed(f64),
-    SetAutoPlayNext(bool),
-    SetAutoMarkWatched(bool),
-    SetAutoMarkThreshold(f32),
-    SetProxyMode(ProxyMode),
-    SetProxyProtocol(ProxyProtocol),
-    SetProxyHost(String),
-    SetProxyPort(String),
-    SetProxyUsername(String),
-    SetProxyPassword(String),
-    SetProxyBtSocks5(bool),
-    TestProxyConnectivity,
-    SetDhtEnabled(bool),
-    SetStreamCacheQuota(u32),
-    SetStreamCacheDir(String),
-    SetPermanentLibraryDir(String),
-    ResetDownloadDirsToDefault,
-    SaveSettings,
-    ReloadSettings,
-
-    // RSS Auto-Follow Subscriptions
-    QuickFollowCurrentAnimeRss,
-    QuickFollowAnimeRss(SubjectId),
-    OpenRssRuleDialog(Option<String>),
-    CloseRssRuleDialog,
-    SaveRssRule(Box<RssSubscriptionRule>),
-    DeleteRssRule(String),
-    ToggleRssRuleEnabled(String),
-    TriggerRssCheckNow,
-    SetRssPollIntervalMins(u32),
-    SetRssWindowsNotifications(bool),
-
-    // Source Memory, Filters & Preferences
     SetWatchSourceSearchQuery(String),
     TriggerWatchSourceCustomSearch,
     SaveWatchSourceAlias,
@@ -349,28 +441,40 @@ pub enum AppAction {
     ToggleWatchSourceFilters,
     SetPreferredFansubGroups(String),
     SetPreferredSubtitleLangs(String),
+}
 
-    // 3-Tier Skip OP/ED
-    SkipOpEd,
-    SetAutoSkipOpEd(bool),
-    SetFixedSkipSecs(u32),
+/// Auto-follow (RSS) rules and polling.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RssAction {
+    QuickFollowCurrentAnimeRss,
+    QuickFollowAnimeRss(SubjectId),
+    OpenRssRuleDialog(Option<String>),
+    CloseRssRuleDialog,
+    SaveRssRule(Box<RssSubscriptionRule>),
+    DeleteRssRule(String),
+    ToggleRssRuleEnabled(String),
+    TriggerRssCheckNow,
+    SetRssPollIntervalMins(u32),
+    SetRssWindowsNotifications(bool),
+}
 
-    // Progressive View Pagination / Expansion
-    LoadMoreTracking,
-    LoadMoreDetailEpisodes,
-    ToggleSettingsShowAllSources,
-
-    // Window Close Behavior, System Tray & Startup
+/// Appearance, proxy, startup and settings persistence.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsAction {
+    CycleTheme,
+    SetTheme(ThemePreference),
+    SetWindowMaterial(WindowMaterialPreference),
+    SetProxyMode(ProxyMode),
+    SetProxyProtocol(ProxyProtocol),
+    SetProxyHost(String),
+    SetProxyPort(String),
+    SetProxyUsername(String),
+    SetProxyPassword(String),
+    SetProxyBtSocks5(bool),
+    TestProxyConnectivity,
+    SaveSettings,
+    ReloadSettings,
     SetCloseBehavior(CloseBehavior),
     SetAutoStart(bool),
     SetStartMinimized(bool),
-    ResetOnboarding,
-    OpenCloseConfirmDialog,
-    CloseCloseConfirmDialog,
-    ConfirmMinimizeToTray {
-        remember: bool,
-    },
-    ConfirmExitApp {
-        remember: bool,
-    },
 }

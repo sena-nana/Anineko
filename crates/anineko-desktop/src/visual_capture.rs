@@ -23,10 +23,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anineko_app::{
-    AninekoApp, AppAction, AppServiceHooks, DiscoverQuarter, DiscoverSeasonYear, DiscoverTab,
-    DownloadFilter, EpisodeDisplayMode, LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin,
-    LocalMediaItem, Route, ScheduleViewMode, SettingsSection, TrackingViewMode, WatchOverlayPanel,
-    WatchSideTab, WatchViewportMode, rich_demo_catalog,
+    AccountAction, AninekoApp, AppAction, AppServiceHooks, DiscoverAction, DiscoverQuarter,
+    DiscoverSeasonYear, DiscoverTab, DownloadAction, DownloadFilter, EpisodeDisplayMode,
+    LiveRuntimeConfig, LiveServiceHooks, LocalLibraryOrigin, LocalMediaItem, PlaybackAction, Route,
+    ScheduleViewMode, SettingsAction, SettingsSection, ShellAction, TrackingAction,
+    TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchViewportMode, rich_demo_catalog,
 };
 use anineko_core::{
     AirDay, AppPaths, AppSettings, CollectionStatus, EpisodeStatus, RssRuleAction, RssRuleKind,
@@ -770,52 +771,52 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         }
 
         if shell.app.bangumi_dialog_open && !scenario.open_bangumi_dialog {
-            shell.apply_action(AppAction::CloseBangumiAccountDialog)?;
+            shell.apply_action(AccountAction::CloseBangumiAccountDialog)?;
         }
         if shell.app.home_layout_dialog_open && !scenario.open_home_layout_dialog {
-            shell.apply_action(AppAction::CloseHomeLayoutDialog)?;
+            shell.apply_action(ShellAction::CloseHomeLayoutDialog)?;
         }
         if shell.app.settings.sidebar_expanded != scenario.sidebar_expanded {
-            shell.apply_action(AppAction::ToggleSidebarExpanded)?;
+            shell.apply_action(ShellAction::ToggleSidebarExpanded)?;
         }
-        shell.apply_action(AppAction::SetTheme(scenario.theme_pref))?;
+        shell.apply_action(SettingsAction::SetTheme(scenario.theme_pref))?;
         if let Some(tab) = scenario.discover_tab {
-            shell.apply_action(AppAction::SetDiscoverTab(tab))?;
+            shell.apply_action(DiscoverAction::SetDiscoverTab(tab))?;
             if tab == DiscoverTab::Seasonal
                 && shell
                     .app
                     .seasonal_subjects(shell.app.discover_season_year, shell.app.discover_quarter)
                     .is_empty()
             {
-                shell.apply_action(AppAction::SelectFeaturedSeason {
+                shell.apply_action(DiscoverAction::SelectFeaturedSeason {
                     year: DiscoverSeasonYear::Y2024,
                     quarter: DiscoverQuarter::All,
                 })?;
             }
         }
         if matches!(scenario.route, Route::Schedule) {
-            shell.apply_action(AppAction::SetScheduleViewMode(
+            shell.apply_action(DiscoverAction::SetScheduleViewMode(
                 scenario
                     .schedule_view_mode
                     .unwrap_or(ScheduleViewMode::DailyGrid),
             ))?;
         }
         if let Some(mode) = scenario.tracking_view_mode {
-            shell.apply_action(AppAction::SetTrackingViewMode(mode))?;
+            shell.apply_action(TrackingAction::SetTrackingViewMode(mode))?;
         }
         if let Some(filter) = scenario.download_filter {
-            shell.apply_action(AppAction::SetDownloadFilter(filter))?;
+            shell.apply_action(DownloadAction::SetDownloadFilter(filter))?;
         }
         if shell.app.cache_inspector_open != scenario.inspect_download {
             match shell.app.catalog.downloads.first().map(|t| t.id.clone()) {
                 Some(id) if scenario.inspect_download => {
-                    shell.apply_action(AppAction::SelectDownload(id))?;
+                    shell.apply_action(DownloadAction::SelectDownload(id))?;
                 }
-                _ => shell.apply_action(AppAction::ToggleCacheInspector)?,
+                _ => shell.apply_action(DownloadAction::ToggleCacheInspector)?,
             }
         }
         if matches!(scenario.route, Route::Settings) {
-            shell.apply_action(AppAction::SetSettingsSection(
+            shell.apply_action(ShellAction::SetSettingsSection(
                 scenario.settings_section.unwrap_or_default(),
             ))?;
             shell.app.settings.download.speed_limit_mode =
@@ -824,23 +825,23 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 } else {
                     SpeedLimitMode::Unlimited
                 };
-            shell.apply_action(AppAction::SetSettingsSection(
+            shell.apply_action(ShellAction::SetSettingsSection(
                 scenario.settings_section.unwrap_or_default(),
             ))?;
         }
         if let Some(mode) = scenario.episode_mode {
-            shell.apply_action(AppAction::SetEpisodeDisplayMode(mode))?;
+            shell.apply_action(PlaybackAction::SetEpisodeDisplayMode(mode))?;
         }
         shell.set_viewport_size((
             scenario.logical_size.width as f32,
             scenario.logical_size.height as f32,
         ));
-        shell.apply_action(AppAction::Navigate(scenario.route))?;
+        shell.apply_action(ShellAction::Navigate(scenario.route))?;
         if matches!(scenario.route, Route::Detail(_)) && scenario.watch_side_tab.is_none() {
-            shell.apply_action(AppAction::SelectWatchSideTab(WatchSideTab::Episodes))?;
+            shell.apply_action(PlaybackAction::SelectWatchSideTab(WatchSideTab::Episodes))?;
         }
         if let Some(side_tab) = scenario.watch_side_tab {
-            shell.apply_action(AppAction::SelectWatchSideTab(side_tab))?;
+            shell.apply_action(PlaybackAction::SelectWatchSideTab(side_tab))?;
             if side_tab == WatchSideTab::Sources {
                 let active_sid = shell.app.active_watch_subject().id;
                 let active_ep = shell.app.playback.episode_number;
@@ -864,15 +865,15 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             scenario.logical_size.height as f32,
         );
         if let Some(vp_mode) = scenario.viewport_mode {
-            shell.apply_action(AppAction::SetWatchViewportMode(vp_mode))?;
+            shell.apply_action(PlaybackAction::SetWatchViewportMode(vp_mode))?;
         }
         if scenario.watch_playing {
             shell.app.playback.duration_secs = 1440.0;
             shell.app.playback.position_secs = 342.0;
             shell.app.playback.buffered_until_secs = 520.0;
             shell.app.playback.source_label = "LoliHouse · 1080p HEVC · 直连秒播".into();
-            shell.apply_action(AppAction::SetPlaybackPlaying(true))?;
-            shell.apply_action(AppAction::SeekPlayback(342.0))?;
+            shell.apply_action(PlaybackAction::SetPlaybackPlaying(true))?;
+            shell.apply_action(PlaybackAction::SeekPlayback(342.0))?;
             publish_simulated_playback_frame(&mut shell);
         }
         shell.install_theme()?;
@@ -896,17 +897,19 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             if shell.app.watch_overlay_panel != panel {
-                shell.apply_action(AppAction::ToggleWatchOverlayPanel(panel))?;
+                shell.apply_action(AppAction::Playback(
+                    PlaybackAction::ToggleWatchOverlayPanel(panel),
+                ))?;
             }
         } else if shell.app.watch_overlay_panel != WatchOverlayPanel::None {
-            shell.apply_action(AppAction::CloseWatchOverlayPanel)?;
+            shell.apply_action(PlaybackAction::CloseWatchOverlayPanel)?;
         }
-        shell.apply_action(AppAction::SetWatchStageHovered(scenario.watch_hovered))?;
+        shell.apply_action(PlaybackAction::SetWatchStageHovered(scenario.watch_hovered))?;
         if scenario.open_bangumi_dialog {
-            shell.apply_action(AppAction::OpenBangumiAccountDialog)?;
+            shell.apply_action(AccountAction::OpenBangumiAccountDialog)?;
         }
         if scenario.open_home_layout_dialog {
-            shell.apply_action(AppAction::OpenHomeLayoutDialog)?;
+            shell.apply_action(ShellAction::OpenHomeLayoutDialog)?;
         }
         shell.sync_textures(&gpu.gpu);
 

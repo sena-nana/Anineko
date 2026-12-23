@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anineko_app::keymap::{SHORTCUTS, ShortcutScope};
-use anineko_app::{AninekoApp, AppAction, format_speed_cap};
+use anineko_app::{AninekoApp, AppAction, DanmakuAction, DownloadAction, format_speed_cap};
 use anineko_core::SpeedLimitMode;
 use nana_ui::runtime::view::{
     self, IntoView, group_row_on_line, select, settings_group, settings_row, signal,
@@ -78,7 +78,9 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
             label: label.into(),
             icon: None,
             active: mode == value,
-            on_select: Box::new(move |cx| send_action(cx, AppAction::SetSpeedLimitMode(value))),
+            on_select: Box::new(move |cx| {
+                send_action(cx, DownloadAction::SetSpeedLimitMode(value))
+            }),
         })
         .collect(),
     );
@@ -116,9 +118,11 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
                         u32::from(start),
                         0..24,
                         hour,
-                        move |h| AppAction::SetSpeedScheduleHours {
-                            start_hour: h as u8,
-                            end_hour: end,
+                        move |h| {
+                            AppAction::Download(DownloadAction::SetSpeedScheduleHours {
+                                start_hour: h as u8,
+                                end_hour: end,
+                            })
                         },
                     ),
                     number_select(
@@ -126,9 +130,11 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
                         u32::from(end),
                         0..24,
                         hour,
-                        move |h| AppAction::SetSpeedScheduleHours {
-                            start_hour: start,
-                            end_hour: h as u8,
+                        move |h| {
+                            AppAction::Download(DownloadAction::SetSpeedScheduleHours {
+                                start_hour: start,
+                                end_hour: h as u8,
+                            })
                         },
                     ),
                 ))),
@@ -141,9 +147,11 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
                 down,
                 DOWNLOAD_CAPS,
                 format_speed_cap,
-                move |v| AppAction::SetSpeedCaps {
-                    download_kib_s: v,
-                    upload_kib_s: up,
+                move |v| {
+                    AppAction::Download(DownloadAction::SetSpeedCaps {
+                        download_kib_s: v,
+                        upload_kib_s: up,
+                    })
                 },
             ),
         )));
@@ -153,9 +161,11 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
                 up,
                 UPLOAD_CAPS,
                 format_speed_cap,
-                move |v| AppAction::SetSpeedCaps {
-                    download_kib_s: down,
-                    upload_kib_s: v,
+                move |v| {
+                    AppAction::Download(DownloadAction::SetSpeedCaps {
+                        download_kib_s: down,
+                        upload_kib_s: v,
+                    })
                 },
             ),
         )));
@@ -193,14 +203,14 @@ pub(super) fn danmaku_provider_group(app: &AninekoApp) -> view::AnyView {
                         danmaku.api_base_url.clone(),
                         "https://api.dandanplay.net",
                         false,
-                        AppAction::SetDanmakuApiBaseUrl,
+                        |value| AppAction::Danmaku(DanmakuAction::SetDanmakuApiBaseUrl(value)),
                     )),
             ),
             group_row_on_line(settings_row("AppId").control(field(
                 danmaku.app_id.clone().unwrap_or_default(),
                 "可选",
                 false,
-                AppAction::SetDanmakuAppId,
+                |value| AppAction::Danmaku(DanmakuAction::SetDanmakuAppId(value)),
             ))),
             group_row_on_line(
                 settings_row("AppSecret")
@@ -209,7 +219,7 @@ pub(super) fn danmaku_provider_group(app: &AninekoApp) -> view::AnyView {
                         danmaku.app_secret.clone().unwrap_or_default(),
                         "可选",
                         true,
-                        AppAction::SetDanmakuAppSecret,
+                        |value| AppAction::Danmaku(DanmakuAction::SetDanmakuAppSecret(value)),
                     )),
             ),
         ],

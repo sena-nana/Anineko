@@ -1,6 +1,9 @@
 use std::time::Instant;
 
-use anineko_app::{AppAction, PlaybackState, Route, WatchOverlayPanel, WatchViewportMode, keymap};
+use anineko_app::{
+    AppAction, DownloadAction, PlaybackAction, PlaybackState, Route, ShellAction,
+    WatchOverlayPanel, WatchViewportMode, keymap,
+};
 use nana_ui::runtime::{DocumentId, FrameworkError};
 use nana_ui::{RoutedInput, RuntimeProgramUpdate};
 use nana_ui_platform::host::WindowCommand;
@@ -106,7 +109,9 @@ impl AninekoShell {
                         if press.in_pip {
                             if is_double_click {
                                 self.stage_last_click = None;
-                                self.apply_action(AppAction::TogglePlayback)?;
+                                self.apply_action(AppAction::Playback(
+                                    PlaybackAction::TogglePlayback,
+                                ))?;
                                 self.reveal_watch_overlay(now);
                                 return Ok(self.redraw_with_viewport_sync());
                             } else {
@@ -120,11 +125,13 @@ impl AninekoShell {
                             }
                         } else if is_double_click {
                             if let Some(last) = self.stage_last_click.take() {
-                                self.apply_action(AppAction::SetPlaybackPlaying(
-                                    last.pre_click_playing,
+                                self.apply_action(AppAction::Playback(
+                                    PlaybackAction::SetPlaybackPlaying(last.pre_click_playing),
                                 ))?;
                             }
-                            self.apply_action(AppAction::ToggleMonitorFullscreen)?;
+                            self.apply_action(AppAction::Playback(
+                                PlaybackAction::ToggleMonitorFullscreen,
+                            ))?;
                             return Ok(self.redraw_with_viewport_sync());
                         } else {
                             let pre_click_playing =
@@ -135,7 +142,7 @@ impl AninekoShell {
                                 in_pip: false,
                                 pre_click_playing,
                             });
-                            self.apply_action(AppAction::TogglePlayback)?;
+                            self.apply_action(PlaybackAction::TogglePlayback)?;
                             if in_special {
                                 self.reveal_watch_overlay(now);
                             }
@@ -185,21 +192,22 @@ impl AninekoShell {
             let shortcut = keymap::resolve(self.app.route, modifiers, logical);
             let action = shortcut.and_then(|row| match row.action {
                 Some(make) => Some(make()),
-                None if logical.eq_ignore_ascii_case("delete") => self
-                    .app
-                    .selected_download_id
-                    .clone()
-                    .map(AppAction::OpenDeleteDownloadDialog),
+                None if logical.eq_ignore_ascii_case("delete") => {
+                    self.app.selected_download_id.clone().map(|value| {
+                        AppAction::Download(DownloadAction::OpenDeleteDownloadDialog(value))
+                    })
+                }
                 None => None,
             });
             if let (Some(row), Some(action)) = (shortcut, action) {
                 let doc_id = DocumentId::new(1).expect("non-zero document id");
                 let typing = self.document.context().focused_text_input(doc_id).is_some();
                 // Search toggles from anywhere; everything else stays inert while typing or in a modal.
-                let allowed = matches!(action, AppAction::ToggleCommandPalette)
+                let allowed = matches!(action, AppAction::Shell(ShellAction::ToggleCommandPalette))
                     || (!self.app.blocks_shortcuts() && !typing);
                 if allowed && !(row.yields_to_focus && claimed) {
-                    let shows_controls = row.yields_to_focus || action == AppAction::ToggleMute;
+                    let shows_controls = row.yields_to_focus
+                        || action == AppAction::Playback(PlaybackAction::ToggleMute);
                     let update = self.apply_shortcut(action)?;
                     if shows_controls && self.app.is_special_watch_viewport() {
                         self.reveal_watch_overlay(now);
@@ -214,12 +222,18 @@ impl AninekoShell {
         // Media keys arrive here only when Windows SMTC is unavailable (prevents double-toggle).
         if self.smtc.is_none() {
             let action = match logical {
-                "MediaPlayPause" => Some(AppAction::TogglePlayback),
-                "MediaPlay" => Some(AppAction::SetPlaybackPlaying(true)),
-                "MediaPause" => Some(AppAction::SetPlaybackPlaying(false)),
-                "MediaStop" => Some(AppAction::StopPlayback),
-                "MediaTrackNext" => Some(AppAction::PlayNextEpisode),
-                "MediaTrackPrevious" => Some(AppAction::PlayPreviousEpisode),
+                "MediaPlayPause" => Some(AppAction::Playback(PlaybackAction::TogglePlayback)),
+                "MediaPlay" => Some(AppAction::Playback(PlaybackAction::SetPlaybackPlaying(
+                    true,
+                ))),
+                "MediaPause" => Some(AppAction::Playback(PlaybackAction::SetPlaybackPlaying(
+                    false,
+                ))),
+                "MediaStop" => Some(AppAction::Playback(PlaybackAction::StopPlayback)),
+                "MediaTrackNext" => Some(AppAction::Playback(PlaybackAction::PlayNextEpisode)),
+                "MediaTrackPrevious" => {
+                    Some(AppAction::Playback(PlaybackAction::PlayPreviousEpisode))
+                }
                 _ => None,
             };
             if let Some(action) = action {
@@ -233,16 +247,16 @@ impl AninekoShell {
     fn escape_action(&self) -> Option<AppAction> {
         let app = &self.app;
         if app.command_palette_open {
-            Some(AppAction::CloseCommandPalette)
+            Some(AppAction::Shell(ShellAction::CloseCommandPalette))
         } else if let Some(modal) = app.active_modal() {
             Some(modal.close_action())
         } else if matches!(app.route, Route::Watch(_))
             && app.watch_overlay_panel != WatchOverlayPanel::None
         {
-            Some(AppAction::CloseWatchOverlayPanel)
+            Some(AppAction::Playback(PlaybackAction::CloseWatchOverlayPanel))
         } else {
             app.is_special_watch_viewport()
-                .then_some(AppAction::ExitSpecialViewportMode)
+                .then_some(AppAction::Playback(PlaybackAction::ExitSpecialViewportMode))
         }
     }
 

@@ -6,7 +6,7 @@ use anineko_core::{
     WatchHistoryEntry,
 };
 
-use crate::actions::AppAction;
+use crate::actions::TrackingAction;
 use crate::formatters::*;
 use crate::library;
 use crate::persistence::save_settings;
@@ -341,7 +341,7 @@ impl AninekoApp {
             .and_then(|s| s.episodes.iter().find(|e| e.id == ep_id))
             .is_some_and(|e| e.status == EpisodeStatus::Watched);
         if !already_watched {
-            self.dispatch(AppAction::SetEpisodeStatus {
+            self.dispatch(TrackingAction::SetEpisodeStatus {
                 subject_id: sid,
                 episode_id: ep_id,
                 status: EpisodeStatus::Watched,

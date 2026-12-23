@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anineko_app::{AppAction, ToastSeverity};
+use anineko_app::{
+    AppAction, DanmakuAction, DownloadAction, LibraryAction, PlaybackAction, SourceAction,
+    ToastSeverity,
+};
 use nana_ui::{
     FileDialogKind, FileDialogRequest, FileDialogResult, FileFilter, RuntimeProgramUpdate,
 };
@@ -117,7 +120,7 @@ impl AninekoShell {
         let path = picked.to_string_lossy().into_owned();
         let action = match purpose {
             PickPurpose::SourceJsonFile => match std::fs::read_to_string(&picked) {
-                Ok(contents) => AppAction::ImportSourcesFromJson(contents),
+                Ok(contents) => AppAction::Source(SourceAction::ImportSourcesFromJson(contents)),
                 Err(err) => {
                     self.app.push_toast(
                         "读取本地 JSON 规则文件失败",
@@ -129,13 +132,23 @@ impl AninekoShell {
                     return self.redraw_with_viewport_sync();
                 }
             },
-            PickPurpose::StreamCacheDir => AppAction::SetStreamCacheDir(path),
-            PickPurpose::PermanentLibraryDir => AppAction::SetPermanentLibraryDir(path),
-            PickPurpose::ExternalSubtitle => AppAction::AddExternalSubtitle(path),
-            PickPurpose::LocalDanmakuFile => AppAction::ImportLocalDanmakuFile(path),
-            PickPurpose::CustomLibmpvDll => AppAction::SetCustomLibmpvPath(Some(path)),
+            PickPurpose::StreamCacheDir => {
+                AppAction::Download(DownloadAction::SetStreamCacheDir(path))
+            }
+            PickPurpose::PermanentLibraryDir => {
+                AppAction::Download(DownloadAction::SetPermanentLibraryDir(path))
+            }
+            PickPurpose::ExternalSubtitle => {
+                AppAction::Playback(PlaybackAction::AddExternalSubtitle(path))
+            }
+            PickPurpose::LocalDanmakuFile => {
+                AppAction::Danmaku(DanmakuAction::ImportLocalDanmakuFile(path))
+            }
+            PickPurpose::CustomLibmpvDll => {
+                AppAction::Playback(PlaybackAction::SetCustomLibmpvPath(Some(path)))
+            }
             PickPurpose::LocalLibraryFolder | PickPurpose::LocalLibraryFile => {
-                AppAction::AddUserLibraryPath(path)
+                AppAction::Library(LibraryAction::AddUserLibraryPath(path))
             }
         };
         if let Err(err) = self.apply_action(action) {

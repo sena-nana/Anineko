@@ -1222,11 +1222,13 @@ mod tests {
         let mut app = anineko_app::AninekoApp::new(paths, live.clone());
         let first_sid = app.catalog.subjects[0].id;
         app.set_watch_surface_active(true);
-        app.dispatch(anineko_app::AppAction::PlayEpisode {
-            subject_id: first_sid,
-            episode_id: None,
-            source_id: None,
-        });
+        app.dispatch(anineko_app::AppAction::Playback(
+            anineko_app::PlaybackAction::PlayEpisode {
+                subject_id: first_sid,
+                episode_id: None,
+                source_id: None,
+            },
+        ));
         let slot = app.video_frame_slot().expect("video frame slot");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !store.has_new_video_frame(&slot) && std::time::Instant::now() < deadline {

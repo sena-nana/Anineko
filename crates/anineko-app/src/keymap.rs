@@ -3,7 +3,9 @@
 //! The shell resolves key presses through [`resolve`], while the command palette and the
 //! `设置 → 快捷键` page render labels from the same rows, so documentation cannot drift from behaviour.
 
-use crate::actions::AppAction;
+use crate::actions::{
+    AppAction, DanmakuAction, DownloadAction, PlaybackAction, SettingsAction, ShellAction,
+};
 use crate::types::Route;
 
 /// Where a shortcut applies.
@@ -138,25 +140,25 @@ use ShortcutScope::{Downloads, Global, Playback};
 /// Every shortcut the desktop client binds. `Alt+1..5` follow the sidebar order.
 pub const SHORTCUTS: &[Shortcut] = &[
     bind(Global, M::ALT, &["1"], "Alt+1", "首页", || {
-        AppAction::Navigate(Route::Tracking)
+        AppAction::Shell(ShellAction::Navigate(Route::Tracking))
     }),
     bind(Global, M::ALT, &["2"], "Alt+2", "放送日历", || {
-        AppAction::Navigate(Route::Schedule)
+        AppAction::Shell(ShellAction::Navigate(Route::Schedule))
     }),
     bind(Global, M::ALT, &["3"], "Alt+3", "找番", || {
-        AppAction::Navigate(Route::Discover)
+        AppAction::Shell(ShellAction::Navigate(Route::Discover))
     }),
     bind(Global, M::ALT, &["4"], "Alt+4", "媒体库", || {
-        AppAction::Navigate(Route::Library)
+        AppAction::Shell(ShellAction::Navigate(Route::Library))
     }),
     bind(Global, M::ALT, &["5"], "Alt+5", "设置", || {
-        AppAction::Navigate(Route::Settings)
+        AppAction::Shell(ShellAction::Navigate(Route::Settings))
     }),
     bind(Global, M::ALT, &["ArrowLeft"], "Alt+←", "后退", || {
-        AppAction::GoBack
+        AppAction::Shell(ShellAction::GoBack)
     }),
     bind(Global, M::ALT, &["ArrowRight"], "Alt+→", "前进", || {
-        AppAction::GoForward
+        AppAction::Shell(ShellAction::GoForward)
     }),
     bind(
         Global,
@@ -164,7 +166,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         &["k"],
         "Ctrl+K",
         "搜索番剧与命令",
-        || AppAction::ToggleCommandPalette,
+        || AppAction::Shell(ShellAction::ToggleCommandPalette),
     ),
     bind(
         Global,
@@ -172,38 +174,38 @@ pub const SHORTCUTS: &[Shortcut] = &[
         &["n"],
         "Ctrl+N",
         "新建下载任务",
-        || AppAction::OpenNewDownloadDialog(None),
+        || AppAction::Download(DownloadAction::OpenNewDownloadDialog(None)),
     ),
     bind(Global, M::CTRL, &["t"], "Ctrl+T", "切换主题", || {
-        AppAction::CycleTheme
+        AppAction::Settings(SettingsAction::CycleTheme)
     }),
     bind(Global, M::CTRL, &[","], "Ctrl+,", "打开设置", || {
-        AppAction::Navigate(Route::Settings)
+        AppAction::Shell(ShellAction::Navigate(Route::Settings))
     }),
     shell_handled(Global, &["Escape"], "Esc", "关闭弹窗、面板或退出全屏"),
     transport(&[" ", "Space"], "空格", "播放 / 暂停", || {
-        AppAction::TogglePlayback
+        AppAction::Playback(PlaybackAction::TogglePlayback)
     }),
     transport(&["ArrowLeft"], "←", "后退 5 秒", || {
-        AppAction::SeekRelative(-5.0)
+        AppAction::Playback(PlaybackAction::SeekRelative(-5.0))
     }),
     transport(&["ArrowRight"], "→", "前进 5 秒", || {
-        AppAction::SeekRelative(5.0)
+        AppAction::Playback(PlaybackAction::SeekRelative(5.0))
     }),
     transport(&["ArrowUp"], "↑", "提高音量", || {
-        AppAction::AdjustVolume(0.05)
+        AppAction::Playback(PlaybackAction::AdjustVolume(0.05))
     }),
     transport(&["ArrowDown"], "↓", "降低音量", || {
-        AppAction::AdjustVolume(-0.05)
+        AppAction::Playback(PlaybackAction::AdjustVolume(-0.05))
     }),
     bind(Playback, M::NONE, &["m"], "M", "静音", || {
-        AppAction::ToggleMute
+        AppAction::Playback(PlaybackAction::ToggleMute)
     }),
     bind(Playback, M::NONE, &["n"], "N", "下一话", || {
-        AppAction::PlayNextEpisode
+        AppAction::Playback(PlaybackAction::PlayNextEpisode)
     }),
     bind(Playback, M::SHIFT, &["n"], "Shift+N", "上一话", || {
-        AppAction::PlayPreviousEpisode
+        AppAction::Playback(PlaybackAction::PlayPreviousEpisode)
     }),
     bind(
         Playback,
@@ -211,13 +213,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
         &["k"],
         "K",
         "跳过片头 / 片尾",
-        || AppAction::SkipOpEd,
+        || AppAction::Playback(PlaybackAction::SkipOpEd),
     ),
     bind(Playback, M::NONE, &["["], "[", "减慢播放", || {
-        AppAction::CyclePlaybackSpeed(-1)
+        AppAction::Playback(PlaybackAction::CyclePlaybackSpeed(-1))
     }),
     bind(Playback, M::NONE, &["]"], "]", "加快播放", || {
-        AppAction::CyclePlaybackSpeed(1)
+        AppAction::Playback(PlaybackAction::CyclePlaybackSpeed(1))
     }),
     bind(
         Playback,
@@ -225,25 +227,25 @@ pub const SHORTCUTS: &[Shortcut] = &[
         &["Backspace"],
         "Backspace",
         "恢复 1.0x 倍速",
-        || AppAction::SetPlaybackSpeed(1.0),
+        || AppAction::Playback(PlaybackAction::SetPlaybackSpeed(1.0)),
     ),
     bind(Playback, M::NONE, &["s"], "S", "切换字幕轨", || {
-        AppAction::CycleSubtitleTrack
+        AppAction::Playback(PlaybackAction::CycleSubtitleTrack)
     }),
     bind(Playback, M::NONE, &["a"], "A", "切换音轨", || {
-        AppAction::CycleAudioTrack
+        AppAction::Playback(PlaybackAction::CycleAudioTrack)
     }),
     bind(Playback, M::NONE, &["d"], "D", "开关弹幕", || {
-        AppAction::ToggleDanmaku
+        AppAction::Danmaku(DanmakuAction::ToggleDanmaku)
     }),
     bind(Playback, M::NONE, &["r"], "R", "切换画面比例", || {
-        AppAction::CycleAspectRatio
+        AppAction::Playback(PlaybackAction::CycleAspectRatio)
     }),
     bind(Playback, M::SHIFT, &["s"], "Shift+S", "截图", || {
-        AppAction::TakeScreenshot
+        AppAction::Playback(PlaybackAction::TakeScreenshot)
     }),
     bind(Playback, M::NONE, &["f"], "F", "显示器全屏", || {
-        AppAction::ToggleMonitorFullscreen
+        AppAction::Playback(PlaybackAction::ToggleMonitorFullscreen)
     }),
     bind(
         Playback,
@@ -251,10 +253,10 @@ pub const SHORTCUTS: &[Shortcut] = &[
         &["t", "w"],
         "T / W",
         "页面全屏",
-        || AppAction::TogglePageFullscreen,
+        || AppAction::Playback(PlaybackAction::TogglePageFullscreen),
     ),
     bind(Playback, M::NONE, &["p"], "P", "画中画", || {
-        AppAction::TogglePip
+        AppAction::Playback(PlaybackAction::TogglePip)
     }),
     shell_handled(Downloads, &["Delete"], "Delete", "删除选中的任务"),
 ];
@@ -307,7 +309,10 @@ mod tests {
     fn playback_keys_only_resolve_on_the_watch_route() {
         assert!(resolve(Route::Tracking, Modifiers::NONE, "n").is_none());
         let hit = resolve(Route::Watch(1), Modifiers::NONE, "N").expect("next episode");
-        assert_eq!(hit.action.map(|f| f()), Some(AppAction::PlayNextEpisode));
+        assert_eq!(
+            hit.action.map(|f| f()),
+            Some(AppAction::Playback(PlaybackAction::PlayNextEpisode))
+        );
         assert!(resolve(Route::Watch(1), Modifiers::CTRL, "k").is_some());
     }
 

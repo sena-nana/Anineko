@@ -12,7 +12,10 @@ use anineko_core::{
 use anineko_download::{AddDownloadRequest, available_disk_space_bytes};
 use anineko_source::RssMatchDecision;
 
-use crate::actions::AppAction;
+use crate::actions::{
+    AccountAction, AppAction, DiscoverAction, DownloadAction, LibraryAction, PlaybackAction,
+    SettingsAction, ShellAction,
+};
 use crate::formatters::*;
 use crate::persistence::save_settings;
 use crate::services::{PendingSystemNotification, RssPollResult};
@@ -328,42 +331,48 @@ impl AninekoApp {
         if let Some(id_str) = cmd_id.strip_prefix("subject:")
             && let Ok(subject_id) = id_str.parse::<SubjectId>()
         {
-            self.dispatch(AppAction::OpenAnimeDetail(subject_id));
+            self.dispatch(ShellAction::OpenAnimeDetail(subject_id));
             return;
         }
         if let Some(query) = cmd_id.strip_prefix("search_bangumi:") {
-            self.dispatch(AppAction::SearchBangumi(query.to_owned()));
+            self.dispatch(DiscoverAction::SearchBangumi(query.to_owned()));
             return;
         }
         match cmd_id {
-            "route:tracking" => self.dispatch(AppAction::Navigate(Route::Tracking)),
-            "route:schedule" => self.dispatch(AppAction::Navigate(Route::Schedule)),
-            "route:discover" => self.dispatch(AppAction::Navigate(Route::Discover)),
-            "route:cache" => self.dispatch(AppAction::Navigate(Route::Cache)),
+            "route:tracking" => self.dispatch(ShellAction::Navigate(Route::Tracking)),
+            "route:schedule" => self.dispatch(ShellAction::Navigate(Route::Schedule)),
+            "route:discover" => self.dispatch(ShellAction::Navigate(Route::Discover)),
+            "route:cache" => self.dispatch(ShellAction::Navigate(Route::Cache)),
             "route:rss" => {
-                self.dispatch(AppAction::Navigate(Route::Cache));
-                self.dispatch(AppAction::SetCacheSection(
+                self.dispatch(ShellAction::Navigate(Route::Cache));
+                self.dispatch(DownloadAction::SetCacheSection(
                     CacheViewSection::RssSubscriptions,
                 ));
             }
-            "route:library" => self.dispatch(AppAction::Navigate(Route::Library)),
-            "route:settings" => self.dispatch(AppAction::Navigate(Route::Settings)),
-            "action:bangumi_account" => self.dispatch(AppAction::OpenBangumiAccountDialog),
-            "action:sync_bangumi" => self.dispatch(AppAction::SyncBangumiCollections),
-            "action:new_download" => self.dispatch(AppAction::OpenNewDownloadDialog(None)),
+            "route:library" => self.dispatch(ShellAction::Navigate(Route::Library)),
+            "route:settings" => self.dispatch(ShellAction::Navigate(Route::Settings)),
+            "action:bangumi_account" => self.dispatch(AccountAction::OpenBangumiAccountDialog),
+            "action:sync_bangumi" => self.dispatch(AccountAction::SyncBangumiCollections),
+            "action:new_download" => self.dispatch(AppAction::Download(
+                DownloadAction::OpenNewDownloadDialog(None),
+            )),
             "action:add_library_dir" => {
-                self.dispatch(AppAction::Navigate(Route::Library));
-                self.dispatch(AppAction::OpenAddLibraryDialog);
+                self.dispatch(ShellAction::Navigate(Route::Library));
+                self.dispatch(LibraryAction::OpenAddLibraryDialog);
             }
-            "action:pause_all" => self.dispatch(AppAction::PauseAllDownloads),
-            "action:resume_all" => self.dispatch(AppAction::ResumeAllDownloads),
-            "action:toggle_theme" => self.dispatch(AppAction::CycleTheme),
-            "action:mark_watched" => self.dispatch(AppAction::MarkCurrentEpisodeWatched),
-            "action:toggle_page_fullscreen" => self.dispatch(AppAction::TogglePageFullscreen),
-            "action:toggle_monitor_fullscreen" => self.dispatch(AppAction::ToggleMonitorFullscreen),
-            "action:toggle_pip" => self.dispatch(AppAction::TogglePip),
-            "action:cycle_vsr" => self.dispatch(AppAction::CycleSuperResolution),
-            "action:cycle_hdr" => self.dispatch(AppAction::CycleHdrMode),
+            "action:pause_all" => self.dispatch(DownloadAction::PauseAllDownloads),
+            "action:resume_all" => self.dispatch(DownloadAction::ResumeAllDownloads),
+            "action:toggle_theme" => self.dispatch(SettingsAction::CycleTheme),
+            "action:mark_watched" => self.dispatch(AppAction::Playback(
+                PlaybackAction::MarkCurrentEpisodeWatched,
+            )),
+            "action:toggle_page_fullscreen" => self.dispatch(PlaybackAction::TogglePageFullscreen),
+            "action:toggle_monitor_fullscreen" => {
+                self.dispatch(PlaybackAction::ToggleMonitorFullscreen)
+            }
+            "action:toggle_pip" => self.dispatch(PlaybackAction::TogglePip),
+            "action:cycle_vsr" => self.dispatch(PlaybackAction::CycleSuperResolution),
+            "action:cycle_hdr" => self.dispatch(PlaybackAction::CycleHdrMode),
             _ => {}
         }
     }

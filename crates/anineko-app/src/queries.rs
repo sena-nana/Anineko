@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::actions::AppAction;
+use crate::actions::{AppAction, DownloadAction, PlaybackAction, SettingsAction, ShellAction};
 use crate::formatters::*;
 use crate::library;
 use crate::state::AninekoApp;
@@ -1589,16 +1589,20 @@ fn pending_update_for(subject: &BangumiSubject) -> Option<PendingUpdateItem> {
 /// Shortcut label for a palette command, looked up in [`crate::keymap`] by the action it runs.
 fn shortcut_for_command(id: &str) -> Option<&'static str> {
     let action = match id {
-        "route:tracking" => AppAction::Navigate(Route::Tracking),
-        "route:schedule" => AppAction::Navigate(Route::Schedule),
-        "route:discover" => AppAction::Navigate(Route::Discover),
-        "route:library" => AppAction::Navigate(Route::Library),
-        "route:settings" => AppAction::Navigate(Route::Settings),
-        "action:new_download" => AppAction::OpenNewDownloadDialog(None),
-        "action:toggle_theme" => AppAction::CycleTheme,
-        "action:toggle_page_fullscreen" => AppAction::TogglePageFullscreen,
-        "action:toggle_monitor_fullscreen" => AppAction::ToggleMonitorFullscreen,
-        "action:toggle_pip" => AppAction::TogglePip,
+        "route:tracking" => AppAction::Shell(ShellAction::Navigate(Route::Tracking)),
+        "route:schedule" => AppAction::Shell(ShellAction::Navigate(Route::Schedule)),
+        "route:discover" => AppAction::Shell(ShellAction::Navigate(Route::Discover)),
+        "route:library" => AppAction::Shell(ShellAction::Navigate(Route::Library)),
+        "route:settings" => AppAction::Shell(ShellAction::Navigate(Route::Settings)),
+        "action:new_download" => AppAction::Download(DownloadAction::OpenNewDownloadDialog(None)),
+        "action:toggle_theme" => AppAction::Settings(SettingsAction::CycleTheme),
+        "action:toggle_page_fullscreen" => {
+            AppAction::Playback(PlaybackAction::TogglePageFullscreen)
+        }
+        "action:toggle_monitor_fullscreen" => {
+            AppAction::Playback(PlaybackAction::ToggleMonitorFullscreen)
+        }
+        "action:toggle_pip" => AppAction::Playback(PlaybackAction::TogglePip),
         _ => return None,
     };
     crate::keymap::label_for(&action)

@@ -13,7 +13,7 @@ use anineko_tracker::{
     SkipSegment, SkipSegmentKind, SkipSegmentSource, extract_skip_segments_from_chapters,
 };
 
-use crate::actions::AppAction;
+use crate::actions::DownloadAction;
 use crate::formatters::*;
 use crate::library;
 use crate::state::AninekoApp;
@@ -807,7 +807,7 @@ impl AninekoApp {
                 });
 
             if matches!(task.state, DownloadState::Paused | DownloadState::Error) {
-                self.dispatch(AppAction::ResumeDownload(task.id.clone()));
+                self.dispatch(DownloadAction::ResumeDownload(task.id.clone()));
             }
 
             let file_idx = preferred_video_file_index(&task.files, Some(ep_num));
@@ -916,7 +916,7 @@ impl AninekoApp {
             });
 
         if matches!(task.state, DownloadState::Paused | DownloadState::Error) {
-            self.dispatch(AppAction::ResumeDownload(task.id.clone()));
+            self.dispatch(DownloadAction::ResumeDownload(task.id.clone()));
         }
 
         let file_idx = preferred_video_file_index(&task.files, Some(ep_num));

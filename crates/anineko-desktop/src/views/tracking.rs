@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, ContinueWatchingItem, LocalLibraryFilter, Route, TrackingViewMode,
-    format_ep, format_mm_ss,
+    AccountAction, AninekoApp, AppAction, ContinueWatchingItem, LibraryAction, LocalLibraryFilter,
+    PlaybackAction, Route, ShellAction, TrackingAction, TrackingViewMode, format_ep, format_mm_ss,
 };
 use anineko_core::{
     BangumiSubject, CollectionStatus, EpisodeStatus, HomeSectionKind, WatchHistoryEntry,
@@ -79,7 +79,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                 .action(
                     view::widget(primary_button("自定义首页布局", ControlSize::Small))
                         .on_cx::<Activate>(|_, _, cx| {
-                            send_action(cx, AppAction::OpenHomeLayoutDialog);
+                            send_action(cx, ShellAction::OpenHomeLayoutDialog);
                         }),
                 )
                 .into_any(),
@@ -135,7 +135,7 @@ fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
         right.push(
             view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::SyncBangumiCollections);
+                    send_action(cx, AccountAction::SyncBangumiCollections);
                 })
                 .into_any(),
         );
@@ -143,7 +143,7 @@ fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
     right.push(
         view::widget(secondary_button("首页布局", ControlSize::Small).icon(ADJUSTMENTS_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenHomeLayoutDialog);
+                send_action(cx, ShellAction::OpenHomeLayoutDialog);
             })
             .into_any(),
     );
@@ -273,7 +273,7 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
                 "添加本地目录"
             },
             dir_done,
-            AppAction::OpenAddLibraryDialog,
+            AppAction::Library(LibraryAction::OpenAddLibraryDialog),
         ),
         step_pill(
             "2",
@@ -283,7 +283,7 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
                 "登录 Bangumi"
             },
             bangumi_done,
-            AppAction::OpenBangumiAccountDialog,
+            AppAction::Account(AccountAction::OpenBangumiAccountDialog),
         ),
         step_pill(
             "3",
@@ -293,7 +293,7 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
                 "检查播放内核与源"
             },
             engine_done,
-            AppAction::Navigate(Route::Settings),
+            AppAction::Shell(ShellAction::Navigate(Route::Settings)),
         ),
     ));
 
@@ -321,7 +321,7 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
         .children((
             left_group,
             view::widget(dismiss_btn).on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::DismissOnboarding);
+                send_action(cx, ShellAction::DismissOnboarding);
             }),
         ))
         .into_any(),
@@ -582,7 +582,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
                 icon: None,
                 active: !app.tracking_show_history && app.selected_collection_tab == st,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetCollectionTab(st));
+                    send_action(cx, TrackingAction::SetCollectionTab(st));
                 }),
             }
         })
@@ -596,7 +596,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         icon: Some(CLOCK_ICON),
         active: app.tracking_show_history,
         on_select: Box::new(|cx| {
-            send_action(cx, AppAction::OpenTrackingHistoryTab);
+            send_action(cx, TrackingAction::OpenTrackingHistoryTab);
         }),
     });
     let state_tabs = capsule_tab_bar(tabs);
@@ -609,7 +609,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetTrackingViewMode(TrackingViewMode::PosterGrid),
+                    TrackingAction::SetTrackingViewMode(TrackingViewMode::PosterGrid),
                 );
             }),
         },
@@ -620,7 +620,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetTrackingViewMode(TrackingViewMode::TrackingRows),
+                    TrackingAction::SetTrackingViewMode(TrackingViewMode::TrackingRows),
                 );
             }),
         },
@@ -632,7 +632,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
             right_items.push(
                 view::widget(secondary_button("清空历史", ControlSize::Small).icon(TRASH_ICON))
                     .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AppAction::ClearWatchHistory);
+                        send_action(cx, TrackingAction::ClearWatchHistory);
                     })
                     .into_any(),
             );
@@ -668,13 +668,13 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         build_loading_placeholder(app.tracking_view_mode, cols)
     } else if subjects.is_empty() {
         let discover_btn = view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Discover)));
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::Navigate(Route::Discover)));
         let empty_actions = if app.is_bangumi_assumed_logged_in() {
             discover_btn.into_any()
         } else {
             let login_btn = view::widget(secondary_button("登录 Bangumi", ControlSize::Small))
                 .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenBangumiAccountDialog)
+                send_action(cx, AccountAction::OpenBangumiAccountDialog)
             });
             view::widget(
                 Stack::row(0.0)
@@ -726,7 +726,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
                     ControlSize::Small,
                 ))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::LoadMoreTracking);
+                    send_action(cx, TrackingAction::LoadMoreTracking);
                 }),));
             view::widget(
                 Stack::column(0.0)
@@ -785,7 +785,7 @@ fn tracking_poster_tile(subject: &BangumiSubject, sub_line: String) -> view::Any
     let play = view::widget(btn).on_cx::<Activate>(move |_, _, cx| {
         send_action(
             cx,
-            AppAction::PlayEpisode {
+            PlaybackAction::PlayEpisode {
                 subject_id,
                 episode_id: Some(episode_id),
                 source_id: None,
@@ -825,7 +825,7 @@ fn build_today_schedule_section(app: &AninekoApp, content_width: f32) -> Option<
 
     let full_cal_btn =
         view::widget(secondary_button("完整 7 日日历 →", ControlSize::Small))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Schedule)));
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::Navigate(Route::Schedule)));
 
     Some(
         view::widget(
@@ -872,7 +872,7 @@ fn build_local_library_quick_section(
 
     let open_lib_btn =
         view::widget(secondary_button("打开媒体库 →", ControlSize::Small).icon(FOLDER_OPEN_ICON))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::Navigate(Route::Library)));
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::Navigate(Route::Library)));
 
     Some(
         view::widget(
@@ -969,11 +969,14 @@ fn build_watch_history_view(history: &[WatchHistoryEntry]) -> view::AnyView {
                 .children((
                     view::widget(secondary_button("继续播放", ControlSize::Small).icon(PLAY_ICON))
                         .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, AppAction::ResumeWatchHistory(resume_id.clone()));
+                        send_action(cx, TrackingAction::ResumeWatchHistory(resume_id.clone()));
                     }),
                     view::widget(secondary_button("移除", ControlSize::Small).icon(CLOSE_ICON))
                         .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, AppAction::RemoveWatchHistoryEntry(remove_id.clone()));
+                        send_action(
+                            cx,
+                            TrackingAction::RemoveWatchHistoryEntry(remove_id.clone()),
+                        );
                     }),
                 ));
 
@@ -1224,7 +1227,7 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                             .on_cx::<Activate>(move |_, _, cx| {
                                 send_action(
                                     cx,
-                                    AppAction::PlayEpisode {
+                                    PlaybackAction::PlayEpisode {
                                         subject_id: sid,
                                         episode_id: next_ep_id,
                                         source_id: None,
@@ -1233,11 +1236,11 @@ fn build_tracking_rows(subjects: &[&BangumiSubject]) -> view::AnyView {
                             }),
                             view::widget(secondary_button("详情", ControlSize::Small))
                                 .on_cx::<Activate>(move |_, _, cx| {
-                                    send_action(cx, AppAction::OpenAnimeDetail(sid));
+                                    send_action(cx, ShellAction::OpenAnimeDetail(sid));
                                 }),
                             view::widget(secondary_button("+1 看过", ControlSize::Small))
                                 .on_cx::<Activate>(move |_, _, cx| {
-                                    send_action(cx, AppAction::QuickCheckInNext(sid))
+                                    send_action(cx, TrackingAction::QuickCheckInNext(sid))
                                 }),
                         )),
                     ));

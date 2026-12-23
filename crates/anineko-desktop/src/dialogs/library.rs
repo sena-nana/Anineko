@@ -2,7 +2,7 @@ use crate::design::{
     FOLDER_OPEN_ICON, VIDEO_ICON, ghost_button, muted_text, primary_button, secondary_button,
 };
 use crate::views::{PickPurpose, UiMsg, send_action};
-use anineko_app::AppAction;
+use anineko_app::LibraryAction;
 use nana_ui::DialogSize;
 use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, text_input};
 use nana_ui::runtime::{
@@ -50,7 +50,7 @@ pub(crate) fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> v
                 let path = ev.value.trim().to_owned();
                 if !path.is_empty() {
                     path_sig.set(String::new());
-                    send_action(cx, AppAction::AddUserLibraryPath(path));
+                    send_action(cx, LibraryAction::AddUserLibraryPath(path));
                 }
             }),
         picker_row,
@@ -65,7 +65,7 @@ pub(crate) fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> v
     }))
     .children((
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::CloseAddLibraryDialog);
+            send_action(cx, LibraryAction::CloseAddLibraryDialog);
         }),
         view::widget(primary_button("添加并扫描", ControlSize::Small)).on_cx::<Activate>(
             move |_, _, cx| {
@@ -73,7 +73,7 @@ pub(crate) fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> v
                 if !path.trim().is_empty() {
                     path_sig.set(String::new());
                 }
-                send_action(cx, AppAction::AddUserLibraryPath(path));
+                send_action(cx, LibraryAction::AddUserLibraryPath(path));
             },
         ),
     ));
@@ -84,7 +84,7 @@ pub(crate) fn build_add_library_dialog(dialog_ref: view::EntityRef<Dialog>) -> v
         .footer(footer)
         .on_cx::<DialogToggled>(|_, ev, cx| {
             if !ev.open {
-                send_action(cx, AppAction::CloseAddLibraryDialog);
+                send_action(cx, LibraryAction::CloseAddLibraryDialog);
             }
         })
         .into_any()

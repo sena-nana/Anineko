@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::actions::AppAction;
+use crate::actions::{PlaybackAction, ShellAction};
 use crate::formatters::*;
 use crate::library;
 use crate::persistence::save_settings;
@@ -432,7 +432,7 @@ impl AninekoApp {
             let next = remaining - tick_dt_secs as f32;
             if next <= 0.0 {
                 self.playback.auto_next_countdown_secs = None;
-                self.dispatch(AppAction::PlayNextEpisode);
+                self.dispatch(PlaybackAction::PlayNextEpisode);
                 changes.playback_structural = true;
             } else {
                 self.playback.auto_next_countdown_secs = Some(next);
@@ -860,7 +860,7 @@ impl AninekoApp {
 
     /// Convenience helper for direct navigation.
     pub fn navigate(&mut self, route: Route) {
-        self.dispatch(AppAction::Navigate(route));
+        self.dispatch(ShellAction::Navigate(route));
     }
 
     pub(crate) fn clear_all_collection_flags(&mut self) {

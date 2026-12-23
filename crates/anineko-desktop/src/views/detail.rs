@@ -10,7 +10,10 @@
 
 use std::sync::Arc;
 
-use anineko_app::{AninekoApp, AppAction, DetailEpisodeMode, Route, WatchSideTab, format_ep};
+use anineko_app::{
+    AninekoApp, DetailEpisodeMode, DiscoverAction, DownloadAction, PlaybackAction, Route,
+    RssAction, ShellAction, TrackingAction, WatchSideTab, format_ep,
+};
 use anineko_core::{BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, callout, empty_state, signal};
@@ -66,7 +69,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                 ),
                 view::widget(primary_button("重试详情", ControlSize::Small).icon(REFRESH_ICON))
                     .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::RetrySubjectDetail(sid));
+                    send_action(cx, DiscoverAction::RetrySubjectDetail(sid));
                 }),
             ))
             .into_any()
@@ -235,7 +238,7 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
     meta_items.push(
         view::widget(media_secondary_button(rating_label, ControlSize::Small).icon(STAR_ICON))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Info));
+                send_action(cx, PlaybackAction::SelectWatchSideTab(WatchSideTab::Info));
             })
             .into_any(),
     );
@@ -255,7 +258,10 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         for status in CollectionStatus::all() {
             let active = subject.collection == Some(status);
             row.add(media_filter_pill(status.label_zh(), active, move |cx| {
-                send_action(cx, AppAction::SetSubjectCollection { subject_id, status });
+                send_action(
+                    cx,
+                    TrackingAction::SetSubjectCollection { subject_id, status },
+                );
             }));
         }
     });
@@ -277,7 +283,7 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
             .on_cx::<Activate>(move |_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::PlayEpisode {
+                    PlaybackAction::PlayEpisode {
                         subject_id,
                         episode_id: play_ep_id,
                         source_id: None,
@@ -297,7 +303,7 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
             .disabled(unwatched_count == 0),
     )
     .on_cx::<Activate>(move |_, _, cx| {
-        send_action(cx, AppAction::BatchCacheUnwatched(subject_id));
+        send_action(cx, DownloadAction::BatchCacheUnwatched(subject_id));
     });
 
     let more_menu =
@@ -310,15 +316,18 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         .children((
             view::widget(ActionMenuItem::new("标记下集已看").leading(CHECK_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::QuickCheckInNext(subject_id));
+                    send_action(cx, TrackingAction::QuickCheckInNext(subject_id));
                 }),
             view::widget(ActionMenuItem::new("转永久保留").leading(ARCHIVE_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, AppAction::PromoteSubjectStreamToPermanent(subject_id));
+                    send_action(
+                        cx,
+                        DownloadAction::PromoteSubjectStreamToPermanent(subject_id),
+                    );
                 }),
             view::widget(ActionMenuItem::new("RSS 追新").leading(REFRESH_ICON)).on_cx::<Activate>(
                 move |_, _, cx| {
-                    send_action(cx, AppAction::QuickFollowAnimeRss(subject_id));
+                    send_action(cx, RssAction::QuickFollowAnimeRss(subject_id));
                 },
             ),
         ));
@@ -420,7 +429,7 @@ fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
                 rate_sig.set(Some(score));
                 send_action(
                     cx,
-                    AppAction::UpdateSubjectReview {
+                    TrackingAction::UpdateSubjectReview {
                         subject_id: sid,
                         rate: Some(score),
                         comment: Some(comment_sig.get()),
@@ -434,7 +443,7 @@ fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
                 rate_sig.set(None);
                 send_action(
                     cx,
-                    AppAction::UpdateSubjectReview {
+                    TrackingAction::UpdateSubjectReview {
                         subject_id: sid,
                         rate: None,
                         comment: Some(comment_sig.get()),
@@ -470,7 +479,7 @@ fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
             .on_cx::<Activate>(move |_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::UpdateSubjectReview {
+                    TrackingAction::UpdateSubjectReview {
                         subject_id: sid,
                         rate: rate_sig.get(),
                         comment: Some(comment_sig.get()),
@@ -521,7 +530,7 @@ fn build_synopsis_card(subject: &BangumiSubject) -> view::AnyView {
             for tag in subject.tags.iter().take(10) {
                 let tag_clone = tag.clone();
                 row.add(filter_pill(tag.clone(), false, move |cx| {
-                    send_action(cx, AppAction::BrowseDiscoverGenre(tag_clone.clone()));
+                    send_action(cx, DiscoverAction::BrowseDiscoverGenre(tag_clone.clone()));
                 }));
             }
         })
@@ -565,7 +574,10 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
             icon: Some(PLAYLIST_ICON),
             active: app.watch_side_tab == WatchSideTab::Episodes,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Episodes));
+                send_action(
+                    cx,
+                    PlaybackAction::SelectWatchSideTab(WatchSideTab::Episodes),
+                );
             }),
         },
         CapsuleTabItem {
@@ -573,7 +585,10 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
             icon: Some(SERVER_ICON),
             active: app.watch_side_tab == WatchSideTab::Sources,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Sources));
+                send_action(
+                    cx,
+                    PlaybackAction::SelectWatchSideTab(WatchSideTab::Sources),
+                );
             }),
         },
         CapsuleTabItem {
@@ -581,7 +596,7 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
             icon: Some(BOOK_ICON),
             active: app.watch_side_tab == WatchSideTab::Info,
             on_select: Box::new(|cx| {
-                send_action(cx, AppAction::SelectWatchSideTab(WatchSideTab::Info));
+                send_action(cx, PlaybackAction::SelectWatchSideTab(WatchSideTab::Info));
             }),
         },
     ]);
@@ -595,7 +610,7 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
                 on_select: Box::new(|cx| {
                     send_action(
                         cx,
-                        AppAction::SetDetailEpisodeMode(DetailEpisodeMode::Cards),
+                        PlaybackAction::SetDetailEpisodeMode(DetailEpisodeMode::Cards),
                     );
                 }),
             },
@@ -604,7 +619,10 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
                 icon: Some(LIST_ICON),
                 active: app.detail_episode_mode == DetailEpisodeMode::List,
                 on_select: Box::new(|cx| {
-                    send_action(cx, AppAction::SetDetailEpisodeMode(DetailEpisodeMode::List));
+                    send_action(
+                        cx,
+                        PlaybackAction::SetDetailEpisodeMode(DetailEpisodeMode::List),
+                    );
                 }),
             },
             CapsuleTabItem {
@@ -612,7 +630,10 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
                 icon: Some(PLAYLIST_ICON),
                 active: app.detail_episode_mode == DetailEpisodeMode::Grid,
                 on_select: Box::new(|cx| {
-                    send_action(cx, AppAction::SetDetailEpisodeMode(DetailEpisodeMode::Grid));
+                    send_action(
+                        cx,
+                        PlaybackAction::SetDetailEpisodeMode(DetailEpisodeMode::Grid),
+                    );
                 }),
             },
         ])
@@ -761,7 +782,7 @@ fn build_episode_cards_grid(
                 ControlSize::Small,
             ))
             .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::LoadMoreDetailEpisodes);
+                send_action(cx, TrackingAction::LoadMoreDetailEpisodes);
             }),));
         rows.push(load_more_row.into_any());
     }
@@ -940,7 +961,7 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     let check_view = view::widget(check_btn).on_cx::<Activate>(move |_, _, cx| {
         send_action(
             cx,
-            AppAction::SetEpisodeStatus {
+            TrackingAction::SetEpisodeStatus {
                 subject_id,
                 episode_id: ep_id,
                 status: toggle_status,
@@ -968,12 +989,12 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     let ep_status = ep.status;
     let cache_view = view::widget(cache_btn).on_cx::<Activate>(move |_, _, cx| match ep_status {
         EpisodeStatus::Cached | EpisodeStatus::Downloading => {
-            send_action(cx, AppAction::Navigate(Route::Cache));
+            send_action(cx, ShellAction::Navigate(Route::Cache));
         }
         EpisodeStatus::Watched | EpisodeStatus::Unwatched => {
             send_action(
                 cx,
-                AppAction::CacheSingleEpisode {
+                DownloadAction::CacheSingleEpisode {
                     subject_id,
                     episode_id: ep_id,
                 },
@@ -1052,7 +1073,7 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
                 if !is_unaired {
                     send_action(
                         cx,
-                        AppAction::PlayEpisode {
+                        PlaybackAction::PlayEpisode {
                             subject_id,
                             episode_id: Some(ep_id),
                             source_id: None,

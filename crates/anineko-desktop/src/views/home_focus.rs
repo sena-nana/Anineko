@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, ContinueWatchingItem, PendingUpdateItem, Route, format_ep, format_mm_ss,
-    is_synthetic_local_subject_id,
+    AninekoApp, AppAction, ContinueWatchingItem, LibraryAction, PendingUpdateItem, PlaybackAction,
+    Route, ShellAction, TrackingAction, format_ep, format_mm_ss, is_synthetic_local_subject_id,
 };
 use anineko_core::EpisodeStatus;
 use nana_ui::ButtonKind;
@@ -94,17 +94,17 @@ pub(super) fn resume_action(item: &ContinueWatchingItem) -> Option<AppAction> {
     let subject_id = item.subject_id;
     let local_only = subject_id == 0 || is_synthetic_local_subject_id(subject_id);
     match item.file_path.as_ref().filter(|p| !p.trim().is_empty()) {
-        Some(path) if local_only => Some(AppAction::PlayLocalFile {
+        Some(path) if local_only => Some(AppAction::Library(LibraryAction::PlayLocalFile {
             subject_id: (subject_id > 0).then_some(subject_id),
             title: item.title.clone(),
             episode_number: item.episode_number,
             path: path.clone(),
-        }),
-        _ => (subject_id > 0).then_some(AppAction::PlayEpisode {
+        })),
+        _ => (subject_id > 0).then_some(AppAction::Playback(PlaybackAction::PlayEpisode {
             subject_id,
             episode_id: Some(item.episode_id),
             source_id: None,
-        }),
+        })),
     }
 }
 
@@ -145,7 +145,7 @@ fn focus_card(app: &AninekoApp, item: &ContinueWatchingItem) -> view::AnyView {
     });
     let detail = view::widget(media_secondary_button("详情", ControlSize::Medium))
         .on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+            send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
         });
     hero_banner_card(
         subject,
@@ -204,7 +204,7 @@ fn inbox(updates: &[PendingUpdateItem]) -> view::AnyView {
                                     .icon(CALENDAR_ICON),
                             )
                             .on_cx::<Activate>(|_, _, cx| {
-                                send_action(cx, AppAction::Navigate(Route::Schedule));
+                                send_action(cx, ShellAction::Navigate(Route::Schedule));
                             }),
                         ),
                 );
@@ -267,7 +267,7 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
         )),
         view::widget(meta_text(state.join(" · "), SemanticColorRole::Muted)),
         view::widget(detail_hit).on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+            send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
         }),
     ));
 
@@ -285,17 +285,17 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
         PLAY_ICON,
         format!("播放第 {ep} 话"),
         ButtonKind::Subtle,
-        AppAction::PlayEpisode {
+        AppAction::Playback(PlaybackAction::PlayEpisode {
             subject_id,
             episode_id,
             source_id: None,
-        },
+        }),
     );
     let check_in = icon_action(
         CHECK_ICON,
         format!("标记第 {ep} 话已看"),
         ButtonKind::Ghost,
-        AppAction::QuickCheckInNext(subject_id),
+        AppAction::Tracking(TrackingAction::QuickCheckInNext(subject_id)),
     );
 
     view::widget(
@@ -323,11 +323,11 @@ fn empty_focus() -> view::AnyView {
             )
             .children((
                 view::widget(primary_button("去找番", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| send_action(cx, AppAction::Navigate(Route::Discover)),
+                    |_, _, cx| send_action(cx, ShellAction::Navigate(Route::Discover)),
                 ),
                 view::widget(secondary_button("添加本地目录", ControlSize::Small))
                     .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AppAction::OpenAddLibraryDialog);
+                        send_action(cx, LibraryAction::OpenAddLibraryDialog);
                     }),
             )),
         )

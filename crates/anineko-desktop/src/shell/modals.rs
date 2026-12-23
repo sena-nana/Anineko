@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, BangumiAuthMethod, DeleteConfirmTarget, LocalBangumiMergeSummary,
+    AninekoApp, BangumiAuthMethod, DeleteConfirmTarget, DownloadAction, LocalBangumiMergeSummary,
     LocalLibraryGroup, ModalKind, SourceDialogTab, SubjectId,
 };
 use anineko_core::{CollectionStatus, HomeSectionConfig};
@@ -414,10 +414,10 @@ fn mount_slot(
                 .body(body_slot(body_ref))
                 .on_cx::<ConfirmIntent>(|_, intent, cx| match intent {
                     ConfirmIntent::Confirm { .. } => {
-                        send_action(cx, AppAction::ConfirmDeleteDialog);
+                        send_action(cx, DownloadAction::ConfirmDeleteDialog);
                     }
                     ConfirmIntent::Cancel | ConfirmIntent::Secondary => {
-                        send_action(cx, AppAction::CloseDeleteConfirmDialog);
+                        send_action(cx, DownloadAction::CloseDeleteConfirmDialog);
                     }
                 })
                 .on_cx::<DialogToggled>(move |_, ev, cx| {

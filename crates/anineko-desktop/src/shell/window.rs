@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anineko_app::{AppAction, Route, WatchViewportMode};
+use anineko_app::{AppAction, PlaybackAction, Route, ShellAction, WatchViewportMode};
 use anineko_core::CloseBehavior;
 use nana_ui::RuntimeProgramUpdate;
 use nana_ui_platform::host::WindowCommand;
@@ -114,11 +114,11 @@ impl AninekoShell {
                     window_commands.extend(self.restore_from_tray_commands());
                 }
                 TrayEvent::TogglePlayPause => {
-                    let _ = self.apply_action(AppAction::TogglePlayback);
+                    let _ = self.apply_action(PlaybackAction::TogglePlayback);
                 }
                 TrayEvent::OpenDownloads => {
                     window_commands.extend(self.restore_from_tray_commands());
-                    let _ = self.apply_action(AppAction::Navigate(Route::Cache));
+                    let _ = self.apply_action(ShellAction::Navigate(Route::Cache));
                 }
                 TrayEvent::Quit => {
                     self.persist_window_bounds_into_settings();
@@ -131,10 +131,10 @@ impl AninekoShell {
             window_commands.extend(self.restore_from_tray_commands());
             match nav {
                 ToastNavEvent::OpenDetail(sid) => {
-                    let _ = self.apply_action(AppAction::OpenAnimeDetail(sid));
+                    let _ = self.apply_action(ShellAction::OpenAnimeDetail(sid));
                 }
                 ToastNavEvent::OpenCache => {
-                    let _ = self.apply_action(AppAction::Navigate(Route::Cache));
+                    let _ = self.apply_action(ShellAction::Navigate(Route::Cache));
                 }
                 ToastNavEvent::ShowApp => {}
             }
@@ -308,7 +308,9 @@ impl AninekoShell {
                     },
                     CloseBehavior::AskWhenActive => {
                         if self.app.has_active_tasks_for_close_prompt() {
-                            let _ = self.apply_action(AppAction::OpenCloseConfirmDialog);
+                            let _ = self.apply_action(AppAction::Shell(
+                                ShellAction::OpenCloseConfirmDialog,
+                            ));
                             RuntimeProgramUpdate::redraw_all()
                         } else {
                             RuntimeProgramUpdate::exit()
@@ -395,7 +397,9 @@ impl AninekoShell {
                         return self.redraw_with_viewport_sync();
                     }
                 } else if self.app.watch_stage_hovered {
-                    if let Err(err) = self.apply_action(AppAction::SetWatchStageHovered(false)) {
+                    if let Err(err) = self.apply_action(AppAction::Playback(
+                        PlaybackAction::SetWatchStageHovered(false),
+                    )) {
                         eprintln!("Anineko pointer presence reset error: {err}");
                     }
                     return self.redraw_with_viewport_sync();

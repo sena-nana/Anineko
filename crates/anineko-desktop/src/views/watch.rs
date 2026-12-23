@@ -11,10 +11,11 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, EpisodeDisplayMode, NewDownloadDraft, PLAYBACK_SPEED_PRESETS,
-    PlaybackState, Route, SkipSegmentKind, SkipSegmentSource, SourceDialogTab, TrackKind,
-    WatchOverlayPanel, WatchSourceProtocolFilter, WatchViewportMode, format_bytes,
-    format_episode_compact_label, format_episode_heading, format_speed,
+    AninekoApp, AppAction, DanmakuAction, DownloadAction, EpisodeDisplayMode, NewDownloadDraft,
+    PLAYBACK_SPEED_PRESETS, PlaybackAction, PlaybackState, Route, ShellAction, SkipSegmentKind,
+    SkipSegmentSource, SourceAction, SourceDialogTab, TrackKind, TrackingAction, WatchOverlayPanel,
+    WatchSourceProtocolFilter, WatchViewportMode, format_bytes, format_episode_compact_label,
+    format_episode_heading, format_speed,
 };
 use anineko_core::{
     Anime4kPreset, AspectRatioMode, EpisodeInfo, EpisodeStatus, HdrPreference, SourceProtocol,
@@ -549,7 +550,7 @@ fn build_normal_watch_view(
         });
     let mut video_stage = view::widget(video_stage_stack)
         .on_cx::<PointerHoverChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+            send_action(cx, PlaybackAction::SetWatchStageHovered(ev.hovered))
         })
         .children(stage_children);
     if let Some(r) = stage_ref {
@@ -643,19 +644,19 @@ fn build_fullscreen_cinema_view(
     ));
 
     let pip_btn = overlay_action_pill("画中画", PIP_ICON, false, |cx| {
-        send_action(cx, AppAction::TogglePip);
+        send_action(cx, PlaybackAction::TogglePip);
     });
     let alt_fs_btn = if is_monitor_fs {
         overlay_action_pill("页面全屏", PAGE_FULLSCREEN_ICON, false, |cx| {
-            send_action(cx, AppAction::TogglePageFullscreen);
+            send_action(cx, PlaybackAction::TogglePageFullscreen);
         })
     } else {
         overlay_action_pill("显示器全屏", FULLSCREEN_ICON, false, |cx| {
-            send_action(cx, AppAction::ToggleMonitorFullscreen);
+            send_action(cx, PlaybackAction::ToggleMonitorFullscreen);
         })
     };
     let exit_btn = overlay_action_pill("退出全屏", FULLSCREEN_EXIT_ICON, true, |cx| {
-        send_action(cx, AppAction::ExitSpecialViewportMode);
+        send_action(cx, PlaybackAction::ExitSpecialViewportMode);
     });
 
     let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
@@ -743,7 +744,7 @@ fn build_fullscreen_cinema_view(
         });
     let mut stage = view::widget(stage_stack)
         .on_cx::<PointerHoverChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+            send_action(cx, PlaybackAction::SetWatchStageHovered(ev.hovered))
         })
         .children(stage_children);
     if let Some(r) = stage_ref {
@@ -808,10 +809,10 @@ fn build_pip_mini_view(
     ));
 
     let restore_btn = pip_icon_button(PIP_EXIT_ICON, "还原主窗口 (P / Esc)", |cx| {
-        send_action(cx, AppAction::ExitSpecialViewportMode);
+        send_action(cx, PlaybackAction::ExitSpecialViewportMode);
     });
     let close_btn = pip_icon_button(CLOSE_ICON, "关闭画中画并暂停", |cx| {
-        send_action(cx, AppAction::ClosePipAndPause);
+        send_action(cx, PlaybackAction::ClosePipAndPause);
     });
 
     let top_actions = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
@@ -912,7 +913,7 @@ fn build_pip_mini_view(
         });
     let mut stage = view::widget(stage_stack)
         .on_cx::<PointerHoverChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetWatchStageHovered(ev.hovered))
+            send_action(cx, PlaybackAction::SetWatchStageHovered(ev.hovered))
         })
         .children(pip_children);
     if let Some(r) = stage_ref {
@@ -926,13 +927,13 @@ fn handle_transport_event(
     cx: &mut nana_ui::runtime::ViewContext<'_, MediaTransportBar>,
 ) {
     match ev {
-        MediaTransportEvent::PlayPause => send_action(cx, AppAction::TogglePlayback),
-        MediaTransportEvent::Seek(pos) => send_action(cx, AppAction::SeekPlayback(*pos)),
+        MediaTransportEvent::PlayPause => send_action(cx, PlaybackAction::TogglePlayback),
+        MediaTransportEvent::Seek(pos) => send_action(cx, PlaybackAction::SeekPlayback(*pos)),
         MediaTransportEvent::Volume(v) => {
-            send_action(cx, AppAction::SetVolume((*v as f32) / 100.0));
+            send_action(cx, PlaybackAction::SetVolume((*v as f32) / 100.0));
         }
-        MediaTransportEvent::Mute(_) => send_action(cx, AppAction::ToggleMute),
-        MediaTransportEvent::Fullscreen => send_action(cx, AppAction::ToggleMonitorFullscreen),
+        MediaTransportEvent::Mute(_) => send_action(cx, PlaybackAction::ToggleMute),
+        MediaTransportEvent::Fullscreen => send_action(cx, PlaybackAction::ToggleMonitorFullscreen),
         MediaTransportEvent::MenuOpened | MediaTransportEvent::MenuClosed => {
             cx.dispatch_program_all(UiMsg::SyncWatchOverlay);
         }
@@ -1181,7 +1182,7 @@ fn build_transport_trailing_controls(
         |cx| {
             send_action(
                 cx,
-                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes),
+                PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes),
             )
         },
     );
@@ -1195,7 +1196,7 @@ fn build_transport_trailing_controls(
         |cx| {
             send_action(
                 cx,
-                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
+                PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
             )
         },
     );
@@ -1211,7 +1212,7 @@ fn build_transport_trailing_controls(
         |cx| {
             send_action(
                 cx,
-                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Speed),
+                PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Speed),
             )
         },
     );
@@ -1234,7 +1235,7 @@ fn build_transport_trailing_controls(
         |cx| {
             send_action(
                 cx,
-                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Danmaku),
+                PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Danmaku),
             )
         },
     );
@@ -1260,7 +1261,7 @@ fn build_transport_trailing_controls(
         |cx| {
             send_action(
                 cx,
-                AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Enhancement),
+                PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Enhancement),
             )
         },
     );
@@ -1270,7 +1271,7 @@ fn build_transport_trailing_controls(
         if pip_active { PIP_EXIT_ICON } else { PIP_ICON },
         "画中画 (P)",
         pip_active,
-        |cx| send_action(cx, AppAction::TogglePip),
+        |cx| send_action(cx, PlaybackAction::TogglePip),
     );
 
     let page_fs_active = app.watch_viewport_mode == WatchViewportMode::PageFullscreen;
@@ -1282,7 +1283,7 @@ fn build_transport_trailing_controls(
             "页面全屏 (T / W)"
         },
         page_fs_active,
-        |cx| send_action(cx, AppAction::TogglePageFullscreen),
+        |cx| send_action(cx, PlaybackAction::TogglePageFullscreen),
     );
 
     view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
@@ -1311,10 +1312,10 @@ fn build_auto_next_countdown_banner(app: &AninekoApp) -> Option<view::AnyView> {
         Some(1),
     );
     let play_now_btn = overlay_action_pill("立即播放", PLAY_ICON, true, |cx| {
-        send_action(cx, AppAction::TriggerAutoNextNow);
+        send_action(cx, PlaybackAction::TriggerAutoNextNow);
     });
     let cancel_btn = overlay_action_pill("取消", CLOSE_ICON, false, |cx| {
-        send_action(cx, AppAction::CancelAutoNext);
+        send_action(cx, PlaybackAction::CancelAutoNext);
     });
 
     let countdown_stack = Stack::row(0.0)
@@ -1353,7 +1354,7 @@ fn build_skip_op_ed_banner(app: &AninekoApp) -> Option<view::AnyView> {
         Some(1),
     );
     let skip_btn = overlay_action_pill(seg.kind.skip_button_label_zh(), PLAY_ICON, true, |cx| {
-        send_action(cx, AppAction::SkipOpEd)
+        send_action(cx, PlaybackAction::SkipOpEd)
     });
 
     let skip_stack = Stack::row(0.0)
@@ -1484,7 +1485,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 pills.push(
                     view::widget(btn)
                         .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::SetPlaybackSpeed(preset))
+                            send_action(cx, PlaybackAction::SetPlaybackSpeed(preset))
                         })
                         .into_any(),
                 );
@@ -1508,7 +1509,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
             } else {
                 secondary_button("弹幕：关闭 (D)", ControlSize::Small).icon(CLOSE_ICON)
             })
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleDanmaku));
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, DanmakuAction::ToggleDanmaku));
 
             let reload_btn = view::widget(
                 secondary_button(
@@ -1521,7 +1522,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 )
                 .icon(REFRESH_ICON),
             )
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ReloadDanmaku));
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, DanmakuAction::ReloadDanmaku));
 
             let import_btn = view::widget(
                 secondary_button("导入本地 XML / JSON", ControlSize::Small).icon(FOLDER_OPEN_ICON),
@@ -1563,7 +1564,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 opacity_pills.push(
                     view::widget(btn)
                         .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::SetDanmakuOpacity(val))
+                            send_action(cx, DanmakuAction::SetDanmakuOpacity(val))
                         })
                         .into_any(),
                 );
@@ -1582,7 +1583,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 density_pills.push(
                     view::widget(btn)
                         .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::SetDanmakuDensity(val))
+                            send_action(cx, DanmakuAction::SetDanmakuDensity(val))
                         })
                         .into_any(),
                 );
@@ -1601,7 +1602,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 size_pills.push(
                     view::widget(btn)
                         .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::SetDanmakuFontSize(val))
+                            send_action(cx, DanmakuAction::SetDanmakuFontSize(val))
                         })
                         .into_any(),
                 );
@@ -1622,7 +1623,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 .on_cx::<Activate>(move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::SetDanmakuModeFilter {
+                        DanmakuAction::SetDanmakuModeFilter {
                             scroll: Some(!show_scroll),
                             top: None,
                             bottom: None,
@@ -1641,7 +1642,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 .on_cx::<Activate>(move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::SetDanmakuModeFilter {
+                        DanmakuAction::SetDanmakuModeFilter {
                             scroll: None,
                             top: Some(!show_top),
                             bottom: None,
@@ -1660,7 +1661,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 .on_cx::<Activate>(move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::SetDanmakuModeFilter {
+                        DanmakuAction::SetDanmakuModeFilter {
                             scroll: None,
                             top: None,
                             bottom: Some(!show_bottom),
@@ -1682,7 +1683,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     let txt = send_sig.get();
                     if !txt.trim().is_empty() {
                         send_sig.set(String::new());
-                        send_action(cx, AppAction::SendLocalDanmaku(txt));
+                        send_action(cx, DanmakuAction::SendLocalDanmaku(txt));
                     }
                 });
 
@@ -1765,7 +1766,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                     audio_btns.push(
                         view::widget(btn)
                             .on_cx::<Activate>(move |_, _, cx| {
-                                send_action(cx, AppAction::SelectAudioTrack(Some(id)))
+                                send_action(cx, PlaybackAction::SelectAudioTrack(Some(id)))
                             })
                             .into_any(),
                     );
@@ -1785,7 +1786,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
             sub_btns.push(
                 view::widget(off_btn)
                     .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AppAction::SelectSubtitleTrack(None))
+                        send_action(cx, PlaybackAction::SelectSubtitleTrack(None))
                     })
                     .into_any(),
             );
@@ -1811,7 +1812,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 sub_btns.push(
                     view::widget(btn)
                         .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::SelectSubtitleTrack(Some(id)))
+                            send_action(cx, PlaybackAction::SelectSubtitleTrack(Some(id)))
                         })
                         .into_any(),
                 );
@@ -1837,7 +1838,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 )
                 .icon(VSR_ICON),
             )
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::CycleSuperResolution));
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, PlaybackAction::CycleSuperResolution));
             let hdr_btn = view::widget(
                 secondary_button(
                     format!("HDR 模式：{}", hdr_pref.label_zh()),
@@ -1845,7 +1846,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                 )
                 .icon(HDR_ICON),
             )
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::CycleHdrMode));
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, PlaybackAction::CycleHdrMode));
             let detail_pills = match vsr_pref {
                 SuperResolutionPreference::Anime4k => {
                     let mut preset_pills = Vec::new();
@@ -1861,7 +1862,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                         preset_pills.push(
                             view::widget(btn)
                                 .on_cx::<Activate>(move |_, _, cx| {
-                                    send_action(cx, AppAction::SetAnime4kPreset(preset))
+                                    send_action(cx, PlaybackAction::SetAnime4kPreset(preset))
                                 })
                                 .into_any(),
                         );
@@ -1883,7 +1884,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                         quality_pills.push(
                             view::widget(btn)
                                 .on_cx::<Activate>(move |_, _, cx| {
-                                    send_action(cx, AppAction::SetVsrQuality(q))
+                                    send_action(cx, PlaybackAction::SetVsrQuality(q))
                                 })
                                 .into_any(),
                         );
@@ -1925,9 +1926,9 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                         format!("{delay:+.1} 秒"),
                         delay.abs() < 0.05,
                         [
-                            AppAction::SetSubtitleDelay(delay - 0.5),
-                            AppAction::SetSubtitleDelay(0.0),
-                            AppAction::SetSubtitleDelay(delay + 0.5),
+                            AppAction::Playback(PlaybackAction::SetSubtitleDelay(delay - 0.5)),
+                            AppAction::Playback(PlaybackAction::SetSubtitleDelay(0.0)),
+                            AppAction::Playback(PlaybackAction::SetSubtitleDelay(delay + 0.5)),
                         ],
                     ));
                     col.add(stepper_row(
@@ -1935,9 +1936,9 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                         format!("{:.0}%", scale * 100.0),
                         (scale - 1.0).abs() < 0.01,
                         [
-                            AppAction::SetSubtitleScale(scale - 0.1),
-                            AppAction::SetSubtitleScale(1.0),
-                            AppAction::SetSubtitleScale(scale + 0.1),
+                            AppAction::Playback(PlaybackAction::SetSubtitleScale(scale - 0.1)),
+                            AppAction::Playback(PlaybackAction::SetSubtitleScale(1.0)),
+                            AppAction::Playback(PlaybackAction::SetSubtitleScale(scale + 0.1)),
                         ],
                     ));
                 }
@@ -1956,7 +1957,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
                             choice_pill(
                                 mode.short_label_zh(),
                                 app.playback.aspect_ratio == mode,
-                                AppAction::SetAspectRatio(mode),
+                                AppAction::Playback(PlaybackAction::SetAspectRatio(mode)),
                             )
                         })
                         .collect(),
@@ -1996,7 +1997,7 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
     };
 
     let close_btn = transport_icon_button(CLOSE_ICON, "关闭面板", false, |cx| {
-        send_action(cx, AppAction::CloseWatchOverlayPanel)
+        send_action(cx, PlaybackAction::CloseWatchOverlayPanel)
     });
     let header = view::widget(
         Stack::row(0.0)
@@ -2052,7 +2053,7 @@ fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<vie
         let mut install_btn = primary_button(install_label, ControlSize::Small).icon(DOWNLOAD_ICON);
         install_btn.disabled = install_busy;
         let install_widget = view::widget(install_btn).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::InstallLibmpvRuntime);
+            send_action(cx, PlaybackAction::InstallLibmpvRuntime);
         });
 
         let actions_row = Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
@@ -2066,7 +2067,7 @@ fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<vie
                     install_widget,
                     view::widget(secondary_button("恢复主窗口", ControlSize::Small))
                         .on_cx::<Activate>(|_, _, cx| {
-                            send_action(cx, AppAction::ExitSpecialViewportMode);
+                            send_action(cx, PlaybackAction::ExitSpecialViewportMode);
                         }),
                 ))
                 .into_any()
@@ -2125,10 +2126,11 @@ fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<vie
     }
 
     if let Some(err) = &pb.last_playback_error {
-        let retry_btn = view::widget(
-            primary_button("重试当前线路", ControlSize::Small).icon(REFRESH_ICON),
-        )
-        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryCurrentPlaybackSource));
+        let retry_btn =
+            view::widget(primary_button("重试当前线路", ControlSize::Small).icon(REFRESH_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, PlaybackAction::RetryCurrentPlaybackSource)
+            });
         let actions_row = Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
             l.align_items = AlignSpec::Center;
             l.justify_content = JustifySpec::Center;
@@ -2140,7 +2142,7 @@ fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<vie
                     retry_btn,
                     view::widget(media_secondary_button("恢复主窗口", ControlSize::Small))
                         .on_cx::<Activate>(|_, _, cx| {
-                            send_action(cx, AppAction::ExitSpecialViewportMode);
+                            send_action(cx, PlaybackAction::ExitSpecialViewportMode);
                         }),
                 ))
                 .into_any()
@@ -2154,7 +2156,7 @@ fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<vie
                     .on_cx::<Activate>(|_, _, cx| {
                         send_action(
                             cx,
-                            AppAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
+                            PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
                         );
                     }),
                     view::widget(
@@ -2162,7 +2164,7 @@ fn build_stage_center_overlay(app: &AninekoApp, compact_pip: bool) -> Option<vie
                             .icon(ADJUSTMENTS_ICON),
                     )
                     .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AppAction::Navigate(Route::Settings));
+                        send_action(cx, ShellAction::Navigate(Route::Settings));
                     }),
                 ))
                 .into_any()
@@ -2312,7 +2314,7 @@ fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::List),
+                    PlaybackAction::SetEpisodeDisplayMode(EpisodeDisplayMode::List),
                 );
             }),
         },
@@ -2323,7 +2325,7 @@ fn episode_mode_switcher(mode: EpisodeDisplayMode) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetEpisodeDisplayMode(EpisodeDisplayMode::Grid),
+                    PlaybackAction::SetEpisodeDisplayMode(EpisodeDisplayMode::Grid),
                 );
             }),
         },
@@ -2482,7 +2484,7 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
     .on_cx::<Activate>(move |_, _, cx| {
         send_action(
             cx,
-            AppAction::SetEpisodeStatus {
+            TrackingAction::SetEpisodeStatus {
                 subject_id,
                 episode_id: ep_id,
                 status: toggle_status,
@@ -2512,12 +2514,12 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
     ))
     .on_cx::<Activate>(move |_, _, cx| match ep_status {
         EpisodeStatus::Cached | EpisodeStatus::Downloading => {
-            send_action(cx, AppAction::Navigate(Route::Cache));
+            send_action(cx, ShellAction::Navigate(Route::Cache));
         }
         EpisodeStatus::Watched | EpisodeStatus::Unwatched => {
             send_action(
                 cx,
-                AppAction::CacheSingleEpisode {
+                DownloadAction::CacheSingleEpisode {
                     subject_id,
                     episode_id: ep_id,
                 },
@@ -2544,7 +2546,7 @@ fn episode_single_line_row(subject_id: u64, ep: &EpisodeInfo, active: bool) -> v
             if !is_unaired {
                 send_action(
                     cx,
-                    AppAction::PlayEpisode {
+                    PlaybackAction::PlayEpisode {
                         subject_id,
                         episode_id: Some(ep_id),
                         source_id: None,
@@ -2652,7 +2654,7 @@ fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::A
         .on_cx::<Activate>(move |_, _, cx| {
             send_action(
                 cx,
-                AppAction::PlayEpisode {
+                PlaybackAction::PlayEpisode {
                     subject_id,
                     episode_id: Some(ep_id),
                     source_id: None,
@@ -2689,7 +2691,7 @@ pub(crate) fn build_sources_tab(
             .on_cx::<Activate>(|_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::OpenSourceDialog(SourceDialogTab::CustomServer),
+                    SourceAction::OpenSourceDialog(SourceDialogTab::CustomServer),
                 );
             });
     let refresh_btn =
@@ -2697,7 +2699,7 @@ pub(crate) fn build_sources_tab(
             .on_cx::<Activate>(move |_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::RefreshEpisodeSources {
+                    SourceAction::RefreshEpisodeSources {
                         subject_id,
                         episode_number: (ep_num > 0.0).then_some(ep_num),
                     },
@@ -2745,14 +2747,16 @@ pub(crate) fn build_sources_tab(
     .on_cx::<TextChanged>(|_, ev, cx| {
         send_action(
             cx,
-            AppAction::SetWatchSourceSearchQuery(ev.value.as_str().to_owned()),
+            SourceAction::SetWatchSourceSearchQuery(ev.value.as_str().to_owned()),
         );
     })
     .on_cx::<TextSubmitted>(|_, _, cx| {
-        send_action(cx, AppAction::TriggerWatchSourceCustomSearch);
+        send_action(cx, SourceAction::TriggerWatchSourceCustomSearch);
     }),));
-    let search_btn = view::widget(secondary_button("搜索", ControlSize::Small))
-        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::TriggerWatchSourceCustomSearch));
+    let search_btn =
+        view::widget(secondary_button("搜索", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, SourceAction::TriggerWatchSourceCustomSearch)
+        });
     let filter_label = if active_filter_count > 0 {
         format!("筛选 ({active_filter_count})")
     } else {
@@ -2768,9 +2772,9 @@ pub(crate) fn build_sources_tab(
             .size(ControlSize::Small)
             .icon(FILTER_ICON),
     )
-    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleWatchSourceFilters));
+    .on_cx::<Activate>(|_, _, cx| send_action(cx, SourceAction::ToggleWatchSourceFilters));
     let alias_btn = view::widget(secondary_button("存为别名", ControlSize::Small))
-        .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::SaveWatchSourceAlias));
+        .on_cx::<Activate>(|_, _, cx| send_action(cx, SourceAction::SaveWatchSourceAlias));
     let search_row = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
@@ -2788,7 +2792,7 @@ pub(crate) fn build_sources_tab(
             row.add(
                 view::widget(secondary_button("清除筛选", ControlSize::Small)).on_cx::<Activate>(
                     |_, _, cx| {
-                        send_action(cx, AppAction::ClearWatchSourceFilters);
+                        send_action(cx, SourceAction::ClearWatchSourceFilters);
                     },
                 ),
             );
@@ -2815,27 +2819,35 @@ pub(crate) fn build_sources_tab(
         make_chip(
             "全部".into(),
             app.watch_source_protocol_filter.is_none(),
-            AppAction::SetWatchSourceProtocolFilter(None),
+            AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(None)),
         ),
         make_chip(
             online_label,
             app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Online),
-            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::Online)),
+            AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
+                WatchSourceProtocolFilter::Online,
+            ))),
         ),
         make_chip(
             bt_label,
             app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::BitTorrent),
-            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::BitTorrent)),
+            AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
+                WatchSourceProtocolFilter::BitTorrent,
+            ))),
         ),
         make_chip(
             "HLS".into(),
             app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Hls),
-            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::Hls)),
+            AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
+                WatchSourceProtocolFilter::Hls,
+            ))),
         ),
         make_chip(
             "HTTP".into(),
             app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Http),
-            AppAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::Http)),
+            AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
+                WatchSourceProtocolFilter::Http,
+            ))),
         ),
     ];
 
@@ -2843,17 +2855,21 @@ pub(crate) fn build_sources_tab(
         make_chip(
             "全清晰度".into(),
             app.watch_source_resolution_filter.is_none(),
-            AppAction::SetWatchSourceResolutionFilter(None),
+            AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(None)),
         ),
         make_chip(
             "1080p".into(),
             app.watch_source_resolution_filter.as_deref() == Some("1080p"),
-            AppAction::SetWatchSourceResolutionFilter(Some("1080p".into())),
+            AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(Some(
+                "1080p".into(),
+            ))),
         ),
         make_chip(
             "2160p".into(),
             app.watch_source_resolution_filter.as_deref() == Some("2160p"),
-            AppAction::SetWatchSourceResolutionFilter(Some("2160p".into())),
+            AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(Some(
+                "2160p".into(),
+            ))),
         ),
     ];
 
@@ -2861,17 +2877,21 @@ pub(crate) fn build_sources_tab(
         make_chip(
             "全字幕".into(),
             app.watch_source_subtitle_filter.is_none(),
-            AppAction::SetWatchSourceSubtitleFilter(None),
+            AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(None)),
         ),
         make_chip(
             "CHS".into(),
             app.watch_source_subtitle_filter.as_deref() == Some("CHS"),
-            AppAction::SetWatchSourceSubtitleFilter(Some("CHS".into())),
+            AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(Some(
+                "CHS".into(),
+            ))),
         ),
         make_chip(
             "CHT".into(),
             app.watch_source_subtitle_filter.as_deref() == Some("CHT"),
-            AppAction::SetWatchSourceSubtitleFilter(Some("CHT".into())),
+            AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(Some(
+                "CHT".into(),
+            ))),
         ),
     ];
 
@@ -2897,9 +2917,9 @@ pub(crate) fn build_sources_tab(
             .as_deref()
             .is_some_and(|cur| cur.eq_ignore_ascii_case(&fg));
         let action = if active {
-            AppAction::SetWatchSourceFansubFilter(None)
+            AppAction::Source(SourceAction::SetWatchSourceFansubFilter(None))
         } else {
-            AppAction::SetWatchSourceFansubFilter(Some(fg.clone()))
+            AppAction::Source(SourceAction::SetWatchSourceFansubFilter(Some(fg.clone())))
         };
         fansub_pills.push(make_chip(fg, active, action));
     }
@@ -2929,7 +2949,7 @@ pub(crate) fn build_sources_tab(
                 col.add(
                     view::widget(secondary_button("重置过滤", ControlSize::Small))
                         .on_cx::<Activate>(|_, _, cx| {
-                            send_action(cx, AppAction::ClearWatchSourceFilters);
+                            send_action(cx, SourceAction::ClearWatchSourceFilters);
                         }),
                 );
             }
@@ -2983,7 +3003,7 @@ pub(crate) fn build_sources_tab(
                                 .on_cx::<Activate>(|_, _, cx| {
                                     send_action(
                                         cx,
-                                        AppAction::OpenSourceDialog(
+                                        SourceAction::OpenSourceDialog(
                                             SourceDialogTab::CustomServer,
                                         ),
                                     );
@@ -3114,7 +3134,7 @@ pub(crate) fn build_sources_tab(
                     .on_cx::<Activate>(move |_, _, cx| {
                         send_action(
                             cx,
-                            AppAction::PlayEpisode {
+                            PlaybackAction::PlayEpisode {
                                 subject_id,
                                 episode_id: Some(ep_id),
                                 source_id: Some(sid.clone()),
@@ -3126,7 +3146,7 @@ pub(crate) fn build_sources_tab(
                     move |_, _, cx| {
                         send_action(
                             cx,
-                            AppAction::EnqueueDownload(NewDownloadDraft {
+                            DownloadAction::EnqueueDownload(NewDownloadDraft {
                                 uri: src_uri.clone(),
                                 title_hint: src_title.clone(),
                                 subject_id: Some(subject_id),

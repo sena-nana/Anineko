@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use anineko_app::{AninekoApp, AppAction, is_synthetic_local_subject_id};
+use anineko_app::{AninekoApp, LibraryAction, is_synthetic_local_subject_id};
 use nana_ui::runtime::view::{self, IntoView, empty_state, footer_bar, signal};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
@@ -39,11 +39,11 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
         view::widget(search_input)
             .model(query_sig)
             .on_cx::<TextSubmitted>(|_, ev, cx| {
-                send_action(cx, AppAction::SetBangumiBindQuery(ev.value.to_string()));
+                send_action(cx, LibraryAction::SetBangumiBindQuery(ev.value.to_string()));
             }),
         view::widget(primary_button("检索", ControlSize::Small).icon(SEARCH_ICON))
             .on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::SetBangumiBindQuery(query_sig.get()));
+                send_action(cx, LibraryAction::SetBangumiBindQuery(query_sig.get()));
             }),
     ));
 
@@ -134,7 +134,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
                 view::widget(bind_btn).on_cx::<Activate>(move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::BindLocalGroupToBangumi {
+                        LibraryAction::BindLocalGroupToBangumi {
                             group_key: key_for_bind.clone(),
                             subject_id: sid,
                         },
@@ -188,7 +188,7 @@ pub(crate) fn build_bangumi_bind_dialog_footer(app: &AninekoApp) -> view::AnyVie
     let has_unbind = unbind_group.is_some();
     let cancel_btn =
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::CloseBangumiBindDialog);
+            send_action(cx, LibraryAction::CloseBangumiBindDialog);
         });
     view::widget(footer_bar().with_layout(move |l| {
         l.justify_content = if has_unbind {
@@ -203,7 +203,7 @@ pub(crate) fn build_bangumi_bind_dialog_footer(app: &AninekoApp) -> view::AnyVie
             bar.add(
                 view::widget(secondary_button("解除手动关联", ControlSize::Small).icon(TRASH_ICON))
                     .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, AppAction::UnbindLocalGroup(group_key.clone()));
+                        send_action(cx, LibraryAction::UnbindLocalGroup(group_key.clone()));
                     }),
             );
         }

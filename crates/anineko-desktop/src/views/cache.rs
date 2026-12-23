@@ -6,9 +6,10 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, CacheViewSection, DownloadFilter, DownloadInspectorTab, Route,
-    SettingsSection, backend_short_label, compact_display_path, format_bytes, format_ep,
-    format_eta, format_speed, resolve_task_local_video_path, speed_limit_summary,
+    AninekoApp, CacheViewSection, DownloadAction, DownloadFilter, DownloadInspectorTab, Route,
+    RssAction, SettingsSection, ShellAction, backend_short_label, compact_display_path,
+    format_bytes, format_ep, format_eta, format_speed, resolve_task_local_video_path,
+    speed_limit_summary,
 };
 use anineko_core::{DownloadState, DownloadTaskSnapshot, FilePriority, RssRuleKind, StorageIntent};
 use nana_ui::ButtonKind;
@@ -110,7 +111,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
                 icon: None,
                 active: app.download_filter == f,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetDownloadFilter(f));
+                    send_action(cx, DownloadAction::SetDownloadFilter(f));
                 }),
             })
             .collect(),
@@ -133,7 +134,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
         .on_cx::<TextChanged>(|_, ev, cx| {
             send_action(
                 cx,
-                AppAction::SetDownloadSearch(ev.value.as_str().to_owned()),
+                DownloadAction::SetDownloadSearch(ev.value.as_str().to_owned()),
             );
         }),));
 
@@ -147,13 +148,16 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
     )
     .children((
         view::widget(ActionMenuItem::new("全部开始").leading(PLAY_ICON))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ResumeAllDownloads)),
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::ResumeAllDownloads)),
         view::widget(ActionMenuItem::new("全部暂停").leading(PAUSE_ICON))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::PauseAllDownloads)),
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::PauseAllDownloads)),
         view::widget(ActionMenuItem::new("限速设置").leading(SETTINGS_ICON)).on_cx::<Activate>(
             |_, _, cx| {
-                send_action(cx, AppAction::SetSettingsSection(SettingsSection::Download));
-                send_action(cx, AppAction::Navigate(Route::Settings));
+                send_action(
+                    cx,
+                    ShellAction::SetSettingsSection(SettingsSection::Download),
+                );
+                send_action(cx, ShellAction::Navigate(Route::Settings));
             },
         ),
         view::widget(ActionMenuItem::new("打开缓存目录").leading(FOLDER_OPEN_ICON))
@@ -161,7 +165,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
                 cx.dispatch_program_all(UiMsg::OpenLocalPath(cache_dir.clone()));
             }),
         view::widget(ActionMenuItem::new("清理流缓存").leading(TRASH_ICON))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ClearStreamCache)),
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::ClearStreamCache)),
     ));
 
     let cluster = || {
@@ -186,7 +190,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
         cluster().children((
             view::widget(primary_button("新建任务", ControlSize::Small).icon(PLUS_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::OpenNewDownloadDialog(None));
+                    send_action(cx, DownloadAction::OpenNewDownloadDialog(None));
                 }),
             more,
         )),
@@ -229,7 +233,7 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                 icon: None,
                 active: app.rss_store.poll_interval_mins == mins,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetRssPollIntervalMins(mins));
+                    send_action(cx, RssAction::SetRssPollIntervalMins(mins));
                 }),
             })
             .collect(),
@@ -262,7 +266,7 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
             switch("")
                 .model(win_toast_sig)
                 .on_cx::<ToggleChanged>(|_, ev, cx| {
-                    send_action(cx, AppAction::SetRssWindowsNotifications(ev.checked))
+                    send_action(cx, RssAction::SetRssWindowsNotifications(ev.checked))
                 }),
         )),
         view::widget(
@@ -285,10 +289,10 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                 )
                 .icon(REFRESH_ICON),
             )
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::TriggerRssCheckNow)),
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, RssAction::TriggerRssCheckNow)),
             view::widget(primary_button("新建规则", ControlSize::Small).icon(PLUS_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AppAction::OpenRssRuleDialog(None));
+                    send_action(cx, RssAction::OpenRssRuleDialog(None));
                 }),
         )),
     )),));
@@ -384,17 +388,20 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                             .on_cx::<Activate>(move |_, _, cx| {
                                 send_action(
                                     cx,
-                                    AppAction::OpenRssRuleDialog(Some(id_edit.clone())),
+                                    RssAction::OpenRssRuleDialog(Some(id_edit.clone())),
                                 );
                             }),
                         view::widget(ghost_button("删除", ControlSize::Small).icon(TRASH_ICON))
                             .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::OpenDeleteRssRuleDialog(id_delete.clone()));
+                            send_action(
+                                cx,
+                                DownloadAction::OpenDeleteRssRuleDialog(id_delete.clone()),
+                            );
                         }),
                         switch("")
                             .model(en_sig)
                             .on_cx::<ToggleChanged>(move |_, _, cx| {
-                                send_action(cx, AppAction::ToggleRssRuleEnabled(id_toggle.clone()));
+                                send_action(cx, RssAction::ToggleRssRuleEnabled(id_toggle.clone()));
                             }),
                     ));
 
@@ -737,7 +744,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                     menu.add(
                         view::widget(ActionMenuItem::new("归档到永久库").leading(LINK_ICON))
                             .on_cx::<Activate>(move |_, _, cx| {
-                                send_action(cx, AppAction::HardlinkDownload(tid.clone()));
+                                send_action(cx, DownloadAction::HardlinkDownload(tid.clone()));
                             }),
                     );
                 }
@@ -745,7 +752,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 menu.add(
                     view::widget(ActionMenuItem::new("删除任务…").leading(TRASH_ICON))
                         .on_cx::<Activate>(move |_, _, cx| {
-                            send_action(cx, AppAction::OpenDeleteDownloadDialog(tid.clone()));
+                            send_action(cx, DownloadAction::OpenDeleteDownloadDialog(tid.clone()));
                         }),
                 );
             });
@@ -761,15 +768,15 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             .children((
                 view::widget(play_btn).on_cx::<Activate>({
                     let tid = tid.clone();
-                    move |_, _, cx| send_action(cx, AppAction::PlayDownloadTask(tid.clone()))
+                    move |_, _, cx| send_action(cx, DownloadAction::PlayDownloadTask(tid.clone()))
                 }),
                 view::widget(toggle_btn).on_cx::<Activate>({
                     let tid = tid.clone();
                     move |_, _, cx| {
                         if is_error || is_paused {
-                            send_action(cx, AppAction::ResumeDownload(tid.clone()));
+                            send_action(cx, DownloadAction::ResumeDownload(tid.clone()));
                         } else {
-                            send_action(cx, AppAction::PauseDownload(tid.clone()));
+                            send_action(cx, DownloadAction::PauseDownload(tid.clone()));
                         }
                     }
                 }),
@@ -784,7 +791,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             .children((
                 view::widget(row_hit).on_cx::<Activate>({
                     let tid = tid.clone();
-                    move |_, _, cx| send_action(cx, AppAction::SelectDownload(tid.clone()))
+                    move |_, _, cx| send_action(cx, DownloadAction::SelectDownload(tid.clone()))
                 }),
                 name_col,
                 table_passive_cell(task.state.label_zh(), 56.0, state_color),
@@ -886,7 +893,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
                     icon: Some(icon),
                     active: app.download_inspector_tab == tab,
                     on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SelectDownloadInspectorTab(tab));
+                        send_action(cx, DownloadAction::SelectDownloadInspectorTab(tab));
                     }),
                 }
             })
@@ -899,7 +906,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
             .size(ControlSize::Small)
             .with_tooltip("收起"),
     )
-    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::ToggleCacheInspector));
+    .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::ToggleCacheInspector));
 
     let mut title_txt = styled_text(
         title_str,
@@ -1196,7 +1203,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
         let retry_btn =
             view::widget(secondary_button("重试任务", ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
-                send_action(cx, AppAction::ResumeDownload(tid.clone()));
+                send_action(cx, DownloadAction::ResumeDownload(tid.clone()));
             });
         let banner = callout(
             ALERT_CIRCLE_ICON,
@@ -1253,7 +1260,7 @@ fn build_inspector_files(task: &DownloadTaskSnapshot) -> view::AnyView {
                             on_select: Box::new(move |cx| {
                                 send_action(
                                     cx,
-                                    AppAction::SetFilePriority {
+                                    DownloadAction::SetFilePriority {
                                         id: task_id.clone(),
                                         file_index: file_idx,
                                         priority: prio,
@@ -1444,7 +1451,7 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool
         )),
         view::widget(primary_button("转为永久媒体库保留", ControlSize::Small)).on_cx::<Activate>(
             move |_, _, cx| {
-                send_action(cx, AppAction::PromoteDownloadToPermanent(tid.clone()));
+                send_action(cx, DownloadAction::PromoteDownloadToPermanent(tid.clone()));
             },
         ),
     ));
@@ -1470,7 +1477,7 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool
         switch("顺序下载模式（边下边播优先头尾分片）")
             .model(seq_sig)
             .on_cx::<ToggleChanged>(|_, ev, cx| {
-                send_action(cx, AppAction::SetSequentialDownload(ev.checked));
+                send_action(cx, DownloadAction::SetSequentialDownload(ev.checked));
             }),
         hairline_divider(),
         view::widget(muted_text(

@@ -3,7 +3,10 @@
 use super::visible_textures::collect_visible_subjects;
 use super::*;
 use crate::views::PickPurpose;
-use anineko_app::{BangumiAuthMethod, DiscoverTab, ModalKind, ScheduleViewMode};
+use anineko_app::{
+    AccountAction, BangumiAuthMethod, DiscoverTab, DownloadAction, LibraryAction, ModalKind,
+    RssAction, ScheduleViewMode, SourceAction, TrackingAction,
+};
 use anineko_core::{CloseBehavior, CollectionStatus, HomeSectionKind};
 use nana_ui::runtime::RadiusTier;
 use nana_ui_platform::host::WindowCommand;
@@ -60,35 +63,49 @@ fn every_modal_opens_and_closes_through_its_own_actions() {
     for (kind, open) in [
         (
             ModalKind::NewDownload,
-            AppAction::OpenNewDownloadDialog(None),
+            AppAction::Download(DownloadAction::OpenNewDownloadDialog(None)),
         ),
-        (ModalKind::AddLibrary, AppAction::OpenAddLibraryDialog),
+        (
+            ModalKind::AddLibrary,
+            AppAction::Library(LibraryAction::OpenAddLibraryDialog),
+        ),
         (
             ModalKind::BangumiAccount,
-            AppAction::OpenBangumiAccountDialog,
+            AppAction::Account(AccountAction::OpenBangumiAccountDialog),
         ),
         (
             ModalKind::DeleteConfirm,
-            AppAction::OpenDeleteDownloadDialog(download_id),
+            AppAction::Download(DownloadAction::OpenDeleteDownloadDialog(download_id)),
         ),
         (
             ModalKind::Source,
-            AppAction::OpenSourceDialog(anineko_app::SourceDialogTab::CustomServer),
+            AppAction::Source(SourceAction::OpenSourceDialog(
+                anineko_app::SourceDialogTab::CustomServer,
+            )),
         ),
-        (ModalKind::RssRule, AppAction::OpenRssRuleDialog(None)),
-        (ModalKind::HomeLayout, AppAction::OpenHomeLayoutDialog),
+        (
+            ModalKind::RssRule,
+            AppAction::Rss(RssAction::OpenRssRuleDialog(None)),
+        ),
+        (
+            ModalKind::HomeLayout,
+            AppAction::Shell(ShellAction::OpenHomeLayoutDialog),
+        ),
         (
             ModalKind::LocalEpisodes,
-            AppAction::OpenLocalEpisodesDrawer(group_key.clone()),
+            AppAction::Library(LibraryAction::OpenLocalEpisodesDrawer(group_key.clone())),
         ),
         (
             ModalKind::BangumiBind,
-            AppAction::OpenBangumiBindDialog {
+            AppAction::Library(LibraryAction::OpenBangumiBindDialog {
                 group_key,
                 initial_query: String::new(),
-            },
+            }),
         ),
-        (ModalKind::CloseConfirm, AppAction::OpenCloseConfirmDialog),
+        (
+            ModalKind::CloseConfirm,
+            AppAction::Shell(ShellAction::OpenCloseConfirmDialog),
+        ),
     ] {
         shell.apply_action(open).expect("open modal");
         assert_eq!(shell.app.active_modal(), Some(kind));
@@ -108,10 +125,10 @@ fn closing_a_stacked_modal_returns_to_the_one_below() {
     let group_key = local_group_key(&app);
     let mut shell = AninekoShell::mount(app).expect("mount shell");
     shell
-        .apply_action(AppAction::OpenLocalEpisodesDrawer(group_key))
+        .apply_action(LibraryAction::OpenLocalEpisodesDrawer(group_key))
         .expect("open episodes");
     shell
-        .apply_action(AppAction::OpenCloseConfirmDialog)
+        .apply_action(ShellAction::OpenCloseConfirmDialog)
         .expect("open close confirmation on top");
     assert_eq!(
         active_overlay(&shell),
@@ -119,7 +136,7 @@ fn closing_a_stacked_modal_returns_to_the_one_below() {
     );
 
     shell
-        .apply_action(AppAction::CloseCloseConfirmDialog)
+        .apply_action(ShellAction::CloseCloseConfirmDialog)
         .expect("cancel closing");
     assert_eq!(
         active_overlay(&shell),
@@ -131,23 +148,23 @@ fn closing_a_stacked_modal_returns_to_the_one_below() {
 fn typing_in_a_dialog_does_not_rebuild_it_but_state_changes_do() {
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     shell
-        .apply_action(AppAction::OpenBangumiAccountDialog)
+        .apply_action(AccountAction::OpenBangumiAccountDialog)
         .expect("open bangumi dialog");
 
-    shell
-        .app
-        .dispatch(AppAction::SetBangumiTokenInput("typing-in-progress".into()));
+    shell.app.dispatch(AccountAction::SetBangumiTokenInput(
+        "typing-in-progress".into(),
+    ));
     assert!(!shell.sync_overlays().expect("sync"));
 
-    shell
-        .app
-        .dispatch(AppAction::SetBangumiAuthMethod(BangumiAuthMethod::OAuth2));
+    shell.app.dispatch(AccountAction::SetBangumiAuthMethod(
+        BangumiAuthMethod::OAuth2,
+    ));
     assert!(shell.sync_overlays().expect("sync"));
     assert!(!shell.sync_overlays().expect("sync is idempotent"));
 
     // Closing clears in-memory secrets and dismisses overlay.
     shell
-        .apply_action(AppAction::CloseBangumiAccountDialog)
+        .apply_action(AccountAction::CloseBangumiAccountDialog)
         .expect("close bangumi dialog");
     assert!(!shell.app.bangumi_dialog_open);
     assert!(shell.app.bangumi_token_input.is_empty());
@@ -159,7 +176,7 @@ fn watch_playback_updates_in_place_without_remounting_page() {
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
 
     let bar_entity = shell
@@ -170,13 +187,13 @@ fn watch_playback_updates_in_place_without_remounting_page() {
 
     // Seeking, volume, mute, and in-place playback ticks must NOT remount the Watch page.
     shell
-        .apply_action(AppAction::SeekPlayback(125.5))
+        .apply_action(PlaybackAction::SeekPlayback(125.5))
         .expect("seek playback");
     shell
-        .apply_action(AppAction::SetVolume(0.45))
+        .apply_action(PlaybackAction::SetVolume(0.45))
         .expect("set volume");
     shell
-        .apply_action(AppAction::ToggleMute)
+        .apply_action(PlaybackAction::ToggleMute)
         .expect("toggle mute");
     shell.app.playback.position_secs = 142.0;
     shell.app.playback.duration_secs = 1440.0;
@@ -214,18 +231,18 @@ fn watch_pip_unhovered_updates_edge_progress_in_place_without_remounting() {
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
     shell
-        .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+        .apply_action(PlaybackAction::SetWatchViewportMode(WatchViewportMode::Pip))
         .expect("enter PiP");
     if shell.app.playback.state != PlaybackState::Playing {
         shell
-            .apply_action(AppAction::TogglePlayback)
+            .apply_action(PlaybackAction::TogglePlayback)
             .expect("start playing");
     }
     shell
-        .apply_action(AppAction::SetWatchStageHovered(false))
+        .apply_action(PlaybackAction::SetWatchStageHovered(false))
         .expect("unhover PiP");
 
     let handle = shell
@@ -245,10 +262,10 @@ fn watch_pip_unhovered_updates_edge_progress_in_place_without_remounting() {
     );
     // Hovering and unhovering in PiP must also update in-place without remounting!
     shell
-        .apply_action(AppAction::SetWatchStageHovered(true))
+        .apply_action(PlaybackAction::SetWatchStageHovered(true))
         .expect("hover PiP");
     shell
-        .apply_action(AppAction::SetWatchStageHovered(false))
+        .apply_action(PlaybackAction::SetWatchStageHovered(false))
         .expect("unhover PiP");
     assert_eq!(shell.page_remount_count, remounts_before);
 
@@ -275,7 +292,7 @@ fn adaptive_wake_cadence_scales_between_playing_active_and_idle() {
     // Watch + Playing -> 33ms (~30 FPS).
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
     shell.app.playback.state = PlaybackState::Playing;
     assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_WATCH_PLAYING);
@@ -329,17 +346,17 @@ fn visible_subjects_is_viewport_scoped_per_route() {
     assert!(collect_visible_subjects(&app).is_empty());
 
     let first_sid = app.catalog.subjects[0].id;
-    app.dispatch(AppAction::OpenAnimeDetail(first_sid));
+    app.dispatch(ShellAction::OpenAnimeDetail(first_sid));
     let detail_vis = collect_visible_subjects(&app);
     assert_eq!(detail_vis.len(), 1);
     assert_eq!(detail_vis[0].id, first_sid);
 
-    app.dispatch(AppAction::Navigate(Route::Watch(first_sid)));
+    app.dispatch(ShellAction::Navigate(Route::Watch(first_sid)));
     let watch_vis = collect_visible_subjects(&app);
     assert_eq!(watch_vis.len(), 1);
     assert_eq!(watch_vis[0].id, first_sid);
 
-    app.dispatch(AppAction::Navigate(Route::Discover));
+    app.dispatch(ShellAction::Navigate(Route::Discover));
     app.discover_tab = DiscoverTab::Featured;
     let feat_vis = collect_visible_subjects(&app);
     assert!(feat_vis.len() <= 30);
@@ -446,17 +463,17 @@ fn overlay_hit_buttons_do_not_cover_covers_or_active_sidebar_with_opaque_hover()
         check_posters(&shell, "Tracking");
     }
     shell
-        .apply_action(AppAction::Navigate(Route::Discover))
+        .apply_action(ShellAction::Navigate(Route::Discover))
         .expect("navigate to discover");
     check_posters(&shell, "Discover");
 
     // 3. Episode rows in Detail list view and Watch Episodes overlay use NanaUI `ListItem`.
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::OpenAnimeDetail(first_sid))
+        .apply_action(ShellAction::OpenAnimeDetail(first_sid))
         .expect("open anime detail");
     shell
-        .apply_action(AppAction::SetDetailEpisodeMode(
+        .apply_action(PlaybackAction::SetDetailEpisodeMode(
             anineko_app::DetailEpisodeMode::List,
         ))
         .expect("switch detail episode mode to list");
@@ -476,11 +493,11 @@ fn overlay_hit_buttons_do_not_cover_covers_or_active_sidebar_with_opaque_hover()
     );
 
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
     shell
-        .apply_action(AppAction::ToggleWatchOverlayPanel(
-            WatchOverlayPanel::Episodes,
+        .apply_action(AppAction::Playback(
+            PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes),
         ))
         .expect("open Watch Episodes overlay");
     let world = shell.document.context().world();
@@ -621,7 +638,7 @@ fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_
 
     // TrackingRows view mode also renders cleanly during startup checking.
     shell
-        .apply_action(AppAction::SetTrackingViewMode(
+        .apply_action(TrackingAction::SetTrackingViewMode(
             TrackingViewMode::TrackingRows,
         ))
         .expect("switch to TrackingRows while checking");
@@ -688,13 +705,13 @@ fn cache_task_selection_delete_dialog_and_file_dialog_purpose_routing() {
     let app = AninekoApp::new(paths.clone(), Arc::new(anineko_app::NoopServiceHooks));
     let mut shell = AninekoShell::mount(app).expect("mount shell");
     shell
-        .apply_action(AppAction::Navigate(Route::Cache))
+        .apply_action(ShellAction::Navigate(Route::Cache))
         .expect("navigate to Cache");
 
     let first_id = shell.app.catalog.downloads[0].id.clone();
     let second_id = shell.app.catalog.downloads[1].id.clone();
     shell
-        .apply_action(AppAction::SelectDownload(second_id.clone()))
+        .apply_action(DownloadAction::SelectDownload(second_id.clone()))
         .expect("select second download");
     assert_eq!(shell.app.selected_download_id.as_ref(), Some(&second_id));
 
@@ -709,7 +726,9 @@ fn cache_task_selection_delete_dialog_and_file_dialog_purpose_routing() {
 
     // Open delete confirm dialog -> activates delete_dialog overlay, defaults to keeping files.
     shell
-        .apply_action(AppAction::OpenDeleteDownloadDialog(first_id.clone()))
+        .apply_action(AppAction::Download(
+            DownloadAction::OpenDeleteDownloadDialog(first_id.clone()),
+        ))
         .expect("open delete dialog");
     assert_eq!(
         active_overlay(&shell),
@@ -718,12 +737,14 @@ fn cache_task_selection_delete_dialog_and_file_dialog_purpose_routing() {
     assert!(!shell.app.delete_confirm_remove_files);
 
     shell
-        .apply_action(AppAction::SetDeleteConfirmRemoveFiles(true))
+        .apply_action(AppAction::Download(
+            DownloadAction::SetDeleteConfirmRemoveFiles(true),
+        ))
         .expect("toggle delete local files");
     assert!(shell.app.delete_confirm_remove_files);
 
     shell
-        .apply_action(AppAction::ConfirmDeleteDialog)
+        .apply_action(DownloadAction::ConfirmDeleteDialog)
         .expect("confirm delete dialog");
     assert!(shell.app.delete_confirm_target.is_none());
     let dialog_open = shell
@@ -773,14 +794,14 @@ fn pip_stage_is_hittable_and_supports_drag_double_click_and_overlay_timers() {
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
     shell
-        .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+        .apply_action(PlaybackAction::SetWatchViewportMode(WatchViewportMode::Pip))
         .expect("enter PiP");
     if shell.app.playback.state != PlaybackState::Playing {
         shell
-            .apply_action(AppAction::TogglePlayback)
+            .apply_action(PlaybackAction::TogglePlayback)
             .expect("start playing");
     }
 
@@ -894,7 +915,7 @@ fn pip_stage_is_hittable_and_supports_drag_double_click_and_overlay_timers() {
 
     // Resume playing, move pointer, then verify 3s idle hide works.
     shell
-        .apply_action(AppAction::SetPlaybackPlaying(true))
+        .apply_action(PlaybackAction::SetPlaybackPlaying(true))
         .expect("resume playing");
     let t_play = t0 + Duration::from_secs(11);
     let mv2 = make_ptr(PointerPhase::Move, 220.0, 140.0);
@@ -999,11 +1020,11 @@ fn normal_watch_single_click_pauses_and_double_click_toggles_fullscreen_preservi
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
     if shell.app.playback.state != PlaybackState::Playing {
         shell
-            .apply_action(AppAction::TogglePlayback)
+            .apply_action(PlaybackAction::TogglePlayback)
             .expect("start playing");
     }
     let handle = shell.watch_playback_handle.expect("Normal watch handle");
@@ -1077,12 +1098,12 @@ fn pip_bounds_memory_and_watch_keyboard_shortcuts_work() {
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
 
     // Enter PiP -> default bounds.
     shell
-        .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+        .apply_action(PlaybackAction::SetWatchViewportMode(WatchViewportMode::Pip))
         .expect("enter PiP");
     let _ = shell.take_viewport_window_commands();
 
@@ -1110,11 +1131,11 @@ fn pip_bounds_memory_and_watch_keyboard_shortcuts_work() {
 
     // Exit and re-enter PiP -> restores saved bounds.
     shell
-        .apply_action(AppAction::ExitSpecialViewportMode)
+        .apply_action(PlaybackAction::ExitSpecialViewportMode)
         .expect("exit PiP");
     let _ = shell.take_viewport_window_commands();
     shell
-        .apply_action(AppAction::SetWatchViewportMode(WatchViewportMode::Pip))
+        .apply_action(PlaybackAction::SetWatchViewportMode(WatchViewportMode::Pip))
         .expect("re-enter PiP");
     let reenter_cmds = shell.take_viewport_window_commands();
     assert!(reenter_cmds.contains(&WindowCommand::SetBounds {
@@ -1149,7 +1170,7 @@ fn pip_bounds_memory_and_watch_keyboard_shortcuts_work() {
     }
 
     shell
-        .apply_action(AppAction::SeekPlayback(20.0))
+        .apply_action(PlaybackAction::SeekPlayback(20.0))
         .expect("seek 20");
     let k_right = make_key("ArrowRight");
     let _ = shell
@@ -1164,7 +1185,7 @@ fn pip_bounds_memory_and_watch_keyboard_shortcuts_work() {
     assert!((shell.app.playback.position_secs - 20.0).abs() < 1e-6);
 
     shell
-        .apply_action(AppAction::SetVolume(0.5))
+        .apply_action(PlaybackAction::SetVolume(0.5))
         .expect("set volume");
     let k_up = make_key("ArrowUp");
     let _ = shell
@@ -1203,7 +1224,7 @@ fn smtc_snapshot_reflects_playback_state_and_episode_navigation() {
         .id;
     let ep1 = shell.app.subject(subject_id).unwrap().episodes[0].id;
     shell
-        .apply_action(AppAction::PlayEpisode {
+        .apply_action(PlaybackAction::PlayEpisode {
             subject_id,
             episode_id: Some(ep1),
             source_id: None,
@@ -1224,7 +1245,7 @@ fn watch_normal_stage_maintains_16_by_9_aspect_ratio_across_viewports() {
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     let first_sid = shell.app.catalog.subjects[0].id;
     shell
-        .apply_action(AppAction::Navigate(Route::Watch(first_sid)))
+        .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
     assert_eq!(shell.app.watch_viewport_mode, WatchViewportMode::Normal);
 
@@ -1324,7 +1345,9 @@ fn local_bangumi_merge_prompt_opens_modal_dialog_and_dismisses_cleanly() {
 
     let before_remounts = shell.page_remount_count;
     shell
-        .apply_action(AppAction::DismissLocalBangumiMerge)
+        .apply_action(AppAction::Tracking(
+            TrackingAction::DismissLocalBangumiMerge,
+        ))
         .expect("dismiss merge dialog");
     assert!(shell.app.pending_local_bangumi_merge.is_none());
     assert!(
@@ -1354,7 +1377,7 @@ fn toggle_sidebar_expanded_resizes_sidebar_slot_between_rail_and_full() {
     );
 
     shell
-        .apply_action(AppAction::ToggleSidebarExpanded)
+        .apply_action(ShellAction::ToggleSidebarExpanded)
         .expect("collapse sidebar");
     assert!(!shell.app.settings.sidebar_expanded);
     let collapsed_w = shell
@@ -1368,7 +1391,7 @@ fn toggle_sidebar_expanded_resizes_sidebar_slot_between_rail_and_full() {
     );
 
     shell
-        .apply_action(AppAction::ToggleSidebarExpanded)
+        .apply_action(ShellAction::ToggleSidebarExpanded)
         .expect("expand sidebar again");
     assert!(shell.app.settings.sidebar_expanded);
     let expanded_w = shell
@@ -1388,7 +1411,7 @@ fn home_layout_dialog_opens_toggles_and_dismisses_on_escape_without_page_remount
     let before_remounts = shell.page_remount_count;
 
     shell
-        .apply_action(AppAction::OpenHomeLayoutDialog)
+        .apply_action(ShellAction::OpenHomeLayoutDialog)
         .expect("open home layout dialog");
     assert!(shell.app.home_layout_dialog_open);
     assert!(
@@ -1402,7 +1425,7 @@ fn home_layout_dialog_opens_toggles_and_dismisses_on_escape_without_page_remount
     );
 
     shell
-        .apply_action(AppAction::ToggleHomeSection(
+        .apply_action(ShellAction::ToggleHomeSection(
             HomeSectionKind::LocalLibraryQuick,
         ))
         .expect("toggle local library section");
@@ -1417,7 +1440,7 @@ fn home_layout_dialog_opens_toggles_and_dismisses_on_escape_without_page_remount
     );
 
     shell
-        .apply_action(AppAction::CloseHomeLayoutDialog)
+        .apply_action(ShellAction::CloseHomeLayoutDialog)
         .expect("close home layout dialog");
     assert!(!shell.app.home_layout_dialog_open);
     assert!(
@@ -1431,7 +1454,7 @@ fn home_layout_dialog_opens_toggles_and_dismisses_on_escape_without_page_remount
 fn watch_overlay_panel_episodes_and_sources_keep_stage_overlay_visible() {
     let mut app = AninekoApp::default();
     let sid = app.catalog.subjects[0].id;
-    app.dispatch(AppAction::Navigate(Route::Watch(sid)));
+    app.dispatch(ShellAction::Navigate(Route::Watch(sid)));
     app.playback.state = PlaybackState::Playing;
     app.watch_stage_hovered = false;
     let mut shell = AninekoShell::mount(app).expect("mount shell on watch");
@@ -1439,23 +1462,23 @@ fn watch_overlay_panel_episodes_and_sources_keep_stage_overlay_visible() {
     assert!(!shell.watch_overlay_visible());
 
     shell
-        .apply_action(AppAction::ToggleWatchOverlayPanel(
-            WatchOverlayPanel::Episodes,
+        .apply_action(AppAction::Playback(
+            PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes),
         ))
         .expect("open episodes popover");
     assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::Episodes);
     assert!(shell.watch_overlay_visible());
 
     shell
-        .apply_action(AppAction::ToggleWatchOverlayPanel(
-            WatchOverlayPanel::Sources,
+        .apply_action(AppAction::Playback(
+            PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
         ))
         .expect("switch to sources popover");
     assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::Sources);
     assert!(shell.watch_overlay_visible());
 
     shell
-        .apply_action(AppAction::CloseWatchOverlayPanel)
+        .apply_action(PlaybackAction::CloseWatchOverlayPanel)
         .expect("close watch overlay panel");
     assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::None);
     assert!(!shell.watch_overlay_visible());
@@ -1468,21 +1491,21 @@ fn switching_between_cached_top_level_routes_reuses_mounted_pages_without_remoun
 
     // Re-navigating to the already-active top-level route is a complete no-op.
     shell
-        .apply_action(AppAction::Navigate(Route::Tracking))
+        .apply_action(ShellAction::Navigate(Route::Tracking))
         .expect("noop navigate to Tracking");
     assert_eq!(shell.page_remount_count, 1);
 
     // First visit to Discover, Schedule, and Settings mounts each slot once.
     shell
-        .apply_action(AppAction::Navigate(Route::Discover))
+        .apply_action(ShellAction::Navigate(Route::Discover))
         .expect("visit Discover");
     assert_eq!(shell.page_remount_count, 2);
     shell
-        .apply_action(AppAction::Navigate(Route::Schedule))
+        .apply_action(ShellAction::Navigate(Route::Schedule))
         .expect("visit Schedule");
     assert_eq!(shell.page_remount_count, 3);
     shell
-        .apply_action(AppAction::Navigate(Route::Settings))
+        .apply_action(ShellAction::Navigate(Route::Settings))
         .expect("visit Settings");
     assert_eq!(shell.page_remount_count, 4);
 
@@ -1495,7 +1518,7 @@ fn switching_between_cached_top_level_routes_reuses_mounted_pages_without_remoun
         Route::Tracking,
     ] {
         shell
-            .apply_action(AppAction::Navigate(route))
+            .apply_action(ShellAction::Navigate(route))
             .expect("revisit cached route");
         assert_eq!(
             shell.page_remount_count, 4,
@@ -1508,13 +1531,13 @@ fn switching_between_cached_top_level_routes_reuses_mounted_pages_without_remoun
 fn cached_route_rebuilds_lazily_when_invalidated_by_data_change() {
     let mut shell = AninekoShell::mount(AninekoApp::default()).expect("mount shell");
     shell
-        .apply_action(AppAction::Navigate(Route::Discover))
+        .apply_action(ShellAction::Navigate(Route::Discover))
         .expect("visit Discover");
     let remounts_after_discover = shell.page_remount_count;
 
     // Mutating Tracking state while on Discover marks Tracking dirty without remounting Discover.
     shell
-        .apply_action(AppAction::SetCollectionTab(CollectionStatus::Done))
+        .apply_action(TrackingAction::SetCollectionTab(CollectionStatus::Done))
         .expect("update collection tab");
     assert_eq!(
         shell.page_remount_count, remounts_after_discover,
@@ -1523,12 +1546,12 @@ fn cached_route_rebuilds_lazily_when_invalidated_by_data_change() {
 
     // Switching back to Tracking lazily rebuilds it once, then stays cached on subsequent visits.
     shell
-        .apply_action(AppAction::Navigate(Route::Tracking))
+        .apply_action(ShellAction::Navigate(Route::Tracking))
         .expect("return to invalidated Tracking");
     assert_eq!(shell.page_remount_count, remounts_after_discover + 1);
 
     shell
-        .apply_action(AppAction::Navigate(Route::Discover))
+        .apply_action(ShellAction::Navigate(Route::Discover))
         .expect("return to clean Discover");
     assert_eq!(
         shell.page_remount_count,

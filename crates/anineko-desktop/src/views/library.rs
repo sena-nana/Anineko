@@ -16,9 +16,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
-    LocalLibrarySort, LocalLibraryViewMode, LocalMediaItem, compact_display_path, format_bytes,
-    format_ep, local_group_binding_key,
+    AninekoApp, AppAction, DownloadAction, LibraryAction, LocalLibraryFilter, LocalLibraryGroup,
+    LocalLibraryOrigin, LocalLibrarySort, LocalLibraryViewMode, LocalMediaItem, ShellAction,
+    compact_display_path, format_bytes, format_ep, local_group_binding_key,
 };
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, progress, signal};
@@ -137,7 +137,7 @@ fn build_top_header_row(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetLibraryViewMode(LocalLibraryViewMode::PosterGrid),
+                    LibraryAction::SetLibraryViewMode(LocalLibraryViewMode::PosterGrid),
                 );
             }),
         },
@@ -148,7 +148,7 @@ fn build_top_header_row(app: &AninekoApp) -> view::AnyView {
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
-                    AppAction::SetLibraryViewMode(LocalLibraryViewMode::FileList),
+                    LibraryAction::SetLibraryViewMode(LocalLibraryViewMode::FileList),
                 );
             }),
         },
@@ -176,10 +176,10 @@ fn build_top_header_row(app: &AninekoApp) -> view::AnyView {
     ))
     .children((
         view::widget(add_btn).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::OpenAddLibraryDialog);
+            send_action(cx, LibraryAction::OpenAddLibraryDialog);
         }),
         view::widget(rescan_btn).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, AppAction::RescanLocalLibrary);
+            send_action(cx, LibraryAction::RescanLocalLibrary);
         }),
         mode_capsule,
     ));
@@ -224,7 +224,7 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
                     icon: None,
                     active: app.library_filter == filter,
                     on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetLibraryFilter(filter));
+                        send_action(cx, LibraryAction::SetLibraryFilter(filter));
                     }),
                 }
             })
@@ -244,7 +244,10 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
     let search_box = view::widget(search_input)
         .model(search_sig)
         .on_cx::<TextChanged>(|_, ev, cx| {
-            send_action(cx, AppAction::SetLocalLibrarySearch(ev.value.to_string()));
+            send_action(
+                cx,
+                LibraryAction::SetLocalLibrarySearch(ev.value.to_string()),
+            );
         });
 
     let left_cluster = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
@@ -269,7 +272,7 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<ChipDismissed>(move |_, _, cx| {
                     send_action(
                         cx,
-                        AppAction::OpenDeleteUserLibraryDirDialog(dir_for_remove.clone()),
+                        DownloadAction::OpenDeleteUserLibraryDirDialog(dir_for_remove.clone()),
                     );
                 }),
             );
@@ -284,7 +287,7 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
                 icon: None,
                 active: app.local_library_sort == sort,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SetLocalLibrarySort(sort));
+                    send_action(cx, LibraryAction::SetLocalLibrarySort(sort));
                 }),
             })
             .collect(),
@@ -464,16 +467,16 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         box_el.add(bottom_label);
         box_el.add(view::widget(poster_hit).on_cx::<Activate>(move |_, _, cx| {
             if let Some(sid) = play_subject_id {
-                send_action(cx, AppAction::OpenAnimeDetail(sid));
+                send_action(cx, ShellAction::OpenAnimeDetail(sid));
             } else if art_episode_count > 1 {
                 send_action(
                     cx,
-                    AppAction::OpenLocalEpisodesDrawer(art_group_key.clone()),
+                    LibraryAction::OpenLocalEpisodesDrawer(art_group_key.clone()),
                 );
             } else {
                 send_action(
                     cx,
-                    AppAction::PlayLocalFile {
+                    LibraryAction::PlayLocalFile {
                         subject_id: None,
                         title: art_play_title.clone(),
                         episode_number: play_ep_num,
@@ -538,16 +541,16 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     .children((
         view::widget(title_hit).on_cx::<Activate>(move |_, _, cx| {
             if let Some(sid) = play_subject_id {
-                send_action(cx, AppAction::OpenAnimeDetail(sid));
+                send_action(cx, ShellAction::OpenAnimeDetail(sid));
             } else if title_ep_count > 1 {
                 send_action(
                     cx,
-                    AppAction::OpenLocalEpisodesDrawer(title_group_key.clone()),
+                    LibraryAction::OpenLocalEpisodesDrawer(title_group_key.clone()),
                 );
             } else {
                 send_action(
                     cx,
-                    AppAction::PlayLocalFile {
+                    LibraryAction::PlayLocalFile {
                         subject_id: None,
                         title: play_title.clone(),
                         episode_number: play_ep_num,
@@ -579,13 +582,16 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
             ActionMenuItem::new(format!("查看剧集 ({})", group.episode_count)).leading(LIST_ICON),
         )
         .on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, AppAction::OpenLocalEpisodesDrawer(episodes_key.clone()));
+            send_action(
+                cx,
+                LibraryAction::OpenLocalEpisodesDrawer(episodes_key.clone()),
+            );
         }),
         view::widget(ActionMenuItem::new(bind_label).leading(LINK_ICON)).on_cx::<Activate>(
             move |_, _, cx| {
                 send_action(
                     cx,
-                    AppAction::OpenBangumiBindDialog {
+                    LibraryAction::OpenBangumiBindDialog {
                         group_key: bind_key.clone(),
                         initial_query: group_title_for_bind.clone(),
                     },
@@ -719,7 +725,7 @@ fn build_file_list(files: &[&LocalMediaItem]) -> view::AnyView {
                             .on_cx::<Activate>(move |_, _, cx| {
                             send_action(
                                 cx,
-                                AppAction::PlayLocalFile {
+                                LibraryAction::PlayLocalFile {
                                     subject_id: sid,
                                     title: title.clone(),
                                     episode_number: ep_num,
@@ -750,7 +756,7 @@ fn build_file_list(files: &[&LocalMediaItem]) -> view::AnyView {
                         .on_cx::<Activate>(move |_, _, cx| {
                             send_action(
                                 cx,
-                                AppAction::OpenDeleteLibraryEntryDialog(del_path.clone()),
+                                DownloadAction::OpenDeleteLibraryEntryDialog(del_path.clone()),
                             );
                         }),
                     ));
@@ -792,14 +798,14 @@ fn build_empty_state(app: &AninekoApp) -> view::AnyView {
         row.add(
             view::widget(primary_button("添加本地目录", ControlSize::Small).icon(PLUS_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AppAction::OpenAddLibraryDialog);
+                send_action(cx, LibraryAction::OpenAddLibraryDialog);
             }),
         );
         if app.library_filter != LocalLibraryFilter::All {
             row.add(
                 view::widget(secondary_button("查看全部", ControlSize::Small)).on_cx::<Activate>(
                     |_, _, cx| {
-                        send_action(cx, AppAction::SetLibraryFilter(LocalLibraryFilter::All));
+                        send_action(cx, LibraryAction::SetLibraryFilter(LocalLibraryFilter::All));
                     },
                 ),
             );
@@ -1009,7 +1015,7 @@ fn build_archived_section(app: &AninekoApp) -> Option<view::AnyView> {
                             .on_cx::<Activate>(move |_, _, cx| {
                                 send_action(
                                     cx,
-                                    AppAction::PlayLocalFile {
+                                    LibraryAction::PlayLocalFile {
                                         subject_id: sid,
                                         title: entry_title.clone(),
                                         episode_number: ep_num,
@@ -1038,7 +1044,11 @@ fn build_archived_section(app: &AninekoApp) -> Option<view::AnyView> {
                             .on_cx::<Activate>(move |_, _, cx| {
                                 send_action(
                                     cx,
-                                    AppAction::OpenDeleteLibraryEntryDialog(del_path.clone()),
+                                    AppAction::Download(
+                                        DownloadAction::OpenDeleteLibraryEntryDialog(
+                                            del_path.clone(),
+                                        ),
+                                    ),
                                 );
                             }),
                         )),

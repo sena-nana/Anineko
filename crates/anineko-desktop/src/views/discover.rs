@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, DISCOVER_GENRES, DiscoverQuarter, DiscoverSeasonYear, DiscoverSort,
-    DiscoverTab, current_year_and_quarter_utc,
+    AninekoApp, AppAction, DISCOVER_GENRES, DiscoverAction, DiscoverQuarter, DiscoverSeasonYear,
+    DiscoverSort, DiscoverTab, PlaybackAction, ShellAction, current_year_and_quarter_utc,
 };
 use anineko_core::BangumiSubject;
 use nana_ui::ButtonKind;
@@ -77,7 +77,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                     icon: Some(icon),
                     active: app.discover_tab == t,
                     on_select: Box::new(move |cx| {
-                        send_action(cx, AppAction::SetDiscoverTab(t));
+                        send_action(cx, DiscoverAction::SetDiscoverTab(t));
                     }),
                 }
             })
@@ -121,32 +121,39 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         DiscoverTab::Seasonal => app.discover_season_error.clone(),
         DiscoverTab::Index => app.discover_index_error.clone(),
     };
-    let error_banner = active_error.map(|err| {
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Sm)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.justify_content = JustifySpec::SpaceBetween;
-                    l.flex_wrap = FlexWrap::Wrap;
-                }),
-        )
-        .children((
-            callout(
-                ALERT_TRIANGLE_ICON,
-                StatusTone::Warning,
-                format!("Bangumi 在线检索受阻：{err}"),
-            ),
-            view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
-                view::widget(secondary_button("重试封面", ControlSize::Small))
-                    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryFailedCovers)),
-                view::widget(secondary_button("重新请求", ControlSize::Small).icon(REFRESH_ICON))
-                    .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::RetryDiscoverQuery)),
-            )),
-        ))
-        .into_any()
-    });
+    let error_banner =
+        active_error.map(|err| {
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Center;
+                        l.justify_content = JustifySpec::SpaceBetween;
+                        l.flex_wrap = FlexWrap::Wrap;
+                    }),
+            )
+            .children((
+                callout(
+                    ALERT_TRIANGLE_ICON,
+                    StatusTone::Warning,
+                    format!("Bangumi 在线检索受阻：{err}"),
+                ),
+                view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
+                    view::widget(secondary_button("重试封面", ControlSize::Small))
+                        .on_cx::<Activate>(|_, _, cx| {
+                            send_action(cx, DiscoverAction::RetryFailedCovers)
+                        }),
+                    view::widget(
+                        secondary_button("重新请求", ControlSize::Small).icon(REFRESH_ICON),
+                    )
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, DiscoverAction::RetryDiscoverQuery)
+                    }),
+                )),
+            ))
+            .into_any()
+        });
     let root_content = match app.discover_tab {
         DiscoverTab::Featured => build_featured_view(app, error_banner, cols),
         DiscoverTab::Seasonal => {
@@ -270,14 +277,14 @@ fn build_discover_spotlight_hero(
 
     let detail_cta = view::widget(media_primary_button("查看作品详情", ControlSize::Medium))
         .on_cx::<Activate>(move |_, _, cx| {
-        send_action(cx, AppAction::OpenAnimeDetail(subject_id));
+        send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
     });
     let play_cta =
         view::widget(media_secondary_button("立即播放", ControlSize::Medium).icon(PLAY_ICON))
             .on_cx::<Activate>(move |_, _, cx| {
             send_action(
                 cx,
-                AppAction::PlayEpisode {
+                PlaybackAction::PlayEpisode {
                     subject_id,
                     episode_id: None,
                     source_id: None,
@@ -305,11 +312,13 @@ fn build_discover_spotlight_hero(
                 }
                 view::widget(btn)
                     .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, AppAction::SetDiscoverHeroIndex(target_idx));
+                        send_action(cx, DiscoverAction::SetDiscoverHeroIndex(target_idx));
                     })
                     .into_any()
             };
-        let dots = super::hero_carousel_dots(len, idx, AppAction::SetDiscoverHeroIndex);
+        let dots = super::hero_carousel_dots(len, idx, |value| {
+            AppAction::Discover(DiscoverAction::SetDiscoverHeroIndex(value))
+        });
         view::widget(
             Stack::row(0.0)
                 .gap_step(SpacingStep::Sm)
@@ -362,7 +371,7 @@ fn build_featured_seasonal_shelf(
                 icon: None,
                 active: active_year == year && active_quarter == quarter,
                 on_select: Box::new(move |cx| {
-                    send_action(cx, AppAction::SelectFeaturedSeason { year, quarter });
+                    send_action(cx, DiscoverAction::SelectFeaturedSeason { year, quarter });
                 }),
             })
             .collect(),
@@ -379,7 +388,7 @@ fn build_featured_seasonal_shelf(
     let action_btn = shelf_more_button("按季度浏览 →", move |cx| {
         send_action(
             cx,
-            AppAction::BrowseDiscoverSeason {
+            DiscoverAction::BrowseDiscoverSeason {
                 year: active_year,
                 quarter: active_quarter,
             },
@@ -431,7 +440,7 @@ fn build_featured_same_type_shelf(app: &AninekoApp, cols: usize) -> view::AnyVie
     });
 
     let action_btn = shelf_more_button("查看全部 →", move |cx| {
-        send_action(cx, AppAction::BrowseDiscoverGenre(jump_genre.clone()));
+        send_action(cx, DiscoverAction::BrowseDiscoverGenre(jump_genre.clone()));
     });
 
     let header = shelf_header_row(left.into_any(), action_btn);
@@ -475,13 +484,16 @@ fn build_featured_genre_shelf(
         for genre in DISCOVER_GENRES {
             let selected = active_genre == genre;
             row.add(filter_pill(genre, selected, move |cx| {
-                send_action(cx, AppAction::SetFeaturedGenre(genre.to_owned()));
+                send_action(cx, DiscoverAction::SetFeaturedGenre(genre.to_owned()));
             }));
         }
     });
 
     let action_btn = shelf_more_button("查看全部 →", move |cx| {
-        send_action(cx, AppAction::BrowseDiscoverGenre(active_genre.clone()));
+        send_action(
+            cx,
+            DiscoverAction::BrowseDiscoverGenre(active_genre.clone()),
+        );
     });
 
     let header = shelf_header_row(left.into_any(), action_btn);
@@ -512,7 +524,7 @@ fn build_featured_top_ranked_shelf(app: &AninekoApp, cols: usize) -> view::AnyVi
     .children((shelf_heading("Bangumi 高分口碑榜"),));
 
     let action_btn = shelf_more_button("查看全部 →", |cx| {
-        send_action(cx, AppAction::BrowseDiscoverTopRanked);
+        send_action(cx, DiscoverAction::BrowseDiscoverTopRanked);
     });
 
     let header = shelf_header_row(left.into_any(), action_btn);
@@ -552,7 +564,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         for year in DiscoverSeasonYear::seasonal_choices() {
             let selected = app.discover_season_year == year;
             row.add(filter_pill(year.label_zh(), selected, move |cx| {
-                send_action(cx, AppAction::SetDiscoverSeasonYear(year));
+                send_action(cx, DiscoverAction::SetDiscoverSeasonYear(year));
             }));
         }
     });
@@ -569,7 +581,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
                 quarter.seasonal_label_zh(),
                 selected,
                 move |cx| {
-                    send_action(cx, AppAction::SetDiscoverQuarter(quarter));
+                    send_action(cx, DiscoverAction::SetDiscoverQuarter(quarter));
                 },
             ));
         }
@@ -598,7 +610,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         for sort in DiscoverSort::seasonal_choices() {
             let selected = app.discover_sort == sort;
             row.add(filter_pill(sort.seasonal_label_zh(), selected, move |cx| {
-                send_action(cx, AppAction::SetDiscoverSort(sort));
+                send_action(cx, DiscoverAction::SetDiscoverSort(sort));
             }));
         }
     });
@@ -664,12 +676,12 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     .with(|row| {
         row.add(filter_row_label("类型"));
         row.add(filter_pill("全部", app.discover_genre.is_none(), |cx| {
-            send_action(cx, AppAction::SetDiscoverGenre(None))
+            send_action(cx, DiscoverAction::SetDiscoverGenre(None))
         }));
         for genre in DISCOVER_GENRES {
             let selected = app.discover_genre.as_deref() == Some(genre);
             row.add(filter_pill(genre, selected, move |cx| {
-                send_action(cx, AppAction::SetDiscoverGenre(Some(genre.to_owned())));
+                send_action(cx, DiscoverAction::SetDiscoverGenre(Some(genre.to_owned())));
             }));
         }
     });
@@ -683,7 +695,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         for year in DiscoverSeasonYear::all() {
             let selected = app.discover_index_year == year;
             row.add(filter_pill(year.label_zh(), selected, move |cx| {
-                send_action(cx, AppAction::SetDiscoverIndexYear(year));
+                send_action(cx, DiscoverAction::SetDiscoverIndexYear(year));
             }));
         }
     });
@@ -697,7 +709,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         for quarter in DiscoverQuarter::all() {
             let selected = app.discover_index_quarter == quarter;
             row.add(filter_pill(quarter.label_zh(), selected, move |cx| {
-                send_action(cx, AppAction::SetDiscoverIndexQuarter(quarter));
+                send_action(cx, DiscoverAction::SetDiscoverIndexQuarter(quarter));
             }));
         }
     });
@@ -713,7 +725,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         for sort in DiscoverSort::all() {
             let selected = app.discover_sort == sort;
             row.add(filter_pill(sort.label_zh(), selected, move |cx| {
-                send_action(cx, AppAction::SetDiscoverSort(sort));
+                send_action(cx, DiscoverAction::SetDiscoverSort(sort));
             }));
         }
     });
@@ -730,7 +742,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
             ));
             row.add(
                 view::widget(ghost_button("清除搜索", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| send_action(cx, AppAction::SearchBangumi(String::new())),
+                    |_, _, cx| send_action(cx, DiscoverAction::SearchBangumi(String::new())),
                 ),
             );
         }
@@ -878,7 +890,7 @@ fn build_load_more_row(loading: bool) -> view::AnyView {
     )
     .children((
         view::widget(secondary_button(label, ControlSize::Medium).icon(REFRESH_ICON))
-            .on_cx::<Activate>(|_, _, cx| send_action(cx, AppAction::LoadMoreDiscover)),
+            .on_cx::<Activate>(|_, _, cx| send_action(cx, DiscoverAction::LoadMoreDiscover)),
     ))
     .into_any()
 }
