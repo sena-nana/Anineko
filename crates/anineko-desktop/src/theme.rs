@@ -19,10 +19,10 @@ use std::sync::Arc;
 use anineko_core::{ThemePreference, WindowMaterialPreference};
 use nana_ui::runtime::{Easing, SemanticColorRole as Role};
 use nana_ui::theme::{
-    CornerShape, DialogInsets, DialogMotion, DialogRecipe, DialogTransition, ElevationRole,
-    RadiusTier, RecipeText, ScrollbarRecipe, SemanticColor, SemanticColorMix, SemanticPalette,
-    ShapeRecipe, TextWeight, ThemeDefinition, ThemeId, ToastGlyphs, ToastIndicator, ToastMotion,
-    ToastProgressRecipe, ToastRecipe, TypeRole, space,
+    CornerShape, DialogDividerInset, DialogInsets, DialogMotion, DialogRecipe, DialogTransition,
+    ElevationRole, RadiusTier, RecipeText, ScrollbarRecipe, SemanticColor, SemanticColorMix,
+    SemanticPalette, ShapeRecipe, TextWeight, ThemeDefinition, ThemeId, ToastGlyphs,
+    ToastIndicator, ToastMotion, ToastProgressRecipe, ToastRecipe, TypeRole, space,
 };
 use nana_ui::{ButtonKind, CompiledTheme, ThemeAppearance, ThemeAppearanceExt, ThemeMetrics};
 
@@ -351,6 +351,12 @@ fn apply_dialogs(definition: &mut ThemeDefinition) {
         .unwrap_or(DialogRecipe::DEFAULT);
     definition.components.dialog = Some(DialogRecipe {
         radius: RadiusTier::Xl,
+        header: DialogInsets::new(space::XXXL, space::MD, space::XXXL),
+        body: DialogInsets::new(space::SM, space::XXXL, space::XXXL),
+        footer: DialogInsets::new(space::XL, space::XXXL, space::XXXL),
+        action_gap: space::role(nana_ui::theme::SpacingRole::Buttons),
+        footer_divider: Some(Role::BorderSoft),
+        divider_inset: DialogDividerInset::Content,
         motion: DialogMotion {
             scrim: DialogTransition::new(150, Easing::EaseOutCubic),
             card_fade: DialogTransition::new(170, Easing::EaseOutCubic),

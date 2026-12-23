@@ -7,18 +7,26 @@ use anineko_core::{HdrPreference, SuperResolutionPreference};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, AppContext, Button, ControlSize, FrameworkError, IconButton, LengthSpec,
-    MediaTransportBar, MediaTransportEvent, SemanticColorRole, Stack, WhiteSpaceSpec,
+    Activate, AppContext, Button, ControlSize, FrameworkError, IconButton, LengthSpec,
+    MediaTransportBar, MediaTransportEvent, SemanticColorRole, WhiteSpaceSpec,
 };
-use nana_ui::theme::SpacingStep;
+use nana_ui::theme::{SpacingRole, space};
 
 use crate::design::{
     ADJUSTMENTS_ICON, CLOCK_ICON, LIST_ICON, PAGE_FULLSCREEN_ICON, PIP_EXIT_ICON, PIP_ICON,
     PLAYLIST_ICON, SERVER_ICON, apply_media_scrim_style,
 };
+use crate::layout::cluster;
 use crate::views::{UiMsg, send_action};
 
 use super::*;
+
+/// Text button floating over the picture.
+const MEDIA_PILL_HEIGHT: f32 = 30.0;
+/// Panel trigger inside the transport bar.
+const STATUS_PILL_HEIGHT: f32 = 24.0;
+const ICON_BUTTON_SIZE: f32 = 28.0;
+const PIP_BUTTON_SIZE: f32 = 26.0;
 
 pub(super) fn handle_transport_event(
     ev: &MediaTransportEvent,
@@ -63,10 +71,10 @@ pub(super) fn overlay_action_pill(
     }
     {
         let l = Arc::make_mut(&mut btn.style.layout);
-        l.height = Some(LengthSpec::Px(30.0));
-        l.min_height = Some(LengthSpec::Px(30.0));
-        l.padding_left = Some(LengthSpec::Px(11.0));
-        l.padding_right = Some(LengthSpec::Px(12.0));
+        l.height = Some(LengthSpec::Px(MEDIA_PILL_HEIGHT));
+        l.min_height = Some(LengthSpec::Px(MEDIA_PILL_HEIGHT));
+        l.padding_left = Some(LengthSpec::Px(space::XL));
+        l.padding_right = Some(LengthSpec::Px(space::XL));
         l.flex_shrink = Some(0.0);
         l.white_space = WhiteSpaceSpec::Nowrap;
         if !primary {
@@ -94,10 +102,10 @@ pub(super) fn pip_icon_button(
     btn.style.interaction.hovered.foreground = Some(SemanticColorRole::AccentText);
     {
         let l = Arc::make_mut(&mut btn.style.layout);
-        l.width = Some(LengthSpec::Px(26.0));
-        l.min_width = Some(LengthSpec::Px(26.0));
-        l.height = Some(LengthSpec::Px(26.0));
-        l.min_height = Some(LengthSpec::Px(26.0));
+        l.width = Some(LengthSpec::Px(PIP_BUTTON_SIZE));
+        l.min_width = Some(LengthSpec::Px(PIP_BUTTON_SIZE));
+        l.height = Some(LengthSpec::Px(PIP_BUTTON_SIZE));
+        l.min_height = Some(LengthSpec::Px(PIP_BUTTON_SIZE));
         l.flex_shrink = Some(0.0);
         apply_media_scrim_style(l, 0.80, 0.16);
     }
@@ -132,10 +140,10 @@ pub(super) fn transport_icon_button(
     btn.style.interaction.pressed.background = Some(SemanticColorRole::Active);
     {
         let l = Arc::make_mut(&mut btn.style.layout);
-        l.width = Some(LengthSpec::Px(28.0));
-        l.min_width = Some(LengthSpec::Px(28.0));
-        l.height = Some(LengthSpec::Px(28.0));
-        l.min_height = Some(LengthSpec::Px(28.0));
+        l.width = Some(LengthSpec::Px(ICON_BUTTON_SIZE));
+        l.min_width = Some(LengthSpec::Px(ICON_BUTTON_SIZE));
+        l.height = Some(LengthSpec::Px(ICON_BUTTON_SIZE));
+        l.min_height = Some(LengthSpec::Px(ICON_BUTTON_SIZE));
         l.flex_shrink = Some(0.0);
     }
     view::widget(btn)
@@ -179,10 +187,10 @@ pub(super) fn transport_status_pill(
     apply_transport_status_pill_style(&mut btn, active, warning);
     {
         let l = Arc::make_mut(&mut btn.style.layout);
-        l.height = Some(LengthSpec::Px(24.0));
-        l.min_height = Some(LengthSpec::Px(24.0));
-        l.padding_left = Some(LengthSpec::Px(8.0));
-        l.padding_right = Some(LengthSpec::Px(9.0));
+        l.height = Some(LengthSpec::Px(STATUS_PILL_HEIGHT));
+        l.min_height = Some(LengthSpec::Px(STATUS_PILL_HEIGHT));
+        l.padding_left = Some(LengthSpec::Px(space::MD));
+        l.padding_right = Some(LengthSpec::Px(space::MD));
         l.flex_shrink = Some(0.0);
         l.white_space = WhiteSpaceSpec::Nowrap;
     }
@@ -384,18 +392,15 @@ pub(super) fn build_transport_trailing_controls(
         |cx| send_action(cx, PlaybackAction::TogglePageFullscreen),
     );
 
-    view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children((
-        ep_pill,
-        sources_pill,
-        speed_pill,
-        danmaku_pill,
-        enh_pill,
-        pip_btn,
-        page_fs_btn,
-    ))
-    .into_any()
+    view::widget(cluster(SpacingRole::Cluster))
+        .children((
+            ep_pill,
+            sources_pill,
+            speed_pill,
+            danmaku_pill,
+            enh_pill,
+            pip_btn,
+            page_fs_btn,
+        ))
+        .into_any()
 }

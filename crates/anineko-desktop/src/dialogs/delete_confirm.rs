@@ -1,10 +1,11 @@
-use crate::design::{muted_text, styled_text};
+use crate::design::{body_text, prose_text};
+use crate::layout::{column, dialog_body, info_block, split_row};
 use crate::views::send_action;
 use anineko_app::{AninekoApp, DeleteConfirmTarget, DownloadAction, compact_display_path};
 use anineko_core::StorageIntent;
+use nana_ui::runtime::Stack;
 use nana_ui::runtime::view::{self, IntoView, Signal, switch};
-use nana_ui::runtime::{AlignSpec, LengthSpec, RadiusTier, SemanticColorRole, Stack};
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::SpacingRole;
 
 pub(crate) fn build_delete_dialog_body(
     app: &AninekoApp,
@@ -79,45 +80,26 @@ pub(crate) fn build_delete_dialog_body(
         ),
     };
 
-    let info_card = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Md, SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .surface(SemanticColorRole::Subtle)
-            .radius(RadiusTier::Md)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-            }),
-    )
-    .children((
-        view::widget(styled_text(
-            heading,
-            TypeRole::Body,
-            TextWeight::Semibold,
-            None,
-            Some(2),
-        )),
-        view::widget(muted_text(detail_line)),
-    ));
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .with(|col| {
-        col.add(info_card);
-        if show_file_toggle {
-            let delete_toggle = switch("同时删除本地磁盘文件（不可恢复）")
-                .model(delete_files_sig)
-                .on_cx::<nana_ui::runtime::ToggleChanged>(|_, ev, cx| {
-                    send_action(cx, DownloadAction::SetDeleteConfirmRemoveFiles(ev.checked));
-                });
-            col.add(delete_toggle);
-        }
-        col.add(view::widget(muted_text(extra_note)));
-    })
-    .into_any()
+    view::widget(dialog_body())
+        .with(|col| {
+            col.add(info_block(heading, detail_line));
+            let note = view::widget(prose_text(extra_note));
+            if show_file_toggle {
+                let delete_toggle = split_row(
+                    view::widget(body_text("同时删除本地磁盘文件（不可恢复）")),
+                    switch("")
+                        .model(delete_files_sig)
+                        .on_cx::<nana_ui::runtime::ToggleChanged>(|_, ev, cx| {
+                            send_action(
+                                cx,
+                                DownloadAction::SetDeleteConfirmRemoveFiles(ev.checked),
+                            );
+                        }),
+                );
+                col.add(view::widget(column(SpacingRole::Copy)).children((delete_toggle, note)));
+            } else {
+                col.add(note);
+            }
+        })
+        .into_any()
 }

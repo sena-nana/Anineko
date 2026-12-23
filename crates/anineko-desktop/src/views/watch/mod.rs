@@ -31,7 +31,7 @@ use nana_ui::runtime::{
     PositionSpec, RadiusTier, RangeMarker, SemanticColorRole, StableNodeId, Stack, Text,
     WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, SpacingStep, TextWeight, TypeRole, space};
 
 use crate::capsule::{accent_pill_badge, status_dot};
 use crate::design::{
@@ -39,6 +39,7 @@ use crate::design::{
     PIP_ICON, apply_cinema_canvas_style, apply_media_progress_track_style, apply_media_scrim_style,
     on_media_text, quiet_badge, transport_icons,
 };
+use crate::layout::{FLOATING_TITLEBAR_CLEARANCE, buttons};
 use crate::textures::PLAYER_FRAME_SLOT;
 use crate::views::send_action;
 
@@ -52,6 +53,13 @@ pub(crate) use episodes::*;
 pub(crate) use panels::build_watch_overlay_card;
 pub(crate) use sources::build_sources_tab;
 pub(crate) use transport::sync_transport_panel_triggers;
+
+/// Every overlay keeps this distance from the edges of the stage.
+const STAGE_INSET: f32 = space::XL;
+/// Height of the stacked transport bar plus one [`STAGE_INSET`]: where overlays above it end.
+const TRANSPORT_CLEARANCE: f32 = 94.0;
+const PANEL_WIDTH: f32 = 480.0;
+const STAGE_RADIUS: f32 = 12.0;
 
 /// Entity handles for the 5 Watch transport trailing popover trigger pills, kept synced
 /// in-place whenever `WatchOverlayPanel` changes without remounting the Watch stage.
@@ -351,12 +359,12 @@ fn build_watch_osd_pill(
     view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Md, SpacingStep::Xs)
+            .padding_step(SpacingStep::Lg, SpacingStep::Xs)
             .radius(RadiusTier::Full)
             .with_layout(|l| {
                 l.position = PositionSpec::Absolute;
-                l.offset_top = Some(LengthSpec::Px(14.0));
-                l.offset_right = Some(LengthSpec::Px(16.0));
+                l.offset_top = Some(LengthSpec::Px(STAGE_INSET));
+                l.offset_right = Some(LengthSpec::Px(STAGE_INSET));
                 l.pointer_events = Some(PointerEventsSpec::None);
                 l.z_index = Some(30);
                 apply_media_scrim_style(l, 0.78, 0.14);
@@ -373,9 +381,9 @@ fn build_watch_panel_host(
 ) -> view::AnyView {
     let mut slot = view::widget(Stack::column(0.0).with_layout(|l| {
         l.position = PositionSpec::Absolute;
-        l.offset_right = Some(LengthSpec::Px(12.0));
-        l.offset_bottom = Some(LengthSpec::Px(94.0));
-        l.width = Some(LengthSpec::Px(480.0));
+        l.offset_right = Some(LengthSpec::Px(STAGE_INSET));
+        l.offset_bottom = Some(LengthSpec::Px(TRANSPORT_CLEARANCE));
+        l.width = Some(LengthSpec::Px(PANEL_WIDTH));
         l.z_index = Some(28);
     }))
     .visible(overlay_visible);
@@ -402,7 +410,7 @@ fn build_normal_watch_view(
     let subject = app.active_watch_subject();
 
     let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
-    video_tex.corner_radius = 12.0;
+    video_tex.corner_radius = STAGE_RADIUS;
     {
         let l = Arc::make_mut(&mut video_tex.style.layout);
         l.position = PositionSpec::Absolute;
@@ -437,7 +445,7 @@ fn build_normal_watch_view(
     let left_badge = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Md, SpacingStep::Xs)
+            .padding_step(SpacingStep::Lg, SpacingStep::Xs)
             .radius(RadiusTier::Full)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -468,9 +476,9 @@ fn build_normal_watch_view(
 
     let top_header = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
         l.position = PositionSpec::Absolute;
-        l.offset_top = Some(LengthSpec::Px(12.0));
-        l.offset_left = Some(LengthSpec::Px(12.0));
-        l.offset_right = Some(LengthSpec::Px(12.0));
+        l.offset_top = Some(LengthSpec::Px(STAGE_INSET));
+        l.offset_left = Some(LengthSpec::Px(STAGE_INSET));
+        l.offset_right = Some(LengthSpec::Px(STAGE_INSET));
         l.align_items = AlignSpec::Center;
         l.justify_content = JustifySpec::Start;
         l.z_index = Some(25);
@@ -528,12 +536,9 @@ fn build_normal_watch_view(
     ));
     stage_children.push(transport.into_any());
     stage_children.push(build_watch_panel_host(overlay_visible, panel_content_ref));
-    if let Some(skip_pill) = build_skip_op_ed_banner(app) {
-        stage_children.push(skip_pill);
-    }
-    if let Some(countdown_pill) = build_auto_next_countdown_banner(app) {
-        stage_children.push(countdown_pill);
-    }
+    // Once the episode has ended there is nothing left to skip; both notices share one corner.
+    stage_children
+        .extend(build_auto_next_countdown_banner(app).or_else(|| build_skip_op_ed_banner(app)));
 
     let video_stage_stack = Stack::column(0.0)
         .width(LengthSpec::Fill)
@@ -563,10 +568,10 @@ fn build_normal_watch_view(
             .width(LengthSpec::Fill)
             .height(LengthSpec::Fill)
             .with_layout(|l| {
-                l.padding_left = Some(LengthSpec::Px(20.0));
-                l.padding_right = Some(LengthSpec::Px(20.0));
-                l.padding_top = Some(LengthSpec::Px(42.0));
-                l.padding_bottom = Some(LengthSpec::Px(16.0));
+                l.padding_left = Some(LengthSpec::Px(space::PAGE));
+                l.padding_right = Some(LengthSpec::Px(space::PAGE));
+                l.padding_top = Some(LengthSpec::Px(FLOATING_TITLEBAR_CLEARANCE + space::SM));
+                l.padding_bottom = Some(LengthSpec::Px(space::PAGE));
                 l.align_items = AlignSpec::Center;
                 l.justify_content = JustifySpec::Center;
                 l.min_width = Some(LengthSpec::Px(0.0));
@@ -610,7 +615,7 @@ fn build_fullscreen_cinema_view(
 
     let left_badge_stack = Stack::row(0.0)
         .gap_step(SpacingStep::Sm)
-        .padding_step(SpacingStep::Md, SpacingStep::Xs)
+        .padding_step(SpacingStep::Lg, SpacingStep::Xs)
         .radius(RadiusTier::Full)
         .with_layout(|l| {
             l.align_items = AlignSpec::Center;
@@ -660,17 +665,13 @@ fn build_fullscreen_cinema_view(
         send_action(cx, PlaybackAction::ExitSpecialViewportMode);
     });
 
-    let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children((pip_btn, alt_fs_btn, exit_btn));
+    let right_controls = view::widget(buttons()).children((pip_btn, alt_fs_btn, exit_btn));
 
     let top_header = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
         l.position = PositionSpec::Absolute;
-        l.offset_top = Some(LengthSpec::Px(12.0));
-        l.offset_left = Some(LengthSpec::Px(12.0));
-        l.offset_right = Some(LengthSpec::Px(12.0));
+        l.offset_top = Some(LengthSpec::Px(STAGE_INSET));
+        l.offset_left = Some(LengthSpec::Px(STAGE_INSET));
+        l.offset_right = Some(LengthSpec::Px(STAGE_INSET));
         l.align_items = AlignSpec::Center;
         l.justify_content = JustifySpec::SpaceBetween;
         l.z_index = Some(25);
@@ -725,12 +726,9 @@ fn build_fullscreen_cinema_view(
         transport.into_any(),
         build_watch_panel_host(overlay_visible, panel_content_ref),
     ]);
-    if let Some(skip_pill) = build_skip_op_ed_banner(app) {
-        stage_children.push(skip_pill);
-    }
-    if let Some(countdown_pill) = build_auto_next_countdown_banner(app) {
-        stage_children.push(countdown_pill);
-    }
+    // Once the episode has ended there is nothing left to skip; both notices share one corner.
+    stage_children
+        .extend(build_auto_next_countdown_banner(app).or_else(|| build_skip_op_ed_banner(app)));
 
     let stage_stack = Stack::column(0.0)
         .width(LengthSpec::Fill)
@@ -797,7 +795,7 @@ fn build_pip_mini_view(
 
     let drag_badge_stack = Stack::row(0.0)
         .gap_step(SpacingStep::Xs)
-        .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+        .padding_step(SpacingStep::Md, SpacingStep::Xxs)
         .radius(RadiusTier::Full)
         .with_layout(|l| {
             l.align_items = AlignSpec::Center;
@@ -824,9 +822,9 @@ fn build_pip_mini_view(
 
     let top_strip = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
         l.position = PositionSpec::Absolute;
-        l.offset_top = Some(LengthSpec::Px(8.0));
-        l.offset_left = Some(LengthSpec::Px(10.0));
-        l.offset_right = Some(LengthSpec::Px(10.0));
+        l.offset_top = Some(LengthSpec::Px(STAGE_INSET));
+        l.offset_left = Some(LengthSpec::Px(STAGE_INSET));
+        l.offset_right = Some(LengthSpec::Px(STAGE_INSET));
         l.align_items = AlignSpec::Center;
         l.justify_content = JustifySpec::SpaceBetween;
         l.z_index = Some(25);

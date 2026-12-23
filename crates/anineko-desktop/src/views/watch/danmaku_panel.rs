@@ -4,14 +4,15 @@ use anineko_app::{AninekoApp, DanmakuAction};
 
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, signal};
-use nana_ui::runtime::{Activate, Button, ControlSize, FlexWrap, Stack, TextInput};
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::runtime::{Activate, AlignSpec, Button, ControlSize, LengthSpec, Stack};
+use nana_ui::theme::SpacingRole;
 
 use crate::design::{
-    CHECK_ICON, CLOSE_ICON, FOLDER_OPEN_ICON, REFRESH_ICON, muted_text, primary_button,
-    secondary_button, styled_text,
+    CHECK_ICON, CLOSE_ICON, FOLDER_OPEN_ICON, REFRESH_ICON, primary_button, prose_text,
+    secondary_button,
 };
 
+use crate::layout::{capped_scroll, column, labelled_row, wrap_row};
 use crate::views::{PickPurpose, UiMsg, send_action};
 
 use super::*;
@@ -19,7 +20,10 @@ use super::*;
 pub(super) fn danmaku_panel(app: &AninekoApp) -> (&'static str, view::AnyView) {
     let dmk = &app.settings.danmaku;
     let toggle_btn = view::widget(if dmk.enabled {
-        primary_button("弹幕：开启 (D)", ControlSize::Small).icon(CHECK_ICON)
+        Button::new("弹幕：开启 (D)")
+            .kind(ButtonKind::Selected)
+            .size(ControlSize::Small)
+            .icon(CHECK_ICON)
     } else {
         secondary_button("弹幕：关闭 (D)", ControlSize::Small).icon(CLOSE_ICON)
     })
@@ -186,12 +190,7 @@ pub(super) fn danmaku_panel(app: &AninekoApp) -> (&'static str, view::AnyView) {
     ];
 
     let send_sig = signal(String::new());
-    let send_input = view::widget(
-        TextInput::new("")
-            .placeholder("发条本地弹幕试试…")
-            .size(ControlSize::Small),
-    )
-    .model(send_sig);
+    let send_input = view::widget(row_input("发条本地弹幕试试…")).model(send_sig);
     let send_btn = view::widget(primary_button("发送", ControlSize::Small)).on_cx::<Activate>(
         move |_, _, cx| {
             let txt = send_sig.get();
@@ -202,38 +201,30 @@ pub(super) fn danmaku_panel(app: &AninekoApp) -> (&'static str, view::AnyView) {
         },
     );
 
+    let send_row = view::widget(
+        Stack::row(0.0)
+            .gap_step(SpacingRole::Buttons)
+            .width(LengthSpec::Fill)
+            .with_layout(|l| l.align_items = AlignSpec::Center),
+    )
+    .children((send_input, send_btn));
+    let row = |label, pills| labelled_row(label, PANEL_LABEL_WIDTH, pills);
+    let content = view::widget(column(SpacingRole::GroupInPane)).children((
+        view::widget(column(SpacingRole::Label)).children((
+            view::widget(wrap_row(SpacingRole::Buttons))
+                .children((toggle_btn, reload_btn, import_btn)),
+            view::widget(prose_text(status_text)),
+        )),
+        view::widget(column(SpacingRole::Attach)).children((
+            row("透明度", opacity_pills),
+            row("密度", density_pills),
+            row("字号", size_pills),
+            row("位置", mode_pills),
+        )),
+        send_row,
+    ));
     (
         "弹幕设置",
-        view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm))
-            .children((
-                view::widget(
-                    Stack::row(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .with_layout(|l| l.flex_wrap = FlexWrap::Wrap),
-                )
-                .children((toggle_btn, reload_btn, import_btn)),
-                view::widget(muted_text(status_text)),
-                view::widget(styled_text(
-                    "透明度与密度",
-                    TypeRole::Meta,
-                    TextWeight::Semibold,
-                    None,
-                    None,
-                )),
-                pill_rows(opacity_pills),
-                pill_rows(density_pills),
-                view::widget(styled_text(
-                    "字号与位置过滤",
-                    TypeRole::Meta,
-                    TextWeight::Semibold,
-                    None,
-                    None,
-                )),
-                pill_rows(size_pills),
-                pill_rows(mode_pills),
-                view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs))
-                    .children((send_input, send_btn)),
-            ))
-            .into_any(),
+        capped_scroll("弹幕设置", PANEL_BODY_MAX_HEIGHT, content),
     )
 }

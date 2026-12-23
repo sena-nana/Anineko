@@ -1,17 +1,14 @@
 use crate::capsule::{CapsuleTabItem, capsule_tab_bar_fill};
-use crate::design::{
-    FOLDER_OPEN_ICON, LINK_ICON, body_text, muted_text, primary_button, secondary_button,
-    styled_text,
-};
+use crate::design::{FOLDER_OPEN_ICON, LINK_ICON, primary_button, prose_text, secondary_button};
 use crate::dialogs::forms::{SOURCE_KINDS, SourceForm, source_kind_spec};
+use crate::layout::{
+    buttons, column, dialog_body, dialog_footer, field, field_checked, field_with_hint, info_block,
+};
 use crate::views::{PickPurpose, UiMsg, send_action};
 use anineko_app::{AninekoApp, SourceAction, SourceDialogTab};
-use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, text_input};
-use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, RadiusTier, SelectChanged,
-    SemanticColorRole, Stack, TextChanged, TextInput,
-};
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::runtime::view::{self, IntoView, Signal, signal, text_input};
+use nana_ui::runtime::{Activate, ControlSize, SelectChanged, TextChanged, TextInput};
+use nana_ui::theme::SpacingRole;
 
 pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> view::AnyView {
     let url_error = form.url_error;
@@ -31,25 +28,10 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
 
     match app.sources.dialog_tab {
         SourceDialogTab::AnimekoSubscription => {
-            let guide = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .padding_step(SpacingStep::Md, SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .surface(SemanticColorRole::Subtle)
-                    .radius(RadiusTier::Md)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Stretch;
-                    }),
-            )
-            .children((
-                view::widget(body_text(
-                    "输入兼容 Animeko 协议（schemaVersion: 2 · mediaSources）的远程订阅地址：",
-                )),
-                view::widget(muted_text(
-                    "自动解析 json-api / rss / jellyfin / emby / webdav / alist / mikan / dmhy 等标准接口源。",
-                )),
-            ));
+            let guide = info_block(
+                "兼容 Animeko 协议的远程订阅（schemaVersion: 2 · mediaSources）",
+                "自动解析 json-api / rss / jellyfin / emby / webdav / alist / mikan / dmhy 等标准接口源。",
+            );
 
             let sub_url_input = text_input()
                 .placeholder("https://raw.githubusercontent.com/.../sources.json")
@@ -59,33 +41,24 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
                         url_error.set(false);
                     }
                 });
-            let sub_url_err_hint = view::widget(styled_text(
-                "请填写订阅 URL 地址（不能为空）",
-                TypeRole::Meta,
-                TextWeight::Medium,
-                Some(SemanticColorRole::Danger),
-                Some(1),
-            ))
-            .visible(url_error);
 
-            view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .children((
-                tabs,
-                guide,
-                view::widget(muted_text("订阅名称（可选）：")),
-                text_input()
-                    .placeholder("例如：自建在线源订阅")
-                    .model(form.sub_name),
-                view::widget(muted_text("订阅 JSON URL（必填）：")),
-                sub_url_input,
-                sub_url_err_hint,
-            ))
-            .into_any()
+            view::widget(dialog_body())
+                .children((
+                    tabs,
+                    guide,
+                    field(
+                        "订阅名称（可选）",
+                        text_input()
+                            .placeholder("例如：自建在线源订阅")
+                            .model(form.sub_name),
+                    ),
+                    field_checked(
+                        "订阅 JSON URL（必填）",
+                        move || url_error.get().then_some("请填写订阅 URL 地址"),
+                        sub_url_input,
+                    ),
+                ))
+                .into_any()
         }
         SourceDialogTab::RuleJson => {
             let file_btn = view::widget(
@@ -96,23 +69,19 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
                 cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::SourceJsonFile));
             });
 
-            view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .children((
-                tabs,
-                view::widget(muted_text(
-                    "粘贴 Animeko json-api / rss / mediaSources JSON 或单条数据源配置，或直接选择本地文件：",
-                )),
-                file_btn,
-                text_input()
-                    .placeholder(r#"{"schemaVersion":2,"mediaSources":[...]}"#)
-                    .model(form.json),
-            ))
-            .into_any()
+            view::widget(dialog_body())
+                .children((
+                    tabs,
+                    field_with_hint(
+                        "数据源 JSON",
+                        "Animeko json-api / rss / mediaSources JSON，或单条数据源配置",
+                        text_input()
+                            .placeholder(r#"{"schemaVersion":2,"mediaSources":[...]}"#)
+                            .model(form.json),
+                    ),
+                    view::widget(buttons()).children((file_btn,)),
+                ))
+                .into_any()
         }
         SourceDialogTab::CustomServer => {
             let fields = form.kind_spec().fields;
@@ -126,8 +95,6 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
             });
 
             let kind_select = nana_ui::runtime::view::select()
-                .label("数据源协议类型")
-                .fit_options(true)
                 .options(
                     SOURCE_KINDS
                         .iter()
@@ -157,112 +124,88 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
                     );
                 });
 
-            let custom_url_err_hint = view::widget(styled_text(
-                "请填写服务地址 URL（不能为空）",
-                TypeRole::Meta,
-                TextWeight::Medium,
-                Some(SemanticColorRole::Danger),
-                Some(1),
-            ))
-            .visible(url_error);
-
-            let url_warn_text = styled_text(
-                "地址应以 http:// 或 https:// 开头",
-                TypeRole::Meta,
-                TextWeight::Semibold,
-                Some(SemanticColorRole::Warning),
-                Some(1),
+            let optional = |shown: Signal<bool>, field: view::AnyView| {
+                view::widget(column(SpacingRole::Label))
+                    .children((field,))
+                    .visible(shown)
+            };
+            let key_section = optional(
+                show_key_sig,
+                field(
+                    "API Key / Token / 密码（可选）",
+                    view::widget(
+                        TextInput::new("")
+                            .secure(true)
+                            .placeholder("Jellyfin/Emby API Key、Alist Token 或 WebDAV 密码"),
+                    )
+                    .model(form.key),
+                ),
+            );
+            let user_section = optional(
+                show_user_sig,
+                field(
+                    "用户名 / User ID（可选）",
+                    text_input()
+                        .placeholder("WebDAV 用户名 / Jellyfin UserId")
+                        .model(form.user),
+                ),
+            );
+            let root_section = optional(
+                show_root_sig,
+                field_with_hint(
+                    "根目录路径（可选）",
+                    "默认 /",
+                    text_input().placeholder("/Anime").model(form.root),
+                ),
             );
 
-            let key_section = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .children((
-                view::widget(muted_text("API Key / Token / 密码（可选）：")),
-                view::widget(
-                    TextInput::new("")
-                        .secure(true)
-                        .placeholder("Jellyfin/Emby API Key、Alist Token 或 WebDAV 密码"),
-                )
-                .model(form.key),
-            ))
-            .visible(show_key_sig);
-
-            let user_section = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .children((
-                view::widget(muted_text(
-                    "用户名 / User ID（WebDAV 用户名或 Jellyfin UserId，可选）：",
-                )),
-                text_input()
-                    .placeholder("WebDAV 用户名 / Jellyfin UserId")
-                    .model(form.user),
-            ))
-            .visible(show_user_sig);
-
-            let root_section = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .children((
-                view::widget(muted_text("根目录路径（WebDAV / Alist 可选，默认 /）：")),
-                text_input().placeholder("/Anime").model(form.root),
-            ))
-            .visible(show_root_sig);
-
-            view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .with(|col| {
-                col.add(tabs);
-                if app.sources.editing_id.is_none() {
-                    col.add(view::widget(muted_text(
-                        "提示：Jellyfin、Emby、Alist、WebDAV、自定义 HTTP API 与 BT/RSS 源均可在下方直接配置；远程订阅与 JSON API 可在右侧标签页导入。",
-                    )));
-                }
-                col.add(kind_select);
-                col.add(view::widget(muted_text("显示名称：")));
-                col.add(
-                    text_input()
-                        .placeholder("例如：我的 Jellyfin / 自建 Alist / 镜像源")
-                        .model(form.name),
-                );
-                col.add(view::widget(muted_text(
-                    "服务地址 / 接口模板 URL（支持 {keyword} / {episode}）：",
-                )));
-                col.add(url_input);
-                col.add(view::widget(url_warn_text).visible(url_warning_sig));
-                col.add(custom_url_err_hint);
-                col.add(key_section);
-                col.add(user_section);
-                col.add(root_section);
-            })
-            .into_any()
+            view::widget(dialog_body())
+                .with(|col| {
+                    col.add(tabs);
+                    if app.sources.editing_id.is_none() {
+                        col.add(view::widget(prose_text(
+                            "Jellyfin、Emby、Alist、WebDAV、自定义 HTTP API 与 BT/RSS 源均可在此直接配置；远程订阅与 JSON API 见另外两个标签页。",
+                        )));
+                    }
+                    col.add(field("数据源协议类型", kind_select));
+                    col.add(field(
+                        "显示名称",
+                        text_input()
+                            .placeholder("例如：我的 Jellyfin / 自建 Alist / 镜像源")
+                            .model(form.name),
+                    ));
+                    col.add(field_checked(
+                        "服务地址 / 接口模板 URL（支持 {keyword} / {episode}）",
+                        move || {
+                            if url_error.get() {
+                                Some("请填写服务地址 URL")
+                            } else if url_warning_sig.get() {
+                                Some("地址应以 http:// 或 https:// 开头")
+                            } else {
+                                None
+                            }
+                        },
+                        url_input,
+                    ));
+                    col.add(key_section);
+                    col.add(user_section);
+                    col.add(root_section);
+                })
+                .into_any()
         }
     }
 }
 
 pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> view::AnyView {
-    let cancel_btn =
-        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+    let cancel_btn = view::widget(secondary_button("取消", ControlSize::Medium)).on_cx::<Activate>(
+        |_, _, cx| {
             send_action(cx, SourceAction::CloseSourceDialog);
-        });
+        },
+    );
 
     let confirm_btn = match app.sources.dialog_tab {
         SourceDialogTab::AnimekoSubscription => {
-            view::widget(primary_button("拉取并导入订阅", ControlSize::Small).icon(LINK_ICON))
+            view::widget(primary_button("拉取并导入订阅", ControlSize::Medium).icon(LINK_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
                 let name = form.sub_name.get();
                 let url = form.sub_url.get();
@@ -275,7 +218,7 @@ pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> 
             })
         }
         SourceDialogTab::RuleJson => {
-            view::widget(primary_button("解析并导入规则", ControlSize::Small)).on_cx::<Activate>(
+            view::widget(primary_button("解析并导入规则", ControlSize::Medium)).on_cx::<Activate>(
                 move |_, _, cx| {
                     let raw = form.json.get();
                     send_action(cx, SourceAction::ImportSourcesFromJson(raw));
@@ -288,7 +231,7 @@ pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> 
             } else {
                 "添加并立即启用"
             };
-            view::widget(primary_button(save_label, ControlSize::Small)).on_cx::<Activate>(
+            view::widget(primary_button(save_label, ControlSize::Medium)).on_cx::<Activate>(
                 move |_, _, cx| {
                     if let Some(source) = form.build() {
                         send_action(cx, SourceAction::UpsertStreamingSource(source));
@@ -298,10 +241,5 @@ pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> 
         }
     };
 
-    view::widget(footer_bar().with_layout(|l| {
-        l.justify_content = JustifySpec::End;
-        l.align_items = AlignSpec::Center;
-    }))
-    .children((cancel_btn, confirm_btn))
-    .into_any()
+    dialog_footer(None, vec![cancel_btn.into_any(), confirm_btn.into_any()])
 }

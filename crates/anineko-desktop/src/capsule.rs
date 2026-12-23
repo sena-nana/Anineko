@@ -24,7 +24,7 @@ use nana_ui::runtime::{
     SegmentedOptionChosen, SemanticColorRole, SidebarFrame, SidebarRow, SidebarRowIcon,
     SidebarRowState, StableNodeId, Stack, Text, Thumbnail, ViewContext, WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{ElevationRole, SpacingRole, SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind, Icon, ThemeAppearance};
 
 use crate::design::{
@@ -32,6 +32,7 @@ use crate::design::{
     RSS_ICON, SEARCH_ICON, SETTINGS_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SUN_ICON,
     USER_ICON, on_media_text, soft_tint_badge, styled_text,
 };
+use crate::layout::LIST_GAP;
 use crate::textures::APP_BRAND_SLOT;
 use crate::views::send_action;
 
@@ -39,6 +40,12 @@ use crate::views::send_action;
 pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 56.0;
 /// Expanded labeled sidebar width (`180px`).
 pub(crate) const SIDEBAR_EXPANDED_WIDTH: f32 = 180.0;
+
+/// Side inset of the collapsed rail (`SpacingStep::Sm`); the active mark sits on the window edge.
+const RAIL_INSET: f32 = space::SM;
+/// How far a count badge reaches past its icon button.
+const RAIL_BADGE_OVERHANG: f32 = 3.0;
+const DOT_SIZE: f32 = 7.0;
 
 /// Returns the active sidebar width for `expanded`.
 #[must_use]
@@ -86,6 +93,41 @@ pub(crate) fn subtle_row(gap_step: SpacingStep, pad_x: SpacingStep, pad_y: Spaci
         .border(SemanticColorRole::BorderSoft, HAIRLINE)
         .radius(RadiusTier::Md)
         .with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.min_width = Some(LengthSpec::Px(0.0));
+        })
+}
+
+/// Card holding a list: its inset plus [`list_row`]'s puts the text 16px from the card edge.
+#[must_use]
+pub(crate) fn list_card() -> Card {
+    let mut card = surface_card(SpacingStep::Xs);
+    card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Md);
+    card
+}
+
+/// Plain row of a [`list_card`]: the card already groups the rows, so they carry no fill or border.
+#[must_use]
+pub(crate) fn list_row(gap: SpacingStep) -> Stack {
+    Stack::row(0.0)
+        .gap_step(gap)
+        .padding_step(SpacingStep::Md, SpacingStep::Md)
+        .width(LengthSpec::Fill)
+        .radius(RadiusTier::Sm)
+        .with_layout(|l| {
+            l.align_items = AlignSpec::Center;
+            l.min_width = Some(LengthSpec::Px(0.0));
+        })
+}
+
+/// [`list_row`] for a list inside a padded panel: its text lines up with the panel's own.
+pub(crate) fn plain_row(gap: SpacingStep) -> Stack {
+    Stack::row(0.0)
+        .gap_step(gap)
+        .width(LengthSpec::Fill)
+        .with_layout(|l| {
+            l.padding_top = Some(LengthSpec::Px(space::MD));
+            l.padding_bottom = Some(LengthSpec::Px(space::MD));
             l.align_items = AlignSpec::Center;
             l.min_width = Some(LengthSpec::Px(0.0));
         })
@@ -436,16 +478,11 @@ fn build_collapsed_rail(
 ) -> view::AnyView {
     let is_dark = snap.appearance == ThemeAppearance::Dark;
     let opposite_theme = opposite_theme(snap.appearance);
-    let top_brand = view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Fill)
-            .padding_step(SpacingStep::Xxs, SpacingStep::Xs)
-            .with_layout(|l| {
-                l.justify_content = JustifySpec::Center;
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
+    let top_brand = view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.justify_content = JustifySpec::Center;
+        l.align_items = AlignSpec::Center;
+        l.flex_shrink = Some(0.0);
+    }))
     .children((brand_emblem_thumb(),));
 
     let dl_badge_count = if snap.failed_dl_count > 0 {
@@ -457,7 +494,7 @@ fn build_collapsed_rail(
 
     let body_items = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(LIST_GAP)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -577,7 +614,7 @@ fn build_collapsed_rail(
     let mut frame = SidebarFrame::new();
     frame.style = NodeStyle::default()
         .gap_step(SpacingStep::Md)
-        .padding_step(SpacingStep::Sm, SpacingStep::Md);
+        .padding_step(SpacingStep::Sm, SpacingStep::Xl);
     {
         let l = Arc::make_mut(&mut frame.style.layout);
         l.width = Some(LengthSpec::Px(SIDEBAR_COLLAPSED_WIDTH));
@@ -645,7 +682,7 @@ fn rail_route_item(
             .surface(SemanticColorRole::Accent)
             .with_layout(|l| {
                 l.position = PositionSpec::Absolute;
-                l.offset_left = Some(LengthSpec::Px(-6.0));
+                l.offset_left = Some(LengthSpec::Px(-RAIL_INSET));
                 l.pointer_events = Some(PointerEventsSpec::None);
             }),
     );
@@ -684,8 +721,8 @@ fn rail_route_item(
                 .surface(bg)
                 .with_layout(|l| {
                     l.position = PositionSpec::Absolute;
-                    l.offset_right = Some(LengthSpec::Px(-3.0));
-                    l.offset_top = Some(LengthSpec::Px(-3.0));
+                    l.offset_right = Some(LengthSpec::Px(-RAIL_BADGE_OVERHANG));
+                    l.offset_top = Some(LengthSpec::Px(-RAIL_BADGE_OVERHANG));
                     l.align_items = AlignSpec::Center;
                     l.justify_content = JustifySpec::Center;
                     l.pointer_events = Some(PointerEventsSpec::None);
@@ -737,8 +774,8 @@ fn rail_status_action_item(
     };
     let dot = view::widget(
         Stack::row(0.0)
-            .width(LengthSpec::Px(7.0))
-            .height(LengthSpec::Px(7.0))
+            .width(LengthSpec::Px(DOT_SIZE))
+            .height(LengthSpec::Px(DOT_SIZE))
             .radius(RadiusTier::Full)
             .surface(color)
             .with_layout(|l| {
@@ -774,8 +811,8 @@ fn build_expanded_sidebar(
     Arc::make_mut(&mut wordmark.style.layout).white_space = WhiteSpaceSpec::Nowrap;
     let top_brand = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Xs, SpacingStep::Xs)
+            .gap_step(SpacingRole::Label)
+            .padding_step(SpacingStep::Xs, SpacingStep::Xxs)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Center;
@@ -941,8 +978,8 @@ fn build_expanded_sidebar(
 
     let mut frame = SidebarFrame::new();
     frame.style = NodeStyle::default()
-        .gap_step(SpacingRole::Attach)
-        .padding_step(SpacingStep::Md, SpacingStep::Md);
+        .gap_step(SpacingStep::Md)
+        .padding_step(SpacingStep::Md, SpacingStep::Xl);
     {
         let l = Arc::make_mut(&mut frame.style.layout);
         l.width = Some(LengthSpec::Px(SIDEBAR_EXPANDED_WIDTH));
@@ -1029,8 +1066,8 @@ fn nav_sidebar_item(
 pub(crate) fn status_dot(color: SemanticColorRole) -> view::AnyView {
     view::widget(
         Stack::row(0.0)
-            .width(LengthSpec::Px(7.0))
-            .height(LengthSpec::Px(7.0))
+            .width(LengthSpec::Px(DOT_SIZE))
+            .height(LengthSpec::Px(DOT_SIZE))
             .radius(RadiusTier::Full)
             .surface(color)
             .with_layout(|l| {

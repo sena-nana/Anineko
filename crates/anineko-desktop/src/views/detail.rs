@@ -18,15 +18,17 @@ use anineko_core::{BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus}
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, callout, empty_state, signal};
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, ContentFit, ControlSize, FlexWrap, IconButton,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, ContentFit, ControlSize, IconButton,
     IconGlyph, JustifySpec, LengthSpec, OverflowSpec, PointerEventsSpec, PositionSpec, RadiusTier,
-    ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, TextInput, Thumbnail,
+    SemanticColorRole, Stack, StatusTone, TextHorizontalAlignment, TextInput, Thumbnail,
     WhiteSpaceSpec,
 };
-use nana_ui::theme::{ElevationRole, SemanticColorMix, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{
+    ElevationRole, SemanticColorMix, SpacingRole, SpacingStep, TextWeight, TypeRole, UI_METRICS,
+};
 
 use crate::capsule::{
-    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, surface_card,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, filter_pill, list_card, surface_card,
     warning_pill_badge,
 };
 use crate::design::{
@@ -36,11 +38,24 @@ use crate::design::{
     apply_badge_dark_scrim_style, apply_media_poster_border_style, body_text, hero_bottom_fade,
     hero_left_scrim, hero_top_scrim, media_filter_pill, media_primary_button,
     media_secondary_button, media_secondary_trigger_style, muted_text, on_media_text,
-    overlay_hit_button, primary_button, quiet_badge, secondary_button, styled_text,
+    overlay_hit_button, quiet_badge, secondary_button, styled_text,
+};
+use crate::layout::{
+    GRID_GAP, PAGE_INSET, SECTION_GAP, TITLE_GAP, column, fill_scroll, group_title, page_body,
+    section, split_row, titlebar_clearance, with_load_more, wrap_row,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::watch::{build_episodes_grid_view, build_episodes_list_view, build_sources_tab};
-use crate::views::{grid_filler, page_bottom_padding, send_action, titlebar_clearance};
+use crate::views::{grid_filler, send_action};
+
+const POSTER_WIDTH: f32 = 168.0;
+const POSTER_HEIGHT: f32 = 252.0;
+const HERO_MIN_HEIGHT: f32 = 320.0;
+const TAGS_INPUT_WIDTH: f32 = 240.0;
+const EPISODE_GAP: SpacingStep = SpacingStep::Xl;
+/// Number tile at the head of an episode card, as tall as the two text lines beside it.
+const EPISODE_TILE_WIDTH: f32 = 54.0;
+const EPISODE_TILE_HEIGHT: f32 = 48.0;
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let subject = app.active_detail_subject();
@@ -52,74 +67,30 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         .as_ref()
         .filter(|(sid, _)| *sid == subject.id)
         .map(|&(sid, ref msg)| {
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Center;
-                        l.justify_content = JustifySpec::SpaceBetween;
-                        l.flex_wrap = FlexWrap::Wrap;
-                    }),
+            callout(
+                ALERT_TRIANGLE_ICON,
+                StatusTone::Warning,
+                format!("详情拉取失败：{msg}"),
             )
-            .children((
-                callout(
-                    ALERT_TRIANGLE_ICON,
-                    StatusTone::Warning,
-                    format!("详情拉取失败：{msg}"),
-                ),
-                view::widget(primary_button("重试详情", ControlSize::Small).icon(REFRESH_ICON))
+            .trailing(
+                view::widget(secondary_button("重试详情", ControlSize::Small).icon(REFRESH_ICON))
                     .on_cx::<Activate>(move |_, _, cx| {
                     send_action(cx, DiscoverAction::RetrySubjectDetail(sid));
                 }),
-            ))
+            )
             .into_any()
         });
     let control_bar = build_detail_control_bar(app, subject);
     let main_body = build_detail_main_body(app, subject, content_width);
 
-    let mut body_children = Vec::new();
-    if let Some(banner) = error_banner {
-        body_children.push(banner);
-    }
-    body_children.extend([control_bar, main_body]);
-
-    let padded_body = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xxl)
-            .padding_step(SpacingStep::Page, SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                page_bottom_padding(l);
-            }),
-    )
-    .children(body_children)
-    .into_any();
-
-    let flow = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Lg)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((hero, padded_body));
-
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("番剧详情");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Fill);
-        l.flex_grow = Some(1.0);
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }
-
-    view::widget(scroll).children((flow,)).into_any()
+    let body = view::widget(page_body(SECTION_GAP)).with(|col| {
+        if let Some(banner) = error_banner {
+            col.add(banner);
+        }
+        col.add(section(control_bar, main_body));
+    });
+    let flow = view::widget(column(TITLE_GAP)).children((hero, body));
+    fill_scroll("番剧详情", flow)
 }
 
 fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyView {
@@ -144,16 +115,16 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
     poster.style.radius = Some(RadiusTier::Lg);
     {
         let l = Arc::make_mut(&mut poster.style.layout);
-        l.width = Some(LengthSpec::Px(168.0));
-        l.height = Some(LengthSpec::Px(252.0));
-        l.min_width = Some(LengthSpec::Px(168.0));
-        l.min_height = Some(LengthSpec::Px(252.0));
+        l.width = Some(LengthSpec::Px(POSTER_WIDTH));
+        l.height = Some(LengthSpec::Px(POSTER_HEIGHT));
+        l.min_width = Some(LengthSpec::Px(POSTER_WIDTH));
+        l.min_height = Some(LengthSpec::Px(POSTER_HEIGHT));
         l.flex_shrink = Some(0.0);
     }
     let poster_box = view::widget(
         Stack::column(0.0)
-            .width(LengthSpec::Px(168.0))
-            .height(LengthSpec::Px(252.0))
+            .width(LengthSpec::Px(POSTER_WIDTH))
+            .height(LengthSpec::Px(POSTER_HEIGHT))
             .radius(RadiusTier::Lg)
             .elevation(ElevationRole::Overlay)
             .with_layout(|l| {
@@ -244,18 +215,10 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
             .into_any(),
     );
 
-    let meta_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_wrap = FlexWrap::Wrap;
-    }))
-    .children(meta_items);
+    let meta_row = view::widget(wrap_row(SpacingRole::Label)).children(meta_items);
 
     // 5-state Bangumi collection selector pills
-    let collection_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_wrap = FlexWrap::Wrap;
-    }))
-    .with(|row| {
+    let collection_row = view::widget(wrap_row(SpacingRole::Cluster)).with(|row| {
         for status in CollectionStatus::all() {
             let active = subject.collection == Some(status);
             row.add(media_filter_pill(status.label_zh(), active, move |cx| {
@@ -312,7 +275,13 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
             ActionMenu::new()
                 .trigger("更多操作")
                 .trigger_kind(ButtonKind::Ghost)
-                .trigger_style(media_secondary_trigger_style()),
+                // As tall as the two buttons beside it.
+                .trigger_style({
+                    let mut style = media_secondary_trigger_style();
+                    Arc::make_mut(&mut style.layout).height =
+                        Some(LengthSpec::Px(ControlSize::Medium.height_in(UI_METRICS)));
+                    style
+                }),
         )
         .children((
             view::widget(ActionMenuItem::new("标记下集已看").leading(CHECK_ICON))
@@ -333,15 +302,12 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
             ),
         ));
 
-    let action_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_wrap = FlexWrap::Wrap;
-    }))
-    .children((play_btn, batch_btn, more_menu));
+    let action_row =
+        view::widget(wrap_row(SpacingRole::Buttons)).children((play_btn, batch_btn, more_menu));
 
     let info_col = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingRole::GroupInPane)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.flex_grow = Some(1.0);
@@ -349,20 +315,24 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
                 l.align_items = AlignSpec::Stretch;
             }),
     )
-    .with(|col| {
-        col.add(title_view);
-        if let Some(alt) = alt_title {
-            col.add(alt);
-        }
-        col.add(meta_row);
-        col.add(collection_row);
-        col.add(action_row);
-    });
+    .children((
+        view::widget(column(SpacingRole::Label)).with(|copy| {
+            copy.add(view::widget(column(SpacingRole::Copy)).with(|names| {
+                names.add(title_view);
+                if let Some(alt) = alt_title {
+                    names.add(alt);
+                }
+            }));
+            copy.add(meta_row);
+        }),
+        collection_row,
+        action_row,
+    ));
 
     let content_row = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xl)
-            .padding_step(SpacingStep::Page, SpacingStep::Lg)
+            .gap_step(SpacingStep::Page)
+            .padding_step(PAGE_INSET, SpacingStep::Xl)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
@@ -372,22 +342,17 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
     )
     .children((poster_box, info_col));
 
-    let hero_fg = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.position = PositionSpec::Relative;
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
+    let hero_fg = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
+        l.position = PositionSpec::Relative;
+        l.align_items = AlignSpec::Stretch;
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }))
     .children((titlebar_clearance(), content_row));
 
     let _ = app;
     view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
         l.position = PositionSpec::Relative;
-        l.min_height = Some(LengthSpec::Px(320.0));
+        l.min_height = Some(LengthSpec::Px(HERO_MIN_HEIGHT));
         l.overflow_x = OverflowSpec::Hidden;
         l.overflow_y = OverflowSpec::Hidden;
         l.min_width = Some(LengthSpec::Px(0.0));
@@ -410,20 +375,8 @@ fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
     let comment_sig = signal(subject.user_comment.clone().unwrap_or_default());
     let tags_sig = signal(subject.user_tags.join(" "));
 
-    let mut card = surface_card(SpacingStep::Sm);
-    card.style = card.style.padding_step(SpacingStep::Lg, SpacingStep::Md);
-
-    let rate_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .with(|row| {
-        row.add(view::widget(muted_text("我的评分：")));
+    let rate_row = view::widget(wrap_row(SpacingRole::Cluster)).with(|row| {
+        row.add(group_title("我的评分"));
         for score in 1..=10_u8 {
             let selected = subject.user_rate == Some(score);
             row.add(filter_pill(format!("{score}"), selected, move |cx| {
@@ -462,18 +415,9 @@ fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
     let mut tags_input = TextInput::new("")
         .placeholder("个人标签（空格或逗号分隔）")
         .size(ControlSize::Small);
-    Arc::make_mut(&mut tags_input.style.layout).width = Some(LengthSpec::Px(240.0));
+    Arc::make_mut(&mut tags_input.style.layout).width = Some(LengthSpec::Px(TAGS_INPUT_WIDTH));
 
-    let editor_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .children((
+    let editor_row = view::widget(wrap_row(SpacingRole::Buttons)).children((
         view::widget(comment_input).model(comment_sig),
         view::widget(tags_input).model(tags_sig),
         view::widget(secondary_button("保存评价", ControlSize::Small).icon(CHECK_ICON))
@@ -490,7 +434,7 @@ fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
             }),
     ));
 
-    view::widget(card)
+    view::widget(surface_card(TITLE_GAP.step()))
         .children((
             view::widget(styled_text(
                 "我的评分与短评",
@@ -514,28 +458,17 @@ fn parse_user_tags(raw: &str) -> Vec<String> {
 }
 
 fn build_synopsis_card(subject: &BangumiSubject) -> view::AnyView {
-    let mut card = surface_card(SpacingStep::Sm);
-    card.style = card.style.padding_step(SpacingStep::Lg, SpacingStep::Md);
-
     let tags_row = (!subject.tags.is_empty()).then(|| {
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Xs)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.flex_wrap = FlexWrap::Wrap;
-                }),
-        )
-        .with(|row| {
-            for tag in subject.tags.iter().take(10) {
-                let tag_clone = tag.clone();
-                row.add(filter_pill(tag.clone(), false, move |cx| {
-                    send_action(cx, DiscoverAction::BrowseDiscoverGenre(tag_clone.clone()));
-                }));
-            }
-        })
-        .into_any()
+        view::widget(wrap_row(SpacingRole::Cluster))
+            .with(|row| {
+                for tag in subject.tags.iter().take(10) {
+                    let tag_clone = tag.clone();
+                    row.add(filter_pill(tag.clone(), false, move |cx| {
+                        send_action(cx, DiscoverAction::BrowseDiscoverGenre(tag_clone.clone()));
+                    }));
+                }
+            })
+            .into_any()
     });
 
     let synopsis_txt = if subject.summary.trim().is_empty() {
@@ -544,7 +477,7 @@ fn build_synopsis_card(subject: &BangumiSubject) -> view::AnyView {
         subject.summary.trim()
     };
 
-    view::widget(card)
+    view::widget(surface_card(TITLE_GAP.step()))
         .with(|c| {
             c.add(view::widget(styled_text(
                 "作品简介",
@@ -553,10 +486,10 @@ fn build_synopsis_card(subject: &BangumiSubject) -> view::AnyView {
                 None,
                 Some(1),
             )));
+            c.add(view::widget(body_text(synopsis_txt)));
             if let Some(tags) = tags_row {
                 c.add(tags);
             }
-            c.add(view::widget(body_text(synopsis_txt)));
         })
         .into_any()
 }
@@ -640,23 +573,10 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
         ])
     });
 
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .with(|row| {
-        row.add(side_tabs);
-        if let Some(m) = mode_switcher {
-            row.add(m);
-        }
-    })
-    .into_any()
+    match mode_switcher {
+        Some(modes) => split_row(side_tabs, modes),
+        None => side_tabs,
+    }
 }
 
 fn build_detail_main_body(
@@ -668,31 +588,19 @@ fn build_detail_main_body(
     match app.watch.side_tab {
         WatchSideTab::Episodes => {
             if subject.episodes.is_empty() {
-                let mut card = surface_card(SpacingStep::Sm);
-                card.style = card.style.padding_step(SpacingStep::Lg, SpacingStep::Lg);
-                return view::widget(card)
-                    .children((empty_state("正在加载剧集列表")
-                        .message("正在从 Bangumi 获取本作品真实分集信息…")
-                        .icon(PLAYLIST_ICON)
-                        .into_any(),))
+                return empty_state("正在加载剧集列表")
+                    .message("正在从 Bangumi 获取本作品真实分集信息…")
+                    .icon(PLAYLIST_ICON)
                     .into_any();
             }
             match app.watch.detail_episode_mode {
                 DetailEpisodeMode::Cards => build_episode_cards_grid(app, subject, content_width),
-                DetailEpisodeMode::List => {
-                    let mut card = surface_card(SpacingStep::Sm);
-                    card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Md);
-                    view::widget(card)
-                        .children((build_episodes_list_view(app, subject_id),))
-                        .into_any()
-                }
-                DetailEpisodeMode::Grid => {
-                    let mut card = surface_card(SpacingStep::Sm);
-                    card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Md);
-                    view::widget(card)
-                        .children((build_episodes_grid_view(app, subject_id),))
-                        .into_any()
-                }
+                DetailEpisodeMode::List => view::widget(list_card())
+                    .children((build_episodes_list_view(app, subject_id),))
+                    .into_any(),
+                DetailEpisodeMode::Grid => view::widget(surface_card(None))
+                    .children((build_episodes_grid_view(app, subject_id),))
+                    .into_any(),
             }
         }
         WatchSideTab::Sources => {
@@ -709,26 +617,16 @@ fn build_detail_main_body(
                 } else {
                     (subject_id.saturating_mul(100).saturating_add(1), 1.0)
                 };
-            let mut card = surface_card(SpacingStep::Sm);
-            card.style = card.style.padding_step(SpacingStep::Lg, SpacingStep::Md);
-            view::widget(card)
+            view::widget(surface_card(None))
                 .children((build_sources_tab(app, subject_id, ep_id, ep_num),))
                 .into_any()
         }
-        WatchSideTab::Info => view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Lg)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Stretch;
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                }),
-        )
-        .children((
-            build_synopsis_card(subject),
-            build_user_review_card(subject),
-        ))
-        .into_any(),
+        WatchSideTab::Info => view::widget(column(GRID_GAP))
+            .children((
+                build_synopsis_card(subject),
+                build_user_review_card(subject),
+            ))
+            .into_any(),
     }
 }
 
@@ -750,7 +648,7 @@ fn build_episode_cards_grid(
         let missing = cols.saturating_sub(chunk.len());
         let row = view::widget(
             Stack::row(0.0)
-                .gap_step(SpacingStep::Md)
+                .gap_step(EPISODE_GAP)
                 .width(LengthSpec::Fill)
                 .with_layout(|l| {
                     l.align_items = AlignSpec::Stretch;
@@ -770,35 +668,20 @@ fn build_episode_cards_grid(
         rows.push(row.into_any());
     }
 
-    if total > shown {
-        let load_more_row =
-            view::widget(Stack::row(0.0).width(LengthSpec::Fill).with_layout(|l| {
-                l.padding_top = Some(LengthSpec::Px(8.0));
-                l.padding_bottom = Some(LengthSpec::Px(8.0));
-                l.justify_content = JustifySpec::Center;
-                l.align_items = AlignSpec::Center;
-            }))
-            .children((view::widget(secondary_button(
-                format!("展开更多剧集（已显示 {shown} / {total} 话）"),
-                ControlSize::Small,
-            ))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, TrackingAction::LoadMoreDetailEpisodes);
-            }),));
-        rows.push(load_more_row.into_any());
+    let grid = view::widget(column(EPISODE_GAP)).children(rows).into_any();
+    if total <= shown {
+        return grid;
     }
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
+    with_load_more(
+        grid,
+        view::widget(secondary_button(
+            format!("展开更多剧集（已显示 {shown} / {total} 话）"),
+            ControlSize::Small,
+        ))
+        .on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, TrackingAction::LoadMoreDetailEpisodes);
+        }),
     )
-    .children(rows)
-    .into_any()
 }
 
 fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::AnyView {
@@ -834,7 +717,9 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         let l = Arc::make_mut(&mut num_txt.style.layout);
         l.white_space = WhiteSpaceSpec::Nowrap;
         l.pointer_events = Some(PointerEventsSpec::None);
+        l.width = Some(LengthSpec::Fill);
     }
+    num_txt.style.text_horizontal_alignment = TextHorizontalAlignment::Center;
 
     let mut tile_style = nana_ui::runtime::NodeStyle::default();
     if active {
@@ -868,8 +753,8 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     let left_tile = view::widget(
         Stack::column(0.0)
             .style(tile_style)
-            .width(LengthSpec::Px(54.0))
-            .height(LengthSpec::Px(48.0))
+            .width(LengthSpec::Px(EPISODE_TILE_WIDTH))
+            .height(LengthSpec::Px(EPISODE_TILE_HEIGHT))
             .radius(RadiusTier::Md)
             .with_layout(|l| {
                 if !active {
@@ -1026,7 +911,7 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
 
     let right_col = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(SpacingRole::Copy)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.flex_grow = Some(1.0);
@@ -1051,8 +936,8 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         },
     );
 
-    let mut card = surface_card(SpacingStep::Sm);
-    card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Sm);
+    let mut card = surface_card(SpacingStep::Xl);
+    card.style = card.style.padding_step(SpacingStep::Lg, SpacingStep::Lg);
     if active {
         card.style.border = Some(SemanticColorRole::Accent);
     }

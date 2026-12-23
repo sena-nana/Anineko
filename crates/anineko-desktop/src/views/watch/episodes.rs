@@ -10,10 +10,10 @@ use anineko_core::{EpisodeInfo, EpisodeStatus};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FlexWrap, IconButton, JustifySpec, LengthSpec,
-    ListItem, PointerEventsSpec, SemanticColorRole, Stack, WhiteSpaceSpec,
+    Activate, Button, ControlSize, IconButton, LengthSpec, ListItem, PointerEventsSpec,
+    SemanticColorRole, WhiteSpaceSpec,
 };
-use nana_ui::theme::{SemanticColorMix, SpacingStep};
+use nana_ui::theme::{SemanticColorMix, SpacingRole, SpacingStep};
 
 use crate::capsule::{CapsuleTabItem, capsule_tab_bar};
 use crate::design::{
@@ -22,7 +22,15 @@ use crate::design::{
     legend_dot_item, muted_text,
 };
 
+use crate::layout::{LIST_GAP, TITLE_GAP, cluster, column, split_row, wrap_row};
 use crate::views::send_action;
+
+const STATUS_ICON_SIZE: f32 = 22.0;
+/// Icon tools inside a 28px row.
+const ROW_ICON_SIZE: f32 = 26.0;
+/// Eight chips fill one line of the 480px panel.
+const CHIP_WIDTH: f32 = 51.0;
+const CHIP_HEIGHT: f32 = 28.0;
 
 pub(super) fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     let subject = app.active_watch_subject();
@@ -38,20 +46,10 @@ pub(super) fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     let mut summary = muted_text(format!("共 {total_count} 话 · 已看 {watched_count}"));
     Arc::make_mut(&mut summary.style.layout).white_space = WhiteSpaceSpec::Nowrap;
 
-    let header_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((
+    let header_row = split_row(
         view::widget(summary),
         episode_mode_switcher(app.watch.episode_display_mode),
-    ));
+    );
 
     // Strictly mutually exclusive: NEVER show grid and list simultaneously.
     let mode_body: view::AnyView = if subject.episodes.is_empty() {
@@ -66,14 +64,9 @@ pub(super) fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
         }
     };
 
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .children((header_row, mode_body))
-    .into_any()
+    view::widget(column(TITLE_GAP))
+        .children((header_row, mode_body))
+        .into_any()
 }
 
 /// Compact top-right Nana segmented switcher toggling between single-line `列表` and 5-state `格子`.
@@ -109,16 +102,7 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
     let pb = &app.playback;
     let subject = app.active_watch_subject();
 
-    let legend = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .children((
+    let legend = view::widget(wrap_row(SpacingStep::Xl)).children((
         legend_dot_item(SemanticColorRole::Success, "已看"),
         legend_dot_item(SemanticColorRole::Accent, "已缓存"),
         legend_dot_item(SemanticColorRole::Warning, "下载中"),
@@ -126,16 +110,7 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
         legend_dot_item(SemanticColorRole::Faint, "未播"),
     ));
 
-    let point_grid = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
-    )
-    .with(|grid| {
+    let point_grid = view::widget(wrap_row(SpacingRole::Cluster)).with(|grid| {
         for ep in &subject.episodes {
             grid.add(episode_grid_chip(
                 subject_id,
@@ -146,14 +121,9 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
         }
     });
 
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .children((legend, point_grid))
-    .into_any()
+    view::widget(column(TITLE_GAP))
+        .children((legend, point_grid))
+        .into_any()
 }
 
 /// List mode (`EpisodeDisplayMode::List`): NanaUI [`ListItem`] episode rows with semantic
@@ -162,20 +132,15 @@ pub(crate) fn build_episodes_list_view(app: &AninekoApp, subject_id: u64) -> vie
     let pb = &app.playback;
     let subject = app.active_watch_subject();
 
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .with(|col| {
-        for ep in &subject.episodes {
-            let active = subject_id == pb.subject_id
-                && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05);
-            col.add(episode_single_line_row(subject_id, ep, active));
-        }
-    })
-    .into_any()
+    view::widget(column(LIST_GAP))
+        .with(|col| {
+            for ep in &subject.episodes {
+                let active = subject_id == pb.subject_id
+                    && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05);
+                col.add(episode_single_line_row(subject_id, ep, active));
+            }
+        })
+        .into_any()
 }
 
 pub(super) fn episode_single_line_row(
@@ -221,10 +186,10 @@ pub(super) fn episode_single_line_row(
     status_indicator.style.interaction.pressed.background = None;
     {
         let l = Arc::make_mut(&mut status_indicator.style.layout);
-        l.width = Some(LengthSpec::Px(22.0));
-        l.min_width = Some(LengthSpec::Px(22.0));
-        l.height = Some(LengthSpec::Px(22.0));
-        l.min_height = Some(LengthSpec::Px(22.0));
+        l.width = Some(LengthSpec::Px(STATUS_ICON_SIZE));
+        l.min_width = Some(LengthSpec::Px(STATUS_ICON_SIZE));
+        l.height = Some(LengthSpec::Px(STATUS_ICON_SIZE));
+        l.min_height = Some(LengthSpec::Px(STATUS_ICON_SIZE));
         l.flex_shrink = Some(0.0);
         l.pointer_events = Some(PointerEventsSpec::None);
     }
@@ -305,11 +270,7 @@ pub(super) fn episode_single_line_row(
     });
 
     let trailing_actions =
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xxs).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
-        .children((checkin_btn, cache_btn));
+        view::widget(cluster(SpacingRole::IconTools)).children((checkin_btn, cache_btn));
 
     let item = ListItem::new(label_str)
         .selected(active)
@@ -353,10 +314,10 @@ pub(super) fn compact_episode_icon_btn(
     btn.style.interaction.disabled.foreground = Some(SemanticColorRole::Faint);
     {
         let l = Arc::make_mut(&mut btn.style.layout);
-        l.width = Some(LengthSpec::Px(26.0));
-        l.min_width = Some(LengthSpec::Px(26.0));
-        l.height = Some(LengthSpec::Px(26.0));
-        l.min_height = Some(LengthSpec::Px(26.0));
+        l.width = Some(LengthSpec::Px(ROW_ICON_SIZE));
+        l.min_width = Some(LengthSpec::Px(ROW_ICON_SIZE));
+        l.height = Some(LengthSpec::Px(ROW_ICON_SIZE));
+        l.min_height = Some(LengthSpec::Px(ROW_ICON_SIZE));
         l.flex_shrink = Some(0.0);
     }
     btn
@@ -379,9 +340,9 @@ pub(super) fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool)
     }
     {
         let layout = Arc::make_mut(&mut btn.style.layout);
-        layout.width = Some(LengthSpec::Px(51.0));
-        layout.height = Some(LengthSpec::Px(28.0));
-        layout.min_height = Some(LengthSpec::Px(28.0));
+        layout.width = Some(LengthSpec::Px(CHIP_WIDTH));
+        layout.height = Some(LengthSpec::Px(CHIP_HEIGHT));
+        layout.min_height = Some(LengthSpec::Px(CHIP_HEIGHT));
         layout.flex_shrink = Some(0.0);
         layout.white_space = WhiteSpaceSpec::Nowrap;
         if !active {

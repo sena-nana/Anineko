@@ -13,13 +13,14 @@ use nana_ui::runtime::view::{
     self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, IconButton, LengthSpec, SelectChanged, SelectOption, Stack,
-    TextChanged, TextInput, TextSubmitted, ToggleChanged,
+    Activate, ControlSize, IconButton, LengthSpec, SelectChanged, SelectOption, Stack, TextChanged,
+    TextInput, TextSubmitted, ToggleChanged,
 };
-use nana_ui::theme::SpacingStep;
+use nana_ui::theme::{SpacingRole, space};
 
 use crate::capsule::{CapsuleTabItem, capsule_tab_bar};
 use crate::design::{TRASH_ICON, secondary_button};
+use crate::layout::{cluster, split_row};
 use crate::views::{PickPurpose, UiMsg, send_action};
 
 /// Preset caps in KiB/s (`0` = uncapped).
@@ -32,15 +33,18 @@ const RULE_KINDS: [(DanmakuFilterKind, &str, &str); 3] = [
 ];
 const UPLOAD_CAPS: [u32; 7] = [0, 128, 256, 512, 1024, 2048, 4096];
 
+/// Width of every text field and picker in the settings' right column.
+pub(super) const CONTROL_WIDTH: f32 = 240.0;
+/// Two pickers side by side fill one [`CONTROL_WIDTH`].
+const HALF_CONTROL_WIDTH: f32 = (CONTROL_WIDTH - space::role(SpacingRole::Buttons)) / 2.0;
+
 fn control_row() -> view::El<Stack> {
-    view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
+    view::widget(cluster(SpacingRole::Buttons))
 }
 
 fn number_select(
     label: &'static str,
+    width: f32,
     current: u32,
     options: impl IntoIterator<Item = u32>,
     format: impl Fn(u32) -> String,
@@ -54,7 +58,6 @@ fn number_select(
     }
     let picker = select()
         .label(label)
-        .fit_options(true)
         .options(
             values
                 .into_iter()
@@ -68,7 +71,7 @@ fn number_select(
             }
         });
     view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(132.0));
+        l.width = Some(LengthSpec::Px(width));
         l.flex_shrink = Some(0.0);
     }))
     .children((picker,))
@@ -99,6 +102,7 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
     let mut rows = vec![group_row_on_line(
         settings_row("限速方式")
             .hint(Some(Arc::from("限速只影响下载任务，不影响在线播放")))
+            .stacked(true)
             .control(modes),
     )];
 
@@ -127,6 +131,7 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
                 .control(control_row().children((
                     number_select(
                         "限速开始时间",
+                        HALF_CONTROL_WIDTH,
                         u32::from(start),
                         0..24,
                         hour,
@@ -139,6 +144,7 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
                     ),
                     number_select(
                         "限速结束时间",
+                        HALF_CONTROL_WIDTH,
                         u32::from(end),
                         0..24,
                         hour,
@@ -156,6 +162,7 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
         rows.push(group_row_on_line(settings_row("下载上限").control(
             number_select(
                 "下载上限",
+                CONTROL_WIDTH,
                 down,
                 DOWNLOAD_CAPS,
                 format_speed_cap,
@@ -170,6 +177,7 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
         rows.push(group_row_on_line(settings_row("上传上限").control(
             number_select(
                 "上传上限",
+                CONTROL_WIDTH,
                 up,
                 UPLOAD_CAPS,
                 format_speed_cap,
@@ -206,8 +214,7 @@ pub(super) fn danmaku_rules_group(app: &AninekoApp) -> view::AnyView {
         .find(|(value, ..)| value == kind)
         .map_or("", |(.., placeholder)| placeholder);
     let input = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(200.0));
-        l.flex_shrink = Some(0.0);
+        l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
     }))
     .children((view::widget(
         TextInput::new("")
@@ -230,7 +237,8 @@ pub(super) fn danmaku_rules_group(app: &AninekoApp) -> view::AnyView {
     let mut rows = vec![group_row_on_line(
         settings_row("新增规则")
             .hint(Some(Arc::from(hint)))
-            .control(control_row().children((kinds, input, add))),
+            .stacked(true)
+            .control(split_row(kinds, control_row().children((input, add)))),
     )];
     for rule in &app.settings.danmaku.filter_rules {
         let label = RULE_KINDS
@@ -272,6 +280,7 @@ pub(super) fn danmaku_rules_group(app: &AninekoApp) -> view::AnyView {
 pub(super) fn concurrency_group(app: &AninekoApp) -> view::AnyView {
     let picker = number_select(
         "同时下载任务数",
+        CONTROL_WIDTH,
         app.settings.download.max_active_downloads,
         [0, 1, 2, 3, 4, 6, 8],
         |count| match count {
@@ -364,7 +373,7 @@ pub(super) fn danmaku_provider_group(app: &AninekoApp) -> view::AnyView {
     let field =
         |value: String, placeholder: &str, secure: bool, action: fn(String) -> AppAction| {
             view::widget(Stack::row(0.0).with_layout(|l| {
-                l.width = Some(LengthSpec::Px(260.0));
+                l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
                 l.flex_shrink = Some(0.0);
             }))
             .children((view::widget(

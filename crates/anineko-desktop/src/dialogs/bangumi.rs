@@ -3,18 +3,21 @@ use crate::capsule::{
 };
 use crate::design::{
     ALERT_CIRCLE_ICON, INFO_CIRCLE_ICON, LINK_ICON, REFRESH_ICON, body_text, muted_text,
-    primary_button, quiet_badge, secondary_button, styled_text,
+    primary_button, prose_text, quiet_badge, secondary_button, styled_text,
 };
 use crate::dialogs::forms::BangumiForm;
+use crate::layout::{
+    buttons, cluster, column, dialog_body, dialog_footer, field, info_block, soft_block, wrap_row,
+};
 use crate::views::{UiMsg, send_action};
 use anineko_app::{AccountAction, AninekoApp, BangumiAuthMethod, TrackingAction};
 use anineko_core::CollectionStatus;
-use nana_ui::runtime::view::{self, IntoView, callout, footer_bar, text_input};
+use nana_ui::runtime::view::{self, IntoView, callout, text_input};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, RadiusTier, SemanticColorRole,
-    Stack, StatusTone, TextChanged, TextInput, TextSubmitted,
+    Activate, ControlSize, SemanticColorRole, Stack, StatusTone, TextChanged, TextInput,
+    TextSubmitted,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, TextWeight, TypeRole};
 
 pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> view::AnyView {
     if app.settings.bangumi.connected {
@@ -38,26 +41,22 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             .user_id
             .map(|uid| accent_pill_badge(format!("UID {uid}"), false));
 
-        let identity_row =
-            view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-            }))
-            .with(|row| {
-                row.add(status_dot(SemanticColorRole::Success));
-                row.add(view::widget(styled_text(
-                    nickname,
-                    TypeRole::Section,
-                    TextWeight::Bold,
-                    None,
-                    Some(1),
-                )));
-                if !username_str.is_empty() {
-                    row.add(view::widget(muted_text(username_str)));
-                }
-                if let Some(badge) = uid_badge {
-                    row.add(badge);
-                }
-            });
+        let identity_row = view::widget(cluster(SpacingRole::Label)).with(|row| {
+            row.add(status_dot(SemanticColorRole::Success));
+            row.add(view::widget(styled_text(
+                nickname,
+                TypeRole::Section,
+                TextWeight::Bold,
+                None,
+                Some(1),
+            )));
+            if !username_str.is_empty() {
+                row.add(view::widget(muted_text(username_str)));
+            }
+            if let Some(badge) = uid_badge {
+                row.add(badge);
+            }
+        });
 
         let total_synced = app.total_bangumi_collection_count();
         let sync_time_str = if app.account.sync_busy {
@@ -69,15 +68,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             )
         };
 
-        let counts_row = view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingStep::Xs)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                }),
-        )
-        .with(|row| {
+        let counts_row = view::widget(wrap_row(SpacingRole::Cluster)).with(|row| {
             for st in CollectionStatus::all() {
                 let cnt = app.subjects_in_collection(st).len();
                 row.add(quiet_badge(
@@ -92,58 +83,22 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             }
         });
 
-        let account_card = view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Md)
-                .padding_step(SpacingStep::Lg, SpacingStep::Lg)
-                .width(LengthSpec::Fill)
-                .surface(SemanticColorRole::Subtle)
-                .radius(RadiusTier::Md)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Stretch;
-                }),
-        )
-        .children((
+        let account_card = view::widget(soft_block(SpacingRole::GroupInCard)).children((
             identity_row,
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .with_layout(|l| l.align_items = AlignSpec::Center),
-            )
-            .children((emerald_pill_badge("凭据已加密保存于 Windows 凭据管理器"),)),
-            counts_row,
-            view::widget(muted_text(sync_time_str)),
+            view::widget(column(SpacingRole::Label))
+                .children((counts_row, view::widget(muted_text(sync_time_str)))),
+            view::widget(cluster(SpacingRole::Label))
+                .children((emerald_pill_badge("凭据已加密保存于 Windows 凭据管理器"),)),
         ));
 
-        return view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Lg)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| l.align_items = AlignSpec::Stretch),
-        )
-        .children((account_card,))
-        .into_any();
+        return view::widget(dialog_body())
+            .children((account_card,))
+            .into_any();
     }
 
     if app.account.session_checking {
-        let checking_card = view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Sm)
-                .padding_step(SpacingStep::Lg, SpacingStep::Lg)
-                .width(LengthSpec::Fill)
-                .surface(SemanticColorRole::Subtle)
-                .radius(RadiusTier::Md)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Stretch;
-                }),
-        )
-        .children((
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .with_layout(|l| l.align_items = AlignSpec::Center),
-            )
-            .children((
+        let checking_card = view::widget(soft_block(SpacingRole::Label)).children((
+            view::widget(cluster(SpacingRole::Label)).children((
                 status_dot(SemanticColorRole::Accent),
                 view::widget(styled_text(
                     "正在验证 Bangumi 账号凭据…",
@@ -158,14 +113,9 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             )),
         ));
 
-        return view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Lg)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| l.align_items = AlignSpec::Stretch),
-        )
-        .children((checking_card,))
-        .into_any();
+        return view::widget(dialog_body())
+            .children((checking_card,))
+            .into_any();
     }
 
     // Disconnected state: capsule tab bar (AccessToken vs OAuth2)
@@ -202,33 +152,16 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
 
     match app.account.auth_method {
         BangumiAuthMethod::AccessToken => {
-            let guide_box = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .padding_step(SpacingStep::Lg, SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .surface(SemanticColorRole::Subtle)
-                    .radius(RadiusTier::Md)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Stretch;
-                    }),
-            )
-            .children((
-                view::widget(body_text(
-                    "1. 点击下方按钮在浏览器打开 Bangumi 令牌页，创建个人访问令牌。",
+            let guide_box = view::widget(soft_block(SpacingRole::GroupInCard)).children((
+                view::widget(column(SpacingRole::Cluster)).children((
+                    view::widget(body_text(
+                        "1. 点击下方按钮在浏览器打开 Bangumi 令牌页，创建个人访问令牌。",
+                    )),
+                    view::widget(body_text(
+                        "2. 将生成的令牌粘贴到下方，校验通过后仅加密保存于 Windows 凭据管理器。",
+                    )),
                 )),
-                view::widget(body_text(
-                    "2. 将生成的令牌粘贴到下方，校验通过后仅加密保存于 Windows 凭据管理器。",
-                )),
-                view::widget(
-                    Stack::row(0.0)
-                        .gap_step(SpacingRole::Buttons)
-                        .with_layout(|l| {
-                            l.padding_top = Some(LengthSpec::Px(4.0));
-                            l.align_items = AlignSpec::Center;
-                        }),
-                )
-                .children((view::widget(
+                view::widget(buttons()).children((view::widget(
                     secondary_button("打开 Bangumi 令牌页面", ControlSize::Small).icon(LINK_ICON),
                 )
                 .on_cx::<Activate>(|_, _, cx| {
@@ -254,52 +187,31 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
                     send_action(cx, AccountAction::SubmitBangumiTokenLogin);
                 });
 
-            view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Lg)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .with(|col| {
-                col.add(method_tabs);
-                col.add(guide_box);
-                col.add(view::widget(muted_text(
-                    "个人访问令牌 (Personal Access Token)：",
-                )));
-                col.add(token_input);
-                if let Some(banner) = error_banner {
-                    col.add(banner);
-                }
-            })
-            .into_any()
+            view::widget(dialog_body())
+                .with(|col| {
+                    col.add(method_tabs);
+                    col.add(guide_box);
+                    col.add(field("个人访问令牌 (Personal Access Token)", token_input));
+                    if let Some(banner) = error_banner {
+                        col.add(banner);
+                    }
+                })
+                .into_any()
         }
         BangumiAuthMethod::OAuth2 => {
             let note_box = view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .padding_step(SpacingStep::Lg, SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .surface(SemanticColorRole::Subtle)
-                    .radius(RadiusTier::Md)
-                    .with_layout(|l| {
-                        l.align_items = AlignSpec::Stretch;
-                    }),
+                soft_block(SpacingRole::GroupInCard),
             )
             .children((
+                view::widget(column(SpacingRole::Cluster)).children((
                 view::widget(body_text(
                     "使用本地环回回调 (http://127.0.0.1:<端口>/oauth/callback) 在系统浏览器中完成 Bangumi OAuth2 授权。",
                 )),
-                view::widget(muted_text(
+                view::widget(prose_text(
                     "App Secret 仅用于本次令牌交换，关闭窗口即刻从内存清除，绝不写入 settings.json。",
                 )),
-                view::widget(
-                    Stack::row(0.0)
-                        .gap_step(SpacingRole::Buttons)
-                        .with_layout(|l| {
-                            l.padding_top = Some(LengthSpec::Px(4.0));
-                            l.align_items = AlignSpec::Center;
-                        }),
-                )
+                )),
+                view::widget(buttons())
                 .children((view::widget(
                     secondary_button("打开 Bangumi 开发者平台", ControlSize::Small).icon(LINK_ICON),
                 )
@@ -347,34 +259,27 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
                 .into_any()
             });
 
-            view::widget(
-                Stack::column(0.0)
-                    .gap_step(SpacingStep::Md)
-                    .width(LengthSpec::Fill)
-                    .with_layout(|l| l.align_items = AlignSpec::Stretch),
-            )
-            .with(|col| {
-                col.add(method_tabs);
-                col.add(note_box);
-                col.add(view::widget(muted_text("App ID：")));
-                col.add(id_input);
-                col.add(view::widget(muted_text("App Secret：")));
-                col.add(secret_input);
-                if let Some(wait) = waiting_banner {
-                    col.add(wait);
-                }
-                if let Some(banner) = error_banner {
-                    col.add(banner);
-                }
-            })
-            .into_any()
+            view::widget(dialog_body())
+                .with(|col| {
+                    col.add(method_tabs);
+                    col.add(note_box);
+                    col.add(field("App ID", id_input));
+                    col.add(field("App Secret", secret_input));
+                    if let Some(wait) = waiting_banner {
+                        col.add(wait);
+                    }
+                    if let Some(banner) = error_banner {
+                        col.add(banner);
+                    }
+                })
+                .into_any()
         }
     }
 }
 
 pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
     if app.settings.bangumi.connected {
-        let mut logout_btn = secondary_button("退出登录", ControlSize::Small);
+        let mut logout_btn = secondary_button("退出登录", ControlSize::Medium);
         logout_btn.style.foreground = Some(SemanticColorRole::Danger);
 
         let sync_label = if app.account.sync_busy {
@@ -383,167 +288,107 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             "立即同步追番"
         };
 
-        return view::widget(footer_bar().with_layout(|l| {
-            l.justify_content = JustifySpec::SpaceBetween;
-            l.align_items = AlignSpec::Center;
-        }))
-        .children((
-            view::widget(logout_btn).on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, AccountAction::DisconnectBangumi);
-            }),
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingStep::Sm)
-                    .with_layout(|l| l.align_items = AlignSpec::Center),
-            )
-            .children((
-                view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| {
-                        send_action(cx, AccountAction::CloseBangumiAccountDialog);
-                    },
-                ),
-                view::widget(primary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
+        return dialog_footer(
+            Some(
+                view::widget(logout_btn)
                     .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AccountAction::SyncBangumiCollections);
-                }),
-            )),
-        ))
-        .into_any();
+                        send_action(cx, AccountAction::DisconnectBangumi);
+                    })
+                    .into_any(),
+            ),
+            vec![
+                close_button("关闭"),
+                view::widget(primary_button(sync_label, ControlSize::Medium).icon(REFRESH_ICON))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AccountAction::SyncBangumiCollections);
+                    })
+                    .into_any(),
+            ],
+        );
     }
 
     if app.account.session_checking {
-        return view::widget(footer_bar().with_layout(|l| {
-            l.justify_content = JustifySpec::End;
-            l.align_items = AlignSpec::Center;
-        }))
-        .children((
-            view::widget(secondary_button("关闭", ControlSize::Small)).on_cx::<Activate>(
-                |_, _, cx| {
-                    send_action(cx, AccountAction::CloseBangumiAccountDialog);
-                },
-            ),
-        ))
-        .into_any();
+        return dialog_footer(None, vec![close_button("关闭")]);
     }
 
-    match app.account.auth_method {
-        BangumiAuthMethod::AccessToken => {
-            let submit_label = if app.account.auth_busy {
-                "验证中…"
-            } else {
-                "验证并登录"
-            };
-            view::widget(footer_bar().with_layout(|l| {
-                l.justify_content = JustifySpec::End;
-                l.align_items = AlignSpec::Center;
-            }))
-            .children((
-                view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| {
-                        send_action(cx, AccountAction::CloseBangumiAccountDialog);
-                    },
-                ),
-                view::widget(primary_button(submit_label, ControlSize::Small)).on_cx::<Activate>(
-                    |_, _, cx| {
-                        send_action(cx, AccountAction::SubmitBangumiTokenLogin);
-                    },
-                ),
-            ))
+    let submit = |label, icon, action: AccountAction| {
+        let mut button = primary_button(label, ControlSize::Medium);
+        button.icon = icon;
+        view::widget(button)
+            .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
             .into_any()
-        }
-        BangumiAuthMethod::OAuth2 => {
-            if app.account.oauth_waiting {
-                view::widget(footer_bar().with_layout(|l| {
-                    l.justify_content = JustifySpec::End;
-                    l.align_items = AlignSpec::Center;
-                }))
-                .children((
-                    view::widget(secondary_button("取消授权", ControlSize::Small))
-                        .on_cx::<Activate>(|_, _, cx| {
-                            send_action(cx, AccountAction::CancelBangumiOAuthLogin);
-                        }),
-                ))
-                .into_any()
-            } else {
-                let auth_label = if app.account.auth_busy {
+    };
+    let actions = match app.account.auth_method {
+        BangumiAuthMethod::AccessToken => vec![
+            close_button("取消"),
+            submit(
+                if app.account.auth_busy {
+                    "验证中…"
+                } else {
+                    "验证并登录"
+                },
+                None,
+                AccountAction::SubmitBangumiTokenLogin,
+            ),
+        ],
+        BangumiAuthMethod::OAuth2 if app.account.oauth_waiting => vec![
+            view::widget(secondary_button("取消授权", ControlSize::Medium))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, AccountAction::CancelBangumiOAuthLogin);
+                })
+                .into_any(),
+        ],
+        BangumiAuthMethod::OAuth2 => vec![
+            close_button("取消"),
+            submit(
+                if app.account.auth_busy {
                     "授权中…"
                 } else {
                     "在浏览器中授权"
-                };
-                view::widget(footer_bar().with_layout(|l| {
-                    l.justify_content = JustifySpec::End;
-                    l.align_items = AlignSpec::Center;
-                }))
-                .children((
-                    view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(
-                        |_, _, cx| {
-                            send_action(cx, AccountAction::CloseBangumiAccountDialog);
-                        },
-                    ),
-                    view::widget(primary_button(auth_label, ControlSize::Small).icon(LINK_ICON))
-                        .on_cx::<Activate>(|_, _, cx| {
-                        send_action(cx, AccountAction::StartBangumiOAuthLogin);
-                    }),
-                ))
-                .into_any()
-            }
-        }
-    }
+                },
+                Some(LINK_ICON),
+                AccountAction::StartBangumiOAuthLogin,
+            ),
+        ],
+    };
+    dialog_footer(None, actions)
+}
+
+fn close_button(label: &'static str) -> view::AnyView {
+    view::widget(secondary_button(label, ControlSize::Medium))
+        .on_cx::<Activate>(|_, _, cx| {
+            send_action(cx, AccountAction::CloseBangumiAccountDialog);
+        })
+        .into_any()
 }
 
 pub(crate) fn build_merge_dialog_body(app: &AninekoApp) -> view::AnyView {
     let Some(summary) = &app.account.pending_local_merge else {
         return view::widget(Stack::column(0.0)).into_any();
     };
-    let info_card = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Md, SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .surface(SemanticColorRole::Subtle)
-            .radius(RadiusTier::Md)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
+    info_block(
+        format!(
+            "检测到未同步的本地追番记录：{} 部收藏与 {} 话已看进度。",
+            summary.collection_count, summary.watched_episode_count
+        ),
+        "合并后将把本地收藏状态与已看集数同步至当前 Bangumi 账号，不会覆盖已有云端进度。",
     )
-    .children((
-        view::widget(styled_text(
-            format!(
-                "检测到未同步的本地追番记录：{} 部收藏与 {} 话已看进度。",
-                summary.collection_count, summary.watched_episode_count
-            ),
-            TypeRole::Body,
-            TextWeight::Semibold,
-            None,
-            Some(2),
-        )),
-        view::widget(muted_text(
-            "合并后将把本地收藏状态与已看集数同步至当前 Bangumi 账号，不会覆盖已有云端进度。",
-        )),
-    ));
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .children((info_card,))
-    .into_any()
 }
 
 pub(crate) fn build_merge_dialog_footer() -> view::AnyView {
-    view::widget(footer_bar().with_layout(|l| {
-        l.justify_content = JustifySpec::End;
-        l.align_items = AlignSpec::Center;
-    }))
-    .children((
-        view::widget(secondary_button("暂不", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
-            send_action(cx, TrackingAction::DismissLocalBangumiMerge);
-        }),
-        view::widget(primary_button("立即合并", ControlSize::Small)).on_cx::<Activate>(
-            |_, _, cx| {
-                send_action(cx, TrackingAction::ConfirmMergeLocalToBangumi);
-            },
-        ),
-    ))
-    .into_any()
+    dialog_footer(
+        None,
+        vec![
+            view::widget(secondary_button("暂不", ControlSize::Medium))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, TrackingAction::DismissLocalBangumiMerge);
+                })
+                .into_any(),
+            view::widget(primary_button("立即合并", ControlSize::Medium))
+                .on_cx::<Activate>(|_, _, cx| {
+                    send_action(cx, TrackingAction::ConfirmMergeLocalToBangumi);
+                })
+                .into_any(),
+        ],
+    )
 }

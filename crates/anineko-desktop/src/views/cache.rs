@@ -20,10 +20,10 @@ use nana_ui::runtime::chart::{Animation, Axis, ChartColor, ChartOption, Legend, 
 use nana_ui::runtime::view::{self, IntoView, callout, empty_state, progress, signal, switch};
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Chart, ControlSize, DisplaySpec, Divider,
-    FlexDirection, FlexWrap, GpuTextureView, IconButton, JustifySpec, LengthSpec, NodeStyle,
-    OverflowSpec, PointerEventsSpec, PopoverPlacement, PositionSpec, PropertyGrid, PropertyRow,
-    PropertySection, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusBar,
-    StatusTone, Table, TableCell, TableRow, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
+    FlexDirection, GpuTextureView, IconButton, JustifySpec, LengthSpec, NodeStyle, OverflowSpec,
+    PointerEventsSpec, PopoverPlacement, PositionSpec, PropertyGrid, PropertyRow, PropertySection,
+    RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusBar, StatusTone, Table,
+    TableCell, TableRow, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     BorderWidth, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
@@ -31,23 +31,33 @@ use nana_ui::theme::{
 
 use crate::capsule::{
     CapsuleTabItem, accent_icon_glyph, accent_pill_badge, capsule_tab_bar, framed_surface_card,
-    library_hub_tabs, status_dot, subtle_row, surface_card,
+    library_hub_tabs, list_card, list_row, plain_row, status_dot,
 };
 use crate::design::{
     ALERT_CIRCLE_ICON, CHART_LINE_ICON, CHECKLIST_ICON, CLOSE_ICON, DOTS_ICON, FILES_ICON,
     FOLDER_OPEN_ICON, HAIRLINE, LINK_ICON, PAUSE_ICON, PLAY_ICON, PLUS_ICON, REFRESH_ICON,
     SETTINGS_ICON, SQUARE_CHECK_ICON, SQUARE_ICON, TRASH_ICON, USERS_ICON, body_text, ghost_button,
-    hairline_divider, legend_dot_item, meta_text, muted_text, overlay_hit_button, page_header,
-    primary_button, quiet_badge, secondary_button, styled_text,
+    legend_dot_item, meta_text, muted_text, overlay_hit_button, page_header, primary_button,
+    prose_text, quiet_badge, secondary_button, section_header, styled_text,
+};
+use crate::layout::{
+    LIST_GAP, SECTION_GAP, TITLE_GAP, buttons, cluster, column, fill_scroll, page, page_fill,
+    section, split_row,
 };
 use crate::textures::PIECE_MAP_SLOT;
-use crate::views::{UiMsg, send_action, titlebar_clearance};
+use crate::views::{UiMsg, send_action};
 
 /// Fixed compact height for the bottom inspector panel so the speed chart,
 /// BT Piece Map, and PropertyGrid sit snugly without empty void while the
 /// task table above dynamically absorbs all remaining vertical height.
 const INSPECTOR_HEIGHT: f32 = 286.0;
 const ROW_ACTIONS_WIDTH: f32 = 128.0;
+const TABLE_COLUMN_GAP: SpacingStep = SpacingStep::Xl;
+/// Text in the table, the inspector header and its body lines up on this inset.
+const CARD_INSET: SpacingStep = SpacingStep::Xxxl;
+const PROGRESS_WIDTH: f32 = 120.0;
+const SEARCH_WIDTH: f32 = 210.0;
+const SEARCH_MIN_WIDTH: f32 = 110.0;
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let is_rss = app.downloads.section == CacheViewSection::RssSubscriptions;
@@ -58,19 +68,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     } else if app.downloads.inspector_open {
         let table_pane = build_task_table(app);
         let inspector_pane = build_inspector(app);
-        view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Md)
-                .width(LengthSpec::Fill)
-                .height(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.flex_grow = Some(1.0);
-                    l.flex_shrink = Some(1.0);
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                    l.min_height = Some(LengthSpec::Px(0.0));
-                    l.align_items = AlignSpec::Stretch;
-                }),
-        )
+        view::widget(column(TITLE_GAP).height(LengthSpec::Fill).with_layout(|l| {
+            l.flex_grow = Some(1.0);
+            l.flex_shrink = Some(1.0);
+            l.min_height = Some(LengthSpec::Px(0.0));
+        }))
         .children((table_pane, inspector_pane))
         .into_any()
     } else {
@@ -79,34 +81,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 
     let status_bar = build_view_local_status_bar(app);
 
-    let root = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Page, SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.min_height = Some(LengthSpec::Px(0.0));
-            }),
-    );
-    if is_rss {
-        root.children((titlebar_clearance(), header, main_area, status_bar))
-            .into_any()
-    } else {
-        root.children((
-            titlebar_clearance(),
-            header,
-            match &app.downloads.selection {
-                Some(selection) => build_selection_bar(app, selection),
-                None => build_toolbar(app),
-            },
-            main_area,
-            status_bar,
-        ))
-        .into_any()
+    let mut header = vec![header];
+    if !is_rss {
+        header.push(match &app.downloads.selection {
+            Some(selection) => build_selection_bar(app, selection),
+            None => build_toolbar(app),
+        });
     }
+    page(header, page_fill(vec![main_area, status_bar]))
 }
 
 fn build_toolbar(app: &AninekoApp) -> view::AnyView {
@@ -124,15 +106,12 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             .collect(),
     );
 
-    let mut search_input = TextInput::new("")
+    let search_input = TextInput::new("")
         .placeholder("筛选任务名 / 字幕组…")
         .size(ControlSize::Small);
-    search_input.style.radius = Some(RadiusTier::Full);
-    search_input.style.background = Some(SemanticColorRole::Subtle);
-    search_input.style.border = Some(SemanticColorRole::BorderSoft);
     let search_box = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(180.0));
-        l.min_width = Some(LengthSpec::Px(110.0));
+        l.width = Some(LengthSpec::Px(SEARCH_WIDTH));
+        l.min_width = Some(LengthSpec::Px(SEARCH_MIN_WIDTH));
         l.flex_shrink = Some(1.0);
         l.align_items = AlignSpec::Center;
     }))
@@ -178,34 +157,20 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::ClearStreamCache)),
     ));
 
-    let cluster = || {
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
+    split_row(
+        view::widget(cluster(SpacingStep::Md).with_layout(|l| {
+            l.flex_shrink = Some(1.0);
             l.min_width = Some(LengthSpec::Px(0.0));
         }))
-    };
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.flex_wrap = FlexWrap::Wrap;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((
-        cluster().children((filters, search_box)),
-        cluster().children((
+        .children((filters, search_box)),
+        view::widget(buttons()).children((
             view::widget(primary_button("新建任务", ControlSize::Small).icon(PLUS_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
                     send_action(cx, DownloadAction::OpenNewDownloadDialog(None));
                 }),
             more,
         )),
-    ))
-    .into_any()
+    )
 }
 
 /// Replaces the toolbar while tasks are being picked for a batch operation.
@@ -223,24 +188,8 @@ fn build_selection_bar(app: &AninekoApp, selection: &BTreeSet<DownloadId>) -> vi
             .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
             .into_any()
     };
-    let cluster = || {
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-        }))
-    };
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.flex_wrap = FlexWrap::Wrap;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((
-        cluster().children((
+    split_row(
+        view::widget(cluster(SpacingStep::Md)).children((
             view::widget(body_text(format!("已选 {count} 个任务"))),
             button(
                 "全选",
@@ -249,7 +198,7 @@ fn build_selection_bar(app: &AninekoApp, selection: &BTreeSet<DownloadId>) -> vi
                 DownloadAction::ToggleAllDownloadsSelected,
             ),
         )),
-        cluster().children((
+        view::widget(buttons()).children((
             button(
                 "开始",
                 PLAY_ICON,
@@ -268,16 +217,17 @@ fn build_selection_bar(app: &AninekoApp, selection: &BTreeSet<DownloadId>) -> vi
                 true,
                 DownloadAction::OpenDeleteSelectedDownloadsDialog,
             ),
-            view::widget(primary_button("完成", ControlSize::Small)).on_cx::<Activate>(
+            view::widget(secondary_button("完成", ControlSize::Small)).on_cx::<Activate>(
                 |_, _, cx| send_action(cx, DownloadAction::SetDownloadSelecting(false)),
             ),
         )),
-    ))
-    .into_any()
+    )
 }
 
 fn table_row_style(is_header: bool) -> NodeStyle {
-    let mut style = NodeStyle::default();
+    let mut style = NodeStyle::default()
+        .gap_step(TABLE_COLUMN_GAP)
+        .padding_step(CARD_INSET, SpacingStep::Md);
     if is_header {
         style.background = Some(SemanticColorRole::Subtle);
     }
@@ -289,11 +239,6 @@ fn table_row_style(is_header: bool) -> NodeStyle {
     l.align_items = AlignSpec::Center;
     l.width = Some(LengthSpec::Fill);
     l.min_width = Some(LengthSpec::Px(0.0));
-    l.padding_left = Some(LengthSpec::Px(14.0));
-    l.padding_right = Some(LengthSpec::Px(14.0));
-    l.padding_top = Some(LengthSpec::Px(if is_header { 8.0 } else { 9.0 }));
-    l.padding_bottom = Some(LengthSpec::Px(if is_header { 8.0 } else { 9.0 }));
-    l.gap = Some(LengthSpec::Px(8.0));
     l.border_width = Some(HAIRLINE);
     l.border_sides.top_width = Some(0.0);
     l.border_sides.left_width = Some(0.0);
@@ -318,44 +263,25 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
     );
     let win_toast_sig = signal(app.rss.store.windows_notifications_enabled);
 
-    let header_bar = view::widget(surface_card(SpacingStep::Md)).children((view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-            }),
-    )
-    .children((
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-        }))
-        .children((
-            view::widget(styled_text(
-                "定时轮询间隔",
-                TypeRole::Meta,
-                TextWeight::Semibold,
-                None,
-                None,
-            )),
-            poll_pills,
-            view::widget(muted_text("Windows 原生通知")),
-            switch("")
-                .model(win_toast_sig)
-                .on_cx::<ToggleChanged>(|_, ev, cx| {
-                    send_action(cx, RssAction::SetRssWindowsNotifications(ev.checked))
-                }),
+    let setting = |label: &str, control: view::AnyView| {
+        view::widget(cluster(SpacingRole::Label))
+            .children((view::widget(body_text(label)), control))
+            .into_any()
+    };
+    let header_bar = split_row(
+        view::widget(cluster(SpacingStep::Page)).children((
+            setting("定时轮询间隔", poll_pills),
+            setting(
+                "Windows 原生通知",
+                switch("")
+                    .model(win_toast_sig)
+                    .on_cx::<ToggleChanged>(|_, ev, cx| {
+                        send_action(cx, RssAction::SetRssWindowsNotifications(ev.checked))
+                    })
+                    .into_any(),
+            ),
         )),
-        view::widget(
-            Stack::row(0.0)
-                .gap_step(SpacingRole::Buttons)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Center;
-                    l.flex_shrink = Some(0.0);
-                }),
-        )
-        .children((
+        view::widget(buttons()).children((
             view::widget(
                 secondary_button(
                     if app.rss.poll_busy {
@@ -373,7 +299,7 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                     send_action(cx, RssAction::OpenRssRuleDialog(None));
                 }),
         )),
-    )),));
+    );
 
     let rules_panel = if app.rss.store.rules.is_empty() {
         empty_state("还没有自动追新规则")
@@ -433,7 +359,7 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
 
                 let info_col = view::widget(
                     Stack::column(0.0)
-                        .gap_step(SpacingStep::Xs)
+                        .gap_step(SpacingRole::Copy)
                         .with_layout(|l| {
                             l.flex_grow = Some(1.0);
                             l.min_width = Some(LengthSpec::Px(0.0));
@@ -457,73 +383,56 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                     view::widget(muted_text(detail_parts.join(" · "))),
                 ));
 
-                let controls =
-                    view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-                        l.align_items = AlignSpec::Center;
-                        l.flex_shrink = Some(0.0);
-                    }))
-                    .children((
-                        view::widget(secondary_button("编辑", ControlSize::Small))
-                            .on_cx::<Activate>(move |_, _, cx| {
-                                send_action(
-                                    cx,
-                                    RssAction::OpenRssRuleDialog(Some(id_edit.clone())),
-                                );
-                            }),
-                        view::widget(ghost_button("删除", ControlSize::Small).icon(TRASH_ICON))
-                            .on_cx::<Activate>(move |_, _, cx| {
+                let controls = view::widget(cluster(SpacingStep::Md)).children((
+                    view::widget(secondary_button("编辑", ControlSize::Small)).on_cx::<Activate>(
+                        move |_, _, cx| {
+                            send_action(cx, RssAction::OpenRssRuleDialog(Some(id_edit.clone())));
+                        },
+                    ),
+                    view::widget(ghost_button("删除", ControlSize::Small).icon(TRASH_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
                             send_action(
                                 cx,
                                 DownloadAction::OpenDeleteRssRuleDialog(id_delete.clone()),
                             );
                         }),
-                        switch("")
-                            .model(en_sig)
-                            .on_cx::<ToggleChanged>(move |_, _, cx| {
-                                send_action(cx, RssAction::ToggleRssRuleEnabled(id_toggle.clone()));
-                            }),
-                    ));
+                    switch("")
+                        .model(en_sig)
+                        .on_cx::<ToggleChanged>(move |_, _, cx| {
+                            send_action(cx, RssAction::ToggleRssRuleEnabled(id_toggle.clone()));
+                        }),
+                ));
 
-                view::widget(subtle_row(
-                    SpacingStep::Md,
-                    SpacingStep::Md,
-                    SpacingStep::Sm,
-                ))
-                .children((info_col, controls))
-                .into_any()
+                view::widget(list_row(SpacingStep::Xl))
+                    .children((info_col, controls))
+                    .into_any()
             })
             .collect();
 
-        view::widget(surface_card(SpacingStep::Sm))
-            .children(rows)
-            .into_any()
+        view::widget(list_card()).children(rows).into_any()
     };
 
     let hits_panel = if app.rss.store.seen_episodes.is_empty() {
         None
     } else {
-        let hit_rows: Vec<view::AnyView> =
-            app.rss
-                .store
-                .seen_episodes
-                .iter()
-                .take(20)
-                .map(|seen| {
-                    let meta = format!(
-                        "v{} · 评分 {} · {}",
-                        seen.revision,
-                        seen.score,
-                        if seen.download_id.is_some() {
-                            "已入库下载"
-                        } else {
-                            "已记录命中"
-                        }
-                    );
-                    view::widget(subtle_row(
-                        SpacingStep::Sm,
-                        SpacingStep::Md,
-                        SpacingStep::Sm,
-                    ))
+        let hit_rows: Vec<view::AnyView> = app
+            .rss
+            .store
+            .seen_episodes
+            .iter()
+            .take(20)
+            .map(|seen| {
+                let meta = format!(
+                    "v{} · 评分 {} · {}",
+                    seen.revision,
+                    seen.score,
+                    if seen.download_id.is_some() {
+                        "已入库下载"
+                    } else {
+                        "已记录命中"
+                    }
+                );
+                view::widget(list_row(SpacingStep::Xl))
                     .children((
                         view::widget(Stack::column(0.0).gap_step(SpacingStep::Xxs).with_layout(
                             |l| {
@@ -544,51 +453,25 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                         accent_pill_badge(seen.episode_key.clone(), false),
                     ))
                     .into_any()
-                })
-                .collect();
+            })
+            .collect();
 
-        Some(
-            view::widget(surface_card(SpacingStep::Sm))
-                .with(|col| {
-                    col.add(view::widget(styled_text(
-                        format!(
-                            "最近命中与洗版记录（共 {} 条）",
-                            app.rss.store.seen_episodes.len()
-                        ),
-                        TypeRole::CardTitle,
-                        TextWeight::Semibold,
-                        None,
-                        Some(1),
-                    )));
-                    for row in hit_rows {
-                        col.add(row);
-                    }
-                })
-                .into_any(),
-        )
+        Some(section(
+            section_header(
+                "最近命中与洗版记录",
+                &format!("共 {} 条", app.rss.store.seen_episodes.len()),
+                (),
+            ),
+            view::widget(list_card()).children(hit_rows),
+        ))
     };
 
-    let mut content_col = vec![header_bar.into_any(), rules_panel];
-    if let Some(hp) = hits_panel {
-        content_col.push(hp);
-    }
-
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("RSS 追新规则");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.flex_grow = Some(1.0);
-        l.flex_shrink = Some(1.0);
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }
-    view::widget(scroll)
-        .children((view::widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Md)
-                .width(LengthSpec::Fill),
-        )
-        .children(content_col),))
-        .into_any()
+    let mut sections = vec![section(header_bar, rules_panel)];
+    sections.extend(hits_panel);
+    fill_scroll(
+        "RSS 追新规则",
+        view::widget(column(SECTION_GAP)).children(sections),
+    )
 }
 
 fn build_task_table(app: &AninekoApp) -> view::AnyView {
@@ -603,7 +486,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
     let header_row = view::widget(TableRow::new().style(table_row_style(true))).children((
         table_header_cell("任务", None),
         table_header_cell("状态", Some(56.0)),
-        table_header_cell("进度", Some(120.0)),
+        table_header_cell("进度", Some(PROGRESS_WIDTH)),
         table_header_cell("大小", Some(72.0)),
         table_header_cell("速度", Some(80.0)),
         table_header_cell("剩余时间", Some(64.0)),
@@ -766,8 +649,9 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 l.flex_shrink = Some(0.0);
             }
             let progress_cell = view::widget(
-                Stack::row(6.0)
-                    .width(LengthSpec::Px(120.0))
+                Stack::row(0.0)
+                    .gap_step(SpacingRole::Label)
+                    .width(LengthSpec::Px(PROGRESS_WIDTH))
                     .with_layout(|l| {
                         l.flex_shrink = Some(0.0);
                         l.align_items = AlignSpec::Center;
@@ -853,7 +737,8 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             });
 
             let actions_wrap = view::widget(
-                Stack::row(2.0)
+                Stack::row(0.0)
+                    .gap_step(SpacingRole::Cluster)
                     .width(LengthSpec::Px(ROW_ACTIONS_WIDTH))
                     .with_layout(|l| {
                         l.flex_shrink = Some(0.0);
@@ -939,6 +824,8 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
 fn table_header_cell(label: &str, width_px: Option<f32>) -> view::El<TableCell> {
     let mut cell = TableCell::new(label).column_header(true);
     cell.style.foreground = Some(SemanticColorRole::Muted);
+    // Same left edge as the row cells: the row already pads, the cell must not.
+    cell.style.control_padding_x = None;
     let l = Arc::make_mut(&mut cell.style.layout);
     l.white_space = WhiteSpaceSpec::Nowrap;
     l.padding_left = Some(LengthSpec::Px(0.0));
@@ -1033,7 +920,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     let header = view::widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Md, SpacingStep::Sm)
+            .padding_step(CARD_INSET, SpacingStep::Md)
             .width(LengthSpec::Fill)
             .border(SemanticColorRole::BorderSoft, HAIRLINE)
             .with_layout(|l| {
@@ -1085,7 +972,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
 
     let padded = view::widget(
         Stack::column(0.0)
-            .padding_step(SpacingStep::Lg, SpacingStep::Md)
+            .padding_step(CARD_INSET, SpacingStep::Xl)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.flex_shrink = Some(0.0);
@@ -1190,7 +1077,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
         let l = Arc::make_mut(&mut piece_view.style.layout);
         l.width = Some(LengthSpec::Fill);
         l.height = Some(LengthSpec::Px(128.0));
-        piece_view.corner_radius = 10.0;
+        piece_view.corner_radius = nana_ui::theme::UI_METRICS.radius_md;
     }
 
     let piece_col = view::widget(
@@ -1292,7 +1179,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
 
     let grid = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xl)
+            .gap_step(SpacingStep::Page)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
@@ -1332,7 +1219,7 @@ fn build_inspector_files(task: &DownloadTaskSnapshot) -> view::AnyView {
     let dl_id = task.id.clone();
     view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(LIST_GAP)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Stretch),
     )
@@ -1375,12 +1262,7 @@ fn build_inspector_files(task: &DownloadTaskSnapshot) -> view::AnyView {
                     .collect(),
             );
 
-            let row = view::widget(subtle_row(
-                SpacingStep::Md,
-                SpacingStep::Md,
-                SpacingStep::Sm,
-            ))
-            .children((
+            let row = view::widget(plain_row(SpacingStep::Xl)).children((
                 view::widget(
                     Stack::column(0.0)
                         .gap_step(SpacingStep::Xxs)
@@ -1427,28 +1309,21 @@ fn build_inspector_peers(task: &DownloadTaskSnapshot) -> view::AnyView {
             Some(1),
         )));
         for tr in &task.trackers {
-            col.add(
-                view::widget(subtle_row(
-                    SpacingStep::Md,
-                    SpacingStep::Md,
-                    SpacingStep::Sm,
-                ))
-                .children((
-                    view::widget(styled_text(
-                        &tr.url,
-                        TypeRole::Meta,
-                        TextWeight::Regular,
-                        None,
-                        Some(1),
-                    )),
-                    quiet_badge(
-                        &tr.status,
-                        SemanticColorRole::Surface,
-                        SemanticColorRole::Success,
-                    ),
-                    view::widget(muted_text(format!("{} peers", tr.peers))),
+            col.add(view::widget(plain_row(SpacingStep::Xl)).children((
+                view::widget(styled_text(
+                    &tr.url,
+                    TypeRole::Meta,
+                    TextWeight::Regular,
+                    None,
+                    Some(1),
                 )),
-            );
+                quiet_badge(
+                    &tr.status,
+                    SemanticColorRole::Surface,
+                    SemanticColorRole::Success,
+                ),
+                view::widget(muted_text(format!("{} peers", tr.peers))),
+            )));
         }
         if task.trackers.is_empty() {
             col.add(view::widget(muted_text("无 Tracker（直连 / DHT 模式）")));
@@ -1474,25 +1349,18 @@ fn build_inspector_peers(task: &DownloadTaskSnapshot) -> view::AnyView {
             Some(1),
         )));
         for peer in &task.peers {
-            col.add(
-                view::widget(subtle_row(
-                    SpacingStep::Md,
-                    SpacingStep::Md,
-                    SpacingStep::Sm,
-                ))
-                .children((
-                    view::widget(body_text(&peer.addr)),
-                    view::widget(muted_text(&peer.client)),
-                    view::widget(meta_text(
-                        format!("↓ {}", format_speed(peer.download_bps)),
-                        SemanticColorRole::Accent,
-                    )),
-                    view::widget(meta_text(
-                        format!("↑ {}", format_speed(peer.upload_bps)),
-                        SemanticColorRole::Success,
-                    )),
+            col.add(view::widget(plain_row(SpacingStep::Xl)).children((
+                view::widget(body_text(&peer.addr)),
+                view::widget(muted_text(&peer.client)),
+                view::widget(meta_text(
+                    format!("↓ {}", format_speed(peer.download_bps)),
+                    SemanticColorRole::Accent,
                 )),
-            );
+                view::widget(meta_text(
+                    format!("↑ {}", format_speed(peer.upload_bps)),
+                    SemanticColorRole::Success,
+                )),
+            )));
         }
         if task.peers.is_empty() {
             col.add(view::widget(muted_text("当前无活跃 Peer 连接")));
@@ -1501,7 +1369,7 @@ fn build_inspector_peers(task: &DownloadTaskSnapshot) -> view::AnyView {
 
     view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xl)
+            .gap_step(SpacingStep::Page)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Start),
     )
@@ -1552,7 +1420,7 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool
             format!("媒体库映射：{link_target}"),
             SemanticColorRole::Accent,
         )),
-        view::widget(primary_button("转为永久媒体库保留", ControlSize::Small)).on_cx::<Activate>(
+        view::widget(secondary_button("转为永久媒体库保留", ControlSize::Small)).on_cx::<Activate>(
             move |_, _, cx| {
                 send_action(cx, DownloadAction::PromoteDownloadToPermanent(tid.clone()));
             },
@@ -1582,15 +1450,14 @@ fn build_inspector_archive(task: &DownloadTaskSnapshot, sequential_enabled: bool
             .on_cx::<ToggleChanged>(|_, ev, cx| {
                 send_action(cx, DownloadAction::SetSequentialDownload(ev.checked));
             }),
-        hairline_divider(),
-        view::widget(muted_text(
+        view::widget(prose_text(
             "完成后继续做种直至分享率达到 2.0，硬链接归档不移动原文件。",
         )),
     ));
 
     view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xl)
+            .gap_step(SpacingStep::Page)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Start),
     )
@@ -1609,13 +1476,15 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
         view::widget(t)
     };
 
-    let left_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
+    let left_group = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xl).with_layout(|l| {
         l.align_items = AlignSpec::Center;
         l.flex_shrink = Some(0.0);
     }))
     .children((
-        status_dot(SemanticColorRole::Success),
-        nowrap(meta_text("BT / HTTP 下载引擎", SemanticColorRole::Text)),
+        view::widget(cluster(SpacingRole::Label)).children((
+            status_dot(SemanticColorRole::Success),
+            nowrap(meta_text("BT / HTTP 下载引擎", SemanticColorRole::Text)),
+        )),
         compact_v_divider(),
         nowrap(muted_text(format!("DHT {} 节点", app.downloads.dht_nodes))),
         nowrap(muted_text(format!(

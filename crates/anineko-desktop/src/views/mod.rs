@@ -26,31 +26,34 @@ use anineko_app::{AninekoApp, AppAction, Route, ShellAction};
 use anineko_core::BangumiSubject;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ContentFit, Easing, JustifySpec, LayoutStyle, LengthSpec,
-    OverflowSpec, PaintTransform, PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier,
+    Activate, AlignSpec, Button, ContentFit, Easing, JustifySpec, LengthSpec, OverflowSpec,
+    PaintTransform, PointerEventsSpec, PointerHoverChanged, PositionSpec, RadiusTier,
     SemanticColorRole, Stack, Thumbnail, Toast, ViewContext, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
-    ElevationRole, SemanticColorMix, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
+    ElevationRole, SemanticColorMix, SpacingRole, SpacingStep, TextWeight, TypeRole,
 };
 
 use crate::design::{
     STAR_ICON, apply_badge_dark_scrim_style, apply_media_poster_border_style, hero_left_scrim,
     muted_text, on_media_text, overlay_hit_button, poster_bottom_scrim, styled_text,
 };
+use crate::layout::{GRID_GAP, PAGE_INSET, column, wrap_row};
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::theme::NANA_SETTLE;
 
 /// Desktop responsive poster wall spacing & aspect constants.
-pub(crate) const POSTER_GAP_X: f32 = 16.0;
-pub(crate) const POSTER_GAP_Y: f32 = 22.0;
-pub(crate) const FLOATING_TITLEBAR_CLEARANCE: f32 = 36.0;
+const POSTER_GAP: f32 = nana_ui::theme::space::XXXL;
+/// Inset of the labels lying on artwork, the same on every edge.
+pub(crate) const ART_LABEL_INSET: f32 = nana_ui::theme::space::MD;
+/// A bare label sits this much higher than a padded badge so both share a baseline.
+const BADGE_PAD_Y: f32 = nana_ui::theme::space::XXS;
 
 /// Computes responsive 2:3 poster grid columns from available workspace width (`~185-225px` per card).
 #[must_use]
 pub(crate) fn poster_cols_for_width(content_width: f32) -> usize {
     let avail = (content_width - 48.0).max(200.0);
-    ((avail + POSTER_GAP_X) / 200.0).floor().clamp(3.0, 8.0) as usize
+    ((avail + POSTER_GAP) / 200.0).floor().clamp(3.0, 8.0) as usize
 }
 
 /// Computes responsive 16:9 Continue Watching columns (`3` cols desktop standard, `2` narrow, `4` ultrawide).
@@ -63,25 +66,6 @@ pub(crate) fn continue_watching_cols_for_width(content_width: f32) -> usize {
     } else {
         3
     }
-}
-
-/// Sets scrollable page bottom clearance using the active theme's `SpacingStep::Page` token.
-pub(crate) fn page_bottom_padding(l: &mut LayoutStyle) {
-    l.theme.padding_bottom = Some(ThemeExpr::token(ThemeToken::Space(SpacingStep::Page)));
-}
-
-/// Transparent top spacer reserving room for the floating `36px` `AppTitleBar` on non-Hero routes.
-pub(crate) fn titlebar_clearance() -> view::AnyView {
-    view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Px(FLOATING_TITLEBAR_CLEARANCE))
-            .with_layout(|l| {
-                l.flex_shrink = Some(0.0);
-                l.pointer_events = Some(PointerEventsSpec::None);
-            }),
-    )
-    .into_any()
 }
 
 /// Why a native file picker is opened; decides its filters and what happens with the result.
@@ -290,8 +274,8 @@ pub(crate) fn poster_tile_with_action(
             {
                 let l = Arc::make_mut(&mut badge_text.style.layout);
                 l.position = PositionSpec::Absolute;
-                l.offset_bottom = Some(LengthSpec::Px(8.0));
-                l.offset_left = Some(LengthSpec::Px(10.0));
+                l.offset_bottom = Some(LengthSpec::Px(ART_LABEL_INSET + BADGE_PAD_Y));
+                l.offset_left = Some(LengthSpec::Px(ART_LABEL_INSET));
                 l.white_space = WhiteSpaceSpec::Nowrap;
                 l.pointer_events = Some(PointerEventsSpec::None);
             }
@@ -314,8 +298,8 @@ pub(crate) fn poster_tile_with_action(
                 .radius(RadiusTier::Full)
                 .with_layout(|l| {
                     l.position = PositionSpec::Absolute;
-                    l.offset_bottom = Some(LengthSpec::Px(7.0));
-                    l.offset_right = Some(LengthSpec::Px(8.0));
+                    l.offset_bottom = Some(LengthSpec::Px(ART_LABEL_INSET));
+                    l.offset_right = Some(LengthSpec::Px(ART_LABEL_INSET));
                     l.align_items = AlignSpec::Center;
                     l.pointer_events = Some(PointerEventsSpec::None);
                     apply_badge_dark_scrim_style(l);
@@ -347,8 +331,7 @@ pub(crate) fn poster_tile_with_action(
 
     let meta_block = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Xxs)
-            .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
+            .gap_step(SpacingRole::Copy)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
@@ -366,7 +349,7 @@ pub(crate) fn poster_tile_with_action(
 
     view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingRole::Attach)
             .with_layout(|l| {
                 l.flex_grow = Some(1.0);
                 l.flex_basis = Some(LengthSpec::Px(0.0));
@@ -389,12 +372,7 @@ pub(crate) fn grid_filler() -> view::AnyView {
 }
 
 /// Renders poster tiles into fixed-column rows without wrapping them in boxed cards.
-pub(crate) fn poster_rows(
-    items: Vec<view::AnyView>,
-    cols: usize,
-    gap_x: f32,
-    gap_y: f32,
-) -> view::AnyView {
+pub(crate) fn poster_rows(items: Vec<view::AnyView>, cols: usize) -> view::AnyView {
     let cols = cols.max(1);
     let mut rows = Vec::new();
     let mut iter = items.into_iter();
@@ -404,10 +382,15 @@ pub(crate) fn poster_rows(
             break;
         }
         let missing = cols.saturating_sub(chunk.len());
-        let row_el = view::widget(Stack::row(gap_x).width(LengthSpec::Fill).with_layout(|l| {
-            l.align_items = AlignSpec::Start;
-            l.min_width = Some(LengthSpec::Px(0.0));
-        }))
+        let row_el = view::widget(
+            Stack::row(0.0)
+                .gap_step(GRID_GAP)
+                .width(LengthSpec::Fill)
+                .with_layout(|l| {
+                    l.align_items = AlignSpec::Start;
+                    l.min_width = Some(LengthSpec::Px(0.0));
+                }),
+        )
         .with(|r| {
             for item in chunk {
                 r.add(item);
@@ -418,40 +401,7 @@ pub(crate) fn poster_rows(
         });
         rows.push(row_el.into_any());
     }
-    view::widget(
-        Stack::column(gap_y)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .with(|col| {
-        for r in rows {
-            col.add(r);
-        }
-    })
-    .into_any()
-}
-
-/// Small muted row label for inline filter strips (`题材`, `年份`, `排序`).
-pub(crate) fn filter_row_label(label: &str) -> view::AnyView {
-    view::widget(
-        Stack::row(0.0)
-            .width(LengthSpec::Px(42.0))
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((view::widget(styled_text(
-        label,
-        TypeRole::Meta,
-        TextWeight::Medium,
-        Some(SemanticColorRole::Muted),
-        Some(1),
-    )),))
-    .into_any()
+    view::widget(column(GRID_GAP)).children(rows).into_any()
 }
 
 /// Rounded banner over `backdrop:{subject_id}` with a 2:3 poster, title, synopsis and actions.
@@ -539,15 +489,11 @@ pub(crate) fn hero_banner_card(
         Some(2),
     ));
 
-    let cta_row = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_wrap = nana_ui::runtime::FlexWrap::Wrap;
-    }))
-    .children(actions);
+    let cta_row = view::widget(wrap_row(SpacingRole::Buttons)).children(actions);
 
     let info_col = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingRole::GroupInPane)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.max_width = Some(LengthSpec::Px(640.0));
@@ -556,7 +502,13 @@ pub(crate) fn hero_banner_card(
                 l.align_items = AlignSpec::Stretch;
             }),
     )
-    .children((top_meta_row, title, synopsis_view, cta_row));
+    .children((
+        view::widget(column(SpacingStep::Md)).children((
+            view::widget(column(SpacingRole::Cluster)).children((top_meta_row, title)),
+            synopsis_view,
+        )),
+        cta_row,
+    ));
 
     let mut mini_poster = Thumbnail::new(poster_slot(subject.id))
         .fit(ContentFit::Cover)
@@ -587,7 +539,7 @@ pub(crate) fn hero_banner_card(
 
     let main_row = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xl)
+            .gap_step(SpacingStep::Xxxl)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::End;
@@ -599,13 +551,12 @@ pub(crate) fn hero_banner_card(
 
     let foreground_col = view::widget(
         Stack::column(0.0)
-            .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Page, SpacingStep::Sm)
+            .gap_step(SpacingRole::GroupInCard)
+            .padding_step(PAGE_INSET, PAGE_INSET)
             .width(LengthSpec::Fill)
             .height(LengthSpec::Fill)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
-                page_bottom_padding(l);
                 l.justify_content = JustifySpec::End;
                 l.align_items = AlignSpec::Stretch;
                 l.min_width = Some(LengthSpec::Px(0.0));

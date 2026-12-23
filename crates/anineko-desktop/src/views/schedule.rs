@@ -11,10 +11,10 @@ use anineko_app::{AninekoApp, DiscoverAction, ScheduleViewMode, ShellAction};
 use anineko_core::{AirDay, CollectionStatus, ScheduleEntry};
 use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
-    Activate, AlignSpec, FlexWrap, JustifySpec, LengthSpec, OverflowSpec, PointerEventsSpec,
-    PositionSpec, RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, WhiteSpaceSpec,
+    Activate, AlignSpec, JustifySpec, LengthSpec, OverflowSpec, PointerEventsSpec, PositionSpec,
+    RadiusTier, ScrollAxes, ScrollView, SemanticColorRole, Stack, WhiteSpaceSpec,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::capsule::{
     CapsuleTabItem, accent_pill_badge, capsule_tab_bar, status_dot, surface_card,
@@ -23,10 +23,16 @@ use crate::design::{
     CALENDAR_ICON, LAYOUT_GRID_ICON, LIST_ICON, muted_text, overlay_hit_button, page_header,
     quiet_badge, styled_text,
 };
-use crate::views::{
-    POSTER_GAP_X, POSTER_GAP_Y, page_bottom_padding, poster_cols_for_width, poster_rows,
-    poster_tile, send_action, titlebar_clearance,
-};
+use crate::layout::{cluster, page, page_scroll};
+use crate::views::{poster_cols_for_width, poster_rows, poster_tile, send_action};
+
+const DAY_COLUMN_MIN_WIDTH: f32 = 168.0;
+const DAY_COLUMN_GAP: SpacingStep = SpacingStep::Md;
+/// Seven columns at their narrowest plus the gaps; narrower windows scroll sideways.
+const WEEK_MIN_WIDTH: f32 = DAY_COLUMN_MIN_WIDTH * 7.0 + nana_ui::theme::space::MD * 6.0;
+/// Column inset plus row inset put every line of text 12px from the column edge.
+const DAY_COLUMN_INSET: SpacingStep = SpacingStep::Xs;
+const ROW_INSET: SpacingStep = SpacingStep::Md;
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let today = AninekoApp::today_air_day();
@@ -81,61 +87,19 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         },
     ]);
 
-    let right_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_wrap = FlexWrap::Wrap;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children((filter_tabs, mode_tabs));
+    let right_controls = view::widget(cluster(SpacingStep::Md)).children((filter_tabs, mode_tabs));
 
-    let header_wrap = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .padding_step(SpacingStep::Page, SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .with(|col| {
-        col.add(page_header("放送日历", Some(today_badge), right_controls));
-        if app.tracking.schedule_view_mode == ScheduleViewMode::DailyGrid {
-            col.add(build_day_selector_bar(app, today));
-        }
-    });
+    let mut header = vec![page_header("放送日历", Some(today_badge), right_controls)];
+    if app.tracking.schedule_view_mode == ScheduleViewMode::DailyGrid {
+        header.push(build_day_selector_bar(app, today));
+    }
 
     let main_content = match app.tracking.schedule_view_mode {
         ScheduleViewMode::DailyGrid => build_daily_grid_body(app, content_width),
         ScheduleViewMode::WeeklyCompact => build_weekly_compact_body(app, today),
     };
 
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("每周放送日历");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Fill);
-        l.flex_grow = Some(1.0);
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }
-
-    view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Fill)
-            .height(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.min_height = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((
-        titlebar_clearance(),
-        header_wrap,
-        view::widget(scroll).children((main_content,)),
-    ))
-    .into_any()
+    page(header, page_scroll("每周放送日历", vec![main_content]))
 }
 
 fn filtered_entries_for_day(app: &AninekoApp, day: AirDay) -> Vec<&ScheduleEntry> {
@@ -186,7 +150,7 @@ fn build_daily_grid_body(app: &AninekoApp, content_width: f32) -> view::AnyView 
     let entries = filtered_entries_for_day(app, app.tracking.schedule_selected_day);
     let cols = poster_cols_for_width(content_width);
 
-    let inner = if app.catalog.schedule.is_empty() {
+    if app.catalog.schedule.is_empty() {
         empty_state("放送日历暂未就绪")
             .message("联网后将自动拉取 Bangumi 本季每日放送表")
             .icon(CALENDAR_ICON)
@@ -229,21 +193,8 @@ fn build_daily_grid_body(app: &AninekoApp, content_width: f32) -> view::AnyView 
                 Some(poster_tile(sub, Some(sub_line), is_watching))
             })
             .collect();
-        poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
-    };
-
-    view::widget(
-        Stack::column(0.0)
-            .padding_step(SpacingStep::Page, SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(0.0));
-                page_bottom_padding(l);
-            }),
-    )
-    .children((inner,))
-    .into_any()
+        poster_rows(tiles, cols)
+    }
 }
 
 fn build_weekly_compact_body(app: &AninekoApp, today: AirDay) -> view::AnyView {
@@ -258,28 +209,19 @@ fn build_weekly_compact_body(app: &AninekoApp, today: AirDay) -> view::AnyView {
         .collect();
 
     if total_visible == 0 && app.catalog.schedule.is_empty() {
-        return view::widget(
-            Stack::column(0.0)
-                .padding_step(SpacingStep::Page, SpacingStep::Xl)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| l.align_items = AlignSpec::Center),
-        )
-        .children((empty_state("放送日历暂未就绪")
+        return empty_state("放送日历暂未就绪")
             .message("联网后将自动拉取 Bangumi 本季每日放送表")
             .icon(CALENDAR_ICON)
-            .into_any(),))
-        .into_any();
+            .into_any();
     }
 
     let row = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .padding_step(SpacingStep::Page, SpacingStep::Sm)
+            .gap_step(DAY_COLUMN_GAP)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Stretch;
-                l.min_width = Some(LengthSpec::Px(1260.0));
-                page_bottom_padding(l);
+                l.min_width = Some(LengthSpec::Px(WEEK_MIN_WIDTH));
             }),
     )
     .children(columns);
@@ -300,7 +242,7 @@ fn build_day_column(
     entries: &[&ScheduleEntry],
 ) -> view::AnyView {
     let mut card = surface_card(SpacingStep::Sm);
-    card.style = card.style.padding_step(SpacingStep::Md, SpacingStep::Md);
+    card.style = card.style.padding_step(DAY_COLUMN_INSET, SpacingStep::Xl);
     if is_today {
         card.style.border = Some(SemanticColorRole::Accent);
         Arc::make_mut(&mut card.style.layout).border_width = Some(crate::design::HAIRLINE);
@@ -312,7 +254,7 @@ fn build_day_column(
         l.overflow_y = OverflowSpec::Hidden;
         l.flex_grow = Some(1.0);
         l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(168.0));
+        l.min_width = Some(LengthSpec::Px(DAY_COLUMN_MIN_WIDTH));
         l.align_items = AlignSpec::Stretch;
     }
 
@@ -341,7 +283,8 @@ fn build_day_column(
 
     let col_header = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(SpacingRole::Cluster)
+            .padding_step(ROW_INSET, SpacingStep::Xxs)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.position = PositionSpec::Relative;
@@ -366,7 +309,7 @@ fn build_day_column(
             col.add(
                 view::widget(
                     Stack::column(0.0)
-                        .padding_step(SpacingStep::Sm, SpacingStep::Lg)
+                        .padding_step(ROW_INSET, SpacingStep::Lg)
                         .width(LengthSpec::Fill)
                         .with_layout(|l| l.align_items = AlignSpec::Center),
                 )
@@ -455,8 +398,8 @@ fn schedule_compact_row(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyVie
 
     view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .padding_step(SpacingStep::Xs, SpacingStep::Xs)
+            .gap_step(SpacingRole::Cluster)
+            .padding_step(ROW_INSET, SpacingStep::Xs)
             .width(LengthSpec::Fill)
             .radius(RadiusTier::Sm)
             .with_layout(|l| {

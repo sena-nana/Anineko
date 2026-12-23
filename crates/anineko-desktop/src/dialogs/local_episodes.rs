@@ -4,19 +4,22 @@ use anineko_app::{
     AninekoApp, DownloadAction, LibraryAction, compact_display_path, format_bytes, format_ep,
     local_group_binding_key,
 };
-use nana_ui::runtime::view::{self, IntoView, empty_state, footer_bar};
+use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, WhiteSpaceSpec,
+    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, SemanticColorRole, Stack,
+    WhiteSpaceSpec,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
-use crate::capsule::{accent_pill_badge, subtle_row};
+use crate::capsule::{accent_pill_badge, plain_row};
 use crate::design::{
     FOLDER_OPEN_ICON, LINK_ICON, PLAY_ICON, TRASH_ICON, VIDEO_ICON, muted_text, quiet_badge,
     secondary_button, styled_text,
 };
+use crate::layout::{LIST_GAP, TITLE_GAP, buttons, capped_scroll, column, dialog_footer};
 use crate::views::{UiMsg, send_action};
+
+const LIST_MAX_HEIGHT: f32 = 420.0;
 
 pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyView {
     let Some(group_key) = app.library.drawer_group.as_deref() else {
@@ -37,7 +40,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
 
     let header_bar = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingStep::Xl)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.justify_content = JustifySpec::SpaceBetween;
@@ -53,17 +56,22 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
                     l.min_width = Some(LengthSpec::Px(0.0));
                 }),
         )
-        .children((
-            view::widget(styled_text(
+        .with(|copy| {
+            copy.add(view::widget(styled_text(
                 format!("{} ({} 话)", group.title, group.episode_count),
-                TypeRole::Section,
+                TypeRole::CardTitle,
                 TextWeight::Semibold,
                 None,
                 Some(1),
-            )),
-            view::widget(muted_text(compact_display_path(&group.directory, 56))),
-        )),
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).children((
+            )));
+            if !group.directory.is_empty() {
+                copy.add(view::widget(muted_text(compact_display_path(
+                    &group.directory,
+                    56,
+                ))));
+            }
+        }),
+        view::widget(buttons()).children((
             view::widget(
                 secondary_button("在文件夹中显示", ControlSize::Small).icon(FOLDER_OPEN_ICON),
             )
@@ -96,13 +104,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
         )),
     ));
 
-    let rows = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .with(|col| {
+    let rows = view::widget(column(LIST_GAP)).with(|col| {
         for ep in &group.episodes {
             let play_path = ep.path.clone();
             let reveal_path = ep.path.clone();
@@ -126,7 +128,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
                 tech.join(" · ")
             };
 
-            let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
+            let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
                 l.flex_grow = Some(1.0);
                 l.min_width = Some(LengthSpec::Px(0.0));
@@ -143,11 +145,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
 
             let mut play_btn = secondary_button("播放", ControlSize::Small).icon(PLAY_ICON);
             Arc::make_mut(&mut play_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-            let right = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }))
-            .children((
+            let right = view::widget(buttons()).children((
                 view::widget(play_btn).on_cx::<Activate>(move |_, _, cx| {
                     send_action(cx, LibraryAction::CloseLocalEpisodesDrawer);
                     send_action(
@@ -173,41 +171,20 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
                     }),
             ));
 
-            col.add(
-                view::widget(subtle_row(
-                    SpacingStep::Md,
-                    SpacingStep::Sm,
-                    SpacingStep::Xs,
-                ))
-                .children((left, right)),
-            );
+            col.add(view::widget(plain_row(SpacingStep::Xl)).children((left, right)));
         }
     });
 
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("本地剧集列表");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.max_height = Some(LengthSpec::Px(420.0));
-    }
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .children((header_bar, view::widget(scroll).children((rows,))))
-    .into_any()
+    view::widget(column(TITLE_GAP))
+        .children((
+            header_bar,
+            capped_scroll("本地剧集列表", LIST_MAX_HEIGHT, rows),
+        ))
+        .into_any()
 }
 
 pub(crate) fn build_local_episodes_dialog_footer() -> view::AnyView {
-    let close_btn = view::widget(secondary_button("关闭", ControlSize::Small))
+    let close_btn = view::widget(secondary_button("关闭", ControlSize::Medium))
         .on_cx::<Activate>(|_, _, cx| send_action(cx, LibraryAction::CloseLocalEpisodesDrawer));
-    view::widget(footer_bar().with_layout(|l| {
-        l.justify_content = JustifySpec::End;
-        l.align_items = AlignSpec::Center;
-    }))
-    .children((close_btn,))
-    .into_any()
+    dialog_footer(None, vec![close_btn.into_any()])
 }
