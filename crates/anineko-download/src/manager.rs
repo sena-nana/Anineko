@@ -1437,11 +1437,8 @@ impl ManagerActor {
     }
 
     async fn cmd_pause(&mut self, id: &DownloadId) -> Result<(), DownloadError> {
-        let was_waiting = self.waiting.contains(id);
         self.waiting.retain(|waiting| waiting != id);
-        if was_waiting {
-            // The engine already holds it paused.
-        } else if let Some(bt) = &self.torrent_engine
+        if let Some(bt) = &self.torrent_engine
             && bt.contains_task(id)
         {
             bt.pause_async(id).await?;
