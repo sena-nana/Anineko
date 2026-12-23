@@ -127,7 +127,7 @@ pub(crate) fn mount_watch(
 ) -> Result<(MountedView, WatchPlaybackHandle), FrameworkError> {
     let overlay_visible = signal(initial_overlay_visible);
 
-    if app.watch_viewport_mode == WatchViewportMode::Pip {
+    if app.watch.viewport_mode == WatchViewportMode::Pip {
         let edge_progress_visible = signal(!initial_overlay_visible);
         let (mounted, (bar_entity, fill_entity, stage_node)) = cx.mount_view(host, || {
             let bar_ref = view::entity_ref::<MediaTransportBar>();
@@ -176,7 +176,7 @@ pub(crate) fn mount_watch(
         let stage_ref = view::node_ref();
         let panel_content_ref = view::node_ref();
         let trigger_refs = WatchPanelTriggerEntityRefs::new();
-        let root = match app.watch_viewport_mode {
+        let root = match app.watch.viewport_mode {
             WatchViewportMode::Normal => build_normal_watch_view(
                 app,
                 overlay_visible,
@@ -254,7 +254,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let overlay_visible = signal(initial_visible);
     let osd_visible = signal(app.active_watch_osd_text().is_some());
     let initial_osd_text = app.active_watch_osd_text().unwrap_or_default().to_owned();
-    match app.watch_viewport_mode {
+    match app.watch.viewport_mode {
         WatchViewportMode::Normal => build_normal_watch_view(
             app,
             overlay_visible,
@@ -594,8 +594,8 @@ fn build_fullscreen_cinema_view(
 ) -> view::AnyView {
     let pb = &app.playback;
     let subject = app.active_watch_subject();
-    let is_monitor_fs = app.watch_viewport_mode == WatchViewportMode::MonitorFullscreen;
-    let mode_label = app.watch_viewport_mode.label_zh();
+    let is_monitor_fs = app.watch.viewport_mode == WatchViewportMode::MonitorFullscreen;
+    let mode_label = app.watch.viewport_mode.label_zh();
 
     let mut video_tex = GpuTextureView::new(PLAYER_FRAME_SLOT).contain();
     video_tex.corner_radius = 0.0;

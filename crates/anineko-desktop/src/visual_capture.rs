@@ -236,7 +236,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     }
     for sub in shell
         .app
-        .seasonal_subjects(shell.app.discover_season_year, shell.app.discover_quarter)
+        .seasonal_subjects(shell.app.discover.season_year, shell.app.discover.quarter)
         .into_iter()
         .take(15)
     {
@@ -802,10 +802,10 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             seeded_populated = true;
         }
 
-        if shell.app.bangumi_dialog_open && !scenario.open_bangumi_dialog {
+        if shell.app.account.dialog_open && !scenario.open_bangumi_dialog {
             shell.apply_action(AccountAction::CloseBangumiAccountDialog)?;
         }
-        if shell.app.home_layout_dialog_open && !scenario.open_home_layout_dialog {
+        if shell.app.tracking.home_layout_dialog_open && !scenario.open_home_layout_dialog {
             shell.apply_action(ShellAction::CloseHomeLayoutDialog)?;
         }
         if shell.app.settings.sidebar_expanded != scenario.sidebar_expanded {
@@ -817,7 +817,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             if tab == DiscoverTab::Seasonal
                 && shell
                     .app
-                    .seasonal_subjects(shell.app.discover_season_year, shell.app.discover_quarter)
+                    .seasonal_subjects(shell.app.discover.season_year, shell.app.discover.quarter)
                     .is_empty()
             {
                 shell.apply_action(DiscoverAction::SelectFeaturedSeason {
@@ -839,7 +839,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
         if let Some(filter) = scenario.download_filter {
             shell.apply_action(DownloadAction::SetDownloadFilter(filter))?;
         }
-        if shell.app.cache_inspector_open != scenario.inspect_download {
+        if shell.app.downloads.inspector_open != scenario.inspect_download {
             match shell.app.catalog.downloads.first().map(|t| t.id.clone()) {
                 Some(id) if scenario.inspect_download => {
                     shell.apply_action(DownloadAction::SelectDownload(id))?;
@@ -847,7 +847,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                 _ => shell.apply_action(DownloadAction::ToggleCacheInspector)?,
             }
         }
-        if shell.app.download_selection.is_some() != scenario.select_downloads {
+        if shell.app.downloads.selection.is_some() != scenario.select_downloads {
             shell.apply_action(DownloadAction::SetDownloadSelecting(
                 scenario.select_downloads,
             ))?;
@@ -899,8 +899,8 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                         src.episode = Some(active_ep);
                     }
                     shell.app.catalog.sources = demo_sources;
-                    shell.app.sources_subject_id = Some(active_sid);
-                    shell.app.sources_episode = Some(active_ep);
+                    shell.app.sources.subject_id = Some(active_sid);
+                    shell.app.sources.episode = Some(active_ep);
                 }
             }
         }
@@ -936,16 +936,16 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
                         src.episode = Some(active_ep);
                     }
                     shell.app.catalog.sources = demo_sources;
-                    shell.app.sources_subject_id = Some(active_sid);
-                    shell.app.sources_episode = Some(active_ep);
+                    shell.app.sources.subject_id = Some(active_sid);
+                    shell.app.sources.episode = Some(active_ep);
                 }
             }
-            if shell.app.watch_overlay_panel != panel {
+            if shell.app.watch.overlay_panel != panel {
                 shell.apply_action(AppAction::Playback(
                     PlaybackAction::ToggleWatchOverlayPanel(panel),
                 ))?;
             }
-        } else if shell.app.watch_overlay_panel != WatchOverlayPanel::None {
+        } else if shell.app.watch.overlay_panel != WatchOverlayPanel::None {
             shell.apply_action(PlaybackAction::CloseWatchOverlayPanel)?;
         }
         shell.apply_action(PlaybackAction::SetWatchStageHovered(scenario.watch_hovered))?;
@@ -1119,10 +1119,10 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
     // 2. Populate Cache download tasks + 1 RSS auto-follow rule.
     if app.catalog.downloads.is_empty() {
         app.catalog.downloads = demo.downloads;
-        app.selected_download_id = app.catalog.downloads.first().map(|d| d.id.clone());
+        app.downloads.selected_id = app.catalog.downloads.first().map(|d| d.id.clone());
     }
-    if app.rss_store.rules.is_empty() {
-        app.rss_store.rules.push(RssSubscriptionRule {
+    if app.rss.store.rules.is_empty() {
+        app.rss.store.rules.push(RssSubscriptionRule {
             id: "fixture-rss-frieren".into(),
             name: "葬送的芙莉莲 · LoliHouse 1080p".into(),
             enabled: true,
@@ -1150,8 +1150,8 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
         }
         app.catalog.sources = demo_sources;
     }
-    app.sources_subject_id = Some(watch_subject_id);
-    app.sources_episode = Some(1.0);
+    app.sources.subject_id = Some(watch_subject_id);
+    app.sources.episode = Some(1.0);
 
     // 4. Populate Local Library with dismissible directory chips + 2 poster groups.
     if app.settings.danmaku.filter_rules.is_empty() {
@@ -1170,14 +1170,14 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
             r"E:\Media\Archive\BDMV".into(),
         ];
     }
-    if app.local_media_items.is_empty() {
+    if app.library.items.is_empty() {
         let second_sub = app.catalog.subjects.get(1).cloned();
         let primary_sub = app
             .subject(watch_subject_id)
             .cloned()
             .or_else(|| app.catalog.subjects.first().cloned());
         if let Some(sub) = primary_sub {
-            app.local_media_items.push(LocalMediaItem {
+            app.library.items.push(LocalMediaItem {
                 id: "fixture-lib-1".into(),
                 subject_id: Some(sub.id),
                 title: sub.display_title().to_owned(),
@@ -1192,7 +1192,7 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
             });
         }
         if let Some(sub) = second_sub {
-            app.local_media_items.push(LocalMediaItem {
+            app.library.items.push(LocalMediaItem {
                 id: "fixture-lib-2".into(),
                 subject_id: Some(sub.id),
                 title: sub.display_title().to_owned(),

@@ -32,7 +32,7 @@ impl BangumiForm {
     }
 
     pub(crate) fn load(self, app: &AninekoApp) {
-        self.oauth_id.set(app.bangumi_oauth_client_id.clone());
+        self.oauth_id.set(app.account.oauth_client_id.clone());
         self.clear_secrets();
     }
 

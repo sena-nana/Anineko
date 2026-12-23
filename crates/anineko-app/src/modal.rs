@@ -74,17 +74,17 @@ impl AninekoApp {
     #[must_use]
     pub fn is_modal_open(&self, kind: ModalKind) -> bool {
         match kind {
-            ModalKind::NewDownload => self.new_download_dialog_open,
-            ModalKind::AddLibrary => self.add_library_dialog_open,
-            ModalKind::BangumiAccount => self.bangumi_dialog_open,
-            ModalKind::DeleteConfirm => self.delete_confirm_target.is_some(),
-            ModalKind::Source => self.source_dialog_open,
-            ModalKind::RssRule => self.rss_rule_dialog_open,
-            ModalKind::MergeLocal => self.pending_local_bangumi_merge.is_some(),
-            ModalKind::HomeLayout => self.home_layout_dialog_open,
-            ModalKind::LocalEpisodes => self.local_episodes_drawer_group.is_some(),
-            ModalKind::BangumiBind => self.bangumi_bind_dialog_group.is_some(),
-            ModalKind::CloseConfirm => self.close_confirm_dialog_open,
+            ModalKind::NewDownload => self.downloads.new_dialog_open,
+            ModalKind::AddLibrary => self.library.add_dialog_open,
+            ModalKind::BangumiAccount => self.account.dialog_open,
+            ModalKind::DeleteConfirm => self.downloads.delete_confirm_target.is_some(),
+            ModalKind::Source => self.sources.dialog_open,
+            ModalKind::RssRule => self.rss.dialog_open,
+            ModalKind::MergeLocal => self.account.pending_local_merge.is_some(),
+            ModalKind::HomeLayout => self.tracking.home_layout_dialog_open,
+            ModalKind::LocalEpisodes => self.library.drawer_group.is_some(),
+            ModalKind::BangumiBind => self.library.bind_dialog_group.is_some(),
+            ModalKind::CloseConfirm => self.system.close_confirm_dialog_open,
         }
     }
 
@@ -99,7 +99,7 @@ impl AninekoApp {
     /// Whether keyboard shortcuts must stay inert because a modal or the command palette is open.
     #[must_use]
     pub fn blocks_shortcuts(&self) -> bool {
-        self.command_palette_open || self.active_modal().is_some()
+        self.palette.open || self.active_modal().is_some()
     }
 }
 
@@ -123,28 +123,28 @@ mod tests {
             let mut app = AninekoApp::default();
             assert_eq!(app.active_modal(), None);
             match kind {
-                ModalKind::NewDownload => app.new_download_dialog_open = true,
-                ModalKind::AddLibrary => app.add_library_dialog_open = true,
-                ModalKind::BangumiAccount => app.bangumi_dialog_open = true,
+                ModalKind::NewDownload => app.downloads.new_dialog_open = true,
+                ModalKind::AddLibrary => app.library.add_dialog_open = true,
+                ModalKind::BangumiAccount => app.account.dialog_open = true,
                 ModalKind::DeleteConfirm => {
                     let id = app.catalog.downloads[0].id.clone();
                     app.dispatch(AppAction::Download(
                         DownloadAction::OpenDeleteDownloadDialog(id),
                     ));
                 }
-                ModalKind::Source => app.source_dialog_open = true,
-                ModalKind::RssRule => app.rss_rule_dialog_open = true,
+                ModalKind::Source => app.sources.dialog_open = true,
+                ModalKind::RssRule => app.rss.dialog_open = true,
                 ModalKind::MergeLocal => {
-                    app.pending_local_bangumi_merge =
+                    app.account.pending_local_merge =
                         Some(crate::types::LocalBangumiMergeSummary {
                             collection_count: 1,
                             watched_episode_count: 2,
                         });
                 }
-                ModalKind::HomeLayout => app.home_layout_dialog_open = true,
-                ModalKind::LocalEpisodes => app.local_episodes_drawer_group = Some("g".into()),
-                ModalKind::BangumiBind => app.bangumi_bind_dialog_group = Some("g".into()),
-                ModalKind::CloseConfirm => app.close_confirm_dialog_open = true,
+                ModalKind::HomeLayout => app.tracking.home_layout_dialog_open = true,
+                ModalKind::LocalEpisodes => app.library.drawer_group = Some("g".into()),
+                ModalKind::BangumiBind => app.library.bind_dialog_group = Some("g".into()),
+                ModalKind::CloseConfirm => app.system.close_confirm_dialog_open = true,
             }
             assert_eq!(app.active_modal(), Some(kind));
             assert!(app.blocks_shortcuts());
@@ -156,8 +156,11 @@ mod tests {
     #[test]
     fn confirmation_closes_before_the_surface_beneath_it() {
         let app = AninekoApp {
-            local_episodes_drawer_group: Some("g".into()),
-            bangumi_bind_dialog_group: Some("g".into()),
+            library: crate::LibraryState {
+                drawer_group: Some("g".into()),
+                bind_dialog_group: Some("g".into()),
+                ..Default::default()
+            },
             ..AninekoApp::default()
         };
         assert_eq!(app.active_modal(), Some(ModalKind::BangumiBind));

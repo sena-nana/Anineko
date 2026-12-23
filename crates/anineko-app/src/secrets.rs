@@ -288,4 +288,49 @@ mod tests {
         let paths = AppPaths::from_root(std::env::temp_dir().join("anineko-vault-scope"));
         assert!(vault_for(&paths).is_none());
     }
+
+    /// Uses the real Credential Manager, under a source id no real profile has.
+    #[cfg(windows)]
+    #[test]
+    fn plain_secrets_move_through_the_windows_vault_and_back() {
+        let mut original = AppSettings::default();
+        original.streaming_sources = vec![anineko_core::StreamingSourceConfig {
+            id: format!("vault-test-{}", std::process::id()),
+            name: "test".into(),
+            enabled: true,
+            tier: 0,
+            tags: Vec::new(),
+            subscription_url: None,
+            kind: StreamingSourceKind::Jellyfin {
+                server_url: "https://media.example".into(),
+                api_key: "密钥-secret".into(),
+                user_id: None,
+            },
+        }];
+        let mut on_disk = original.clone();
+        assert!(unseal(Some(&WindowsVault), &mut on_disk), "old plain file");
+        seal(&WindowsVault, &mut on_disk, None);
+        let json = serde_json::to_string(&on_disk).unwrap();
+        let mut loaded = on_disk.clone();
+        let had_plain = unseal(Some(&WindowsVault), &mut loaded);
+
+        // Removing the source removes its credential.
+        let mut key = String::new();
+        for_each_secret(&mut original.clone(), |name, value| {
+            if !value.is_empty() {
+                key = name.to_owned();
+            }
+        });
+        seal(
+            &WindowsVault,
+            &mut AppSettings::default(),
+            Some(&mut on_disk),
+        );
+        let left = WindowsVault.read(&key).unwrap();
+
+        assert!(!json.contains("密钥-secret"));
+        assert!(!had_plain);
+        assert_eq!(loaded, original);
+        assert_eq!(left, None);
+    }
 }

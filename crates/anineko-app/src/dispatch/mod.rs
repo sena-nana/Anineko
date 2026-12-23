@@ -29,7 +29,7 @@ impl AninekoApp {
     }
 
     fn dispatch_action(&mut self, action: AppAction) {
-        let was_on_watch = matches!(self.route, Route::Watch(_));
+        let was_on_watch = matches!(self.nav.route, Route::Watch(_));
         match action {
             AppAction::Shell(action) => self.dispatch_shell(action),
             AppAction::Discover(action) => self.dispatch_discover(action),
@@ -46,19 +46,19 @@ impl AninekoApp {
 
         // Navigating away from Route::Watch(_) always restores Normal viewport mode cleanly,
         // saves resume progress, and updates the background player pump's watch-surface active flag.
-        let now_on_watch = matches!(self.route, Route::Watch(_));
+        let now_on_watch = matches!(self.nav.route, Route::Watch(_));
         if was_on_watch && !now_on_watch {
             self.save_current_playback_resume(true);
             self.playback.auto_next_countdown_secs = None;
-            self.watch_overlay_panel = WatchOverlayPanel::None;
-            self.playback_bt_stall_since = None;
+            self.watch.overlay_panel = WatchOverlayPanel::None;
+            self.player.bt_stall_since = None;
             if let Some(dl_id) = self.playback.download_id.take() {
                 self.services.on_stop_streaming(&dl_id);
             }
         }
         if !now_on_watch {
-            self.watch_viewport_mode = WatchViewportMode::Normal;
-            self.watch_stage_hovered = false;
+            self.watch.viewport_mode = WatchViewportMode::Normal;
+            self.watch.stage_hovered = false;
         }
         if now_on_watch != was_on_watch {
             self.services.set_watch_surface_active(now_on_watch);
@@ -88,12 +88,12 @@ impl AninekoApp {
         if subject_id == 0 || title.is_empty() {
             return;
         }
-        if let Some(existing) = self.rss_store.rules.iter().find(|r| {
+        if let Some(existing) = self.rss.store.rules.iter().find(|r| {
             matches!(r.kind, RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id)
         }) {
             let name = existing.name.clone();
-            self.cache_section = CacheViewSection::RssSubscriptions;
-            self.download_filter = DownloadFilter::RssSubscriptions;
+            self.downloads.section = CacheViewSection::RssSubscriptions;
+            self.downloads.filter = DownloadFilter::RssSubscriptions;
             self.push_toast(
                 format!("已开启「{name}」RSS 自动追新"),
                 Some("可在「媒体库 → 自动追新」查看或编辑规则".into()),
@@ -132,7 +132,7 @@ impl AninekoApp {
             created_at_unix: now_unix_secs(),
             last_checked_unix: None,
         };
-        self.rss_store.rules.insert(0, rule);
+        self.rss.store.rules.insert(0, rule);
         self.save_rss_store();
         self.trigger_rss_poll_now(false);
         self.push_toast(
@@ -146,11 +146,11 @@ impl AninekoApp {
     }
 
     pub(crate) fn set_watch_viewport_mode(&mut self, mode: WatchViewportMode) {
-        self.watch_stage_hovered = false;
-        if matches!(self.route, Route::Watch(_)) {
-            self.watch_viewport_mode = mode;
+        self.watch.stage_hovered = false;
+        if matches!(self.nav.route, Route::Watch(_)) {
+            self.watch.viewport_mode = mode;
         } else {
-            self.watch_viewport_mode = WatchViewportMode::Normal;
+            self.watch.viewport_mode = WatchViewportMode::Normal;
         }
     }
 
@@ -170,13 +170,13 @@ impl AninekoApp {
     /// Returns `true` when Watch is active in Page Fullscreen, Monitor Fullscreen, or PiP mode.
     #[must_use]
     pub fn is_special_watch_viewport(&self) -> bool {
-        matches!(self.route, Route::Watch(_)) && self.watch_viewport_mode.is_special()
+        matches!(self.nav.route, Route::Watch(_)) && self.watch.viewport_mode.is_special()
     }
 
     /// Shows the Watch top-left video overlay only when paused/buffering or hovered by the pointer.
     #[must_use]
     pub fn should_show_watch_overlay(&self) -> bool {
-        self.watch_stage_hovered || self.playback.state != PlaybackState::Playing
+        self.watch.stage_hovered || self.playback.state != PlaybackState::Playing
     }
 
     pub(crate) fn set_playback_playing(&mut self, playing: bool) {
@@ -184,11 +184,11 @@ impl AninekoApp {
             && self.services.is_live_runtime()
             && self.playback.state == PlaybackState::Idle
             && self.playback.stream_uri.is_empty()
-            && let Route::Watch(subject_id) = self.route
+            && let Route::Watch(subject_id) = self.nav.route
             && subject_id > 0
         {
             let ep = self.playback.episode_number;
-            self.pending_autoplay_target = Some((subject_id, ep));
+            self.sources.pending_autoplay_target = Some((subject_id, ep));
             self.playback.state = PlaybackState::Buffering;
             self.playback.source_label = "正在自动检索最佳数据源…".into();
             let _ = self.request_episode_sources(subject_id, (ep > 0.0).then_some(ep));
@@ -218,7 +218,7 @@ impl AninekoApp {
             self.playback.buffered_until_secs = (clamped + 180.0).min(self.playback.duration_secs);
         }
         self.services.on_playback_seek(clamped);
-        self.danmaku_engine.seek(clamped);
+        self.danmaku.engine.seek(clamped);
         self.push_danmaku_overlay(true);
         self.save_current_playback_resume(true);
         self.maybe_auto_mark_current_episode_watched();
@@ -236,7 +236,7 @@ impl AninekoApp {
     /// episode (`-1` = previous, `+1` = next), if one exists.
     #[must_use]
     pub fn adjacent_episode_target(&self, delta: isize) -> Option<(SubjectId, u64)> {
-        let subject_id = match self.route {
+        let subject_id = match self.nav.route {
             Route::Watch(id) if id > 0 => id,
             _ => self.playback.subject_id,
         };

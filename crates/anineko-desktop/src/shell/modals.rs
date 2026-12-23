@@ -76,15 +76,15 @@ impl ModalContent {
                 let statuses = CollectionStatus::all();
                 Self::Bangumi(Box::new(BangumiContent {
                     connected: account.connected,
-                    session_checking: app.bangumi_session_checking,
+                    session_checking: app.account.session_checking,
                     user_id: account.user_id,
                     username: account.username.clone(),
                     nickname: account.nickname.clone(),
-                    auth_method: app.bangumi_auth_method,
-                    auth_busy: app.bangumi_auth_busy,
-                    oauth_waiting: app.bangumi_oauth_waiting,
-                    sync_busy: app.bangumi_sync_busy,
-                    auth_error: app.bangumi_auth_error.clone(),
+                    auth_method: app.account.auth_method,
+                    auth_busy: app.account.auth_busy,
+                    oauth_waiting: app.account.oauth_waiting,
+                    sync_busy: app.account.sync_busy,
+                    auth_error: app.account.auth_error.clone(),
                     collection_counts: std::array::from_fn(|i| {
                         app.subjects_in_collection(statuses[i]).len()
                     }),
@@ -92,28 +92,29 @@ impl ModalContent {
                 }))
             }
             ModalKind::DeleteConfirm => Self::Delete {
-                target: app.delete_confirm_target.clone(),
-                remove_files: app.delete_confirm_remove_files,
+                target: app.downloads.delete_confirm_target.clone(),
+                remove_files: app.downloads.delete_confirm_remove_files,
             },
             ModalKind::Source => Self::Source {
-                tab: app.source_dialog_tab,
-                editing: app.source_editing_id.clone(),
+                tab: app.sources.dialog_tab,
+                editing: app.sources.editing_id.clone(),
             },
             ModalKind::RssRule => Self::Rss {
-                editing: app.rss_editing_rule.as_ref().map(|r| r.id.clone()),
+                editing: app.rss.editing_rule.as_ref().map(|r| r.id.clone()),
             },
-            ModalKind::MergeLocal => Self::Merge(app.pending_local_bangumi_merge.clone()),
+            ModalKind::MergeLocal => Self::Merge(app.account.pending_local_merge.clone()),
             ModalKind::HomeLayout => Self::HomeLayout(app.settings.home_sections.clone()),
             ModalKind::LocalEpisodes => Self::LocalEpisodes(
-                app.local_episodes_drawer_group
+                app.library
+                    .drawer_group
                     .as_deref()
                     .and_then(|key| app.find_local_library_group(key))
                     .map(Box::new),
             ),
             ModalKind::BangumiBind => Self::BangumiBind {
-                group: app.bangumi_bind_dialog_group.clone(),
-                query: app.bangumi_bind_query.clone(),
-                remote_results: app.command_palette_remote_results.clone(),
+                group: app.library.bind_dialog_group.clone(),
+                query: app.library.bind_query.clone(),
+                remote_results: app.palette.remote_results.clone(),
             },
         }
     }
@@ -237,7 +238,7 @@ impl ModalHost {
         // A confirmation opened on top of another dialog hands focus back when it closes.
         if closed_any
             && !opened_any
-            && !app.command_palette_open
+            && !app.palette.open
             && let Some(kind) = app.active_modal()
         {
             self.slot(kind).surface.activate(cx, self.overlay_host)?;
@@ -289,7 +290,7 @@ impl ModalForms {
                     self.source.load(source);
                 }
             }
-            ModalContent::Rss { .. } => self.rss.load(app.rss_editing_rule.as_ref()),
+            ModalContent::Rss { .. } => self.rss.load(app.rss.editing_rule.as_ref()),
             _ => {}
         }
     }
@@ -314,7 +315,7 @@ impl ModalSlot {
             ModalKind::NewDownload | ModalKind::AddLibrary => return Ok(()),
             ModalKind::DeleteConfirm => {
                 if let Surface::Confirm(dialog) = self.surface {
-                    style_delete_confirm(cx, dialog, app.delete_confirm_remove_files)?;
+                    style_delete_confirm(cx, dialog, app.downloads.delete_confirm_remove_files)?;
                 }
                 (build_delete_dialog_body(app, forms.delete_files), None)
             }

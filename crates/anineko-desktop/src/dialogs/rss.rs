@@ -75,7 +75,7 @@ pub(crate) fn build_rss_dialog_body(form: RssForm) -> view::AnyView {
 }
 
 pub(crate) fn build_rss_dialog_footer(app: &AninekoApp, form: RssForm) -> view::AnyView {
-    let existing = app.rss_editing_rule.clone();
+    let existing = app.rss.editing_rule.clone();
     let cancel_btn =
         view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, RssAction::CloseRssRuleDialog);

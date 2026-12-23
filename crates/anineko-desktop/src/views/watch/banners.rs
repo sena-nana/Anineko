@@ -104,10 +104,10 @@ pub(super) fn build_stage_center_overlay(
     compact_pip: bool,
 ) -> Option<view::AnyView> {
     let pb = &app.playback;
-    if app.player_unavailable_reason.is_some() {
-        let install_busy = app.libmpv_install_state.is_busy();
+    if app.player.unavailable_reason.is_some() {
+        let install_busy = app.player.install_state.is_busy();
         let install_label = if install_busy {
-            app.libmpv_install_state.status_label_zh()
+            app.player.install_state.status_label_zh()
         } else {
             "一键下载并安装播放内核".to_owned()
         };
@@ -162,8 +162,8 @@ pub(super) fn build_stage_center_overlay(
                 apply_media_scrim_style(l, 0.90, 0.16);
             });
         let detail_text = if install_busy {
-            app.libmpv_install_state.status_label_zh()
-        } else if let anineko_app::LibmpvInstallState::Failed(err) = &app.libmpv_install_state {
+            app.player.install_state.status_label_zh()
+        } else if let anineko_app::LibmpvInstallState::Failed(err) = &app.player.install_state {
             format!("安装失败：{err}（可在「设置 -> 网络代理」检查代理后重试）")
         } else {
             "未检测到 libmpv 解码引擎，点击下方即可自动下载安装并热加载（无需重启）".to_owned()

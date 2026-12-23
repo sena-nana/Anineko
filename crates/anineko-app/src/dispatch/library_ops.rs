@@ -42,7 +42,7 @@ impl AninekoApp {
             .any(|existing| library::normalize_path_key(existing) == new_key);
 
         if already_exists {
-            self.add_library_dialog_open = false;
+            self.library.add_dialog_open = false;
             if self.request_local_library_rescan(true) {
                 self.push_toast(
                     "该本地路径已在库中，正在后台重新扫描",
@@ -60,7 +60,7 @@ impl AninekoApp {
         }
 
         self.settings.user_library_dirs.push(cleaned.clone());
-        self.add_library_dialog_open = false;
+        self.library.add_dialog_open = false;
         let _ = save_settings(&self.paths, &self.settings);
 
         if self.request_local_library_rescan(true) {
@@ -398,7 +398,7 @@ impl AninekoApp {
             }
         }
 
-        self.pending_local_bangumi_merge = None;
+        self.account.pending_local_merge = None;
         self.bump_catalog_revision();
         self.push_toast(
             "已将本地追番进度合并至 Bangumi",

@@ -85,10 +85,10 @@ impl AninekoApp {
             && prev_pos > 2.0
             && (prev_dur <= 0.0 || prev_pos < prev_dur * 0.98);
         if !is_source_switch_same_ep {
-            self.playback_fallback_attempts = 0;
-            self.playback_tried_source_ids.clear();
+            self.player.fallback_attempts = 0;
+            self.player.tried_source_ids.clear();
         }
-        self.playback_bt_stall_since = None;
+        self.player.bt_stall_since = None;
         if is_source_switch_same_ep {
             resume_pos = prev_pos;
         }
@@ -138,7 +138,7 @@ impl AninekoApp {
                     .services
                     .submit_start_streaming(dl_id, 0, subject_id, ep_id)
                 {
-                    self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                    self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
                     stream_uri
                 } else {
                     self.services
@@ -193,7 +193,7 @@ impl AninekoApp {
                 subtitle_scale: 1.0,
                 last_playback_error: None,
             };
-            self.watch_overlay_panel = WatchOverlayPanel::None;
+            self.watch.overlay_panel = WatchOverlayPanel::None;
             self.services.on_playback_open_at(
                 &effective_uri,
                 &MediaPlaybackHeaders::default(),
@@ -220,8 +220,8 @@ impl AninekoApp {
         }
 
         // Live production mode: resolve ONLY real sources, real local files, or active downloads.
-        self.pending_autoplay_target = None;
-        self.pending_stream_target = None;
+        self.sources.pending_autoplay_target = None;
+        self.downloads.pending_stream_target = None;
 
         let explicit_source = source_id
             .and_then(|sid| self.catalog.sources.iter().find(|s| s.id == sid))
@@ -230,7 +230,8 @@ impl AninekoApp {
         let local_file = ep_local_path
             .filter(|p| Path::new(p).is_file())
             .or_else(|| {
-                self.local_media_items
+                self.library
+                    .items
                     .iter()
                     .find(|item| {
                         item.subject_id == Some(subject_id)
@@ -256,9 +257,10 @@ impl AninekoApp {
             });
 
         let cached_best_source = if explicit_source.is_none()
-            && self.sources_subject_id == Some(subject_id)
+            && self.sources.subject_id == Some(subject_id)
             && self
-                .sources_episode
+                .sources
+                .episode
                 .is_some_and(|prev| (prev - ep_num).abs() < 0.05)
         {
             self.sources_for_episode(subject_id, Some(ep_num))
@@ -282,12 +284,12 @@ impl AninekoApp {
 
         if let Some(src) = explicit_source {
             if source_id.is_some() {
-                self.playback_fallback_attempts = 0;
-                self.playback_tried_source_ids.clear();
+                self.player.fallback_attempts = 0;
+                self.player.tried_source_ids.clear();
                 self.record_subject_source_memory(subject_id, &src);
             }
-            self.current_playback_source_id = Some(src.id.clone());
-            self.playback_tried_source_ids.insert(src.id.clone());
+            self.player.current_source_id = Some(src.id.clone());
+            self.player.tried_source_ids.insert(src.id.clone());
             let (label, uri, dl_id, state, open_now, detail) =
                 self.prepare_live_source_playback(subject_id, ep_id, ep_num, &src);
             source_label = label;
@@ -298,7 +300,7 @@ impl AninekoApp {
             open_immediately = open_now;
             toast_detail = detail;
         } else if let Some(path) = local_file {
-            self.current_playback_source_id = None;
+            self.player.current_source_id = None;
             source_label = format!("本地文件 · {}", compact_display_path(&path, 34));
             effective_uri = path;
             next_state = PlaybackState::Playing;
@@ -306,7 +308,7 @@ impl AninekoApp {
             opened_local_file = true;
             toast_detail = Some("本地视频已就绪".into());
         } else if let Some((dl_id, file_idx)) = matching_dl {
-            self.current_playback_source_id = None;
+            self.player.current_source_id = None;
             download_id = Some(dl_id.clone());
             source_label = "缓存任务 · 边下边播".into();
             next_state = PlaybackState::Buffering;
@@ -314,12 +316,12 @@ impl AninekoApp {
                 .services
                 .submit_start_streaming(&dl_id, file_idx, subject_id, ep_id)
             {
-                self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
             }
             toast_detail = Some("正在连接本地边下边播通道".into());
         } else if let Some(src) = cached_best_source {
-            self.current_playback_source_id = Some(src.id.clone());
-            self.playback_tried_source_ids.insert(src.id.clone());
+            self.player.current_source_id = Some(src.id.clone());
+            self.player.tried_source_ids.insert(src.id.clone());
             let (label, uri, dl_id, state, open_now, detail) =
                 self.prepare_live_source_playback(subject_id, ep_id, ep_num, &src);
             source_label = label;
@@ -330,8 +332,8 @@ impl AninekoApp {
             open_immediately = open_now;
             toast_detail = detail;
         } else {
-            self.current_playback_source_id = None;
-            self.pending_autoplay_target = Some((subject_id, ep_num));
+            self.player.current_source_id = None;
+            self.sources.pending_autoplay_target = Some((subject_id, ep_num));
             next_state = PlaybackState::Buffering;
             source_label = "正在自动检索最佳数据源…".into();
         }
@@ -386,7 +388,7 @@ impl AninekoApp {
             subtitle_scale: 1.0,
             last_playback_error: None,
         };
-        self.watch_overlay_panel = WatchOverlayPanel::None;
+        self.watch.overlay_panel = WatchOverlayPanel::None;
         if !opened_local_file && !is_synthetic_local_subject_id(subject_id) {
             let _ = self.services.submit_aniskip_query(subject_id, ep_num);
         }
@@ -477,7 +479,7 @@ impl AninekoApp {
                         .services
                         .submit_start_streaming(&dl_id, file_idx, subject_id, ep_id)
                     {
-                        self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                        self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
                     }
                     (
                         label,
@@ -499,8 +501,8 @@ impl AninekoApp {
                         proxy_url: self.settings.proxy.effective_http_proxy_url(),
                     };
                     if self.services.submit_download_enqueue(&req) {
-                        self.pending_download_ops = self.pending_download_ops.saturating_add(1);
-                        self.pending_stream_target = Some((subject_id, ep_id));
+                        self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
+                        self.downloads.pending_stream_target = Some((subject_id, ep_id));
                         (
                             label,
                             String::new(),
@@ -542,9 +544,9 @@ impl AninekoApp {
 
         let ep_id = self.playback.episode_id;
         let open_headers = headers_from_source(&best_src);
-        self.current_playback_source_id = Some(best_src.id.clone());
-        self.playback_tried_source_ids.insert(best_src.id.clone());
-        self.playback_bt_stall_since = None;
+        self.player.current_source_id = Some(best_src.id.clone());
+        self.player.tried_source_ids.insert(best_src.id.clone());
+        self.player.bt_stall_since = None;
         let prev_dl = self.playback.download_id.clone();
         let (label, uri, dl_id, state, open_now, _) =
             self.prepare_live_source_playback(subject_id, ep_id, ep_num, &best_src);
@@ -580,21 +582,21 @@ impl AninekoApp {
         let sid = self.playback.subject_id;
         let ep_id = self.playback.episode_id;
         let ep_num = self.playback.episode_number;
-        self.playback_bt_stall_since = None;
+        self.player.bt_stall_since = None;
 
-        if sid > 0 && self.services.is_live_runtime() && self.playback_fallback_attempts < 2 {
+        if sid > 0 && self.services.is_live_runtime() && self.player.fallback_attempts < 2 {
             let next_src = self
                 .sources_for_episode(sid, (ep_num > 0.0).then_some(ep_num))
                 .into_iter()
                 .find(|src| {
-                    !self.playback_tried_source_ids.contains(&src.id)
-                        && self.current_playback_source_id.as_deref() != Some(src.id.as_str())
+                    !self.player.tried_source_ids.contains(&src.id)
+                        && self.player.current_source_id.as_deref() != Some(src.id.as_str())
                 })
                 .cloned();
             if let Some(src) = next_src {
-                self.playback_fallback_attempts = self.playback_fallback_attempts.saturating_add(1);
-                self.current_playback_source_id = Some(src.id.clone());
-                self.playback_tried_source_ids.insert(src.id.clone());
+                self.player.fallback_attempts = self.player.fallback_attempts.saturating_add(1);
+                self.player.current_source_id = Some(src.id.clone());
+                self.player.tried_source_ids.insert(src.id.clone());
                 let prev_dl = self.playback.download_id.clone();
                 let open_headers = headers_from_source(&src);
                 let (label, uri, dl_id, state, open_now, _) =
@@ -629,8 +631,8 @@ impl AninekoApp {
         if let Some(old_dl) = self.playback.download_id.take() {
             self.services.on_stop_streaming(&old_dl);
         }
-        self.pending_stream_target = None;
-        self.pending_autoplay_target = None;
+        self.downloads.pending_stream_target = None;
+        self.sources.pending_autoplay_target = None;
         self.playback.state = PlaybackState::Idle;
         self.playback.last_playback_error = Some(reason.clone());
         self.push_toast("播放失败", Some(reason), ToastSeverity::Error);
@@ -644,8 +646,8 @@ impl AninekoApp {
         episode_number: f32,
         path: &str,
     ) {
-        if !matches!(self.route, Route::Watch(_)) {
-            self.previous_route = self.route;
+        if !matches!(self.nav.route, Route::Watch(_)) {
+            self.nav.previous_route = self.nav.route;
         }
 
         let resolved_sid = subject_id
@@ -724,7 +726,7 @@ impl AninekoApp {
             subtitle_scale: 1.0,
             last_playback_error: None,
         };
-        self.watch_overlay_panel = WatchOverlayPanel::None;
+        self.watch.overlay_panel = WatchOverlayPanel::None;
         if !is_synthetic_local_subject_id(resolved_sid) {
             let _ = self
                 .services
@@ -741,8 +743,8 @@ impl AninekoApp {
         self.trigger_danmaku_fetch_for_active_episode(true);
         self.services.on_playback_set_speed(speed);
         self.record_watch_history_entry();
-        let prev_route = self.route;
-        self.route = Route::Watch(resolved_sid);
+        let prev_route = self.nav.route;
+        self.nav.route = Route::Watch(resolved_sid);
         self.push_nav_history(prev_route);
         let resume_note = if resume_pos > 5.0 {
             format!(
@@ -815,9 +817,9 @@ impl AninekoApp {
                 .services
                 .submit_start_streaming(&task.id, file_idx, sid, ep_id)
             {
-                self.pending_download_ops = self.pending_download_ops.saturating_add(1);
-                if !matches!(self.route, Route::Watch(_)) {
-                    self.previous_route = self.route;
+                self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
+                if !matches!(self.nav.route, Route::Watch(_)) {
+                    self.nav.previous_route = self.nav.route;
                 }
                 let ep_title = self
                     .subject(sid)
@@ -872,14 +874,14 @@ impl AninekoApp {
                     subtitle_scale: 1.0,
                     last_playback_error: None,
                 };
-                self.watch_overlay_panel = WatchOverlayPanel::None;
+                self.watch.overlay_panel = WatchOverlayPanel::None;
                 if !is_synthetic_local_subject_id(sid) {
                     let _ = self.services.submit_aniskip_query(sid, ep_num);
                 }
                 self.recompute_skip_segments();
                 self.trigger_danmaku_fetch_for_active_episode(true);
-                let prev_route = self.route;
-                self.route = Route::Watch(sid);
+                let prev_route = self.nav.route;
+                self.nav.route = Route::Watch(sid);
                 self.push_nav_history(prev_route);
                 self.push_toast(
                     "正在启动本地边下边播",
@@ -889,12 +891,12 @@ impl AninekoApp {
             } else if let Some(path) = local_file.as_deref() {
                 self.play_local_file(Some(sid), &display_title, ep_num, path);
             } else {
-                let prev_route = self.route;
-                if !matches!(self.route, Route::Watch(_)) {
-                    self.previous_route = self.route;
+                let prev_route = self.nav.route;
+                if !matches!(self.nav.route, Route::Watch(_)) {
+                    self.nav.previous_route = self.nav.route;
                 }
                 let _ = self.activate_watch_subject(sid, Some(ep_id), None, true);
-                self.route = Route::Watch(sid);
+                self.nav.route = Route::Watch(sid);
                 self.push_nav_history(prev_route);
             }
             return;
@@ -924,9 +926,9 @@ impl AninekoApp {
             .services
             .submit_start_streaming(&task.id, file_idx, synthetic_sid, ep_id)
         {
-            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
-            if !matches!(self.route, Route::Watch(_)) {
-                self.previous_route = self.route;
+            self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
+            if !matches!(self.nav.route, Route::Watch(_)) {
+                self.nav.previous_route = self.nav.route;
             }
             self.save_current_playback_resume(true);
             let resume_pos = self
@@ -972,11 +974,11 @@ impl AninekoApp {
                 subtitle_scale: 1.0,
                 last_playback_error: None,
             };
-            self.watch_overlay_panel = WatchOverlayPanel::None;
+            self.watch.overlay_panel = WatchOverlayPanel::None;
             self.recompute_skip_segments();
             self.trigger_danmaku_fetch_for_active_episode(true);
-            let prev_route = self.route;
-            self.route = Route::Watch(synthetic_sid);
+            let prev_route = self.nav.route;
+            self.nav.route = Route::Watch(synthetic_sid);
             self.push_nav_history(prev_route);
             self.push_toast(
                 "正在启动本地边下边播",
@@ -1006,7 +1008,8 @@ impl AninekoApp {
         }
 
         let matching_files: Vec<LocalMediaItem> = self
-            .local_media_items
+            .library
+            .items
             .iter()
             .filter(|item| library::normalize_title_key(&item.title) == title_key)
             .cloned()
@@ -1263,26 +1266,26 @@ impl AninekoApp {
 
     pub(crate) fn sync_danmaku_engine_settings(&mut self) {
         let cfg = &self.settings.danmaku;
-        self.danmaku_engine.set_opacity(cfg.opacity);
-        self.danmaku_engine.set_density(cfg.density);
+        self.danmaku.engine.set_opacity(cfg.opacity);
+        self.danmaku.engine.set_density(cfg.density);
         let mut filter = anineko_danmaku::DanmakuFilter::from_rules_lossy(&cfg.filter_rules);
         filter.set_mode_enabled(anineko_core::DanmakuMode::Scroll, cfg.show_scroll);
         filter.set_mode_enabled(anineko_core::DanmakuMode::Top, cfg.show_top);
         filter.set_mode_enabled(anineko_core::DanmakuMode::Bottom, cfg.show_bottom);
-        self.danmaku_engine.set_filter(filter);
+        self.danmaku.engine.set_filter(filter);
     }
 
     pub(crate) fn clear_danmaku_overlay(&mut self) {
-        if self.danmaku_last_overlay_hash != 0 {
+        if self.danmaku.last_overlay_hash != 0 {
             self.services.on_playback_clear_danmaku_overlay();
-            self.danmaku_last_overlay_hash = 0;
+            self.danmaku.last_overlay_hash = 0;
         }
-        self.danmaku_last_overlay_push_at = None;
+        self.danmaku.last_overlay_push_at = None;
     }
 
     pub(crate) fn push_danmaku_overlay(&mut self, force: bool) {
         if !self.settings.danmaku.enabled
-            || !matches!(self.route, Route::Watch(_))
+            || !matches!(self.nav.route, Route::Watch(_))
             || self.playback.episode_id == 0
         {
             self.clear_danmaku_overlay();
@@ -1290,12 +1293,13 @@ impl AninekoApp {
         }
         if !force
             && self
-                .danmaku_last_overlay_push_at
+                .danmaku
+                .last_overlay_push_at
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(80))
         {
             return;
         }
-        let positioned = self.danmaku_engine.layout_at(self.playback.position_secs);
+        let positioned = self.danmaku.engine.layout_at(self.playback.position_secs);
         let ass = anineko_danmaku::format_positioned_danmaku_as_ass(
             &positioned,
             1280,
@@ -1305,15 +1309,15 @@ impl AninekoApp {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&ass, &mut hasher);
         let hash = std::hash::Hasher::finish(&hasher).max(1);
-        if hash != self.danmaku_last_overlay_hash || force {
-            self.danmaku_last_overlay_push_at = Some(std::time::Instant::now());
+        if hash != self.danmaku.last_overlay_hash || force {
+            self.danmaku.last_overlay_push_at = Some(std::time::Instant::now());
             if ass.is_empty() {
-                if self.danmaku_last_overlay_hash != 0 {
+                if self.danmaku.last_overlay_hash != 0 {
                     self.services.on_playback_clear_danmaku_overlay();
                 }
-                self.danmaku_last_overlay_hash = 0;
+                self.danmaku.last_overlay_hash = 0;
             } else {
-                self.danmaku_last_overlay_hash = hash;
+                self.danmaku.last_overlay_hash = hash;
                 self.services
                     .on_playback_set_danmaku_overlay(1280, 720, ass);
             }
@@ -1324,24 +1328,24 @@ impl AninekoApp {
         let sid = self.playback.subject_id;
         let ep_id = self.playback.episode_id;
         if sid == 0 || ep_id == 0 {
-            self.danmaku_comments.clear();
-            self.danmaku_engine.load_comments(Vec::new());
+            self.danmaku.comments.clear();
+            self.danmaku.engine.load_comments(Vec::new());
             self.clear_danmaku_overlay();
             return;
         }
-        if !force && self.danmaku_fetched_key == Some((sid, ep_id)) {
+        if !force && self.danmaku.fetched_key == Some((sid, ep_id)) {
             return;
         }
         self.sync_danmaku_engine_settings();
         if !self.settings.danmaku.enabled {
-            self.danmaku_fetched_key = None;
+            self.danmaku.fetched_key = None;
             self.clear_danmaku_overlay();
             return;
         }
         if force {
-            self.danmaku_comments.clear();
-            self.danmaku_engine.load_comments(Vec::new());
-            self.danmaku_error = None;
+            self.danmaku.comments.clear();
+            self.danmaku.engine.load_comments(Vec::new());
+            self.danmaku.error = None;
             self.clear_danmaku_overlay();
         }
         let anime_title = self
@@ -1362,7 +1366,7 @@ impl AninekoApp {
         } else {
             None
         };
-        self.danmaku_fetched_key = Some((sid, ep_id));
+        self.danmaku.fetched_key = Some((sid, ep_id));
         let req = crate::services::DanmakuFetchRequest {
             subject_id: sid,
             episode_id: ep_id,
@@ -1376,10 +1380,10 @@ impl AninekoApp {
             with_related: true,
         };
         if self.services.submit_danmaku_fetch(req) {
-            self.danmaku_loading = true;
-            self.danmaku_error = None;
+            self.danmaku.loading = true;
+            self.danmaku.error = None;
         } else {
-            self.danmaku_loading = false;
+            self.danmaku.loading = false;
         }
     }
 }

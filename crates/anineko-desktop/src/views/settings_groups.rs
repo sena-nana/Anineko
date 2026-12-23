@@ -187,7 +187,7 @@ pub(super) fn bandwidth_group(app: &AninekoApp) -> view::AnyView {
 
 /// `弹幕屏蔽`: keyword, regular expression and sender rules.
 pub(super) fn danmaku_rules_group(app: &AninekoApp) -> view::AnyView {
-    let (kind, pattern) = &app.danmaku_rule_draft;
+    let (kind, pattern) = &app.danmaku.rule_draft;
     let kinds = capsule_tab_bar(
         RULE_KINDS
             .into_iter()
@@ -223,7 +223,8 @@ pub(super) fn danmaku_rules_group(app: &AninekoApp) -> view::AnyView {
     let add = view::widget(secondary_button("添加", ControlSize::Small))
         .on_cx::<Activate>(|_, _, cx| send_action(cx, DanmakuAction::AddDanmakuRule));
     let hint = app
-        .danmaku_rule_error
+        .danmaku
+        .rule_error
         .clone()
         .unwrap_or_else(|| "命中规则的弹幕不会显示，不区分大小写".to_owned());
     let mut rows = vec![group_row_on_line(
@@ -322,7 +323,7 @@ pub(super) fn backup_group() -> view::AnyView {
 
 /// `软件更新`: check, download and install a newer release.
 pub(super) fn update_group(app: &AninekoApp) -> view::AnyView {
-    let state = &app.update_state;
+    let state = &app.system.update_state;
     let (label, action) = match state {
         UpdateState::Available(_) => ("下载更新", SettingsAction::DownloadUpdate),
         UpdateState::Ready { .. } => ("重启并安装", SettingsAction::InstallUpdate),

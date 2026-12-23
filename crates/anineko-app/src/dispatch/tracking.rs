@@ -61,15 +61,15 @@ impl AninekoApp {
                 self.push_toast("已保存评分与短评", None, ToastSeverity::Success);
             }
             TrackingAction::SetCollectionTab(status) => {
-                self.selected_collection_tab = status;
-                self.tracking_show_history = false;
-                self.tracking_visible_limit = 36;
+                self.tracking.collection_tab = status;
+                self.tracking.show_history = false;
+                self.tracking.visible_limit = 36;
             }
             TrackingAction::OpenTrackingHistoryTab => {
-                self.tracking_show_history = true;
+                self.tracking.show_history = true;
             }
             TrackingAction::SetTrackingViewMode(mode) => {
-                self.tracking_view_mode = mode;
+                self.tracking.view_mode = mode;
             }
             TrackingAction::SetSubjectCollection { subject_id, status } => {
                 let is_cloud = self.settings.bangumi.connected;
@@ -252,13 +252,14 @@ impl AninekoApp {
                 self.confirm_merge_local_to_bangumi();
             }
             TrackingAction::DismissLocalBangumiMerge => {
-                self.pending_local_bangumi_merge = None;
+                self.account.pending_local_merge = None;
             }
             TrackingAction::LoadMoreTracking => {
-                self.tracking_visible_limit = self.tracking_visible_limit.saturating_add(36);
+                self.tracking.visible_limit = self.tracking.visible_limit.saturating_add(36);
             }
             TrackingAction::LoadMoreDetailEpisodes => {
-                self.detail_episode_limit = self.detail_episode_limit.saturating_add(48);
+                self.watch.detail_episode_limit =
+                    self.watch.detail_episode_limit.saturating_add(48);
             }
         }
     }

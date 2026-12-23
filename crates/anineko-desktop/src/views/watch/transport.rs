@@ -202,7 +202,7 @@ pub(crate) fn sync_transport_panel_triggers(
     let vsr_pref = app.settings.player.super_resolution;
     let hdr_pref = app.settings.player.hdr_mode;
     let speed_active = (app.playback.speed - 1.0).abs() >= 0.01
-        || app.watch_overlay_panel == WatchOverlayPanel::Speed;
+        || app.watch.overlay_panel == WatchOverlayPanel::Speed;
     let enh_warning = (vsr_pref == SuperResolutionPreference::NvidiaVsr
         && enh.fallback_reason.is_some())
         || (hdr_pref == HdrPreference::Passthrough && !enh.display_hdr_supported);
@@ -210,14 +210,14 @@ pub(crate) fn sync_transport_panel_triggers(
     cx.update_component(triggers.episodes, |btn, _| {
         apply_transport_status_pill_style(
             btn,
-            app.watch_overlay_panel == WatchOverlayPanel::Episodes,
+            app.watch.overlay_panel == WatchOverlayPanel::Episodes,
             false,
         );
     })?;
     cx.update_component(triggers.sources, |btn, _| {
         apply_transport_status_pill_style(
             btn,
-            app.watch_overlay_panel == WatchOverlayPanel::Sources,
+            app.watch.overlay_panel == WatchOverlayPanel::Sources,
             false,
         );
     })?;
@@ -227,15 +227,15 @@ pub(crate) fn sync_transport_panel_triggers(
     cx.update_component(triggers.danmaku, |btn, _| {
         apply_transport_status_pill_style(
             btn,
-            app.watch_overlay_panel == WatchOverlayPanel::Danmaku || app.settings.danmaku.enabled,
-            app.danmaku_error.is_some(),
+            app.watch.overlay_panel == WatchOverlayPanel::Danmaku || app.settings.danmaku.enabled,
+            app.danmaku.error.is_some(),
         );
     })?;
     cx.update_component(triggers.enhancement, |btn, _| {
         apply_transport_status_pill_style(
             btn,
             matches!(
-                app.watch_overlay_panel,
+                app.watch.overlay_panel,
                 WatchOverlayPanel::Tracks | WatchOverlayPanel::Enhancement
             ),
             enh_warning,
@@ -274,7 +274,7 @@ pub(super) fn build_transport_trailing_controls(
     let ep_pill = transport_status_pill(
         ep_label,
         PLAYLIST_ICON,
-        app.watch_overlay_panel == WatchOverlayPanel::Episodes,
+        app.watch.overlay_panel == WatchOverlayPanel::Episodes,
         false,
         trigger_refs.map(|r| r.episodes),
         |cx| {
@@ -288,7 +288,7 @@ pub(super) fn build_transport_trailing_controls(
     let sources_pill = transport_status_pill(
         "数据源".to_owned(),
         SERVER_ICON,
-        app.watch_overlay_panel == WatchOverlayPanel::Sources,
+        app.watch.overlay_panel == WatchOverlayPanel::Sources,
         false,
         trigger_refs.map(|r| r.sources),
         |cx| {
@@ -300,7 +300,7 @@ pub(super) fn build_transport_trailing_controls(
     );
 
     let speed_active = (app.playback.speed - 1.0).abs() >= 0.01
-        || app.watch_overlay_panel == WatchOverlayPanel::Speed;
+        || app.watch.overlay_panel == WatchOverlayPanel::Speed;
     let speed_pill = transport_status_pill(
         format_speed_pill_label(app.playback.speed),
         CLOCK_ICON,
@@ -316,9 +316,9 @@ pub(super) fn build_transport_trailing_controls(
     );
 
     let danmaku_active =
-        app.watch_overlay_panel == WatchOverlayPanel::Danmaku || app.settings.danmaku.enabled;
-    let danmaku_label = if !app.danmaku_comments.is_empty() && app.settings.danmaku.enabled {
-        format!("弹幕 ({})", app.danmaku_comments.len())
+        app.watch.overlay_panel == WatchOverlayPanel::Danmaku || app.settings.danmaku.enabled;
+    let danmaku_label = if !app.danmaku.comments.is_empty() && app.settings.danmaku.enabled {
+        format!("弹幕 ({})", app.danmaku.comments.len())
     } else if app.settings.danmaku.enabled {
         "弹幕".to_owned()
     } else {
@@ -328,7 +328,7 @@ pub(super) fn build_transport_trailing_controls(
         danmaku_label,
         LIST_ICON,
         danmaku_active,
-        app.danmaku_error.is_some(),
+        app.danmaku.error.is_some(),
         trigger_refs.map(|r| r.danmaku),
         |cx| {
             send_action(
@@ -342,7 +342,7 @@ pub(super) fn build_transport_trailing_controls(
         && enh.fallback_reason.is_some())
         || (hdr_pref == HdrPreference::Passthrough && !enh.display_hdr_supported);
     let enh_active = matches!(
-        app.watch_overlay_panel,
+        app.watch.overlay_panel,
         WatchOverlayPanel::Tracks | WatchOverlayPanel::Enhancement
     );
     let enh_label = if vsr_pref != SuperResolutionPreference::Off {
@@ -364,7 +364,7 @@ pub(super) fn build_transport_trailing_controls(
         },
     );
 
-    let pip_active = app.watch_viewport_mode == WatchViewportMode::Pip;
+    let pip_active = app.watch.viewport_mode == WatchViewportMode::Pip;
     let pip_btn = transport_icon_button(
         if pip_active { PIP_EXIT_ICON } else { PIP_ICON },
         "画中画 (P)",
@@ -372,7 +372,7 @@ pub(super) fn build_transport_trailing_controls(
         |cx| send_action(cx, PlaybackAction::TogglePip),
     );
 
-    let page_fs_active = app.watch_viewport_mode == WatchViewportMode::PageFullscreen;
+    let page_fs_active = app.watch.viewport_mode == WatchViewportMode::PageFullscreen;
     let page_fs_btn = transport_icon_button(
         PAGE_FULLSCREEN_ICON,
         if in_fullscreen && page_fs_active {

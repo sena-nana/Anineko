@@ -213,11 +213,11 @@ pub(crate) fn library_hub_tabs(app: &AninekoApp) -> view::AnyView {
             label.to_owned()
         }
     };
-    let on_downloads = matches!(app.route, Route::Cache);
+    let on_downloads = matches!(app.nav.route, Route::Cache);
     let section_tab = |section, label, icon| CapsuleTabItem {
         label,
         icon: Some(icon),
-        active: on_downloads && app.cache_section == section,
+        active: on_downloads && app.downloads.section == section,
         on_select: Box::new(move |cx: &mut ViewContext<'_, _>| {
             if !on_downloads {
                 send_action(cx, ShellAction::Navigate(Route::Cache));
@@ -239,7 +239,7 @@ pub(crate) fn library_hub_tabs(app: &AninekoApp) -> view::AnyView {
         ),
         section_tab(
             CacheViewSection::RssSubscriptions,
-            count("自动追新", app.rss_store.rules.len()),
+            count("自动追新", app.rss.store.rules.len()),
             RSS_ICON,
         ),
     ])

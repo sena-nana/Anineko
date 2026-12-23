@@ -21,7 +21,7 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
             .map(|tab| CapsuleTabItem {
                 label: tab.label_zh().into(),
                 icon: None,
-                active: app.source_dialog_tab == tab,
+                active: app.sources.dialog_tab == tab,
                 on_select: Box::new(move |cx| {
                     send_action(cx, SourceAction::SetSourceDialogTab(tab));
                 }),
@@ -29,7 +29,7 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
             .collect(),
     );
 
-    match app.source_dialog_tab {
+    match app.sources.dialog_tab {
         SourceDialogTab::AnimekoSubscription => {
             let guide = view::widget(
                 Stack::column(0.0)
@@ -227,7 +227,7 @@ pub(crate) fn build_source_dialog_body(app: &AninekoApp, form: SourceForm) -> vi
             )
             .with(|col| {
                 col.add(tabs);
-                if app.source_editing_id.is_none() {
+                if app.sources.editing_id.is_none() {
                     col.add(view::widget(muted_text(
                         "提示：Jellyfin、Emby、Alist、WebDAV、自定义 HTTP API 与 BT/RSS 源均可在下方直接配置；远程订阅与 JSON API 可在右侧标签页导入。",
                     )));
@@ -260,7 +260,7 @@ pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> 
             send_action(cx, SourceAction::CloseSourceDialog);
         });
 
-    let confirm_btn = match app.source_dialog_tab {
+    let confirm_btn = match app.sources.dialog_tab {
         SourceDialogTab::AnimekoSubscription => {
             view::widget(primary_button("拉取并导入订阅", ControlSize::Small).icon(LINK_ICON))
                 .on_cx::<Activate>(move |_, _, cx| {
@@ -283,7 +283,7 @@ pub(crate) fn build_source_dialog_footer(app: &AninekoApp, form: SourceForm) -> 
             )
         }
         SourceDialogTab::CustomServer => {
-            let save_label = if app.source_editing_id.is_some() {
+            let save_label = if app.sources.editing_id.is_some() {
                 "保存修改"
             } else {
                 "添加并立即启用"

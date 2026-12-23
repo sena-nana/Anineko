@@ -10,7 +10,7 @@ pub(crate) fn build_delete_dialog_body(
     app: &AninekoApp,
     delete_files_sig: Signal<bool>,
 ) -> view::AnyView {
-    let Some(target) = &app.delete_confirm_target else {
+    let Some(target) = &app.downloads.delete_confirm_target else {
         return view::widget(Stack::column(0.0)).into_any();
     };
     let (heading, detail_line, extra_note, show_file_toggle) = match target {

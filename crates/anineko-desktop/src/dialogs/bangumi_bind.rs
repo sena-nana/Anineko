@@ -17,13 +17,13 @@ use crate::design::{
 use crate::views::send_action;
 
 pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView {
-    let Some(group_key) = app.bangumi_bind_dialog_group.clone() else {
+    let Some(group_key) = app.library.bind_dialog_group.clone() else {
         return empty_state("未选择待关联的本地番剧分组")
             .icon(LINK_ICON)
             .into_any();
     };
 
-    let query_sig = signal(app.bangumi_bind_query.clone());
+    let query_sig = signal(app.library.bind_query.clone());
     let mut search_input = TextInput::new("")
         .placeholder("输入番剧名称检索 Bangumi 条目…")
         .size(ControlSize::Medium);
@@ -47,10 +47,10 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
             }),
     ));
 
-    let needle = app.bangumi_bind_query.trim().to_lowercase();
+    let needle = app.library.bind_query.trim().to_lowercase();
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
-    for &sid in &app.command_palette_remote_results {
+    for &sid in &app.palette.remote_results {
         if !is_synthetic_local_subject_id(sid)
             && seen.insert(sid)
             && let Some(sub) = app.subject(sid)
@@ -180,7 +180,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
 }
 
 pub(crate) fn build_bangumi_bind_dialog_footer(app: &AninekoApp) -> view::AnyView {
-    let unbind_group = app.bangumi_bind_dialog_group.clone().filter(|gk| {
+    let unbind_group = app.library.bind_dialog_group.clone().filter(|gk| {
         app.find_local_library_group(gk)
             .and_then(|g| g.subject_id)
             .is_some()

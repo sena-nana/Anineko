@@ -50,12 +50,12 @@ const INSPECTOR_HEIGHT: f32 = 286.0;
 const ROW_ACTIONS_WIDTH: f32 = 128.0;
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
-    let is_rss = app.cache_section == CacheViewSection::RssSubscriptions;
+    let is_rss = app.downloads.section == CacheViewSection::RssSubscriptions;
     let header = page_header("媒体库", None, library_hub_tabs(app));
 
     let main_area: view::AnyView = if is_rss {
         build_rss_subscriptions_body(app)
-    } else if app.cache_inspector_open {
+    } else if app.downloads.inspector_open {
         let table_pane = build_task_table(app);
         let inspector_pane = build_inspector(app);
         view::widget(
@@ -98,7 +98,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         root.children((
             titlebar_clearance(),
             header,
-            match &app.download_selection {
+            match &app.downloads.selection {
                 Some(selection) => build_selection_bar(app, selection),
                 None => build_toolbar(app),
             },
@@ -116,7 +116,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             .map(|f| CapsuleTabItem {
                 label: format!("{} ({})", f.label_zh(), app.download_count(f)),
                 icon: None,
-                active: app.download_filter == f,
+                active: app.downloads.filter == f,
                 on_select: Box::new(move |cx| {
                     send_action(cx, DownloadAction::SetDownloadFilter(f));
                 }),
@@ -137,7 +137,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
         l.align_items = AlignSpec::Center;
     }))
     .children((view::widget(search_input)
-        .model(signal(app.download_search.clone()))
+        .model(signal(app.downloads.search.clone()))
         .on_cx::<TextChanged>(|_, ev, cx| {
             send_action(
                 cx,
@@ -309,14 +309,14 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
             .map(|mins| CapsuleTabItem {
                 label: format!("{mins} 分钟"),
                 icon: None,
-                active: app.rss_store.poll_interval_mins == mins,
+                active: app.rss.store.poll_interval_mins == mins,
                 on_select: Box::new(move |cx| {
                     send_action(cx, RssAction::SetRssPollIntervalMins(mins));
                 }),
             })
             .collect(),
     );
-    let win_toast_sig = signal(app.rss_store.windows_notifications_enabled);
+    let win_toast_sig = signal(app.rss.store.windows_notifications_enabled);
 
     let header_bar = view::widget(surface_card(SpacingStep::Md)).children((view::widget(
         Stack::row(0.0)
@@ -358,7 +358,7 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
         .children((
             view::widget(
                 secondary_button(
-                    if app.rss_poll_busy {
+                    if app.rss.poll_busy {
                         "正在检查…"
                     } else {
                         "立即检查更新"
@@ -375,14 +375,15 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
         )),
     )),));
 
-    let rules_panel = if app.rss_store.rules.is_empty() {
+    let rules_panel = if app.rss.store.rules.is_empty() {
         empty_state("还没有自动追新规则")
             .message("可在番剧观看页点击「自动追新」一键订阅，或点击右上角「新建规则」添加全局或单番订阅。")
             .icon(REFRESH_ICON)
             .into_any()
     } else {
         let rows: Vec<view::AnyView> = app
-            .rss_store
+            .rss
+            .store
             .rules
             .iter()
             .map(|rule| {
@@ -498,11 +499,12 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
             .into_any()
     };
 
-    let hits_panel = if app.rss_store.seen_episodes.is_empty() {
+    let hits_panel = if app.rss.store.seen_episodes.is_empty() {
         None
     } else {
         let hit_rows: Vec<view::AnyView> =
-            app.rss_store
+            app.rss
+                .store
                 .seen_episodes
                 .iter()
                 .take(20)
@@ -551,7 +553,7 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                     col.add(view::widget(styled_text(
                         format!(
                             "最近命中与洗版记录（共 {} 条）",
-                            app.rss_store.seen_episodes.len()
+                            app.rss.store.seen_episodes.len()
                         ),
                         TypeRole::CardTitle,
                         TextWeight::Semibold,
@@ -593,9 +595,10 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
     let tasks = app.filtered_downloads();
     // The highlight marks the task shown in the inspector, so it goes away with it.
     let selected_id = app
-        .selected_download_id
+        .downloads
+        .selected_id
         .as_ref()
-        .filter(|_| app.cache_inspector_open);
+        .filter(|_| app.downloads.inspector_open);
 
     let header_row = view::widget(TableRow::new().style(table_row_style(true))).children((
         table_header_cell("任务", None),
@@ -638,8 +641,8 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
         }
         for task in tasks {
             let tid = task.id.clone();
-            let selecting = app.download_selection.is_some();
-            let selected = match &app.download_selection {
+            let selecting = app.downloads.selection.is_some();
+            let selected = match &app.downloads.selection {
                 Some(selection) => selection.contains(&task.id),
                 None => selected_id == Some(&task.id),
             };
@@ -993,7 +996,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
                 CapsuleTabItem {
                     label: tab.label_zh().to_owned(),
                     icon: Some(icon),
-                    active: app.download_inspector_tab == tab,
+                    active: app.downloads.inspector_tab == tab,
                     on_select: Box::new(move |cx| {
                         send_action(cx, DownloadAction::SelectDownloadInspectorTab(tab));
                     }),
@@ -1058,15 +1061,13 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     ));
 
     let body: view::AnyView = if let Some(t) = task {
-        match app.download_inspector_tab {
+        match app.downloads.inspector_tab {
             DownloadInspectorTab::Overview => {
                 build_inspector_overview(t, app.settings.download.stream_cache_quota_gib)
             }
             DownloadInspectorTab::Files => build_inspector_files(t),
             DownloadInspectorTab::Peers => build_inspector_peers(t),
-            DownloadInspectorTab::Archive => {
-                build_inspector_archive(t, app.sequential_download_enabled)
-            }
+            DownloadInspectorTab::Archive => build_inspector_archive(t, app.downloads.sequential),
         }
     } else {
         view::widget(muted_text("请在上方任务表中选择一个下载任务")).into_any()
@@ -1616,7 +1617,7 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
         status_dot(SemanticColorRole::Success),
         nowrap(meta_text("BT / HTTP 下载引擎", SemanticColorRole::Text)),
         compact_v_divider(),
-        nowrap(muted_text(format!("DHT {} 节点", app.dht_nodes))),
+        nowrap(muted_text(format!("DHT {} 节点", app.downloads.dht_nodes))),
         nowrap(muted_text(format!(
             "活跃任务 {}",
             app.active_download_count()
@@ -1641,8 +1642,8 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
             SemanticColorRole::Success,
         ),
         compact_v_divider(),
-        nowrap(muted_text(if app.free_disk_gib > 0.0 {
-            format!("磁盘剩余 {:.1} GiB", app.free_disk_gib)
+        nowrap(muted_text(if app.downloads.free_disk_gib > 0.0 {
+            format!("磁盘剩余 {:.1} GiB", app.downloads.free_disk_gib)
         } else {
             "磁盘剩余 --".into()
         })),

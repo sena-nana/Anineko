@@ -86,13 +86,13 @@ pub(crate) fn build_sources_tab(
         header_actions,
     ));
 
-    let active_filter_count = usize::from(app.watch_source_protocol_filter.is_some())
-        + usize::from(app.watch_source_resolution_filter.is_some())
-        + usize::from(app.watch_source_subtitle_filter.is_some())
-        + usize::from(app.watch_source_fansub_filter.is_some());
+    let active_filter_count = usize::from(app.watch.source_protocol_filter.is_some())
+        + usize::from(app.watch.source_resolution_filter.is_some())
+        + usize::from(app.watch.source_subtitle_filter.is_some())
+        + usize::from(app.watch.source_fansub_filter.is_some());
     let has_active_filter = active_filter_count > 0;
 
-    let query_sig = signal(app.watch_source_search_query.clone());
+    let query_sig = signal(app.watch.source_search_query.clone());
     let search_input = view::widget(Stack::row(0.0).with_layout(|l| {
         l.flex_grow = Some(1.0);
         l.min_width = Some(LengthSpec::Px(0.0));
@@ -123,7 +123,7 @@ pub(crate) fn build_sources_tab(
     };
     let filter_toggle_btn = view::widget(
         Button::new(filter_label)
-            .kind(if app.watch_sources_filters_open || has_active_filter {
+            .kind(if app.watch.source_filters_open || has_active_filter {
                 ButtonKind::Selected
             } else {
                 ButtonKind::Subtle
@@ -147,7 +147,7 @@ pub(crate) fn build_sources_tab(
         row.add(search_input);
         row.add(search_btn);
         row.add(filter_toggle_btn);
-        if !app.watch_sources_filters_open && has_active_filter {
+        if !app.watch.source_filters_open && has_active_filter {
             row.add(
                 view::widget(secondary_button("清除筛选", ControlSize::Small)).on_cx::<Activate>(
                     |_, _, cx| {
@@ -177,33 +177,33 @@ pub(crate) fn build_sources_tab(
     let proto_pills = vec![
         make_chip(
             "全部".into(),
-            app.watch_source_protocol_filter.is_none(),
+            app.watch.source_protocol_filter.is_none(),
             AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(None)),
         ),
         make_chip(
             online_label,
-            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Online),
+            app.watch.source_protocol_filter == Some(WatchSourceProtocolFilter::Online),
             AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
                 WatchSourceProtocolFilter::Online,
             ))),
         ),
         make_chip(
             bt_label,
-            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::BitTorrent),
+            app.watch.source_protocol_filter == Some(WatchSourceProtocolFilter::BitTorrent),
             AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
                 WatchSourceProtocolFilter::BitTorrent,
             ))),
         ),
         make_chip(
             "HLS".into(),
-            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Hls),
+            app.watch.source_protocol_filter == Some(WatchSourceProtocolFilter::Hls),
             AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
                 WatchSourceProtocolFilter::Hls,
             ))),
         ),
         make_chip(
             "HTTP".into(),
-            app.watch_source_protocol_filter == Some(WatchSourceProtocolFilter::Http),
+            app.watch.source_protocol_filter == Some(WatchSourceProtocolFilter::Http),
             AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(Some(
                 WatchSourceProtocolFilter::Http,
             ))),
@@ -213,19 +213,19 @@ pub(crate) fn build_sources_tab(
     let res_pills = vec![
         make_chip(
             "全清晰度".into(),
-            app.watch_source_resolution_filter.is_none(),
+            app.watch.source_resolution_filter.is_none(),
             AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(None)),
         ),
         make_chip(
             "1080p".into(),
-            app.watch_source_resolution_filter.as_deref() == Some("1080p"),
+            app.watch.source_resolution_filter.as_deref() == Some("1080p"),
             AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(Some(
                 "1080p".into(),
             ))),
         ),
         make_chip(
             "2160p".into(),
-            app.watch_source_resolution_filter.as_deref() == Some("2160p"),
+            app.watch.source_resolution_filter.as_deref() == Some("2160p"),
             AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(Some(
                 "2160p".into(),
             ))),
@@ -235,19 +235,19 @@ pub(crate) fn build_sources_tab(
     let sub_pills = vec![
         make_chip(
             "全字幕".into(),
-            app.watch_source_subtitle_filter.is_none(),
+            app.watch.source_subtitle_filter.is_none(),
             AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(None)),
         ),
         make_chip(
             "CHS".into(),
-            app.watch_source_subtitle_filter.as_deref() == Some("CHS"),
+            app.watch.source_subtitle_filter.as_deref() == Some("CHS"),
             AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(Some(
                 "CHS".into(),
             ))),
         ),
         make_chip(
             "CHT".into(),
-            app.watch_source_subtitle_filter.as_deref() == Some("CHT"),
+            app.watch.source_subtitle_filter.as_deref() == Some("CHT"),
             AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(Some(
                 "CHT".into(),
             ))),
@@ -272,7 +272,8 @@ pub(crate) fn build_sources_tab(
     let mut fansub_pills = Vec::new();
     for fg in fansub_names {
         let active = app
-            .watch_source_fansub_filter
+            .watch
+            .source_fansub_filter
             .as_deref()
             .is_some_and(|cur| cur.eq_ignore_ascii_case(&fg));
         let action = if active {
@@ -301,7 +302,7 @@ pub(crate) fn build_sources_tab(
     .with(|col| {
         col.add(header_row);
         col.add(search_row);
-        if app.watch_sources_filters_open {
+        if app.watch.source_filters_open {
             col.add(pill_rows(primary_filters));
             col.add(pill_rows(secondary_filters));
             if has_active_filter {
@@ -323,9 +324,9 @@ pub(crate) fn build_sources_tab(
                 .into_any(),
             );
         }
-        if !app.last_source_failures.is_empty() {
+        if !app.sources.last_failures.is_empty() {
             let summary = app
-                .last_source_failures
+                .sources.last_failures
                 .iter()
                 .take(3)
                 .map(|(pid, err)| {
@@ -345,7 +346,7 @@ pub(crate) fn build_sources_tab(
         }
         if sources.is_empty() {
             let filtering_online = matches!(
-                app.watch_source_protocol_filter,
+                app.watch.source_protocol_filter,
                 Some(
                     WatchSourceProtocolFilter::Online
                         | WatchSourceProtocolFilter::Http

@@ -78,11 +78,11 @@ pub(super) fn pill_rows(items: Vec<view::AnyView>) -> view::AnyView {
 }
 
 pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView> {
-    if app.watch_overlay_panel == WatchOverlayPanel::None {
+    if app.watch.overlay_panel == WatchOverlayPanel::None {
         return None;
     }
 
-    let (title, body): (&str, view::AnyView) = match app.watch_overlay_panel {
+    let (title, body): (&str, view::AnyView) = match app.watch.overlay_panel {
         WatchOverlayPanel::None => return None,
         WatchOverlayPanel::Episodes => {
             let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("悬浮选集列表");

@@ -47,7 +47,8 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
 
     let hero = build_detail_hero(app, subject);
     let error_banner = app
-        .detail_load_error
+        .hydration
+        .detail_error
         .as_ref()
         .filter(|(sid, _)| *sid == subject.id)
         .map(|&(sid, ref msg)| {
@@ -572,7 +573,7 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
         CapsuleTabItem {
             label: format!("选集 ({watched_count}/{ep_count})"),
             icon: Some(PLAYLIST_ICON),
-            active: app.watch_side_tab == WatchSideTab::Episodes,
+            active: app.watch.side_tab == WatchSideTab::Episodes,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -583,7 +584,7 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
         CapsuleTabItem {
             label: "数据源".to_owned(),
             icon: Some(SERVER_ICON),
-            active: app.watch_side_tab == WatchSideTab::Sources,
+            active: app.watch.side_tab == WatchSideTab::Sources,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -594,19 +595,19 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
         CapsuleTabItem {
             label: WatchSideTab::Info.label_zh().to_owned(),
             icon: Some(BOOK_ICON),
-            active: app.watch_side_tab == WatchSideTab::Info,
+            active: app.watch.side_tab == WatchSideTab::Info,
             on_select: Box::new(|cx| {
                 send_action(cx, PlaybackAction::SelectWatchSideTab(WatchSideTab::Info));
             }),
         },
     ]);
 
-    let mode_switcher = (app.watch_side_tab == WatchSideTab::Episodes).then(|| {
+    let mode_switcher = (app.watch.side_tab == WatchSideTab::Episodes).then(|| {
         capsule_tab_bar(vec![
             CapsuleTabItem {
                 label: DetailEpisodeMode::Cards.label_zh().to_owned(),
                 icon: Some(LAYOUT_GRID_ICON),
-                active: app.detail_episode_mode == DetailEpisodeMode::Cards,
+                active: app.watch.detail_episode_mode == DetailEpisodeMode::Cards,
                 on_select: Box::new(|cx| {
                     send_action(
                         cx,
@@ -617,7 +618,7 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
             CapsuleTabItem {
                 label: DetailEpisodeMode::List.label_zh().to_owned(),
                 icon: Some(LIST_ICON),
-                active: app.detail_episode_mode == DetailEpisodeMode::List,
+                active: app.watch.detail_episode_mode == DetailEpisodeMode::List,
                 on_select: Box::new(|cx| {
                     send_action(
                         cx,
@@ -628,7 +629,7 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
             CapsuleTabItem {
                 label: DetailEpisodeMode::Grid.label_zh().to_owned(),
                 icon: Some(PLAYLIST_ICON),
-                active: app.detail_episode_mode == DetailEpisodeMode::Grid,
+                active: app.watch.detail_episode_mode == DetailEpisodeMode::Grid,
                 on_select: Box::new(|cx| {
                     send_action(
                         cx,
@@ -664,7 +665,7 @@ fn build_detail_main_body(
     content_width: f32,
 ) -> view::AnyView {
     let subject_id = subject.id;
-    match app.watch_side_tab {
+    match app.watch.side_tab {
         WatchSideTab::Episodes => {
             if subject.episodes.is_empty() {
                 let mut card = surface_card(SpacingStep::Sm);
@@ -676,7 +677,7 @@ fn build_detail_main_body(
                         .into_any(),))
                     .into_any();
             }
-            match app.detail_episode_mode {
+            match app.watch.detail_episode_mode {
                 DetailEpisodeMode::Cards => build_episode_cards_grid(app, subject, content_width),
                 DetailEpisodeMode::List => {
                     let mut card = surface_card(SpacingStep::Sm);
@@ -741,7 +742,7 @@ fn build_episode_cards_grid(
     let pb = &app.playback;
     let cols = if content_width < 920.0 { 2 } else { 3 };
     let total = subject.episodes.len();
-    let shown = total.min(app.detail_episode_limit);
+    let shown = total.min(app.watch.detail_episode_limit);
     let visible_episodes = &subject.episodes[..shown];
 
     let mut rows = Vec::new();

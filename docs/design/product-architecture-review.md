@@ -18,10 +18,13 @@
 | 数据源密钥、代理密码、弹幕 AppSecret、自定义请求头明文写在 `settings.json` | `secrets.rs` 把它们放进 Windows 凭据管理器，文件里只留 `$vault` 标记；旧文件首次读取时自动迁移。凭据库拒绝写入时密钥留在文件中，不会丢失 |
 | 没有自动检查 | `.github/workflows/ci.yml` 在 Windows 上执行 fmt、clippy、test；依赖 Windows 路径语义的测试标为 `cfg(windows)` |
 | `views/watch.rs` 约 3100 行 | 按面板拆成 `views/watch/` 目录 |
+| `AninekoApp` 约 130 个字段平铺 | 按领域分成 14 组（`substates.rs`），如 `app.downloads.filter`、`app.watch.side_tab`；顶层只留设置、目录、播放会话、观看记录和服务等跨领域数据 |
 
 ### 待办
 
-- `AninekoApp` 约 130 个字段仍是平铺的，可以按上面的 11 个领域分成子状态。
+- 安装、升级、卸载、应用内更新和密钥迁移需要在真实 Windows 电脑上验证。
+- 安装包代码签名，需要证书。
+- README 中首页、找番和媒体库的截图需要在能访问 Bangumi 的电脑上重新截取。
 
 ## 2. 修复的缺陷
 

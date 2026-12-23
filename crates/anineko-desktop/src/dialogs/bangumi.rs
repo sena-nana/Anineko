@@ -60,7 +60,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             });
 
         let total_synced = app.total_bangumi_collection_count();
-        let sync_time_str = if app.bangumi_sync_busy {
+        let sync_time_str = if app.account.sync_busy {
             "正在从 Bangumi 同步追番列表…".to_owned()
         } else {
             format!(
@@ -125,7 +125,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
         .into_any();
     }
 
-    if app.bangumi_session_checking {
+    if app.account.session_checking {
         let checking_card = view::widget(
             Stack::column(0.0)
                 .gap_step(SpacingStep::Sm)
@@ -173,7 +173,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
         CapsuleTabItem {
             label: BangumiAuthMethod::AccessToken.label_zh().into(),
             icon: None,
-            active: app.bangumi_auth_method == BangumiAuthMethod::AccessToken,
+            active: app.account.auth_method == BangumiAuthMethod::AccessToken,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -184,7 +184,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
         CapsuleTabItem {
             label: BangumiAuthMethod::OAuth2.label_zh().into(),
             icon: None,
-            active: app.bangumi_auth_method == BangumiAuthMethod::OAuth2,
+            active: app.account.auth_method == BangumiAuthMethod::OAuth2,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -195,11 +195,12 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
     ]);
 
     let error_banner = app
-        .bangumi_auth_error
+        .account
+        .auth_error
         .as_ref()
         .map(|err| callout(ALERT_CIRCLE_ICON, StatusTone::Danger, err.clone()).into_any());
 
-    match app.bangumi_auth_method {
+    match app.account.auth_method {
         BangumiAuthMethod::AccessToken => {
             let guide_box = view::widget(
                 Stack::column(0.0)
@@ -337,7 +338,7 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
                 send_action(cx, AccountAction::StartBangumiOAuthLogin);
             });
 
-            let waiting_banner = app.bangumi_oauth_waiting.then(|| {
+            let waiting_banner = app.account.oauth_waiting.then(|| {
                 callout(
                     INFO_CIRCLE_ICON,
                     StatusTone::Info,
@@ -376,7 +377,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
         let mut logout_btn = secondary_button("退出登录", ControlSize::Small);
         logout_btn.style.foreground = Some(SemanticColorRole::Danger);
 
-        let sync_label = if app.bangumi_sync_busy {
+        let sync_label = if app.account.sync_busy {
             "同步中…"
         } else {
             "立即同步追番"
@@ -410,7 +411,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
         .into_any();
     }
 
-    if app.bangumi_session_checking {
+    if app.account.session_checking {
         return view::widget(footer_bar().with_layout(|l| {
             l.justify_content = JustifySpec::End;
             l.align_items = AlignSpec::Center;
@@ -425,9 +426,9 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
         .into_any();
     }
 
-    match app.bangumi_auth_method {
+    match app.account.auth_method {
         BangumiAuthMethod::AccessToken => {
-            let submit_label = if app.bangumi_auth_busy {
+            let submit_label = if app.account.auth_busy {
                 "验证中…"
             } else {
                 "验证并登录"
@@ -451,7 +452,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             .into_any()
         }
         BangumiAuthMethod::OAuth2 => {
-            if app.bangumi_oauth_waiting {
+            if app.account.oauth_waiting {
                 view::widget(footer_bar().with_layout(|l| {
                     l.justify_content = JustifySpec::End;
                     l.align_items = AlignSpec::Center;
@@ -464,7 +465,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
                 ))
                 .into_any()
             } else {
-                let auth_label = if app.bangumi_auth_busy {
+                let auth_label = if app.account.auth_busy {
                     "授权中…"
                 } else {
                     "在浏览器中授权"
@@ -491,7 +492,7 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
 }
 
 pub(crate) fn build_merge_dialog_body(app: &AninekoApp) -> view::AnyView {
-    let Some(summary) = &app.pending_local_bangumi_merge else {
+    let Some(summary) = &app.account.pending_local_merge else {
         return view::widget(Stack::column(0.0)).into_any();
     };
     let info_card = view::widget(

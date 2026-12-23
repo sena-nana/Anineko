@@ -125,7 +125,7 @@ pub(crate) fn send_action<C: nana_ui::runtime::View>(
 
 /// Builds the active page view for `app.route` tailored to `content_width`.
 pub(crate) fn build_page(app: &AninekoApp, content_width: f32) -> view::AnyView {
-    match app.route {
+    match app.nav.route {
         Route::Tracking => tracking::view(app, content_width),
         Route::Schedule => schedule::view(app, content_width),
         Route::Discover => discover::view(app, content_width),

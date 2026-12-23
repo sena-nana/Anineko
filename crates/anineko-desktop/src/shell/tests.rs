@@ -168,9 +168,9 @@ fn typing_in_a_dialog_does_not_rebuild_it_but_state_changes_do() {
     shell
         .apply_action(AccountAction::CloseBangumiAccountDialog)
         .expect("close bangumi dialog");
-    assert!(!shell.app.bangumi_dialog_open);
-    assert!(shell.app.bangumi_token_input.is_empty());
-    assert!(shell.app.bangumi_oauth_client_secret.is_empty());
+    assert!(!shell.app.account.dialog_open);
+    assert!(shell.app.account.token_input.is_empty());
+    assert!(shell.app.account.oauth_client_secret.is_empty());
 }
 
 #[test]
@@ -304,7 +304,7 @@ fn adaptive_wake_cadence_scales_between_playing_active_and_idle() {
     assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_IDLE);
 
     // Active background work (e.g. Bangumi sync busy) -> 250ms.
-    shell.app.bangumi_sync_busy = true;
+    shell.app.account.sync_busy = true;
     assert_eq!(shell.compute_wake_cadence(), WAKE_CADENCE_ACTIVE_WORK);
 }
 
@@ -312,7 +312,7 @@ fn adaptive_wake_cadence_scales_between_playing_active_and_idle() {
 fn visible_subjects_is_viewport_scoped_per_route() {
     let mut app = AninekoApp::default();
     app.settings.bangumi.connected = false;
-    app.route = Route::Tracking;
+    app.nav.route = Route::Tracking;
     // When TrackingGrid is disconnected and no items have local/collection status, 0 posters are pulled.
     app.settings.home_sections = vec![anineko_core::HomeSectionConfig::new(
         HomeSectionKind::TrackingGrid,
@@ -341,10 +341,10 @@ fn visible_subjects_is_viewport_scoped_per_route() {
     app.settings.home_sections = anineko_core::default_home_sections();
     assert!(collect_visible_subjects(&app).len() <= 24);
 
-    app.route = Route::Cache;
+    app.nav.route = Route::Cache;
     assert!(collect_visible_subjects(&app).is_empty());
 
-    app.route = Route::Settings;
+    app.nav.route = Route::Settings;
     assert!(collect_visible_subjects(&app).is_empty());
 
     let first_sid = app.catalog.subjects[0].id;
@@ -359,7 +359,7 @@ fn visible_subjects_is_viewport_scoped_per_route() {
     assert_eq!(watch_vis[0].id, first_sid);
 
     app.dispatch(ShellAction::Navigate(Route::Discover));
-    app.discover_tab = DiscoverTab::Featured;
+    app.discover.tab = DiscoverTab::Featured;
     let feat_vis = collect_visible_subjects(&app);
     assert!(feat_vis.len() <= 30);
 }
@@ -660,8 +660,8 @@ fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_
         .unwrap()
         .push(BangumiAsyncEvent::SessionMissing);
     assert!(shell.tick_background_work());
-    assert!(!shell.app.bangumi_session_checking);
-    assert!(!shell.app.bangumi_dialog_open);
+    assert!(!shell.app.account.session_checking);
+    assert!(!shell.app.account.dialog_open);
     assert_ne!(
         active_overlay(&shell),
         Some(shell.modals.node(ModalKind::BangumiAccount))
@@ -682,7 +682,7 @@ fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_
     );
     if shell
         .app
-        .subjects_in_collection(shell.app.selected_collection_tab)
+        .subjects_in_collection(shell.app.tracking.collection_tab)
         .is_empty()
     {
         assert!(
@@ -719,7 +719,7 @@ fn cache_task_selection_delete_dialog_and_file_dialog_purpose_routing() {
     shell
         .apply_action(DownloadAction::SelectDownload(second_id.clone()))
         .expect("select second download");
-    assert_eq!(shell.app.selected_download_id.as_ref(), Some(&second_id));
+    assert_eq!(shell.app.downloads.selected_id.as_ref(), Some(&second_id));
 
     let active_overlay = |shell: &AninekoShell| {
         shell
@@ -740,19 +740,19 @@ fn cache_task_selection_delete_dialog_and_file_dialog_purpose_routing() {
         active_overlay(&shell),
         Some(shell.modals.node(ModalKind::DeleteConfirm))
     );
-    assert!(!shell.app.delete_confirm_remove_files);
+    assert!(!shell.app.downloads.delete_confirm_remove_files);
 
     shell
         .apply_action(AppAction::Download(
             DownloadAction::SetDeleteConfirmRemoveFiles(true),
         ))
         .expect("toggle delete local files");
-    assert!(shell.app.delete_confirm_remove_files);
+    assert!(shell.app.downloads.delete_confirm_remove_files);
 
     shell
         .apply_action(DownloadAction::ConfirmDeleteDialog)
         .expect("confirm delete dialog");
-    assert!(shell.app.delete_confirm_target.is_none());
+    assert!(shell.app.downloads.delete_confirm_target.is_none());
     let dialog_open = shell
         .modals
         .is_shown(shell.document.context(), ModalKind::DeleteConfirm);
@@ -1088,7 +1088,7 @@ fn normal_watch_single_click_pauses_and_double_click_toggles_fullscreen_preservi
         )
         .unwrap();
     assert_eq!(
-        shell.app.watch_viewport_mode,
+        shell.app.watch.viewport_mode,
         WatchViewportMode::MonitorFullscreen
     );
     assert_eq!(shell.app.playback.state, PlaybackState::Playing);
@@ -1253,7 +1253,7 @@ fn watch_normal_stage_maintains_16_by_9_aspect_ratio_across_viewports() {
     shell
         .apply_action(ShellAction::Navigate(Route::Watch(first_sid)))
         .expect("navigate to watch");
-    assert_eq!(shell.app.watch_viewport_mode, WatchViewportMode::Normal);
+    assert_eq!(shell.app.watch.viewport_mode, WatchViewportMode::Normal);
 
     let handle = shell.watch_playback_handle.expect("normal watch handle");
     let doc_id = shell.document.document();
@@ -1328,7 +1328,7 @@ fn watch_normal_stage_maintains_16_by_9_aspect_ratio_across_viewports() {
 #[test]
 fn local_bangumi_merge_prompt_opens_modal_dialog_and_dismisses_cleanly() {
     let mut app = AninekoApp::default();
-    app.pending_local_bangumi_merge = Some(anineko_app::LocalBangumiMergeSummary {
+    app.account.pending_local_merge = Some(anineko_app::LocalBangumiMergeSummary {
         collection_count: 3,
         watched_episode_count: 14,
     });
@@ -1355,7 +1355,7 @@ fn local_bangumi_merge_prompt_opens_modal_dialog_and_dismisses_cleanly() {
             TrackingAction::DismissLocalBangumiMerge,
         ))
         .expect("dismiss merge dialog");
-    assert!(shell.app.pending_local_bangumi_merge.is_none());
+    assert!(shell.app.account.pending_local_merge.is_none());
     assert!(
         !shell
             .modals
@@ -1419,7 +1419,7 @@ fn home_layout_dialog_opens_toggles_and_dismisses_on_escape_without_page_remount
     shell
         .apply_action(ShellAction::OpenHomeLayoutDialog)
         .expect("open home layout dialog");
-    assert!(shell.app.home_layout_dialog_open);
+    assert!(shell.app.tracking.home_layout_dialog_open);
     assert!(
         shell
             .modals
@@ -1448,7 +1448,7 @@ fn home_layout_dialog_opens_toggles_and_dismisses_on_escape_without_page_remount
     shell
         .apply_action(ShellAction::CloseHomeLayoutDialog)
         .expect("close home layout dialog");
-    assert!(!shell.app.home_layout_dialog_open);
+    assert!(!shell.app.tracking.home_layout_dialog_open);
     assert!(
         !shell
             .modals
@@ -1462,7 +1462,7 @@ fn watch_overlay_panel_episodes_and_sources_keep_stage_overlay_visible() {
     let sid = app.catalog.subjects[0].id;
     app.dispatch(ShellAction::Navigate(Route::Watch(sid)));
     app.playback.state = PlaybackState::Playing;
-    app.watch_stage_hovered = false;
+    app.watch.stage_hovered = false;
     let mut shell = AninekoShell::mount(app).expect("mount shell on watch");
 
     assert!(!shell.watch_overlay_visible());
@@ -1472,7 +1472,7 @@ fn watch_overlay_panel_episodes_and_sources_keep_stage_overlay_visible() {
             PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes),
         ))
         .expect("open episodes popover");
-    assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::Episodes);
+    assert_eq!(shell.app.watch.overlay_panel, WatchOverlayPanel::Episodes);
     assert!(shell.watch_overlay_visible());
 
     shell
@@ -1480,13 +1480,13 @@ fn watch_overlay_panel_episodes_and_sources_keep_stage_overlay_visible() {
             PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
         ))
         .expect("switch to sources popover");
-    assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::Sources);
+    assert_eq!(shell.app.watch.overlay_panel, WatchOverlayPanel::Sources);
     assert!(shell.watch_overlay_visible());
 
     shell
         .apply_action(PlaybackAction::CloseWatchOverlayPanel)
         .expect("close watch overlay panel");
-    assert_eq!(shell.app.watch_overlay_panel, WatchOverlayPanel::None);
+    assert_eq!(shell.app.watch.overlay_panel, WatchOverlayPanel::None);
     assert!(!shell.watch_overlay_visible());
 }
 
@@ -1572,8 +1572,8 @@ fn visible_texture_plan_limits_schedule_to_day_headers_and_skips_poster_backdrop
     app.settings.bangumi.connected = true;
 
     // Default Schedule DailyGrid renders selected-day 2:3 posters and skips backdrop synthesis.
-    app.route = Route::Schedule;
-    app.schedule_view_mode = ScheduleViewMode::DailyGrid;
+    app.nav.route = Route::Schedule;
+    app.tracking.schedule_view_mode = ScheduleViewMode::DailyGrid;
     let daily_plan = collect_visible_texture_plan(&app);
     assert!(
         daily_plan.backdrops.is_empty(),
@@ -1585,13 +1585,13 @@ fn visible_texture_plan_limits_schedule_to_day_headers_and_skips_poster_backdrop
     );
 
     // WeeklyCompact renders a theme-adaptive 7-column text board with zero backdrops/posters.
-    app.schedule_view_mode = ScheduleViewMode::WeeklyCompact;
+    app.tracking.schedule_view_mode = ScheduleViewMode::WeeklyCompact;
     let weekly_plan = collect_visible_texture_plan(&app);
     assert!(weekly_plan.posters.is_empty());
     assert!(weekly_plan.backdrops.is_empty());
 
     // TrackingGrid posters must populate `posters` only, never triggering backdrop synthesis.
-    app.route = Route::Tracking;
+    app.nav.route = Route::Tracking;
     app.settings.home_sections = vec![anineko_core::HomeSectionConfig::new(
         HomeSectionKind::TrackingGrid,
         true,
@@ -1624,7 +1624,7 @@ fn phase4_close_behavior_and_minimized_cli_flags() {
         id: WindowId::PRIMARY,
     });
     assert!(!close_update.exit);
-    assert!(shell.app.close_confirm_dialog_open);
+    assert!(shell.app.system.close_confirm_dialog_open);
 
     // MinimizeToTray hides and skips taskbar without exiting
     let mut tray_app = AninekoApp::default();

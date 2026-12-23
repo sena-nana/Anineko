@@ -160,8 +160,8 @@ impl AninekoShell {
     }
 
     pub(super) fn take_viewport_window_commands(&mut self) -> Vec<WindowCommand> {
-        let target = if matches!(self.app.route, Route::Watch(_)) {
-            self.app.watch_viewport_mode
+        let target = if matches!(self.app.nav.route, Route::Watch(_)) {
+            self.app.watch.viewport_mode
         } else {
             WatchViewportMode::Normal
         };
@@ -396,7 +396,7 @@ impl AninekoShell {
                     if self.conceal_watch_overlay() {
                         return self.redraw_with_viewport_sync();
                     }
-                } else if self.app.watch_stage_hovered {
+                } else if self.app.watch.stage_hovered {
                     if let Err(err) = self.apply_action(AppAction::Playback(
                         PlaybackAction::SetWatchStageHovered(false),
                     )) {

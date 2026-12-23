@@ -60,7 +60,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     let main_content: view::AnyView = if groups.is_empty() {
         build_empty_state(app)
     } else {
-        match app.library_view_mode {
+        match app.library.view_mode {
             LocalLibraryViewMode::PosterGrid => {
                 let tiles = groups.iter().map(local_poster_tile).collect();
                 poster_rows(tiles, cols, POSTER_GAP_X, POSTER_GAP_Y)
@@ -133,7 +133,7 @@ fn build_top_header_row(app: &AninekoApp) -> view::AnyView {
         CapsuleTabItem {
             label: "海报网格".into(),
             icon: Some(LAYOUT_GRID_ICON),
-            active: app.library_view_mode == LocalLibraryViewMode::PosterGrid,
+            active: app.library.view_mode == LocalLibraryViewMode::PosterGrid,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -144,7 +144,7 @@ fn build_top_header_row(app: &AninekoApp) -> view::AnyView {
         CapsuleTabItem {
             label: "文件列表".into(),
             icon: Some(LIST_ICON),
-            active: app.library_view_mode == LocalLibraryViewMode::FileList,
+            active: app.library.view_mode == LocalLibraryViewMode::FileList,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -222,7 +222,7 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
                 CapsuleTabItem {
                     label: format!("{} ({count})", filter.label_zh()),
                     icon: None,
-                    active: app.library_filter == filter,
+                    active: app.library.filter == filter,
                     on_select: Box::new(move |cx| {
                         send_action(cx, LibraryAction::SetLibraryFilter(filter));
                     }),
@@ -231,7 +231,7 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
             .collect(),
     );
 
-    let search_sig = signal(app.local_library_search.clone());
+    let search_sig = signal(app.library.search.clone());
     let mut search_input = TextInput::new("")
         .placeholder("筛选本地番剧、目录或字幕组…")
         .size(ControlSize::Small);
@@ -285,7 +285,7 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
             .map(|sort| CapsuleTabItem {
                 label: sort.label_zh().to_owned(),
                 icon: None,
-                active: app.local_library_sort == sort,
+                active: app.library.sort == sort,
                 on_select: Box::new(move |cx| {
                     send_action(cx, LibraryAction::SetLocalLibrarySort(sort));
                 }),
@@ -774,12 +774,12 @@ fn build_file_list(files: &[&LocalMediaItem]) -> view::AnyView {
 }
 
 fn build_empty_state(app: &AninekoApp) -> view::AnyView {
-    let heading = match app.library_filter {
+    let heading = match app.library.filter {
         LocalLibraryFilter::UserAdded => "还没有添加本地番剧目录",
         LocalLibraryFilter::Cached => "暂无已缓存的番剧文件",
         LocalLibraryFilter::All => "本地库中暂无视频文件",
     };
-    let subtitle = match app.library_filter {
+    let subtitle = match app.library.filter {
         LocalLibraryFilter::UserAdded => {
             "点击「添加本地目录」导入电脑里现有的 .mkv / .mp4 动画文件夹，Anineko 仅建立只读索引"
         }
@@ -801,7 +801,7 @@ fn build_empty_state(app: &AninekoApp) -> view::AnyView {
                 send_action(cx, LibraryAction::OpenAddLibraryDialog);
             }),
         );
-        if app.library_filter != LocalLibraryFilter::All {
+        if app.library.filter != LocalLibraryFilter::All {
             row.add(
                 view::widget(secondary_button("查看全部", ControlSize::Small)).on_cx::<Activate>(
                     |_, _, cx| {
@@ -821,7 +821,8 @@ fn build_empty_state(app: &AninekoApp) -> view::AnyView {
 
 fn build_archived_section(app: &AninekoApp) -> Option<view::AnyView> {
     let indexed_paths: HashSet<String> = app
-        .local_media_items
+        .library
+        .items
         .iter()
         .map(|i| i.path.to_lowercase())
         .collect();
@@ -836,8 +837,9 @@ fn build_archived_section(app: &AninekoApp) -> Option<view::AnyView> {
     let cache_ratio = (cache_bytes as f64 / quota_bytes.max(1) as f64).clamp(0.0, 1.0);
     let perm_ratio = if perm_bytes == 0 {
         0.0
-    } else if app.free_disk_bytes > 0 {
-        (perm_bytes as f64 / perm_bytes.saturating_add(app.free_disk_bytes) as f64).clamp(0.02, 1.0)
+    } else if app.downloads.free_disk_bytes > 0 {
+        (perm_bytes as f64 / perm_bytes.saturating_add(app.downloads.free_disk_bytes) as f64)
+            .clamp(0.02, 1.0)
     } else {
         1.0
     };

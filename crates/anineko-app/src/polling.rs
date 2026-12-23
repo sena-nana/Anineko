@@ -30,21 +30,23 @@ impl AninekoApp {
     ) -> TickChanges {
         let mut changes = TickChanges::default();
 
-        if self.dht_nodes != dl_snap.dht_nodes {
-            self.dht_nodes = dl_snap.dht_nodes;
+        if self.downloads.dht_nodes != dl_snap.dht_nodes {
+            self.downloads.dht_nodes = dl_snap.dht_nodes;
             changes.downloads_changed = true;
         }
-        if self.stream_cache_used_bytes != dl_snap.stream_cache_used_bytes {
-            self.stream_cache_used_bytes = dl_snap.stream_cache_used_bytes;
+        if self.downloads.stream_cache_used_bytes != dl_snap.stream_cache_used_bytes {
+            self.downloads.stream_cache_used_bytes = dl_snap.stream_cache_used_bytes;
             changes.downloads_changed = true;
         }
-        if self.permanent_library_used_bytes != dl_snap.permanent_library_used_bytes {
-            self.permanent_library_used_bytes = dl_snap.permanent_library_used_bytes;
+        if self.downloads.permanent_library_used_bytes != dl_snap.permanent_library_used_bytes {
+            self.downloads.permanent_library_used_bytes = dl_snap.permanent_library_used_bytes;
             changes.downloads_changed = true;
         }
-        if dl_snap.free_disk_bytes > 0 && self.free_disk_bytes != dl_snap.free_disk_bytes {
-            self.free_disk_bytes = dl_snap.free_disk_bytes;
-            self.free_disk_gib = dl_snap.free_disk_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+        if dl_snap.free_disk_bytes > 0 && self.downloads.free_disk_bytes != dl_snap.free_disk_bytes
+        {
+            self.downloads.free_disk_bytes = dl_snap.free_disk_bytes;
+            self.downloads.free_disk_gib =
+                dl_snap.free_disk_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
             changes.downloads_changed = true;
         }
 
@@ -58,13 +60,13 @@ impl AninekoApp {
             if self.catalog.downloads != dl_snap.tasks {
                 self.catalog.downloads = dl_snap.tasks;
                 changes.downloads_changed = true;
-                if let Some(selected) = &self.selected_download_id
+                if let Some(selected) = &self.downloads.selected_id
                     && !self.catalog.downloads.iter().any(|t| &t.id == selected)
                 {
-                    self.selected_download_id =
+                    self.downloads.selected_id =
                         self.catalog.downloads.first().map(|t| t.id.clone());
-                } else if self.selected_download_id.is_none() {
-                    self.selected_download_id =
+                } else if self.downloads.selected_id.is_none() {
+                    self.downloads.selected_id =
                         self.catalog.downloads.first().map(|t| t.id.clone());
                 }
                 let now_completed_count = self
@@ -127,7 +129,7 @@ impl AninekoApp {
             match ev {
                 DownloadAsyncEvent::Enqueued(snapshot) => {
                     let snapshot = *snapshot;
-                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
+                    self.downloads.pending_ops = self.downloads.pending_ops.saturating_sub(1);
                     let task_id = snapshot.id.clone();
                     let task_name = snapshot.name.clone();
                     let task_subject = snapshot.subject_id;
@@ -140,13 +142,13 @@ impl AninekoApp {
                     } else {
                         self.catalog.downloads.insert(0, snapshot);
                     }
-                    self.selected_download_id = Some(task_id.clone());
-                    if let Some((target_sid, target_ep)) = self.pending_stream_target
+                    self.downloads.selected_id = Some(task_id.clone());
+                    if let Some((target_sid, target_ep)) = self.downloads.pending_stream_target
                         && self.playback.subject_id == target_sid
                         && self.playback.episode_id == target_ep
                         && task_subject == Some(target_sid)
                     {
-                        self.pending_stream_target = None;
+                        self.downloads.pending_stream_target = None;
                         self.playback.download_id = Some(task_id.clone());
                         if self.services.submit_start_streaming(
                             &task_id,
@@ -154,7 +156,8 @@ impl AninekoApp {
                             target_sid,
                             target_ep,
                         ) {
-                            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                            self.downloads.pending_ops =
+                                self.downloads.pending_ops.saturating_add(1);
                         }
                         changes.playback_structural = true;
                     } else {
@@ -167,8 +170,9 @@ impl AninekoApp {
                     changes.downloads_changed = true;
                 }
                 DownloadAsyncEvent::EnqueueFailed(msg) => {
-                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
-                    if let Some((target_sid, target_ep)) = self.pending_stream_target.take()
+                    self.downloads.pending_ops = self.downloads.pending_ops.saturating_sub(1);
+                    if let Some((target_sid, target_ep)) =
+                        self.downloads.pending_stream_target.take()
                         && self.playback.subject_id == target_sid
                         && self.playback.episode_id == target_ep
                     {
@@ -185,7 +189,7 @@ impl AninekoApp {
                     episode_id,
                     stream_uri,
                 } => {
-                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
+                    self.downloads.pending_ops = self.downloads.pending_ops.saturating_sub(1);
                     if self.playback.subject_id == subject_id
                         && (self.playback.episode_id == episode_id
                             || self.playback.download_id.as_ref() == Some(&download_id))
@@ -195,7 +199,7 @@ impl AninekoApp {
                         self.playback.download_id = Some(download_id);
                         self.playback.state = PlaybackState::Playing;
                         self.playback.last_playback_error = None;
-                        self.playback_bt_stall_since = None;
+                        self.player.bt_stall_since = None;
                         let resume_at = (self.playback.position_secs > 5.0)
                             .then_some(self.playback.position_secs);
                         self.services.on_playback_open_at(
@@ -215,7 +219,7 @@ impl AninekoApp {
                     subject_id,
                     episode_id,
                 } => {
-                    self.pending_download_ops = self.pending_download_ops.saturating_sub(1);
+                    self.downloads.pending_ops = self.downloads.pending_ops.saturating_sub(1);
                     if self.playback.subject_id == subject_id
                         && (self.playback.episode_id == episode_id
                             || self.playback.download_id.as_ref() == Some(&download_id))
@@ -293,7 +297,7 @@ impl AninekoApp {
                 {
                     self.playback.state = PlaybackState::Playing;
                     self.playback.last_playback_error = None;
-                    self.playback_bt_stall_since = None;
+                    self.player.bt_stall_since = None;
                     self.recompute_skip_segments();
                     changes.playback_structural = true;
                 }
@@ -325,7 +329,7 @@ impl AninekoApp {
                 if time_changed && !changes.playback_structural {
                     changes.playback_time_only = true;
                 }
-                if matches!(self.route, Route::Watch(_))
+                if matches!(self.nav.route, Route::Watch(_))
                     && self.settings.danmaku.enabled
                     && self.playback.state == PlaybackState::Playing
                 {
@@ -344,17 +348,17 @@ impl AninekoApp {
                 .and_then(|id| self.catalog.downloads.iter().find(|t| &t.id == id))
                 .map_or(0, |t| t.download_bps);
             if dl_bps == 0 {
-                let stalled_since = *self.playback_bt_stall_since.get_or_insert(now);
+                let stalled_since = *self.player.bt_stall_since.get_or_insert(now);
                 if now.duration_since(stalled_since) >= std::time::Duration::from_secs(30) {
                     let _ = self
                         .try_fallback_next_source("BT 节点连接超时（连续 30 秒无有效速度）".into());
                     changes.playback_structural = true;
                 }
             } else {
-                self.playback_bt_stall_since = None;
+                self.player.bt_stall_since = None;
             }
         } else {
-            self.playback_bt_stall_since = None;
+            self.player.bt_stall_since = None;
         }
 
         changes.settings_changed |= self.poll_update_state();
@@ -362,7 +366,7 @@ impl AninekoApp {
         let mut finished_install_path: Option<String> = None;
         let mut failed_install_err: Option<String> = None;
         let mut clear_install_rx = false;
-        if let Some(rx) = &self.libmpv_install_rx {
+        if let Some(rx) = &self.player.install_rx {
             while let Ok(state) = rx.try_recv() {
                 match &state {
                     crate::runtime_installer::LibmpvInstallState::Done(path) => {
@@ -375,15 +379,15 @@ impl AninekoApp {
                     }
                     _ => {}
                 }
-                if self.libmpv_install_state != state {
-                    self.libmpv_install_state = state;
+                if self.player.install_state != state {
+                    self.player.install_state = state;
                     changes.playback_structural = true;
                     changes.downloads_changed = true;
                 }
             }
         }
         if clear_install_rx {
-            self.libmpv_install_rx = None;
+            self.player.install_rx = None;
         }
         if let Some(dll_path) = finished_install_path {
             self.settings.player.custom_libmpv_path = Some(dll_path.clone());
@@ -416,13 +420,13 @@ impl AninekoApp {
                 if res.subject_id == self.playback.subject_id
                     && res.episode_id == self.playback.episode_id
                 {
-                    self.danmaku_loading = false;
-                    self.danmaku_source_label = res.source_label;
-                    self.danmaku_error = res.error;
-                    self.danmaku_comments = res.comments.clone();
+                    self.danmaku.loading = false;
+                    self.danmaku.source_label = res.source_label;
+                    self.danmaku.error = res.error;
+                    self.danmaku.comments = res.comments.clone();
                     self.sync_danmaku_engine_settings();
-                    self.danmaku_engine.load_comments(res.comments);
-                    self.danmaku_engine.seek(self.playback.position_secs);
+                    self.danmaku.engine.load_comments(res.comments);
+                    self.danmaku.engine.seek(self.playback.position_secs);
                     self.push_danmaku_overlay(true);
                     changes.playback_structural = true;
                 }
@@ -445,7 +449,7 @@ impl AninekoApp {
         }
 
         if let Some(proxy_res) = self.services.poll_proxy_test_result() {
-            self.proxy_test_busy = false;
+            self.system.proxy_test_busy = false;
             let severity = if proxy_res.success {
                 ToastSeverity::Success
             } else {
@@ -460,40 +464,41 @@ impl AninekoApp {
                 Some(proxy_res.message.clone()),
                 severity,
             );
-            self.proxy_test_result = Some(proxy_res);
+            self.system.proxy_test_result = Some(proxy_res);
             changes.bangumi_changed = true;
         }
 
         for (source_id, res) in self.services.poll_source_test_results() {
-            self.source_test_busy.remove(&source_id);
-            self.source_test_results.insert(source_id, res);
+            self.sources.test_busy.remove(&source_id);
+            self.sources.test_results.insert(source_id, res);
             changes.sources_changed = true;
         }
 
-        if let Some((_, set_at)) = &self.watch_osd_message
+        if let Some((_, set_at)) = &self.watch.osd_message
             && set_at.elapsed() >= std::time::Duration::from_millis(1800)
         {
-            self.watch_osd_message = None;
+            self.watch.osd_message = None;
             changes.playback_time_only = true;
         }
 
         let rss_results = self.services.poll_rss_results();
         if !rss_results.is_empty() {
-            self.rss_poll_busy = false;
-            let manual = std::mem::take(&mut self.rss_poll_manual);
+            self.rss.poll_busy = false;
+            let manual = std::mem::take(&mut self.rss.poll_manual);
             if self.apply_rss_poll_results_with_mode(rss_results, manual) {
                 changes.downloads_changed = true;
             }
         }
         if self.services.is_live_runtime()
-            && !self.rss_poll_busy
-            && self.rss_store.rules.iter().any(|r| r.enabled)
+            && !self.rss.poll_busy
+            && self.rss.store.rules.iter().any(|r| r.enabled)
         {
             let interval = std::time::Duration::from_secs(
-                u64::from(self.rss_store.poll_interval_mins.max(1)) * 60,
+                u64::from(self.rss.store.poll_interval_mins.max(1)) * 60,
             );
             if self
-                .last_rss_poll_at
+                .rss
+                .last_poll_at
                 .is_none_or(|last| last.elapsed() >= interval)
             {
                 self.trigger_rss_poll_now(false);
@@ -501,10 +506,10 @@ impl AninekoApp {
         }
 
         if let Some(runtime_info) = self.services.query_player_runtime_info()
-            && self.player_runtime_info != runtime_info
+            && self.player.runtime_info != runtime_info
         {
-            self.player_unavailable_reason = runtime_info.unavailable_reason.clone();
-            self.player_runtime_info = runtime_info;
+            self.player.unavailable_reason = runtime_info.unavailable_reason.clone();
+            self.player.runtime_info = runtime_info;
             changes.playback_structural = true;
         }
 
@@ -539,36 +544,36 @@ impl AninekoApp {
         if !source_responses.is_empty() {
             let is_live = self.services.is_live_runtime();
             for resp in source_responses {
-                self.pending_sources_queries = self.pending_sources_queries.saturating_sub(1);
-                let matches_target = self.pending_sources_target.is_none_or(|(sid, ep)| {
+                self.sources.pending_queries = self.sources.pending_queries.saturating_sub(1);
+                let matches_target = self.sources.pending_target.is_none_or(|(sid, ep)| {
                     sid == resp.subject_id && (ep - resp.episode_number).abs() < 0.05
                 });
                 if matches_target && (is_live || !resp.items.is_empty()) {
                     let mut items = resp.items;
                     self.apply_source_memory_bonus(resp.subject_id, &mut items);
-                    self.sources_subject_id = Some(resp.subject_id);
-                    self.sources_episode = Some(resp.episode_number);
-                    self.last_source_failures = resp.failures;
+                    self.sources.subject_id = Some(resp.subject_id);
+                    self.sources.episode = Some(resp.episode_number);
+                    self.sources.last_failures = resp.failures;
                     self.catalog.sources = items;
                     changes.sources_changed = true;
 
                     if is_live
-                        && let Some((auto_sid, auto_ep)) = self.pending_autoplay_target
+                        && let Some((auto_sid, auto_ep)) = self.sources.pending_autoplay_target
                         && auto_sid == resp.subject_id
                         && (auto_ep - resp.episode_number).abs() < 0.05
                         && self.playback.subject_id == resp.subject_id
                         && (self.playback.episode_number - resp.episode_number).abs() < 0.05
-                        && matches!(self.route, Route::Watch(_))
+                        && matches!(self.nav.route, Route::Watch(_))
                     {
-                        self.pending_autoplay_target = None;
+                        self.sources.pending_autoplay_target = None;
                         let _ = self
                             .try_autoplay_from_loaded_sources(resp.subject_id, resp.episode_number);
                         changes.playback_structural = true;
                     }
                 }
             }
-            if self.pending_sources_queries == 0 {
-                self.pending_sources_target = None;
+            if self.sources.pending_queries == 0 {
+                self.sources.pending_target = None;
             }
         }
 
@@ -576,7 +581,8 @@ impl AninekoApp {
         let sub_events = self.services.poll_subscription_events();
         if !sub_events.is_empty() {
             for ev in sub_events {
-                self.pending_subscription_syncs = self.pending_subscription_syncs.saturating_sub(1);
+                self.sources.pending_subscription_syncs =
+                    self.sources.pending_subscription_syncs.saturating_sub(1);
                 match ev {
                     SubscriptionAsyncEvent::Synced {
                         subscription_id,
@@ -614,28 +620,28 @@ impl AninekoApp {
             library::resolve_subject_matches_with_bindings(
                 &mut result.user_items,
                 &self.catalog.subjects,
-                &self.local_bindings,
+                &self.library.bindings,
             );
             library::resolve_subject_matches_with_bindings(
                 &mut result.cached_disk_items,
                 &self.catalog.subjects,
-                &self.local_bindings,
+                &self.library.bindings,
             );
             library::resolve_library_entry_matches_with_bindings(
                 &mut result.archived_entries,
                 &self.catalog.subjects,
-                &self.local_bindings,
+                &self.library.bindings,
             );
             if self.services.is_live_runtime() && self.catalog.library != result.archived_entries {
                 self.catalog.library = result.archived_entries;
                 changes.downloads_changed = true;
             }
             self.merge_local_library_items_with_disk(result.cached_disk_items, result.user_items);
-            self.pending_local_library_scan = false;
+            self.library.pending_scan = false;
             changes.library_changed = true;
-            if std::mem::take(&mut self.notify_local_scan_complete) {
+            if std::mem::take(&mut self.library.notify_scan_complete) {
                 let groups = self.local_library_group_count(LocalLibraryFilter::All);
-                let files = self.local_media_items.len();
+                let files = self.library.items.len();
                 self.push_toast(
                     "本地库重新扫描完成",
                     Some(format!("共索引 {groups} 部番剧 · {files} 个视频文件")),
@@ -650,14 +656,14 @@ impl AninekoApp {
             library::resolve_subject_matches_with_bindings(
                 &mut user_items,
                 &self.catalog.subjects,
-                &self.local_bindings,
+                &self.library.bindings,
             );
             self.merge_local_library_items(user_items);
-            self.pending_local_library_scan = false;
+            self.library.pending_scan = false;
             changes.library_changed = true;
-            if std::mem::take(&mut self.notify_local_scan_complete) {
+            if std::mem::take(&mut self.library.notify_scan_complete) {
                 let groups = self.local_library_group_count(LocalLibraryFilter::All);
-                let files = self.local_media_items.len();
+                let files = self.library.items.len();
                 self.push_toast(
                     "本地库重新扫描完成",
                     Some(format!("共索引 {groups} 部番剧 · {files} 个视频文件")),
@@ -672,31 +678,31 @@ impl AninekoApp {
     /// Returns true while any asynchronous Bangumi Discover query is still in flight.
     #[must_use]
     pub fn has_pending_discover_queries(&self) -> bool {
-        self.pending_season_query_id.is_some()
-            || self.pending_index_query_id.is_some()
-            || self.pending_genre_query_id.is_some()
-            || self.pending_palette_query_id.is_some()
+        self.discover.pending_season_query_id.is_some()
+            || self.discover.pending_index_query_id.is_some()
+            || self.discover.pending_genre_query_id.is_some()
+            || self.palette.pending_query_id.is_some()
     }
 
     /// Returns true while any Bangumi authentication, OAuth2 callback wait, or collection sync is active.
     #[must_use]
     pub fn has_pending_bangumi_activity(&self) -> bool {
-        self.bangumi_session_checking
-            || self.bangumi_auth_busy
-            || self.bangumi_oauth_waiting
-            || self.bangumi_sync_busy
+        self.account.session_checking
+            || self.account.auth_busy
+            || self.account.oauth_waiting
+            || self.account.sync_busy
     }
 
     /// Returns true while any asynchronous RSS/online media source query is still in flight.
     #[must_use]
     pub fn has_pending_sources_queries(&self) -> bool {
-        self.pending_sources_queries > 0
+        self.sources.pending_queries > 0
     }
 
     /// Returns true while an asynchronous local library directory scan is running in the background.
     #[must_use]
     pub fn has_pending_local_library_scan(&self) -> bool {
-        self.pending_local_library_scan
+        self.library.pending_scan
     }
 
     /// Returns `true` when any live background activity needs active UI polling
@@ -706,8 +712,8 @@ impl AninekoApp {
     /// When `false`, the desktop shell can back off idle wakeups to `1500ms`.
     #[must_use]
     pub fn has_active_background_work(&self) -> bool {
-        let playing_on_watch =
-            matches!(self.route, Route::Watch(_)) && self.playback.state == PlaybackState::Playing;
+        let playing_on_watch = matches!(self.nav.route, Route::Watch(_))
+            && self.playback.state == PlaybackState::Playing;
         let has_active_downloads = self.catalog.downloads.iter().any(|t| {
             matches!(
                 t.state,
@@ -720,18 +726,18 @@ impl AninekoApp {
         });
         playing_on_watch
             || has_active_downloads
-            || self.pending_download_ops > 0
+            || self.downloads.pending_ops > 0
             || self.has_pending_discover_queries()
             || self.has_pending_bangumi_activity()
             || self.has_pending_sources_queries()
-            || self.pending_subscription_syncs > 0
-            || self.danmaku_loading
+            || self.sources.pending_subscription_syncs > 0
+            || self.danmaku.loading
             || self.has_pending_local_library_scan()
     }
 
     /// Drains any external HTTPS URLs queued by async flows (e.g. OAuth2 browser authorization).
     pub fn take_pending_external_urls(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending_external_urls)
+        std::mem::take(&mut self.system.pending_external_urls)
     }
 
     /// Total number of anime subjects currently tracked across all 5 Bangumi collection buckets.
@@ -802,14 +808,15 @@ impl AninekoApp {
         };
         let ep_num = episode.unwrap_or(self.playback.episode_number);
         if self.services.is_live_runtime()
-            && (self.sources_subject_id != Some(subject_id)
+            && (self.sources.subject_id != Some(subject_id)
                 || self
-                    .sources_episode
+                    .sources
+                    .episode
                     .is_some_and(|prev| (prev - ep_num).abs() >= 0.05))
         {
             self.catalog.sources.clear();
-            self.sources_subject_id = Some(subject_id);
-            self.sources_episode = Some(ep_num);
+            self.sources.subject_id = Some(subject_id);
+            self.sources.episode = Some(ep_num);
         }
         let mut query = SourceQuery::new(&title)
             .with_subject(subject_id)
@@ -832,29 +839,29 @@ impl AninekoApp {
             .services
             .submit_sources_query(subject_id, ep_num, query.clone())
         {
-            self.pending_sources_queries = self.pending_sources_queries.saturating_add(1);
-            self.pending_sources_target = Some((subject_id, ep_num));
+            self.sources.pending_queries = self.sources.pending_queries.saturating_add(1);
+            self.sources.pending_target = Some((subject_id, ep_num));
             return true;
         }
         if let Some(mut items) = self.services.query_sources(&query) {
             self.apply_source_memory_bonus(subject_id, &mut items);
-            self.sources_subject_id = Some(subject_id);
-            self.sources_episode = Some(ep_num);
+            self.sources.subject_id = Some(subject_id);
+            self.sources.episode = Some(ep_num);
             self.catalog.sources = items;
             if self.services.is_live_runtime()
-                && let Some((auto_sid, auto_ep)) = self.pending_autoplay_target
+                && let Some((auto_sid, auto_ep)) = self.sources.pending_autoplay_target
                 && auto_sid == subject_id
                 && (auto_ep - ep_num).abs() < 0.05
             {
-                self.pending_autoplay_target = None;
+                self.sources.pending_autoplay_target = None;
                 let _ = self.try_autoplay_from_loaded_sources(subject_id, ep_num);
             }
         } else if self.services.is_live_runtime()
-            && let Some((auto_sid, auto_ep)) = self.pending_autoplay_target
+            && let Some((auto_sid, auto_ep)) = self.sources.pending_autoplay_target
             && auto_sid == subject_id
             && (auto_ep - ep_num).abs() < 0.05
         {
-            self.pending_autoplay_target = None;
+            self.sources.pending_autoplay_target = None;
             let _ = self.try_autoplay_from_loaded_sources(subject_id, ep_num);
         }
         false
@@ -873,36 +880,36 @@ impl AninekoApp {
     }
 
     pub(crate) fn open_bangumi_login_dialog(&mut self, error: Option<String>) {
-        if !self.bangumi_dialog_open {
-            self.bangumi_dialog_open = true;
-            if self.bangumi_oauth_client_id.is_empty()
+        if !self.account.dialog_open {
+            self.account.dialog_open = true;
+            if self.account.oauth_client_id.is_empty()
                 && let Some(saved_id) = &self.settings.bangumi_oauth_client_id
             {
-                self.bangumi_oauth_client_id = saved_id.clone();
+                self.account.oauth_client_id = saved_id.clone();
             }
-            self.bangumi_auth_error = error;
+            self.account.auth_error = error;
         } else if error.is_some() {
-            self.bangumi_auth_error = error;
+            self.account.auth_error = error;
         }
     }
 
     pub(crate) fn apply_bangumi_event(&mut self, event: BangumiAsyncEvent) {
         match event {
             BangumiAsyncEvent::SessionMissing => {
-                self.bangumi_session_checking = false;
-                self.bangumi_cached_session_unverified = false;
-                self.bangumi_sync_busy = false;
-                self.bangumi_auth_busy = false;
-                self.bangumi_oauth_waiting = false;
+                self.account.session_checking = false;
+                self.account.cached_session_unverified = false;
+                self.account.sync_busy = false;
+                self.account.auth_busy = false;
+                self.account.oauth_waiting = false;
                 let was_connected = self.settings.bangumi.connected;
                 self.settings.bangumi = BangumiAccountConfig::default();
                 self.settings.bangumi_last_sync_unix = None;
                 self.clear_all_collection_flags();
                 self.apply_local_tracking_to_catalog();
                 if let Some(saved_id) = self.settings.bangumi_oauth_client_id.clone()
-                    && self.bangumi_oauth_client_id.trim().is_empty()
+                    && self.account.oauth_client_id.trim().is_empty()
                 {
-                    self.bangumi_oauth_client_id = saved_id;
+                    self.account.oauth_client_id = saved_id;
                 }
                 if was_connected {
                     let _ = save_settings(&self.paths, &self.settings);
@@ -910,11 +917,11 @@ impl AninekoApp {
                 }
             }
             BangumiAsyncEvent::SessionExpired(msg) => {
-                self.bangumi_session_checking = false;
-                self.bangumi_cached_session_unverified = false;
-                self.bangumi_sync_busy = false;
-                self.bangumi_auth_busy = false;
-                self.bangumi_oauth_waiting = false;
+                self.account.session_checking = false;
+                self.account.cached_session_unverified = false;
+                self.account.sync_busy = false;
+                self.account.auth_busy = false;
+                self.account.oauth_waiting = false;
                 self.settings.bangumi = BangumiAccountConfig::default();
                 self.settings.bangumi_last_sync_unix = None;
                 self.clear_all_collection_flags();
@@ -940,14 +947,14 @@ impl AninekoApp {
                     .unwrap_or_else(|| "Bangumi".into());
                 let count = collections.len();
                 self.settings.bangumi = account;
-                self.bangumi_auth_busy = false;
-                self.bangumi_oauth_waiting = false;
-                self.bangumi_sync_busy = false;
-                self.bangumi_session_checking = false;
-                self.bangumi_cached_session_unverified = false;
-                self.bangumi_auth_error = None;
-                self.bangumi_token_input.clear();
-                self.bangumi_oauth_client_secret.clear();
+                self.account.auth_busy = false;
+                self.account.oauth_waiting = false;
+                self.account.sync_busy = false;
+                self.account.session_checking = false;
+                self.account.cached_session_unverified = false;
+                self.account.auth_error = None;
+                self.account.token_input.clear();
+                self.account.oauth_client_secret.clear();
                 self.apply_bangumi_collections(collections, synced_at_unix);
                 let local_col_count = self.local_tracking.collections.len();
                 let local_ep_count: usize = self
@@ -957,13 +964,13 @@ impl AninekoApp {
                     .map(Vec::len)
                     .sum();
                 if (local_col_count > 0 || local_ep_count > 0) && !silent {
-                    self.pending_local_bangumi_merge = Some(LocalBangumiMergeSummary {
+                    self.account.pending_local_merge = Some(LocalBangumiMergeSummary {
                         collection_count: local_col_count,
                         watched_episode_count: local_ep_count,
                     });
                 }
                 if !silent {
-                    self.bangumi_dialog_open = false;
+                    self.account.dialog_open = false;
                     self.push_toast(
                         format!("已登录 Bangumi · {display}"),
                         Some(format!("已同步 {count} 部真实追番收藏")),
@@ -972,22 +979,22 @@ impl AninekoApp {
                 }
             }
             BangumiAsyncEvent::AuthFailed(message) => {
-                self.bangumi_session_checking = false;
-                self.bangumi_cached_session_unverified = false;
-                self.bangumi_auth_busy = false;
-                self.bangumi_oauth_waiting = false;
-                self.bangumi_sync_busy = false;
-                self.bangumi_auth_error = Some(message.clone());
+                self.account.session_checking = false;
+                self.account.cached_session_unverified = false;
+                self.account.auth_busy = false;
+                self.account.oauth_waiting = false;
+                self.account.sync_busy = false;
+                self.account.auth_error = Some(message.clone());
                 self.push_toast("Bangumi 登录失败", Some(message), ToastSeverity::Error);
             }
             BangumiAsyncEvent::OAuthAuthorizeReady { authorize_url } => {
                 if authorize_url.starts_with("https://") {
-                    self.pending_external_urls.push(authorize_url);
+                    self.system.pending_external_urls.push(authorize_url);
                 }
             }
             BangumiAsyncEvent::OAuthCancelled => {
-                self.bangumi_oauth_waiting = false;
-                self.bangumi_auth_busy = false;
+                self.account.oauth_waiting = false;
+                self.account.auth_busy = false;
             }
             BangumiAsyncEvent::CollectionsSynced {
                 collections,
@@ -995,8 +1002,8 @@ impl AninekoApp {
                 silent,
             } => {
                 let count = collections.len();
-                self.bangumi_session_checking = false;
-                self.bangumi_sync_busy = false;
+                self.account.session_checking = false;
+                self.account.sync_busy = false;
                 self.apply_bangumi_collections(collections, synced_at_unix);
                 if !silent {
                     self.push_toast(
@@ -1008,11 +1015,12 @@ impl AninekoApp {
             }
             BangumiAsyncEvent::SubjectDetailRefreshed(incoming) => {
                 if self
-                    .detail_load_error
+                    .hydration
+                    .detail_error
                     .as_ref()
                     .is_some_and(|(sid, _)| *sid == incoming.id)
                 {
-                    self.detail_load_error = None;
+                    self.hydration.detail_error = None;
                 }
                 self.apply_subject_detail_refresh(incoming);
             }
@@ -1020,12 +1028,12 @@ impl AninekoApp {
                 subject_id,
                 message,
             } => {
-                self.detail_load_error = Some((subject_id, message));
+                self.hydration.detail_error = Some((subject_id, message));
             }
             BangumiAsyncEvent::SyncError { operation, message } => {
-                self.bangumi_session_checking = false;
-                self.bangumi_cached_session_unverified = false;
-                self.bangumi_sync_busy = false;
+                self.account.session_checking = false;
+                self.account.cached_session_unverified = false;
+                self.account.sync_busy = false;
                 self.push_toast(
                     format!("Bangumi {operation}失败"),
                     Some(message),
@@ -1209,13 +1217,13 @@ impl AninekoApp {
             if !ep.display_title().is_empty() {
                 self.playback.episode_title = ep.display_title().to_owned();
             }
-            if self.pending_stream_target == Some((sid, old_ep_id)) {
-                self.pending_stream_target = Some((sid, ep.id));
+            if self.downloads.pending_stream_target == Some((sid, old_ep_id)) {
+                self.downloads.pending_stream_target = Some((sid, ep.id));
             }
             if (ep.number - old_ep_num).abs() >= 0.05
-                && self.pending_autoplay_target == Some((sid, old_ep_num))
+                && self.sources.pending_autoplay_target == Some((sid, old_ep_num))
             {
-                self.pending_autoplay_target = Some((sid, ep.number));
+                self.sources.pending_autoplay_target = Some((sid, ep.number));
                 let _ = self.request_episode_sources(sid, Some(ep.number));
             }
         }
@@ -1226,9 +1234,9 @@ impl AninekoApp {
     }
 
     pub(crate) fn trigger_season_query_page(&mut self, offset: usize) {
-        let bounds = air_date_bounds_for_filter(self.discover_season_year, self.discover_quarter);
+        let bounds = air_date_bounds_for_filter(self.discover.season_year, self.discover.quarter);
         let req = SearchSubjectsRequest::anime("")
-            .with_sort(self.discover_sort.to_search_sort())
+            .with_sort(self.discover.sort.to_search_sort())
             .with_air_date_bounds(bounds);
         self.dispatch_discover_query_at(DiscoverQueryTarget::Season, req, 25, offset);
     }
@@ -1238,13 +1246,13 @@ impl AninekoApp {
     }
 
     pub(crate) fn trigger_index_query_page(&mut self, offset: usize) {
-        let mut req = SearchSubjectsRequest::anime(&self.discover_search_query)
-            .with_sort(self.discover_sort.to_search_sort());
-        if let Some(genre) = &self.discover_genre {
+        let mut req = SearchSubjectsRequest::anime(&self.discover.search_query)
+            .with_sort(self.discover.sort.to_search_sort());
+        if let Some(genre) = &self.discover.genre {
             req = req.with_tag(genre);
         }
         let bounds =
-            air_date_bounds_for_filter(self.discover_index_year, self.discover_index_quarter);
+            air_date_bounds_for_filter(self.discover.index_year, self.discover.index_quarter);
         if !bounds.is_empty() {
             req = req.with_air_date_bounds(bounds);
         }
@@ -1254,7 +1262,7 @@ impl AninekoApp {
     pub(crate) fn trigger_featured_genre_query(&mut self) {
         let req = SearchSubjectsRequest::anime("")
             .with_sort(BangumiSort::Heat)
-            .with_tag(&self.featured_genre);
+            .with_tag(&self.discover.featured_genre);
         self.dispatch_discover_query_at(DiscoverQueryTarget::FeaturedGenre, req, 15, 0);
     }
 
@@ -1271,23 +1279,23 @@ impl AninekoApp {
         limit: usize,
         offset: usize,
     ) {
-        self.discover_query_seq = self.discover_query_seq.saturating_add(1);
-        let request_id = self.discover_query_seq;
+        self.discover.query_seq = self.discover.query_seq.saturating_add(1);
+        let request_id = self.discover.query_seq;
         match target {
             DiscoverQueryTarget::Season => {
                 if offset == 0 {
-                    self.discover_season_error = None;
-                    self.discover_season_has_more = false;
+                    self.discover.season_error = None;
+                    self.discover.season_has_more = false;
                 }
             }
             DiscoverQueryTarget::Index => {
                 if offset == 0 {
-                    self.discover_index_error = None;
-                    self.discover_index_has_more = false;
+                    self.discover.index_error = None;
+                    self.discover.index_has_more = false;
                 }
             }
             DiscoverQueryTarget::FeaturedGenre => {
-                self.discover_genre_error = None;
+                self.discover.genre_error = None;
             }
             DiscoverQueryTarget::CommandPaletteSearch => {}
         }
@@ -1301,13 +1309,17 @@ impl AninekoApp {
         });
         if submitted {
             match target {
-                DiscoverQueryTarget::Season => self.pending_season_query_id = Some(request_id),
-                DiscoverQueryTarget::Index => self.pending_index_query_id = Some(request_id),
+                DiscoverQueryTarget::Season => {
+                    self.discover.pending_season_query_id = Some(request_id)
+                }
+                DiscoverQueryTarget::Index => {
+                    self.discover.pending_index_query_id = Some(request_id)
+                }
                 DiscoverQueryTarget::FeaturedGenre => {
-                    self.pending_genre_query_id = Some(request_id);
+                    self.discover.pending_genre_query_id = Some(request_id);
                 }
                 DiscoverQueryTarget::CommandPaletteSearch => {
-                    self.pending_palette_query_id = Some(request_id);
+                    self.palette.pending_query_id = Some(request_id);
                 }
             }
             return;
@@ -1342,67 +1354,67 @@ impl AninekoApp {
         let ids = self.merge_discovered_subjects(response.items);
         match response.target {
             DiscoverQueryTarget::Season => {
-                if self.pending_season_query_id.is_none()
-                    || self.pending_season_query_id == Some(response.request_id)
+                if self.discover.pending_season_query_id.is_none()
+                    || self.discover.pending_season_query_id == Some(response.request_id)
                 {
-                    self.pending_season_query_id = None;
-                    self.discover_season_error = response.error.clone();
+                    self.discover.pending_season_query_id = None;
+                    self.discover.season_error = response.error.clone();
                     if response.error.is_none() {
-                        self.discover_season_has_more = response.has_more;
+                        self.discover.season_has_more = response.has_more;
                         if response.offset > 0 {
                             let existing =
-                                self.discover_season_results.get_or_insert_with(Vec::new);
+                                self.discover.season_results.get_or_insert_with(Vec::new);
                             for id in ids {
                                 if !existing.contains(&id) {
                                     existing.push(id);
                                 }
                             }
                         } else {
-                            self.discover_season_results = Some(ids);
+                            self.discover.season_results = Some(ids);
                         }
                     }
                 }
             }
             DiscoverQueryTarget::Index => {
-                if self.pending_index_query_id.is_none()
-                    || self.pending_index_query_id == Some(response.request_id)
+                if self.discover.pending_index_query_id.is_none()
+                    || self.discover.pending_index_query_id == Some(response.request_id)
                 {
-                    self.pending_index_query_id = None;
-                    self.discover_index_error = response.error.clone();
+                    self.discover.pending_index_query_id = None;
+                    self.discover.index_error = response.error.clone();
                     if response.error.is_none() {
-                        self.discover_index_has_more = response.has_more;
+                        self.discover.index_has_more = response.has_more;
                         if response.offset > 0 {
                             let existing =
-                                self.discover_search_results.get_or_insert_with(Vec::new);
+                                self.discover.search_results.get_or_insert_with(Vec::new);
                             for id in ids {
                                 if !existing.contains(&id) {
                                     existing.push(id);
                                 }
                             }
                         } else {
-                            self.discover_search_results = Some(ids);
+                            self.discover.search_results = Some(ids);
                         }
                     }
                 }
             }
             DiscoverQueryTarget::FeaturedGenre => {
-                if self.pending_genre_query_id.is_none()
-                    || self.pending_genre_query_id == Some(response.request_id)
+                if self.discover.pending_genre_query_id.is_none()
+                    || self.discover.pending_genre_query_id == Some(response.request_id)
                 {
-                    self.pending_genre_query_id = None;
-                    self.discover_genre_error = response.error;
-                    if self.discover_genre_error.is_none() {
-                        self.discover_featured_genre_results = Some(ids);
+                    self.discover.pending_genre_query_id = None;
+                    self.discover.genre_error = response.error;
+                    if self.discover.genre_error.is_none() {
+                        self.discover.featured_genre_results = Some(ids);
                     }
                 }
             }
             DiscoverQueryTarget::CommandPaletteSearch => {
-                if self.pending_palette_query_id.is_none()
-                    || self.pending_palette_query_id == Some(response.request_id)
+                if self.palette.pending_query_id.is_none()
+                    || self.palette.pending_query_id == Some(response.request_id)
                 {
-                    self.pending_palette_query_id = None;
+                    self.palette.pending_query_id = None;
                     if response.error.is_none() {
-                        self.command_palette_remote_results = ids;
+                        self.palette.remote_results = ids;
                     }
                 }
             }

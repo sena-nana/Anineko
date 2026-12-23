@@ -25,28 +25,28 @@ impl AninekoApp {
                 }
             }
             SourceAction::OpenSourceDialog(tab) => {
-                self.source_editing_id = None;
-                self.source_dialog_open = true;
-                self.source_dialog_tab = tab;
+                self.sources.editing_id = None;
+                self.sources.dialog_open = true;
+                self.sources.dialog_tab = tab;
             }
             SourceAction::EditStreamingSource(id) => {
                 // JSON-API sources have a free-form payload the field editor cannot represent.
                 if self.settings.streaming_sources.iter().any(|s| {
                     s.id == id && !matches!(s.kind, StreamingSourceKind::AnimekoJsonApi { .. })
                 }) {
-                    self.source_editing_id = Some(id);
-                    self.source_dialog_tab = SourceDialogTab::CustomServer;
-                    self.source_dialog_open = true;
+                    self.sources.editing_id = Some(id);
+                    self.sources.dialog_tab = SourceDialogTab::CustomServer;
+                    self.sources.dialog_open = true;
                 }
             }
             SourceAction::CloseSourceDialog => {
-                self.source_dialog_open = false;
-                self.source_editing_id = None;
+                self.sources.dialog_open = false;
+                self.sources.editing_id = None;
             }
             SourceAction::SetSourceDialogTab(tab) => {
-                self.source_dialog_tab = tab;
+                self.sources.dialog_tab = tab;
                 if tab != SourceDialogTab::CustomServer {
-                    self.source_editing_id = None;
+                    self.sources.editing_id = None;
                 }
             }
             SourceAction::ToggleStreamingSource { id, enabled } => {
@@ -88,9 +88,9 @@ impl AninekoApp {
                             &url,
                             &self.settings.proxy,
                         ) {
-                            self.source_test_busy.insert(id);
+                            self.sources.test_busy.insert(id);
                         } else {
-                            self.source_test_results.insert(
+                            self.sources.test_results.insert(
                                 id,
                                 ProxyTestResult {
                                     success: true,
@@ -101,7 +101,7 @@ impl AninekoApp {
                         }
                     }
                     None => {
-                        self.source_test_results.insert(
+                        self.sources.test_results.insert(
                             id,
                             ProxyTestResult {
                                 success: false,
@@ -120,8 +120,8 @@ impl AninekoApp {
                     .position(|s| s.id == id)
                 {
                     let removed = self.settings.streaming_sources.remove(pos);
-                    self.source_test_results.remove(&id);
-                    self.source_test_busy.remove(&id);
+                    self.sources.test_results.remove(&id);
+                    self.sources.test_busy.remove(&id);
                     self.apply_streaming_sources_update();
                     self.push_toast(
                         format!("已移除数据源：{}", removed.name),
@@ -131,7 +131,7 @@ impl AninekoApp {
                 }
             }
             SourceAction::UpsertStreamingSource(mut cfg) => {
-                if let Some(editing_id) = self.source_editing_id.take() {
+                if let Some(editing_id) = self.sources.editing_id.take() {
                     cfg.id = editing_id;
                 }
                 let name = cfg.name.clone();
@@ -156,7 +156,7 @@ impl AninekoApp {
                 } else {
                     self.settings.streaming_sources.push(cfg);
                 }
-                self.source_dialog_open = false;
+                self.sources.dialog_open = false;
                 self.apply_streaming_sources_update();
                 self.push_toast(
                     format!("已添加/更新数据源：{name}"),
@@ -190,7 +190,7 @@ impl AninekoApp {
                                 self.settings.streaming_sources.push(item);
                             }
                         }
-                        self.source_dialog_open = false;
+                        self.sources.dialog_open = false;
                         self.apply_streaming_sources_update();
                         self.push_toast(
                             format!("成功导入 {count} 个流媒体源"),
@@ -250,7 +250,7 @@ impl AninekoApp {
                         });
                     id
                 };
-                self.source_dialog_open = false;
+                self.sources.dialog_open = false;
                 let _ = save_settings(&self.paths, &self.settings);
                 self.dispatch(SourceAction::RefreshSourceSubscription(sub_id));
             }
@@ -297,8 +297,8 @@ impl AninekoApp {
                         .services
                         .submit_fetch_source_subscription(sub.id.clone(), sub.url.clone())
                     {
-                        self.pending_subscription_syncs =
-                            self.pending_subscription_syncs.saturating_add(1);
+                        self.sources.pending_subscription_syncs =
+                            self.sources.pending_subscription_syncs.saturating_add(1);
                         self.push_toast(
                             format!("正在拉取 Animeko 订阅：{}", sub.name),
                             Some(sub.url),
@@ -330,8 +330,8 @@ impl AninekoApp {
                             .services
                             .submit_fetch_source_subscription(sub.id, sub.url)
                         {
-                            self.pending_subscription_syncs =
-                                self.pending_subscription_syncs.saturating_add(1);
+                            self.sources.pending_subscription_syncs =
+                                self.sources.pending_subscription_syncs.saturating_add(1);
                             queued += 1;
                         }
                     }
@@ -364,10 +364,10 @@ impl AninekoApp {
                 }
             }
             SourceAction::SetWatchSourceSearchQuery(query) => {
-                self.watch_source_search_query = query;
+                self.watch.source_search_query = query;
             }
             SourceAction::TriggerWatchSourceCustomSearch => {
-                let keyword = self.watch_source_search_query.trim().to_owned();
+                let keyword = self.watch.source_search_query.trim().to_owned();
                 if keyword.is_empty() {
                     if self.playback.subject_id > 0 {
                         let _ = self.request_episode_sources(
@@ -392,20 +392,20 @@ impl AninekoApp {
                         .services
                         .submit_sources_query(sid, ep_num, query.clone())
                     {
-                        self.pending_sources_queries =
-                            self.pending_sources_queries.saturating_add(1);
-                        self.pending_sources_target = Some((sid, ep_num));
+                        self.sources.pending_queries =
+                            self.sources.pending_queries.saturating_add(1);
+                        self.sources.pending_target = Some((sid, ep_num));
                     } else if let Some(mut items) = self.services.query_sources(&query) {
                         self.apply_source_memory_bonus(sid, &mut items);
-                        self.sources_subject_id = Some(sid);
-                        self.sources_episode = Some(ep_num);
+                        self.sources.subject_id = Some(sid);
+                        self.sources.episode = Some(ep_num);
                         self.catalog.sources = items;
                     }
                 }
             }
             SourceAction::SaveWatchSourceAlias => {
                 let sid = self.playback.subject_id;
-                let alias = self.watch_source_search_query.trim().to_owned();
+                let alias = self.watch.source_search_query.trim().to_owned();
                 if sid > 0 && !alias.is_empty() {
                     let entry = self.source_memory.subjects.entry(sid).or_insert_with(|| {
                         SubjectSourceMemory {
@@ -421,25 +421,25 @@ impl AninekoApp {
                 }
             }
             SourceAction::SetWatchSourceProtocolFilter(proto) => {
-                self.watch_source_protocol_filter = proto;
+                self.watch.source_protocol_filter = proto;
             }
             SourceAction::SetWatchSourceResolutionFilter(res) => {
-                self.watch_source_resolution_filter = res;
+                self.watch.source_resolution_filter = res;
             }
             SourceAction::SetWatchSourceSubtitleFilter(sub) => {
-                self.watch_source_subtitle_filter = sub;
+                self.watch.source_subtitle_filter = sub;
             }
             SourceAction::SetWatchSourceFansubFilter(fansub) => {
-                self.watch_source_fansub_filter = fansub;
+                self.watch.source_fansub_filter = fansub;
             }
             SourceAction::ClearWatchSourceFilters => {
-                self.watch_source_protocol_filter = None;
-                self.watch_source_resolution_filter = None;
-                self.watch_source_subtitle_filter = None;
-                self.watch_source_fansub_filter = None;
+                self.watch.source_protocol_filter = None;
+                self.watch.source_resolution_filter = None;
+                self.watch.source_subtitle_filter = None;
+                self.watch.source_fansub_filter = None;
             }
             SourceAction::ToggleWatchSourceFilters => {
-                self.watch_sources_filters_open = !self.watch_sources_filters_open;
+                self.watch.source_filters_open = !self.watch.source_filters_open;
             }
             SourceAction::SetPreferredFansubGroups(raw) => {
                 self.settings.preferred_fansub_groups = parse_comma_list(&raw);

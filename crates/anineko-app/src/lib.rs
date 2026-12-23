@@ -19,6 +19,7 @@ mod secrets;
 pub mod seed;
 pub mod services;
 pub mod state;
+mod substates;
 pub mod types;
 pub mod updater;
 
@@ -58,6 +59,7 @@ pub use services::{
     SourceHooks, SourcesQueryResponse, SubscriptionAsyncEvent,
 };
 pub use state::{AninekoApp, AppState};
+pub use substates::*;
 pub use types::{
     BangumiAuthMethod, BangumiHydrationPayload, CacheViewSection, CommandEntry, CommandKind,
     ContinueWatchingItem, DISCOVER_GENRES, DeleteConfirmTarget, DetailEpisodeMode, DiscoverQuarter,
@@ -162,22 +164,22 @@ mod tests {
     #[test]
     fn default_route_is_tracking_and_watch_navigation_remembers_back() {
         let mut app = AninekoApp::default();
-        assert_eq!(app.route, Route::Tracking);
+        assert_eq!(app.nav.route, Route::Tracking);
         assert!(app.catalog.subjects.len() >= 8);
 
         app.dispatch(ShellAction::Navigate(Route::Discover));
-        assert_eq!(app.route, Route::Discover);
+        assert_eq!(app.nav.route, Route::Discover);
 
         app.dispatch(ShellAction::Navigate(Route::Watch(400_602)));
-        assert_eq!(app.route, Route::Watch(400_602));
+        assert_eq!(app.nav.route, Route::Watch(400_602));
         assert_eq!(app.active_watch_subject().id, 400_602);
-        assert_eq!(app.previous_route, Route::Discover);
+        assert_eq!(app.nav.previous_route, Route::Discover);
 
         app.dispatch(ShellAction::GoBack);
-        assert_eq!(app.route, Route::Discover);
+        assert_eq!(app.nav.route, Route::Discover);
 
         app.dispatch(ShellAction::Navigate(Route::Cache));
-        assert_eq!(app.route, Route::Cache);
+        assert_eq!(app.nav.route, Route::Cache);
         assert!(app.selected_download().is_some());
     }
 
@@ -307,15 +309,15 @@ mod tests {
         assert!(action_hits.iter().any(|c| c.id == "action:pause_all"));
 
         app.dispatch(ShellAction::ExecuteCommand("subject:400602".into()));
-        assert_eq!(app.route, Route::Detail(400_602));
+        assert_eq!(app.nav.route, Route::Detail(400_602));
     }
 
     #[test]
     fn discover_search_and_watch_tabs_work() {
         let mut app = AninekoApp::default();
         app.dispatch(DiscoverAction::SearchBangumi("芙莉莲".into()));
-        assert_eq!(app.route, Route::Discover);
-        assert_eq!(app.discover_tab, DiscoverTab::Index);
+        assert_eq!(app.nav.route, Route::Discover);
+        assert_eq!(app.discover.tab, DiscoverTab::Index);
         assert!(
             app.filtered_index_subjects()
                 .iter()
@@ -330,17 +332,17 @@ mod tests {
     #[test]
     fn episode_display_mode_toggles_between_list_and_grid() {
         let mut app = AninekoApp::default();
-        assert_eq!(app.episode_display_mode, EpisodeDisplayMode::List);
+        assert_eq!(app.watch.episode_display_mode, EpisodeDisplayMode::List);
 
         app.dispatch(PlaybackAction::SetEpisodeDisplayMode(
             EpisodeDisplayMode::Grid,
         ));
-        assert_eq!(app.episode_display_mode, EpisodeDisplayMode::Grid);
+        assert_eq!(app.watch.episode_display_mode, EpisodeDisplayMode::Grid);
 
         app.dispatch(PlaybackAction::SetEpisodeDisplayMode(
             EpisodeDisplayMode::List,
         ));
-        assert_eq!(app.episode_display_mode, EpisodeDisplayMode::List);
+        assert_eq!(app.watch.episode_display_mode, EpisodeDisplayMode::List);
     }
 
     #[test]
@@ -409,7 +411,7 @@ mod tests {
             episode_id: Some(1_200_008),
             source_id: None,
         });
-        assert_eq!(app.route, Route::Watch(400_602));
+        assert_eq!(app.nav.route, Route::Watch(400_602));
         app.dispatch(PlaybackAction::SeekPlayback(12.0));
 
         let slot = app.video_frame_slot().expect("live VideoFrameSlot exposed");
@@ -483,14 +485,14 @@ mod tests {
 
         // Navigate & open dialog
         app.dispatch(ShellAction::Navigate(Route::Library));
-        assert_eq!(app.route, Route::Library);
+        assert_eq!(app.nav.route, Route::Library);
         app.dispatch(LibraryAction::OpenAddLibraryDialog);
-        assert!(app.add_library_dialog_open);
+        assert!(app.library.add_dialog_open);
 
         // Add user directory (with surrounding quotes to test Windows "Copy as path" cleanup)
         let quoted_dir = format!("\"{}\"", media_dir.to_string_lossy());
         app.dispatch(LibraryAction::AddUserLibraryPath(quoted_dir));
-        assert!(!app.add_library_dialog_open);
+        assert!(!app.library.add_dialog_open);
         assert_eq!(app.settings.user_library_dirs.len(), 1);
 
         // Verify filter counts: UserAdded sees the 2 scanned files (ignoring readme.txt)
@@ -535,11 +537,11 @@ mod tests {
         assert!(app.filtered_local_media_items().len() > user_file_count);
 
         // Verify view mode switch
-        assert_eq!(app.library_view_mode, LocalLibraryViewMode::PosterGrid);
+        assert_eq!(app.library.view_mode, LocalLibraryViewMode::PosterGrid);
         app.dispatch(LibraryAction::SetLibraryViewMode(
             LocalLibraryViewMode::FileList,
         ));
-        assert_eq!(app.library_view_mode, LocalLibraryViewMode::FileList);
+        assert_eq!(app.library.view_mode, LocalLibraryViewMode::FileList);
 
         // Verify settings persistence across reload
         let reloaded = AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks))
@@ -560,7 +562,7 @@ mod tests {
             episode_number: 5.0,
             path: mp4_path_str.clone(),
         });
-        assert_eq!(app.route, Route::Watch(467_461));
+        assert_eq!(app.nav.route, Route::Watch(467_461));
         assert_eq!(app.playback.stream_uri, mp4_path_str);
         assert_eq!(
             hooks.last_opened_uri.lock().unwrap().as_deref(),
@@ -628,7 +630,7 @@ mod tests {
     #[test]
     fn discover_seasonal_filtering_matches_year_and_quarter_accurately() {
         let mut app = AninekoApp::default();
-        assert_eq!(app.discover_tab, DiscoverTab::Featured);
+        assert_eq!(app.discover.tab, DiscoverTab::Featured);
 
         app.catalog.subjects.push(test_subject(
             901_001,
@@ -877,48 +879,48 @@ mod tests {
     #[test]
     fn watch_viewport_modes_toggle_and_reset_on_route_exit() {
         let mut app = AninekoApp::new(temp_app_paths("viewport-modes"), Arc::new(NoopServiceHooks));
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Normal);
 
         // Outside Route::Watch, viewport mode stays Normal.
         app.dispatch(PlaybackAction::TogglePageFullscreen);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Normal);
 
         // Inside Route::Watch, all viewport modes transition cleanly.
         app.dispatch(ShellAction::Navigate(Route::Watch(400_602)));
         app.dispatch(PlaybackAction::TogglePageFullscreen);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::PageFullscreen);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::PageFullscreen);
         assert!(app.is_special_watch_viewport());
 
         app.dispatch(PlaybackAction::ToggleMonitorFullscreen);
         assert_eq!(
-            app.watch_viewport_mode,
+            app.watch.viewport_mode,
             WatchViewportMode::MonitorFullscreen
         );
 
         app.dispatch(PlaybackAction::TogglePip);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Pip);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Pip);
 
         app.dispatch(PlaybackAction::TogglePip);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Normal);
 
         app.dispatch(PlaybackAction::SetWatchViewportMode(
             WatchViewportMode::MonitorFullscreen,
         ));
         app.dispatch(PlaybackAction::ExitSpecialViewportMode);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Normal);
 
         // Navigating away from Watch restores Normal automatically.
         app.dispatch(PlaybackAction::TogglePip);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Pip);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Pip);
         app.dispatch(ShellAction::Navigate(Route::Tracking));
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Normal);
 
         // GoBack also restores Normal automatically.
         app.dispatch(ShellAction::Navigate(Route::Watch(400_602)));
         app.dispatch(PlaybackAction::TogglePageFullscreen);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::PageFullscreen);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::PageFullscreen);
         app.dispatch(ShellAction::GoBack);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Normal);
     }
 
     #[test]
@@ -963,7 +965,7 @@ mod tests {
         let mut app = AninekoApp::new(temp_app_paths("watch-hover"), Arc::new(NoopServiceHooks));
         app.dispatch(ShellAction::Navigate(Route::Watch(400_602)));
         assert_eq!(app.playback.state, PlaybackState::Playing);
-        assert!(!app.watch_stage_hovered);
+        assert!(!app.watch.stage_hovered);
         assert!(!app.should_show_watch_overlay());
 
         app.dispatch(PlaybackAction::SetWatchStageHovered(true));
@@ -982,12 +984,12 @@ mod tests {
         app.dispatch(PlaybackAction::SetWatchStageHovered(true));
         assert!(app.should_show_watch_overlay());
         app.dispatch(PlaybackAction::TogglePageFullscreen);
-        assert!(!app.watch_stage_hovered);
+        assert!(!app.watch.stage_hovered);
         assert!(!app.should_show_watch_overlay());
 
         app.dispatch(PlaybackAction::SetWatchStageHovered(true));
         app.dispatch(ShellAction::Navigate(Route::Tracking));
-        assert!(!app.watch_stage_hovered);
+        assert!(!app.watch.stage_hovered);
     }
 
     #[test]
@@ -1060,9 +1062,9 @@ mod tests {
         // ClosePipAndPause exits PiP and pauses playback.
         app.dispatch(PlaybackAction::SetPlaybackPlaying(true));
         app.dispatch(PlaybackAction::SetWatchViewportMode(WatchViewportMode::Pip));
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Pip);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Pip);
         app.dispatch(PlaybackAction::ClosePipAndPause);
-        assert_eq!(app.watch_viewport_mode, WatchViewportMode::Normal);
+        assert_eq!(app.watch.viewport_mode, WatchViewportMode::Normal);
         assert_eq!(app.playback.state, PlaybackState::Paused);
     }
 
@@ -1148,18 +1150,18 @@ mod tests {
 
         // Open dialog and test empty token validation.
         live_app.dispatch(AccountAction::OpenBangumiAccountDialog);
-        assert!(live_app.bangumi_dialog_open);
+        assert!(live_app.account.dialog_open);
         live_app.dispatch(AccountAction::SubmitBangumiTokenLogin);
-        assert!(live_app.bangumi_auth_error.is_some());
-        assert!(!live_app.bangumi_auth_busy);
+        assert!(live_app.account.auth_error.is_some());
+        assert!(!live_app.account.auth_busy);
 
         // Submit non-empty token -> enters busy state and clears secret from memory immediately.
         live_app.dispatch(AccountAction::SetBangumiTokenInput(
             "pat-secret-value".into(),
         ));
         live_app.dispatch(AccountAction::SubmitBangumiTokenLogin);
-        assert!(live_app.bangumi_auth_busy);
-        assert!(live_app.bangumi_token_input.is_empty());
+        assert!(live_app.account.auth_busy);
+        assert!(live_app.account.token_input.is_empty());
 
         // Auth failure surfaces error inline.
         stub.events
@@ -1169,11 +1171,12 @@ mod tests {
                 "Token 无效或已过期 (HTTP 401)".into(),
             ));
         assert!(live_app.tick_live_services());
-        assert!(!live_app.bangumi_auth_busy);
+        assert!(!live_app.account.auth_busy);
         assert!(!live_app.settings.bangumi.connected);
         assert!(
             live_app
-                .bangumi_auth_error
+                .account
+                .auth_error
                 .as_deref()
                 .is_some_and(|e| e.contains("401"))
         );
@@ -1187,8 +1190,8 @@ mod tests {
             AccountAction::SetBangumiOAuthClientSecret("sec999".into()),
         ));
         live_app.dispatch(AccountAction::StartBangumiOAuthLogin);
-        assert!(live_app.bangumi_oauth_waiting);
-        assert!(live_app.bangumi_oauth_client_secret.is_empty());
+        assert!(live_app.account.oauth_waiting);
+        assert!(live_app.account.oauth_client_secret.is_empty());
         assert_eq!(
             live_app.settings.bangumi_oauth_client_id.as_deref(),
             Some("bgm12345")
@@ -1205,7 +1208,7 @@ mod tests {
             vec!["https://bgm.tv/oauth/authorize?client_id=bgm12345".to_owned()]
         );
         live_app.dispatch(AccountAction::CancelBangumiOAuthLogin);
-        assert!(!live_app.bangumi_oauth_waiting);
+        assert!(!live_app.account.oauth_waiting);
         assert_eq!(stub.cancelled.load(Ordering::SeqCst), 1);
 
         // Real AuthSucceeded populates account & collections and closes dialog.
@@ -1238,7 +1241,7 @@ mod tests {
             live_app.settings.bangumi.nickname.as_deref(),
             Some("真实昵称")
         );
-        assert!(!live_app.bangumi_dialog_open);
+        assert!(!live_app.account.dialog_open);
         assert_eq!(
             live_app
                 .subjects_in_collection(CollectionStatus::Watching)
@@ -1317,7 +1320,7 @@ mod tests {
         let changes = app.tick_live_services_detailed();
         assert!(changes.playback_time_only);
         assert!(!changes.playback_structural);
-        assert!(!changes.needs_page_remount(app.route));
+        assert!(!changes.needs_page_remount(app.nav.route));
 
         // Change backend -> playback_structural = true, needs_page_remount = true.
         *stub.snap.lock().unwrap() = Some(anineko_media::PlaybackSnapshot {
@@ -1333,7 +1336,7 @@ mod tests {
         let changes2 = app.tick_live_services_detailed();
         assert!(changes2.playback_structural);
         assert!(!changes2.playback_time_only);
-        assert!(changes2.needs_page_remount(app.route));
+        assert!(changes2.needs_page_remount(app.nav.route));
     }
 
     #[test]
@@ -1529,7 +1532,8 @@ mod tests {
         assert!(ch_lib.library_changed);
         assert!(!app.has_pending_local_library_scan());
         assert!(
-            app.local_media_items
+            app.library
+                .items
                 .iter()
                 .any(|i| i.id == "local-async-1" && i.subject_id == Some(400_602))
         );
@@ -1699,8 +1703,8 @@ mod tests {
         assert!(app.catalog.downloads.is_empty());
         assert!(app.catalog.library.is_empty());
         assert!(app.catalog.sources.is_empty());
-        assert!(app.local_media_items.is_empty());
-        assert_eq!(app.dht_nodes, 0);
+        assert!(app.library.items.is_empty());
+        assert_eq!(app.downloads.dht_nodes, 0);
         assert_eq!(app.playback.state, PlaybackState::Idle);
         assert!(app.playback.stream_uri.is_empty());
         assert!(!app.settings.download.stream_cache_dir.contains('%'));
@@ -1758,7 +1762,7 @@ mod tests {
             });
         assert!(app.tick_live_services());
         assert_eq!(app.catalog.downloads.len(), 1);
-        assert_eq!(app.dht_nodes, 42);
+        assert_eq!(app.downloads.dht_nodes, 42);
         assert_eq!(app.library_storage_usage(), (2_000_000, 500_000));
 
         // Empty snapshot clears tasks & updates dht_nodes back to 0.
@@ -1776,7 +1780,7 @@ mod tests {
             });
         assert!(app.tick_live_services());
         assert!(app.catalog.downloads.is_empty());
-        assert_eq!(app.dht_nodes, 0);
+        assert_eq!(app.downloads.dht_nodes, 0);
 
         // 3. CacheSingleEpisode & BatchCacheUnwatched delegate to submit_cache_episodes (never fake magnets).
         let mut sub = test_subject(
@@ -2240,11 +2244,11 @@ mod tests {
         assert!(app.request_bangumi_session_restore());
         assert!(!app.request_bangumi_session_restore());
         assert_eq!(stub.restore_calls.load(Ordering::SeqCst), 1);
-        assert!(app.bangumi_session_checking);
-        assert!(app.bangumi_sync_busy);
+        assert!(app.account.session_checking);
+        assert!(app.account.sync_busy);
         assert!(app.is_bangumi_assumed_logged_in());
         assert!(app.has_pending_bangumi_activity());
-        assert!(!app.bangumi_dialog_open);
+        assert!(!app.account.dialog_open);
 
         // Clicking Sync while checking is a silent no-op (no unauthenticated warning toast).
         let toasts_before = app.toasts.len();
@@ -2257,18 +2261,18 @@ mod tests {
             .unwrap()
             .push(BangumiAsyncEvent::SessionMissing);
         assert!(app.tick_live_services());
-        assert!(!app.bangumi_session_checking);
-        assert!(!app.bangumi_sync_busy);
+        assert!(!app.account.session_checking);
+        assert!(!app.account.sync_busy);
         assert!(!app.is_bangumi_assumed_logged_in());
-        assert!(!app.bangumi_dialog_open);
-        assert_eq!(app.bangumi_oauth_client_id, "saved-oauth-id");
-        assert!(app.bangumi_auth_error.is_none());
+        assert!(!app.account.dialog_open);
+        assert_eq!(app.account.oauth_client_id, "saved-oauth-id");
+        assert!(app.account.auth_error.is_none());
 
         // Close dialog, re-run check, and receive SessionExpired -> pops up dialog with expiry reason.
         app.dispatch(AccountAction::CloseBangumiAccountDialog);
-        assert!(!app.bangumi_dialog_open);
+        assert!(!app.account.dialog_open);
         assert!(app.request_bangumi_session_restore());
-        assert!(app.bangumi_session_checking);
+        assert!(app.account.session_checking);
         stub.events
             .lock()
             .unwrap()
@@ -2276,11 +2280,12 @@ mod tests {
                 "保存的 Bangumi 令牌已失效 (HTTP 401)，请重新登录".into(),
             ));
         assert!(app.tick_live_services());
-        assert!(!app.bangumi_session_checking);
-        assert!(!app.bangumi_sync_busy);
-        assert!(app.bangumi_dialog_open);
+        assert!(!app.account.session_checking);
+        assert!(!app.account.sync_busy);
+        assert!(app.account.dialog_open);
         assert!(
-            app.bangumi_auth_error
+            app.account
+                .auth_error
                 .as_deref()
                 .is_some_and(|e| e.contains("401"))
         );
@@ -2304,16 +2309,16 @@ mod tests {
                 silent: true,
             });
         assert!(app.tick_live_services());
-        assert!(!app.bangumi_session_checking);
-        assert!(!app.bangumi_sync_busy);
+        assert!(!app.account.session_checking);
+        assert!(!app.account.sync_busy);
         assert!(app.settings.bangumi.connected);
         assert!(app.is_bangumi_assumed_logged_in());
-        assert!(!app.bangumi_dialog_open);
+        assert!(!app.account.dialog_open);
 
         // SyncError during startup check must clear bangumi_session_checking so UI never gets stuck.
         app.settings.bangumi = BangumiAccountConfig::default();
         assert!(app.request_bangumi_session_restore());
-        assert!(app.bangumi_session_checking);
+        assert!(app.account.session_checking);
         stub.events
             .lock()
             .unwrap()
@@ -2322,8 +2327,8 @@ mod tests {
                 message: "网络超时".into(),
             });
         assert!(app.tick_live_services());
-        assert!(!app.bangumi_session_checking);
-        assert!(!app.bangumi_sync_busy);
+        assert!(!app.account.session_checking);
+        assert!(!app.account.sync_busy);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
@@ -2392,15 +2397,15 @@ mod tests {
             app.subjects_in_collection(CollectionStatus::Watching).len(),
             1
         );
-        assert!(app.bangumi_hydrated);
-        assert!(!app.bangumi_session_checking);
+        assert!(app.hydration.done);
+        assert!(!app.account.session_checking);
 
         // Background restore runs once without replacing the cached list with a loading skeleton.
         assert!(app.request_bangumi_session_restore());
         assert!(!app.request_bangumi_session_restore());
         assert_eq!(stub.restore_calls.load(Ordering::SeqCst), 1);
-        assert!(!app.bangumi_session_checking);
-        assert!(app.bangumi_sync_busy);
+        assert!(!app.account.session_checking);
+        assert!(app.account.sync_busy);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
@@ -2442,13 +2447,13 @@ mod tests {
             DownloadAction::OpenDeleteDownloadDialog(first_id.clone()),
         ));
         assert!(matches!(
-            app.delete_confirm_target,
+            app.downloads.delete_confirm_target,
             Some(DeleteConfirmTarget::Download { .. })
         ));
-        assert!(!app.delete_confirm_remove_files);
+        assert!(!app.downloads.delete_confirm_remove_files);
 
         app.dispatch(DownloadAction::ConfirmDeleteDialog);
-        assert!(app.delete_confirm_target.is_none());
+        assert!(app.downloads.delete_confirm_target.is_none());
         assert!(!app.catalog.downloads.iter().any(|t| t.id == first_id));
         assert_eq!(*hook.removed.lock().unwrap(), vec![(first_id, false)]);
 
@@ -2689,7 +2694,7 @@ mod tests {
         assert_ne!(resumed.state, DownloadState::Error);
 
         app.dispatch(DownloadAction::PlayDownloadTask(task_id));
-        assert_eq!(app.route, Route::Watch(400_602));
+        assert_eq!(app.nav.route, Route::Watch(400_602));
         assert!((app.playback.episode_number - 7.0).abs() < 0.05);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -2928,7 +2933,7 @@ mod tests {
         });
         let _ = app.tick_live_services_detailed();
         assert_eq!(
-            app.last_source_failures,
+            app.sources.last_failures,
             vec![("dmhy".into(), "timeout".into())]
         );
         let opened = stub.opened_headers.lock().unwrap();
@@ -3059,12 +3064,12 @@ mod tests {
             synced_at_unix: 1_700_000_000,
             silent: false,
         });
-        assert!(reopened.pending_local_bangumi_merge.is_some());
+        assert!(reopened.account.pending_local_merge.is_some());
 
         reopened.dispatch(AppAction::Tracking(
             TrackingAction::ConfirmMergeLocalToBangumi,
         ));
-        assert!(reopened.pending_local_bangumi_merge.is_none());
+        assert!(reopened.account.pending_local_merge.is_none());
         assert!(hooks.collection_updates.load(Ordering::SeqCst) >= 1);
         assert!(hooks.episode_updates.load(Ordering::SeqCst) >= 1);
 
@@ -3082,8 +3087,8 @@ mod tests {
         assert!(!app.has_rss_rule_for_subject(400_602));
         app.dispatch(RssAction::QuickFollowCurrentAnimeRss);
         assert!(app.has_rss_rule_for_subject(400_602));
-        assert_eq!(app.rss_store.rules.len(), 1);
-        let rule_id = app.rss_store.rules[0].id.clone();
+        assert_eq!(app.rss.store.rules.len(), 1);
+        let rule_id = app.rss.store.rules[0].id.clone();
 
         // Reload restores RSS store from disk
         let reopened =
@@ -3132,7 +3137,7 @@ mod tests {
             error: None,
         };
         assert!(app.apply_rss_poll_results(vec![poll]));
-        assert_eq!(app.rss_store.seen_episodes.len(), 1);
+        assert_eq!(app.rss.store.seen_episodes.len(), 1);
         assert_eq!(app.catalog.downloads.len(), dl_before + 1);
         let sys_notifs = app.take_pending_system_notifications();
         assert_eq!(sys_notifs.len(), 1);
@@ -3140,11 +3145,11 @@ mod tests {
 
         // 3. Rule CRUD & toggle/poll settings
         app.dispatch(RssAction::ToggleRssRuleEnabled(rule_id.clone()));
-        assert!(!app.rss_store.rules[0].enabled);
+        assert!(!app.rss.store.rules[0].enabled);
         app.dispatch(RssAction::SetRssPollIntervalMins(30));
-        assert_eq!(app.rss_store.poll_interval_mins, 30);
+        assert_eq!(app.rss.store.poll_interval_mins, 30);
         app.dispatch(RssAction::SetRssWindowsNotifications(false));
-        assert!(!app.rss_store.windows_notifications_enabled);
+        assert!(!app.rss.store.windows_notifications_enabled);
 
         let custom_rule = RssSubscriptionRule {
             id: String::new(),
@@ -3161,10 +3166,10 @@ mod tests {
             last_checked_unix: None,
         };
         app.dispatch(RssAction::SaveRssRule(Box::new(custom_rule)));
-        assert_eq!(app.rss_store.rules.len(), 2);
+        assert_eq!(app.rss.store.rules.len(), 2);
 
         app.dispatch(RssAction::DeleteRssRule(rule_id));
-        assert_eq!(app.rss_store.rules.len(), 1);
+        assert_eq!(app.rss.store.rules.len(), 1);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
@@ -3263,8 +3268,8 @@ mod tests {
         assert!(items[0].quality_score > items[1].quality_score);
 
         // Watch source filters narrow items deterministically
-        app.sources_subject_id = Some(sid);
-        app.sources_episode = Some(9.0);
+        app.sources.subject_id = Some(sid);
+        app.sources.episode = Some(9.0);
         app.catalog.sources = items;
         app.dispatch(AppAction::Source(
             SourceAction::SetWatchSourceProtocolFilter(Some(WatchSourceProtocolFilter::Http)),
@@ -3476,38 +3481,38 @@ mod tests {
 
         // 1. Origin -> Detail(sid) -> Watch(sid) -> GoBack -> Detail(sid) -> GoBack -> Origin
         app.dispatch(ShellAction::Navigate(Route::Schedule));
-        assert_eq!(app.route, Route::Schedule);
+        assert_eq!(app.nav.route, Route::Schedule);
 
         app.dispatch(ShellAction::OpenAnimeDetail(400_602));
-        assert_eq!(app.route, Route::Detail(400_602));
+        assert_eq!(app.nav.route, Route::Detail(400_602));
         assert_eq!(app.active_detail_subject().id, 400_602);
-        assert_eq!(app.detail_return_route, Route::Schedule);
+        assert_eq!(app.nav.detail_return_route, Route::Schedule);
 
         app.dispatch(PlaybackAction::PlayEpisode {
             subject_id: 400_602,
             episode_id: None,
             source_id: None,
         });
-        assert_eq!(app.route, Route::Watch(400_602));
-        assert_eq!(app.previous_route, Route::Detail(400_602));
+        assert_eq!(app.nav.route, Route::Watch(400_602));
+        assert_eq!(app.nav.previous_route, Route::Detail(400_602));
 
         app.dispatch(ShellAction::GoBack);
-        assert_eq!(app.route, Route::Detail(400_602));
+        assert_eq!(app.nav.route, Route::Detail(400_602));
 
         app.dispatch(ShellAction::GoBack);
-        assert_eq!(app.route, Route::Schedule);
+        assert_eq!(app.nav.route, Route::Schedule);
 
         // 2. DiscoverTab only exposes Featured / Seasonal / Index; navigation history works across Back/Forward
         app.dispatch(ShellAction::Navigate(Route::Discover));
         assert_eq!(DiscoverTab::all().len(), 3);
         app.dispatch(ShellAction::Navigate(Route::Settings));
-        assert_eq!(app.route, Route::Settings);
+        assert_eq!(app.nav.route, Route::Settings);
         assert!(app.can_go_back());
         app.dispatch(ShellAction::GoBack);
-        assert_eq!(app.route, Route::Discover);
+        assert_eq!(app.nav.route, Route::Discover);
         assert!(app.can_go_forward());
         app.dispatch(ShellAction::GoForward);
-        assert_eq!(app.route, Route::Settings);
+        assert_eq!(app.nav.route, Route::Settings);
 
         // 3. Home sections toggle & reorder & reset
         assert_eq!(app.settings.home_sections[0].kind, HomeSectionKind::Hero);
@@ -3539,15 +3544,15 @@ mod tests {
         app.dispatch(AppAction::Playback(
             PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Episodes),
         ));
-        assert_eq!(app.watch_overlay_panel, WatchOverlayPanel::Episodes);
+        assert_eq!(app.watch.overlay_panel, WatchOverlayPanel::Episodes);
         app.dispatch(AppAction::Playback(
             PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
         ));
-        assert_eq!(app.watch_overlay_panel, WatchOverlayPanel::Sources);
+        assert_eq!(app.watch.overlay_panel, WatchOverlayPanel::Sources);
         app.dispatch(AppAction::Playback(
             PlaybackAction::ToggleWatchOverlayPanel(WatchOverlayPanel::Sources),
         ));
-        assert_eq!(app.watch_overlay_panel, WatchOverlayPanel::None);
+        assert_eq!(app.watch.overlay_panel, WatchOverlayPanel::None);
 
         // 5. Library KPI summary & Home helpers
         let kpi = app.library_kpi_summary();
@@ -3683,7 +3688,7 @@ mod tests {
         let app = AninekoApp::load_or_default(paths.clone(), stub).expect("load succeeds");
 
         assert!(!app.settings.bangumi.connected);
-        assert!(app.bangumi_hydrated);
+        assert!(app.hydration.done);
         assert_eq!(app.catalog.schedule.len(), 1);
         let loaded = app.subject(sid).expect("cached subject available offline");
         assert_eq!(
@@ -3771,7 +3776,7 @@ mod tests {
         );
         app.dispatch(ShellAction::Navigate(Route::Watch(400_602)));
         app.dispatch(RssAction::QuickFollowCurrentAnimeRss);
-        let rule_id = app.rss_store.rules[0].id.clone();
+        let rule_id = app.rss.store.rules[0].id.clone();
 
         let err_res = RssPollResult {
             rule_id,
@@ -3817,7 +3822,7 @@ mod tests {
 
         // SessionMissing for a logged-out local user must keep local_tracking flags and NOT pop up login dialog.
         app.apply_bangumi_event(BangumiAsyncEvent::SessionMissing);
-        assert!(!app.bangumi_dialog_open);
+        assert!(!app.account.dialog_open);
         assert_eq!(
             app.subject(sid).and_then(|s| s.collection),
             Some(CollectionStatus::Watching),
@@ -3833,7 +3838,7 @@ mod tests {
         // SessionExpired also preserves local_tracking flags after clearing cloud flags, while opening login dialog.
         app.settings.bangumi.connected = true;
         app.apply_bangumi_event(BangumiAsyncEvent::SessionExpired("HTTP 401".into()));
-        assert!(app.bangumi_dialog_open);
+        assert!(app.account.dialog_open);
         assert_eq!(
             app.subject(sid).and_then(|s| s.collection),
             Some(CollectionStatus::Watching),
@@ -4010,7 +4015,7 @@ mod tests {
         app.push_subject(sub);
 
         app.dispatch(ShellAction::OpenAnimeDetail(sid));
-        assert_eq!(app.route, Route::Detail(sid));
+        assert_eq!(app.nav.route, Route::Detail(sid));
         assert_eq!(
             stub.source_queries.load(Ordering::SeqCst),
             0,
@@ -4078,7 +4083,7 @@ mod tests {
         });
         let paths = temp_app_paths("stage5a-danmaku");
         let mut app = AninekoApp::new(paths.clone(), stub.clone());
-        app.route = Route::Watch(513322);
+        app.nav.route = Route::Watch(513322);
         app.playback.episode_id = 1;
         app.playback.state = PlaybackState::Playing;
         app.playback.position_secs = 12.5;
@@ -4086,7 +4091,7 @@ mod tests {
         app.dispatch(DanmakuAction::ImportLocalDanmakuFile(
             xml_path.to_string_lossy().into_owned(),
         ));
-        assert!(!app.danmaku_comments.is_empty());
+        assert!(!app.danmaku.comments.is_empty());
         assert!(stub.set_calls.load(Ordering::SeqCst) >= 1);
 
         app.dispatch(DanmakuAction::ToggleDanmaku);
@@ -4166,15 +4171,15 @@ mod tests {
         );
         assert_eq!(stub.review_calls.load(Ordering::SeqCst), 1);
 
-        app.discover_tab = DiscoverTab::Seasonal;
-        app.discover_season_error = Some("网络超时".into());
+        app.discover.tab = DiscoverTab::Seasonal;
+        app.discover.season_error = Some("网络超时".into());
         app.dispatch(DiscoverAction::RetryDiscoverQuery);
-        assert!(app.discover_season_error.is_none());
+        assert!(app.discover.season_error.is_none());
         assert_eq!(stub.discover_calls.load(Ordering::SeqCst), 1);
 
-        app.detail_load_error = Some((sid, "请求失败".into()));
+        app.hydration.detail_error = Some((sid, "请求失败".into()));
         app.dispatch(DiscoverAction::RetrySubjectDetail(sid));
-        assert!(app.detail_load_error.is_none());
+        assert!(app.hydration.detail_error.is_none());
         assert_eq!(stub.detail_calls.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
@@ -4243,7 +4248,7 @@ mod tests {
             episode_number: 2.0,
             path: file.to_string_lossy().into_owned(),
         });
-        assert!(matches!(app.route, Route::Watch(id) if is_synthetic_local_subject_id(id)));
+        assert!(matches!(app.nav.route, Route::Watch(id) if is_synthetic_local_subject_id(id)));
         assert_eq!(stub.aniskip_queries.load(Ordering::SeqCst), 0);
         assert_eq!(stub.bangumi_syncs.load(Ordering::SeqCst), 0);
 
@@ -4257,8 +4262,8 @@ mod tests {
         app.dispatch(DownloadAction::SetDownloadFilter(
             DownloadFilter::ArchivedLibrary,
         ));
-        assert_eq!(app.route, Route::Library);
-        assert_eq!(app.library_filter, LocalLibraryFilter::Cached);
+        assert_eq!(app.nav.route, Route::Library);
+        assert_eq!(app.library.filter, LocalLibraryFilter::Cached);
 
         // Binding persistence + explicit precedence over heuristic title match
         let sub_a = rich_demo_catalog().subjects.into_iter().next().unwrap();
@@ -4304,7 +4309,7 @@ mod tests {
         let mut app = AninekoApp::new(paths.clone(), Arc::new(NoopServiceHooks));
         assert!(!app.settings.onboarding_completed);
         assert!(app.settings.sidebar_expanded);
-        assert_eq!(app.route, Route::Tracking);
+        assert_eq!(app.nav.route, Route::Tracking);
         assert!(!app.can_go_back());
         assert!(!app.can_go_forward());
 
@@ -4313,19 +4318,19 @@ mod tests {
 
         app.dispatch(ShellAction::Navigate(Route::Discover));
         app.dispatch(ShellAction::Navigate(Route::Settings));
-        assert_eq!(app.route, Route::Settings);
+        assert_eq!(app.nav.route, Route::Settings);
         assert!(app.can_go_back());
         assert!(!app.can_go_forward());
 
         app.dispatch(ShellAction::GoBack);
-        assert_eq!(app.route, Route::Discover);
+        assert_eq!(app.nav.route, Route::Discover);
         assert!(app.can_go_forward());
 
         app.dispatch(ShellAction::GoForward);
-        assert_eq!(app.route, Route::Settings);
+        assert_eq!(app.nav.route, Route::Settings);
 
         app.dispatch(ShellAction::SetSettingsSection(SettingsSection::Playback));
-        assert_eq!(app.settings_section, SettingsSection::Playback);
+        assert_eq!(app.system.settings_section, SettingsSection::Playback);
 
         let initial_theme = app.settings.theme;
         app.dispatch(SettingsAction::CycleTheme);
@@ -4336,7 +4341,7 @@ mod tests {
             DownloadAction::OpenDeleteUserLibraryDirDialog("D:/Anime".into()),
         ));
         assert_eq!(
-            app.delete_confirm_target,
+            app.downloads.delete_confirm_target,
             Some(DeleteConfirmTarget::UserLibraryDir {
                 path: "D:/Anime".into(),
             })
@@ -4344,7 +4349,7 @@ mod tests {
         app.dispatch(DownloadAction::ConfirmDeleteDialog);
         assert!(!app.settings.user_library_dirs.contains(&"D:/Anime".into()));
 
-        app.rss_store.rules.push(anineko_core::RssSubscriptionRule {
+        app.rss.store.rules.push(anineko_core::RssSubscriptionRule {
             id: "r1".into(),
             name: "测试订阅".into(),
             enabled: true,
@@ -4362,14 +4367,14 @@ mod tests {
             DownloadAction::OpenDeleteRssRuleDialog("r1".into()),
         ));
         assert_eq!(
-            app.delete_confirm_target,
+            app.downloads.delete_confirm_target,
             Some(DeleteConfirmTarget::RssRule {
                 id: "r1".into(),
                 name: "测试订阅".into(),
             })
         );
         app.dispatch(DownloadAction::ConfirmDeleteDialog);
-        assert!(!app.rss_store.rules.iter().any(|r| r.id == "r1"));
+        assert!(!app.rss.store.rules.iter().any(|r| r.id == "r1"));
 
         app.settings.streaming_sources.push(StreamingSourceConfig {
             id: "src1".into(),
@@ -4386,7 +4391,7 @@ mod tests {
             DownloadAction::OpenDeleteStreamingSourceDialog("src1".into()),
         ));
         assert_eq!(
-            app.delete_confirm_target,
+            app.downloads.delete_confirm_target,
             Some(DeleteConfirmTarget::StreamingSource {
                 id: "src1".into(),
                 name: "自建源".into(),
@@ -4421,11 +4426,11 @@ mod tests {
         app.playback.state = PlaybackState::Playing;
         assert!(app.has_active_tasks_for_close_prompt());
         app.dispatch(ShellAction::OpenCloseConfirmDialog);
-        assert!(app.close_confirm_dialog_open);
+        assert!(app.system.close_confirm_dialog_open);
 
         // Remember MinimizeToTray persists across reload
         app.dispatch(ShellAction::ConfirmMinimizeToTray { remember: true });
-        assert!(!app.close_confirm_dialog_open);
+        assert!(!app.system.close_confirm_dialog_open);
         assert_eq!(
             app.settings.close_behavior,
             anineko_core::CloseBehavior::MinimizeToTray
@@ -4459,7 +4464,7 @@ mod tests {
         let mut app2 = reloaded;
         app2.dispatch(ShellAction::OpenCloseConfirmDialog);
         app2.dispatch(ShellAction::ConfirmExitApp { remember: true });
-        assert!(!app2.close_confirm_dialog_open);
+        assert!(!app2.system.close_confirm_dialog_open);
         assert_eq!(
             app2.settings.close_behavior,
             anineko_core::CloseBehavior::ExitImmediately
@@ -4533,13 +4538,13 @@ mod tests {
         let mut app = AninekoApp::default();
         let first = app.catalog.downloads[0].id.clone();
         let second = app.catalog.downloads[1].id.clone();
-        app.cache_inspector_open = false;
+        app.downloads.inspector_open = false;
         app.dispatch(DownloadAction::SelectDownload(first.clone()));
-        assert!(app.cache_inspector_open);
+        assert!(app.downloads.inspector_open);
         app.dispatch(DownloadAction::SelectDownload(second.clone()));
-        assert!(app.cache_inspector_open);
+        assert!(app.downloads.inspector_open);
         app.dispatch(DownloadAction::SelectDownload(second));
-        assert!(!app.cache_inspector_open);
+        assert!(!app.downloads.inspector_open);
     }
 
     #[test]
@@ -4627,7 +4632,7 @@ mod tests {
             app.dispatch(DanmakuAction::AddDanmakuRule);
             (
                 app.settings.danmaku.filter_rules.len(),
-                app.danmaku_rule_error.is_some(),
+                app.danmaku.rule_error.is_some(),
             )
         };
         assert_eq!(add(DanmakuFilterKind::Keyword, " 剧透 "), (1, false));
@@ -4663,6 +4668,6 @@ mod tests {
         app.dispatch(DownloadAction::ConfirmDeleteDialog);
         let left: Vec<_> = app.catalog.downloads.iter().map(|t| t.id.clone()).collect();
         assert_eq!(left, ids[2..]);
-        assert!(app.download_selection.is_none());
+        assert!(app.downloads.selection.is_none());
     }
 }

@@ -41,7 +41,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         CapsuleTabItem {
             label: "全部放送".into(),
             icon: None,
-            active: !app.schedule_watching_only,
+            active: !app.tracking.schedule_watching_only,
             on_select: Box::new(|cx| {
                 send_action(cx, DiscoverAction::SetScheduleWatchingOnly(false));
             }),
@@ -49,7 +49,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         CapsuleTabItem {
             label: "仅看在追".into(),
             icon: None,
-            active: app.schedule_watching_only,
+            active: app.tracking.schedule_watching_only,
             on_select: Box::new(|cx| {
                 send_action(cx, DiscoverAction::SetScheduleWatchingOnly(true));
             }),
@@ -60,7 +60,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         CapsuleTabItem {
             label: ScheduleViewMode::DailyGrid.label_zh().into(),
             icon: Some(LAYOUT_GRID_ICON),
-            active: app.schedule_view_mode == ScheduleViewMode::DailyGrid,
+            active: app.tracking.schedule_view_mode == ScheduleViewMode::DailyGrid,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -71,7 +71,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
         CapsuleTabItem {
             label: ScheduleViewMode::WeeklyCompact.label_zh().into(),
             icon: Some(LIST_ICON),
-            active: app.schedule_view_mode == ScheduleViewMode::WeeklyCompact,
+            active: app.tracking.schedule_view_mode == ScheduleViewMode::WeeklyCompact,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -100,12 +100,12 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     )
     .with(|col| {
         col.add(page_header("放送日历", Some(today_badge), right_controls));
-        if app.schedule_view_mode == ScheduleViewMode::DailyGrid {
+        if app.tracking.schedule_view_mode == ScheduleViewMode::DailyGrid {
             col.add(build_day_selector_bar(app, today));
         }
     });
 
-    let main_content = match app.schedule_view_mode {
+    let main_content = match app.tracking.schedule_view_mode {
         ScheduleViewMode::DailyGrid => build_daily_grid_body(app, content_width),
         ScheduleViewMode::WeeklyCompact => build_weekly_compact_body(app, today),
     };
@@ -142,7 +142,7 @@ fn filtered_entries_for_day(app: &AninekoApp, day: AirDay) -> Vec<&ScheduleEntry
     app.schedule_for_day(day)
         .iter()
         .filter(|entry| {
-            if !app.schedule_watching_only {
+            if !app.tracking.schedule_watching_only {
                 return true;
             }
             app.subject(entry.subject_id).and_then(|s| s.collection)
@@ -165,7 +165,7 @@ fn build_day_selector_bar(app: &AninekoApp, today: AirDay) -> view::AnyView {
                 CapsuleTabItem {
                     label,
                     icon: None,
-                    active: app.schedule_selected_day == day,
+                    active: app.tracking.schedule_selected_day == day,
                     on_select: Box::new(move |cx| {
                         send_action(cx, DiscoverAction::SetScheduleSelectedDay(day));
                     }),
@@ -183,7 +183,7 @@ fn build_day_selector_bar(app: &AninekoApp, today: AirDay) -> view::AnyView {
 }
 
 fn build_daily_grid_body(app: &AninekoApp, content_width: f32) -> view::AnyView {
-    let entries = filtered_entries_for_day(app, app.schedule_selected_day);
+    let entries = filtered_entries_for_day(app, app.tracking.schedule_selected_day);
     let cols = poster_cols_for_width(content_width);
 
     let inner = if app.catalog.schedule.is_empty() {
@@ -192,15 +192,18 @@ fn build_daily_grid_body(app: &AninekoApp, content_width: f32) -> view::AnyView 
             .icon(CALENDAR_ICON)
             .into_any()
     } else if entries.is_empty() {
-        let msg = if app.schedule_watching_only {
+        let msg = if app.tracking.schedule_watching_only {
             "当前筛选下该日暂无正在追看的番剧，可切换「全部放送」或其他星期"
         } else {
             "该日暂无放送番剧记录"
         };
-        empty_state(format!("{}暂无更新", app.schedule_selected_day.label_zh()))
-            .message(msg)
-            .icon(CALENDAR_ICON)
-            .into_any()
+        empty_state(format!(
+            "{}暂无更新",
+            app.tracking.schedule_selected_day.label_zh()
+        ))
+        .message(msg)
+        .icon(CALENDAR_ICON)
+        .into_any()
     } else {
         let tiles: Vec<view::AnyView> = entries
             .iter()

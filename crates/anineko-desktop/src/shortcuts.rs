@@ -27,7 +27,7 @@ impl AninekoShell {
 
         let modal_open = self.app.blocks_shortcuts();
 
-        if matches!(self.app.route, Route::Watch(_))
+        if matches!(self.app.nav.route, Route::Watch(_))
             && !modal_open
             && let InputPayload::Pointer(ptr) = &input.event.payload
         {
@@ -36,7 +36,7 @@ impl AninekoShell {
                 && input.pointer_hit == stage_node
                 && !input.disposition.prevent_default;
             let in_special = self.app.is_special_watch_viewport();
-            let in_pip = self.app.watch_viewport_mode == WatchViewportMode::Pip;
+            let in_pip = self.app.watch.viewport_mode == WatchViewportMode::Pip;
 
             match ptr.phase {
                 PointerPhase::Move => {
@@ -189,11 +189,11 @@ impl AninekoShell {
                 alt: key.modifiers.alt,
                 shift: key.modifiers.shift,
             };
-            let shortcut = keymap::resolve(self.app.route, modifiers, logical);
+            let shortcut = keymap::resolve(self.app.nav.route, modifiers, logical);
             let action = shortcut.and_then(|row| match row.action {
                 Some(make) => Some(make()),
                 None if logical.eq_ignore_ascii_case("delete") => {
-                    self.app.selected_download_id.clone().map(|value| {
+                    self.app.downloads.selected_id.clone().map(|value| {
                         AppAction::Download(DownloadAction::OpenDeleteDownloadDialog(value))
                     })
                 }
@@ -246,12 +246,12 @@ impl AninekoShell {
     /// What Esc dismisses next, topmost surface first.
     fn escape_action(&self) -> Option<AppAction> {
         let app = &self.app;
-        if app.command_palette_open {
+        if app.palette.open {
             Some(AppAction::Shell(ShellAction::CloseCommandPalette))
         } else if let Some(modal) = app.active_modal() {
             Some(modal.close_action())
-        } else if matches!(app.route, Route::Watch(_))
-            && app.watch_overlay_panel != WatchOverlayPanel::None
+        } else if matches!(app.nav.route, Route::Watch(_))
+            && app.watch.overlay_panel != WatchOverlayPanel::None
         {
             Some(AppAction::Playback(PlaybackAction::CloseWatchOverlayPanel))
         } else {

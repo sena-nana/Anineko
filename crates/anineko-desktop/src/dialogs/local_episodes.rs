@@ -19,7 +19,7 @@ use crate::design::{
 use crate::views::{UiMsg, send_action};
 
 pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyView {
-    let Some(group_key) = app.local_episodes_drawer_group.as_deref() else {
+    let Some(group_key) = app.library.drawer_group.as_deref() else {
         return empty_state("未选择本地目录分组")
             .icon(VIDEO_ICON)
             .into_any();

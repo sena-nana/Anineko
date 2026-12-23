@@ -31,7 +31,7 @@ pub(super) fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesP
     let mut seen_posters = HashSet::new();
     let mut seen_backdrops = HashSet::new();
 
-    match app.route {
+    match app.nav.route {
         Route::Tracking => {
             for sec in &app.settings.home_sections {
                 if !sec.visible {
@@ -60,8 +60,8 @@ pub(super) fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesP
                         extend_unique(
                             &mut seen_posters,
                             &mut posters,
-                            app.subjects_in_collection(app.selected_collection_tab),
-                            app.tracking_visible_limit,
+                            app.subjects_in_collection(app.tracking.collection_tab),
+                            app.tracking.visible_limit,
                         );
                     }
                     HomeSectionKind::TodaySchedule => {
@@ -82,22 +82,22 @@ pub(super) fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesP
             }
         }
         Route::Schedule => {
-            if app.schedule_view_mode == ScheduleViewMode::DailyGrid {
+            if app.tracking.schedule_view_mode == ScheduleViewMode::DailyGrid {
                 let day_subjects = app
-                    .schedule_for_day(app.schedule_selected_day)
+                    .schedule_for_day(app.tracking.schedule_selected_day)
                     .iter()
                     .filter_map(|entry| app.subject(entry.subject_id))
                     .filter(|sub| {
-                        !app.schedule_watching_only
+                        !app.tracking.schedule_watching_only
                             || sub.collection == Some(CollectionStatus::Watching)
                     });
                 extend_unique(&mut seen_posters, &mut posters, day_subjects, usize::MAX);
             }
         }
-        Route::Discover => match app.discover_tab {
+        Route::Discover => match app.discover.tab {
             DiscoverTab::Featured => {
                 let mut seasonal =
-                    app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+                    app.seasonal_subjects(app.discover.season_year, app.discover.quarter);
                 let trending = app.trending_subjects();
                 if seasonal.is_empty() {
                     seasonal = trending.clone();
@@ -129,7 +129,7 @@ pub(super) fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesP
             }
             DiscoverTab::Seasonal => {
                 let seasonal =
-                    app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+                    app.seasonal_subjects(app.discover.season_year, app.discover.quarter);
                 extend_unique(&mut seen_posters, &mut posters, seasonal, usize::MAX);
             }
             DiscoverTab::Index => {

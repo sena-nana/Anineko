@@ -109,7 +109,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             }
             _ => format!("已登录 {nickname} · 凭据保存在 Windows 凭据管理器"),
         };
-        let sync_label = if app.bangumi_sync_busy {
+        let sync_label = if app.account.sync_busy {
             "同步中…"
         } else {
             "立即同步"
@@ -136,7 +136,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .hint(Some(Arc::from(hint_text)))
                 .control(controls),
         )
-    } else if app.bangumi_session_checking {
+    } else if app.account.session_checking {
         group_row_on_line(
             settings_row("Bangumi 账号同步")
                 .hint(Some(Arc::from(
@@ -601,21 +601,22 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let auto_mark_sig = signal(app.settings.player.auto_mark_watched);
     let current_threshold = app.settings.player.auto_mark_watched_threshold;
 
-    let runtime_info = &app.player_runtime_info;
+    let runtime_info = &app.player.runtime_info;
     let runtime_hint = if runtime_info.available {
         if let Some(path) = runtime_info.dll_path.as_deref() {
             format!("已就绪（{}）：{path}", runtime_info.backend_label)
         } else {
             format!("已就绪（{}）", runtime_info.backend_label)
         }
-    } else if app.libmpv_install_state.is_busy() {
-        app.libmpv_install_state.status_label_zh()
+    } else if app.player.install_state.is_busy() {
+        app.player.install_state.status_label_zh()
     } else {
-        app.player_unavailable_reason
+        app.player
+            .unavailable_reason
             .clone()
             .unwrap_or_else(|| "未检测到 libmpv-2.dll，点击一键下载或指定本地路径".to_owned())
     };
-    let install_busy = app.libmpv_install_state.is_busy();
+    let install_busy = app.player.install_state.is_busy();
     let runtime_available = runtime_info.available;
     let mut install_runtime_btn = if runtime_available && !install_busy {
         secondary_button("重新检测", ControlSize::Small)
@@ -842,7 +843,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let bt_socks_sig = signal(proxy.apply_to_bt_socks5);
     let test_btn = view::widget(
         secondary_button(
-            if app.proxy_test_busy {
+            if app.system.proxy_test_busy {
                 "测试中…"
             } else {
                 "测试连通性"
@@ -853,9 +854,9 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     )
     .on_cx::<Activate>(|_, _, cx| send_action(cx, SettingsAction::TestProxyConnectivity));
 
-    let test_status = if app.proxy_test_busy {
+    let test_status = if app.system.proxy_test_busy {
         accent_pill_badge("正在探测 Bangumi / AniSkip / RSS 连通性…", false)
-    } else if let Some(res) = &app.proxy_test_result {
+    } else if let Some(res) = &app.system.proxy_test_result {
         if res.success {
             let label = match res.latency_ms {
                 Some(ms) => format!("可用 · {ms} ms"),
@@ -889,6 +890,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 
     if proxy.mode == ProxyMode::System {
         let sys_label = app
+            .system
             .detected_system_proxy
             .clone()
             .unwrap_or_else(|| "当前系统未启用 HTTP 代理".into());
@@ -1250,12 +1252,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let mut sorted_sources: Vec<_> = app.settings.streaming_sources.iter().collect();
     sorted_sources.sort_by_key(|s| (!s.kind.is_online_streaming(), s.tier));
     let total_sources = sorted_sources.len();
-    let visible_sources =
-        if !app.settings_show_all_sources && total_sources > INITIAL_VISIBLE_SOURCES {
-            &sorted_sources[..INITIAL_VISIBLE_SOURCES]
-        } else {
-            &sorted_sources[..]
-        };
+    let visible_sources = if !app.sources.show_all && total_sources > INITIAL_VISIBLE_SOURCES {
+        &sorted_sources[..INITIAL_VISIBLE_SOURCES]
+    } else {
+        &sorted_sources[..]
+    };
 
     for src in visible_sources.iter().copied() {
         let src_id_toggle = src.id.clone();
@@ -1264,8 +1265,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         let src_id_remove = src.id.clone();
         let src_sig = signal(src.enabled);
         let is_online = src.kind.is_online_streaming();
-        let test_busy = app.source_test_busy.contains(&src.id);
-        let test_result = app.source_test_results.get(&src.id);
+        let test_busy = app.sources.test_busy.contains(&src.id);
+        let test_result = app.sources.test_results.get(&src.id);
         let kind_badge = if is_online {
             emerald_pill_badge(src.kind.kind_label_zh())
         } else {
@@ -1395,12 +1396,12 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 
     if total_sources > INITIAL_VISIBLE_SOURCES {
         let hidden_count = total_sources - INITIAL_VISIBLE_SOURCES;
-        let toggle_label = if app.settings_show_all_sources {
+        let toggle_label = if app.sources.show_all {
             "收起数据源列表".to_owned()
         } else {
             format!("展开其余 {hidden_count} 个数据源")
         };
-        let hint = if app.settings_show_all_sources {
+        let hint = if app.sources.show_all {
             format!("当前已展开全部 {total_sources} 个数据源")
         } else {
             format!(
@@ -1459,7 +1460,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         ],
     );
 
-    let active_groups: Vec<view::AnyView> = match app.settings_section {
+    let active_groups: Vec<view::AnyView> = match app.system.settings_section {
         SettingsSection::General => {
             vec![appearance_group.into_any(), startup_tray_group.into_any()]
         }
@@ -1524,7 +1525,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     )
     .with(|col| {
         for sec in SettingsSection::all() {
-            let active = app.settings_section == sec;
+            let active = app.system.settings_section == sec;
             let icon = match sec {
                 SettingsSection::General => PALETTE_ICON,
                 SettingsSection::Playback => PLAY_ICON,

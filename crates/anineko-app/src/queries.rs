@@ -101,7 +101,8 @@ impl AninekoApp {
     #[must_use]
     pub fn trending_subjects(&self) -> Vec<&BangumiSubject> {
         let mut items: Vec<&BangumiSubject> = self
-            .trending_subject_ids
+            .discover
+            .trending_ids
             .iter()
             .filter_map(|&id| self.subject(id))
             .collect();
@@ -115,7 +116,8 @@ impl AninekoApp {
     #[must_use]
     pub fn top_ranked_subjects(&self) -> Vec<&AnimeSubject> {
         let mut items: Vec<&AnimeSubject> = self
-            .top_ranked_subject_ids
+            .discover
+            .top_ranked_ids
             .iter()
             .filter_map(|&id| self.subject(id))
             .filter(|s| s.rank.is_some() || s.score > 0.0)
@@ -400,9 +402,9 @@ impl AninekoApp {
         let mut items: Vec<&AnimeSubject> = Vec::new();
         let mut seen: HashSet<SubjectId> = HashSet::new();
 
-        if year == self.discover_season_year
-            && quarter == self.discover_quarter
-            && let Some(ids) = &self.discover_season_results
+        if year == self.discover.season_year
+            && quarter == self.discover.quarter
+            && let Some(ids) = &self.discover.season_results
         {
             for &id in ids {
                 if let Some(sub) = self.subject(id)
@@ -424,18 +426,18 @@ impl AninekoApp {
             }
         }
 
-        sort_discover_subjects(&mut items, self.discover_sort);
+        sort_discover_subjects(&mut items, self.discover.sort);
         items
     }
 
     /// Anime displayed on `精选推荐 -> 题材探索` for `self.featured_genre`.
     #[must_use]
     pub fn featured_genre_subjects(&self) -> Vec<&AnimeSubject> {
-        let genre_lower = self.featured_genre.trim().to_lowercase();
+        let genre_lower = self.discover.featured_genre.trim().to_lowercase();
         let mut items: Vec<&AnimeSubject> = Vec::new();
         let mut seen: HashSet<SubjectId> = HashSet::new();
 
-        if let Some(ids) = &self.discover_featured_genre_results {
+        if let Some(ids) = &self.discover.featured_genre_results {
             for &id in ids {
                 if let Some(sub) = self.subject(id)
                     && seen.insert(id)
@@ -460,7 +462,7 @@ impl AninekoApp {
             }
         }
 
-        if self.discover_featured_genre_results.is_none() {
+        if self.discover.featured_genre_results.is_none() {
             items.sort_by(|a, b| {
                 let a_http = a.cover_url().starts_with("http");
                 let b_http = b.cover_url().starts_with("http");
@@ -476,9 +478,10 @@ impl AninekoApp {
     /// search results with instant client-side filtering over all hydrated subjects.
     #[must_use]
     pub fn filtered_index_subjects(&self) -> Vec<&AnimeSubject> {
-        let needle = self.discover_search_query.trim().to_lowercase();
+        let needle = self.discover.search_query.trim().to_lowercase();
         let genre_lower = self
-            .discover_genre
+            .discover
+            .genre
             .as_deref()
             .map(|g| g.trim().to_lowercase())
             .filter(|g| !g.is_empty());
@@ -494,21 +497,21 @@ impl AninekoApp {
                     s.tags.iter().any(|t| t.to_lowercase().contains(gl))
                         || s.summary.to_lowercase().contains(gl)
                 });
-            let year_ok = self.discover_index_year.matches_air_date(&s.air_date);
-            let quarter_ok = self.discover_index_quarter.matches_air_date(&s.air_date);
+            let year_ok = self.discover.index_year.matches_air_date(&s.air_date);
+            let quarter_ok = self.discover.index_quarter.matches_air_date(&s.air_date);
             text_ok && genre_ok && year_ok && quarter_ok
         };
 
         let mut items: Vec<&AnimeSubject> = Vec::new();
         let mut seen: HashSet<SubjectId> = HashSet::new();
 
-        if let Some(ids) = &self.discover_search_results {
+        if let Some(ids) = &self.discover.search_results {
             // Live Bangumi results already matched the server-side tag/keyword query; still honor
             // year & quarter bounds strictly.
             for &id in ids {
                 if let Some(sub) = self.subject(id)
-                    && self.discover_index_year.matches_air_date(&sub.air_date)
-                    && self.discover_index_quarter.matches_air_date(&sub.air_date)
+                    && self.discover.index_year.matches_air_date(&sub.air_date)
+                    && self.discover.index_quarter.matches_air_date(&sub.air_date)
                     && seen.insert(id)
                 {
                     items.push(sub);
@@ -524,9 +527,9 @@ impl AninekoApp {
         }
 
         // Only re-sort when explicit ordering or when no live server ordering is active.
-        if self.discover_search_results.is_none() || self.discover_sort != DiscoverSort::Recommended
+        if self.discover.search_results.is_none() || self.discover.sort != DiscoverSort::Recommended
         {
-            sort_discover_subjects(&mut items, self.discover_sort);
+            sort_discover_subjects(&mut items, self.discover.sort);
         }
         items
     }
@@ -563,39 +566,40 @@ impl AninekoApp {
 
     /// Pushes `from` onto navigation back history and clears the forward stack.
     pub(crate) fn push_nav_history(&mut self, from: Route) {
-        if from == self.route {
+        if from == self.nav.route {
             return;
         }
-        if self.nav_back_stack.last().copied() != Some(from) {
-            self.nav_back_stack.push(from);
-            if self.nav_back_stack.len() > 50 {
-                self.nav_back_stack.remove(0);
+        if self.nav.back_stack.last().copied() != Some(from) {
+            self.nav.back_stack.push(from);
+            if self.nav.back_stack.len() > 50 {
+                self.nav.back_stack.remove(0);
             }
         }
-        self.nav_forward_stack.clear();
+        self.nav.forward_stack.clear();
     }
 
     /// Returns `true` when there is a previous route to navigate back to.
     #[must_use]
     pub fn can_go_back(&self) -> bool {
-        !self.nav_back_stack.is_empty()
+        !self.nav.back_stack.is_empty()
     }
 
     /// Returns `true` when there is a forward route in navigation history.
     #[must_use]
     pub fn can_go_forward(&self) -> bool {
-        !self.nav_forward_stack.is_empty()
+        !self.nav.forward_stack.is_empty()
     }
 
     /// Sets a brief transient Watch stage OSD message (~1.8s).
     pub(crate) fn set_watch_osd(&mut self, message: impl Into<String>) {
-        self.watch_osd_message = Some((message.into(), std::time::Instant::now()));
+        self.watch.osd_message = Some((message.into(), std::time::Instant::now()));
     }
 
     /// Returns the active transient Watch OSD message if it has not expired yet.
     #[must_use]
     pub fn active_watch_osd_text(&self) -> Option<&str> {
-        self.watch_osd_message
+        self.watch
+            .osd_message
             .as_ref()
             .filter(|(_, ts)| ts.elapsed() < std::time::Duration::from_millis(1800))
             .map(|(text, _)| text.as_str())
@@ -603,17 +607,17 @@ impl AninekoApp {
 
     /// Opens the standalone Seanime-style Anime Detail page without auto-starting playback.
     pub fn open_anime_detail(&mut self, subject_id: SubjectId) {
-        let prev_route = self.route;
-        if !matches!(self.route, Route::Detail(_) | Route::Watch(_)) {
-            self.detail_return_route = self.route;
-            self.previous_route = self.route;
+        let prev_route = self.nav.route;
+        if !matches!(self.nav.route, Route::Detail(_) | Route::Watch(_)) {
+            self.nav.detail_return_route = self.nav.route;
+            self.nav.previous_route = self.nav.route;
         }
-        if self.detail_subject_id != subject_id {
-            self.detail_episode_limit = 48;
-            self.detail_load_error = None;
+        if self.nav.detail_subject_id != subject_id {
+            self.watch.detail_episode_limit = 48;
+            self.hydration.detail_error = None;
         }
-        self.detail_subject_id = subject_id;
-        self.route = Route::Detail(subject_id);
+        self.nav.detail_subject_id = subject_id;
+        self.nav.route = Route::Detail(subject_id);
         self.push_nav_history(prev_route);
 
         let (has_cached_detail, target_ep, target_has_local_file) = self
@@ -630,7 +634,7 @@ impl AninekoApp {
                 let target_has_local_file = target_ep_obj
                     .and_then(|ep| ep.local_path.as_deref())
                     .is_some_and(|p| {
-                        self.local_media_items.iter().any(|item| item.path == p)
+                        self.library.items.iter().any(|item| item.path == p)
                             || Path::new(p).is_file()
                     });
                 let has_cached_detail = !s.episodes.is_empty() && !s.summary.trim().is_empty();
@@ -645,7 +649,7 @@ impl AninekoApp {
             let _ = self.services.request_refresh_subject_detail(subject_id);
         }
         if self.services.is_live_runtime()
-            && self.sources_subject_id != Some(subject_id)
+            && self.sources.subject_id != Some(subject_id)
             && !target_has_local_file
         {
             let _ = self.request_episode_sources(subject_id, target_ep);
@@ -655,10 +659,10 @@ impl AninekoApp {
     /// Active Watch or Detail page subject (`None` when catalog is empty or ID missing).
     #[must_use]
     pub fn active_watch_subject_opt(&self) -> Option<&BangumiSubject> {
-        let id = match self.route {
+        let id = match self.nav.route {
             Route::Watch(id) | Route::Detail(id) => id,
             _ if self.playback.subject_id > 0 => self.playback.subject_id,
-            _ => self.detail_subject_id,
+            _ => self.nav.detail_subject_id,
         };
         if id > 0
             && let Some(sub) = self.subject(id)
@@ -821,7 +825,7 @@ impl AninekoApp {
     #[must_use]
     pub fn library_kpi_summary(&self) -> LibraryKpiSummary {
         let total_bytes = self.local_library_total_bytes(LocalLibraryFilter::All);
-        let file_count = self.local_media_items.len();
+        let file_count = self.library.items.len();
         let anime_count = self.local_library_group_count(LocalLibraryFilter::All);
         let cached_count = self.local_library_group_count(LocalLibraryFilter::Cached);
         let user_added_count = self.local_library_group_count(LocalLibraryFilter::UserAdded);
@@ -874,7 +878,7 @@ impl AninekoApp {
         subject_id: SubjectId,
         episode_number: Option<f32>,
     ) -> Vec<&MediaSourceItem> {
-        if self.services.is_live_runtime() && self.sources_subject_id != Some(subject_id) {
+        if self.services.is_live_runtime() && self.sources.subject_id != Some(subject_id) {
             return Vec::new();
         }
         let mut items: Vec<&MediaSourceItem> = self
@@ -934,7 +938,7 @@ impl AninekoApp {
         episode_number: Option<f32>,
     ) -> Vec<&MediaSourceItem> {
         let mut items = self.sources_for_episode(subject_id, episode_number);
-        if let Some(proto) = self.watch_source_protocol_filter {
+        if let Some(proto) = self.watch.source_protocol_filter {
             items.retain(|s| match proto {
                 WatchSourceProtocolFilter::Online => {
                     matches!(s.protocol, SourceProtocol::Http | SourceProtocol::Hls)
@@ -945,7 +949,8 @@ impl AninekoApp {
             });
         }
         if let Some(res_filter) = self
-            .watch_source_resolution_filter
+            .watch
+            .source_resolution_filter
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -957,7 +962,8 @@ impl AninekoApp {
             });
         }
         if let Some(sub_filter) = self
-            .watch_source_subtitle_filter
+            .watch
+            .source_subtitle_filter
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -969,7 +975,8 @@ impl AninekoApp {
             });
         }
         if let Some(fansub_filter) = self
-            .watch_source_fansub_filter
+            .watch
+            .source_fansub_filter
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -988,18 +995,18 @@ impl AninekoApp {
     /// Selected download task snapshot for the 4-tab Inspector in `缓存`.
     #[must_use]
     pub fn selected_download(&self) -> Option<&DownloadTaskSnapshot> {
-        let id = self.selected_download_id.as_ref()?;
+        let id = self.downloads.selected_id.as_ref()?;
         self.catalog.downloads.iter().find(|d| &d.id == id)
     }
 
     /// Download tasks filtered by `download_filter` and `download_search`.
     #[must_use]
     pub fn filtered_downloads(&self) -> Vec<&DownloadTaskSnapshot> {
-        let needle = self.download_search.trim().to_lowercase();
+        let needle = self.downloads.search.trim().to_lowercase();
         self.catalog
             .downloads
             .iter()
-            .filter(|task| self.download_filter.matches(task))
+            .filter(|task| self.downloads.filter.matches(task))
             .filter(|task| {
                 needle.is_empty()
                     || task.name.to_lowercase().contains(&needle)
@@ -1015,7 +1022,7 @@ impl AninekoApp {
             return self.catalog.library.len();
         }
         if filter == DownloadFilter::RssSubscriptions {
-            return self.rss_store.rules.len();
+            return self.rss.store.rules.len();
         }
         self.catalog
             .downloads
@@ -1062,13 +1069,13 @@ impl AninekoApp {
     #[must_use]
     pub fn library_storage_usage(&self) -> (u64, u64) {
         if self.services.is_live_runtime()
-            && (self.permanent_library_used_bytes > 0
-                || self.stream_cache_used_bytes > 0
+            && (self.downloads.permanent_library_used_bytes > 0
+                || self.downloads.stream_cache_used_bytes > 0
                 || self.catalog.library.is_empty())
         {
             return (
-                self.permanent_library_used_bytes,
-                self.stream_cache_used_bytes,
+                self.downloads.permanent_library_used_bytes,
+                self.downloads.stream_cache_used_bytes,
             );
         }
         self.catalog
@@ -1093,7 +1100,7 @@ impl AninekoApp {
         library::resolve_subject_matches_with_bindings(
             &mut user_items,
             &self.catalog.subjects,
-            &self.local_bindings,
+            &self.library.bindings,
         );
         if self.services.is_live_runtime() {
             let mut entries = library::scan_archived_library_entries(
@@ -1104,7 +1111,7 @@ impl AninekoApp {
             library::resolve_library_entry_matches_with_bindings(
                 &mut entries,
                 &self.catalog.subjects,
-                &self.local_bindings,
+                &self.library.bindings,
             );
             self.catalog.library = entries;
         }
@@ -1120,16 +1127,16 @@ impl AninekoApp {
             self.settings.download.permanent_library_dir.clone(),
             self.settings.download.stream_cache_dir.clone(),
         ) {
-            self.pending_local_library_scan = true;
-            self.notify_local_scan_complete |= notify_on_complete;
+            self.library.pending_scan = true;
+            self.library.notify_scan_complete |= notify_on_complete;
             return true;
         }
         if self
             .services
             .submit_local_library_scan(self.settings.user_library_dirs.clone())
         {
-            self.pending_local_library_scan = true;
-            self.notify_local_scan_complete |= notify_on_complete;
+            self.library.pending_scan = true;
+            self.library.notify_scan_complete |= notify_on_complete;
             return true;
         }
         self.rescan_local_library();
@@ -1152,7 +1159,7 @@ impl AninekoApp {
                 combined.push(item);
             }
         }
-        self.local_media_items = combined;
+        self.library.items = combined;
     }
 
     pub(crate) fn merge_local_library_items_with_disk(
@@ -1180,13 +1187,14 @@ impl AninekoApp {
                 combined.push(item);
             }
         }
-        self.local_media_items = combined;
+        self.library.items = combined;
     }
 
     /// Returns all indexed local media files matching `filter`.
     #[must_use]
     pub fn local_media_items_for_filter(&self, filter: LocalLibraryFilter) -> Vec<&LocalMediaItem> {
-        self.local_media_items
+        self.library
+            .items
             .iter()
             .filter(|item| filter.matches_origin(item.origin))
             .collect()
@@ -1196,8 +1204,8 @@ impl AninekoApp {
     /// and sort mode (for `文件列表` view).
     #[must_use]
     pub fn filtered_local_media_items(&self) -> Vec<&LocalMediaItem> {
-        let mut items = self.local_media_items_for_filter(self.library_filter);
-        let needle = self.local_library_search.trim().to_lowercase();
+        let mut items = self.local_media_items_for_filter(self.library.filter);
+        let needle = self.library.search.trim().to_lowercase();
         if !needle.is_empty() {
             items.retain(|item| {
                 item.title.to_lowercase().contains(&needle)
@@ -1208,7 +1216,7 @@ impl AninekoApp {
                         .is_some_and(|fg| fg.to_lowercase().contains(&needle))
             });
         }
-        match self.local_library_sort {
+        match self.library.sort {
             LocalLibrarySort::Title => {
                 items.sort_by(|a, b| {
                     a.title
@@ -1242,7 +1250,8 @@ impl AninekoApp {
         filter: LocalLibraryFilter,
     ) -> Vec<LocalLibraryGroup> {
         let filtered: Vec<LocalMediaItem> = self
-            .local_media_items
+            .library
+            .items
             .iter()
             .filter(|item| filter.matches_origin(item.origin))
             .cloned()
@@ -1254,8 +1263,8 @@ impl AninekoApp {
     /// and sorted by `self.local_library_sort` (for `本地库` view).
     #[must_use]
     pub fn filtered_local_library_groups(&self) -> Vec<LocalLibraryGroup> {
-        let mut groups = self.local_library_groups_for_filter(self.library_filter);
-        let needle = self.local_library_search.trim().to_lowercase();
+        let mut groups = self.local_library_groups_for_filter(self.library.filter);
+        let needle = self.library.search.trim().to_lowercase();
         if !needle.is_empty() {
             groups.retain(|g| {
                 g.title.to_lowercase().contains(&needle)
@@ -1268,7 +1277,7 @@ impl AninekoApp {
                     })
             });
         }
-        match self.local_library_sort {
+        match self.library.sort {
             LocalLibrarySort::Title => {
                 groups.sort_by_key(|a| a.title.to_lowercase());
             }
@@ -1311,7 +1320,8 @@ impl AninekoApp {
     /// Aggregate file size in bytes across all indexed files matching `filter`.
     #[must_use]
     pub fn local_library_total_bytes(&self, filter: LocalLibraryFilter) -> u64 {
-        self.local_media_items
+        self.library
+            .items
             .iter()
             .filter(|item| filter.matches_origin(item.origin))
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
@@ -1324,7 +1334,7 @@ impl AninekoApp {
         let mut seen_subject_ids = HashSet::new();
 
         // 0. Live remote Bangumi matches fetched for the active palette query
-        for &sid in &self.command_palette_remote_results {
+        for &sid in &self.palette.remote_results {
             if let Some(subject) = self.subject(sid)
                 && seen_subject_ids.insert(sid)
             {
@@ -1498,7 +1508,7 @@ impl AninekoApp {
                     || item.category.to_lowercase().contains(&needle)
             })
             .collect();
-        for &sid in &self.command_palette_remote_results {
+        for &sid in &self.palette.remote_results {
             if !matched.iter().any(|e| e.id == format!("subject:{sid}"))
                 && let Some(subject) = self.subject(sid)
             {

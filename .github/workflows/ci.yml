@@ -45,3 +45,17 @@ jobs:
         run: cargo clippy -p anineko-desktop --all-targets --features visual-capture --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+
+  installer:
+    name: Installer (install, upgrade, uninstall)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NSIS
+        shell: bash
+        run: |
+          test -x "/c/Program Files (x86)/NSIS/makensis.exe" || choco install nsis -y --no-progress
+      - name: Test installer
+        shell: pwsh
+        run: ./packaging/windows/test-installer.ps1

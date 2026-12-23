@@ -53,7 +53,7 @@ impl Default for SmtcSnapshot {
 #[must_use]
 pub(crate) fn build_smtc_snapshot(app: &AninekoApp, textures: &TextureStore) -> SmtcSnapshot {
     let pb = &app.playback;
-    let on_watch = matches!(app.route, Route::Watch(_));
+    let on_watch = matches!(app.nav.route, Route::Watch(_));
     let has_media_activity = on_watch
         || matches!(
             pb.state,

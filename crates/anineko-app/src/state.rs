@@ -1,222 +1,54 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use anineko_core::{
-    AirDay, AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, CollectionStatus,
-    DanmakuComment, DanmakuFilterKind, DemoCatalog, DownloadId, EpisodeStatus, LocalLibraryFilter,
-    LocalLibraryViewMode, LocalMediaItem, LocalTrackingState, RssSubscriptionRule,
-    RssSubscriptionStore, SourceMemoryStore, StorageError, WatchHistoryEntry,
+    AppPaths, AppSettings, BangumiAccountConfig, BangumiSubject, DemoCatalog, EpisodeStatus,
+    LocalTrackingState, SourceMemoryStore, StorageError, WatchHistoryEntry,
     normalize_home_sections, resolve_system_proxy_url,
 };
-use anineko_danmaku::{DanmakuLayoutConfig, DanmakuLayoutEngine};
 use anineko_download::available_disk_space_bytes;
 use anineko_media::{MediaTrack, PlaybackState, TrackKind, VideoBackendKind, VideoFrameSlot};
 
 use crate::formatters::*;
-use crate::library::LocalBindingStore;
 use crate::persistence::{load_local_bindings, load_settings, save_settings};
 use crate::seed::rich_demo_catalog;
-use crate::services::{
-    AppServiceHooks, NoopServiceHooks, PendingSystemNotification, ProxyTestResult,
-};
+use crate::services::{AppServiceHooks, NoopServiceHooks};
+use crate::substates::*;
 use crate::types::*;
 
 /// Complete UI-independent application state machine for Anineko.
 pub struct AninekoApp {
-    pub route: Route,
-    pub previous_route: Route,
-    pub detail_return_route: Route,
-    pub nav_back_stack: Vec<Route>,
-    pub nav_forward_stack: Vec<Route>,
-    pub detail_subject_id: SubjectId,
-    pub discover_hero_index: usize,
-    pub home_layout_dialog_open: bool,
-    pub schedule_watching_only: bool,
-    pub schedule_selected_day: AirDay,
-    pub schedule_view_mode: ScheduleViewMode,
     pub settings: AppSettings,
     pub paths: AppPaths,
     pub catalog: DemoCatalog,
     pub(crate) subject_index: HashMap<SubjectId, usize>,
     pub(crate) catalog_revision: u64,
     pub(crate) rec_cache: RwLock<Option<RecommendationCache>>,
-
-    // Live Bangumi state
-    pub bangumi_hydrated: bool,
-    pub bangumi_hydrating: bool,
-    pub bangumi_hydration_error: Option<String>,
-    pub hydration_retry_requested: bool,
-    pub cover_retry_requested: bool,
-    pub detail_load_error: Option<(SubjectId, String)>,
-    pub trending_subject_ids: Vec<SubjectId>,
-    pub top_ranked_subject_ids: Vec<SubjectId>,
-
-    // Bangumi Account modal & async auth/sync state (secrets kept in memory only, cleared on close/submit)
-    pub bangumi_dialog_open: bool,
-    pub bangumi_auth_method: BangumiAuthMethod,
-    pub bangumi_token_input: String,
-    pub bangumi_oauth_client_id: String,
-    pub bangumi_oauth_client_secret: String,
-    pub bangumi_auth_busy: bool,
-    pub bangumi_oauth_waiting: bool,
-    pub bangumi_auth_error: Option<String>,
-    pub bangumi_sync_busy: bool,
-    pub bangumi_session_checking: bool,
-    pub(crate) bangumi_cached_session_unverified: bool,
-    pub(crate) pending_external_urls: Vec<String>,
-
-    // 找番 (Discover) state
-    pub discover_tab: DiscoverTab,
-    pub discover_day: AirDay,
-    pub discover_search_query: String,
-    pub discover_season_year: DiscoverSeasonYear,
-    pub discover_quarter: DiscoverQuarter,
-    pub discover_index_year: DiscoverSeasonYear,
-    pub discover_index_quarter: DiscoverQuarter,
-    pub featured_genre: String,
-    pub discover_genre: Option<String>,
-    pub discover_sort: DiscoverSort,
-    pub discover_search_results: Option<Vec<SubjectId>>,
-    pub discover_season_results: Option<Vec<SubjectId>>,
-    pub discover_featured_genre_results: Option<Vec<SubjectId>>,
-    pub discover_season_error: Option<String>,
-    pub discover_index_error: Option<String>,
-    pub discover_genre_error: Option<String>,
-    pub discover_season_has_more: bool,
-    pub discover_index_has_more: bool,
-    pub command_palette_remote_results: Vec<SubjectId>,
-    pub(crate) discover_query_seq: u64,
-    pub(crate) pending_season_query_id: Option<u64>,
-    pub(crate) pending_index_query_id: Option<u64>,
-    pub(crate) pending_genre_query_id: Option<u64>,
-    pub(crate) pending_palette_query_id: Option<u64>,
-
-    // 我的追番 (Tracking) state
-    pub selected_collection_tab: CollectionStatus,
-    pub tracking_show_history: bool,
-    pub tracking_view_mode: TrackingViewMode,
-    pub tracking_visible_limit: usize,
     pub local_tracking: LocalTrackingState,
     pub watch_history: Vec<WatchHistoryEntry>,
-    pub pending_local_bangumi_merge: Option<LocalBangumiMergeSummary>,
-
-    // Unified Watch page state
     pub playback: PlaybackSession,
-    pub player_unavailable_reason: Option<String>,
-    pub player_runtime_info: crate::services::PlayerRuntimeInfo,
-    pub update_state: crate::updater::UpdateState,
-    pub(crate) update_rx: Option<std::sync::mpsc::Receiver<crate::updater::UpdateState>>,
-    /// Rule being written in settings: kind, pattern, and why it was last refused.
-    pub danmaku_rule_draft: (DanmakuFilterKind, String),
-    pub danmaku_rule_error: Option<String>,
-    /// Tasks picked for a batch operation; `None` outside multi-select.
-    pub download_selection: Option<BTreeSet<DownloadId>>,
-    pub libmpv_install_state: crate::runtime_installer::LibmpvInstallState,
-    pub(crate) libmpv_install_rx:
-        Option<std::sync::mpsc::Receiver<crate::runtime_installer::LibmpvInstallState>>,
-    pub(crate) current_playback_source_id: Option<String>,
-    pub(crate) playback_fallback_attempts: u8,
-    pub(crate) playback_tried_source_ids: HashSet<String>,
-    pub(crate) playback_bt_stall_since: Option<std::time::Instant>,
-    pub danmaku_engine: DanmakuLayoutEngine,
-    pub danmaku_comments: Vec<DanmakuComment>,
-    pub danmaku_source_label: String,
-    pub danmaku_error: Option<String>,
-    pub danmaku_loading: bool,
-    pub danmaku_send_draft: String,
-    pub(crate) danmaku_fetched_key: Option<(SubjectId, u64)>,
-    pub(crate) danmaku_last_overlay_hash: u64,
-    pub(crate) danmaku_last_overlay_push_at: Option<Instant>,
-    pub watch_side_tab: WatchSideTab,
-    pub episode_display_mode: EpisodeDisplayMode,
-    pub detail_episode_mode: DetailEpisodeMode,
-    pub detail_episode_limit: usize,
-    pub watch_viewport_mode: WatchViewportMode,
-    pub watch_stage_hovered: bool,
-    pub watch_overlay_panel: WatchOverlayPanel,
     pub source_memory: SourceMemoryStore,
-    pub watch_source_search_query: String,
-    pub watch_source_protocol_filter: Option<WatchSourceProtocolFilter>,
-    pub watch_source_resolution_filter: Option<String>,
-    pub watch_source_subtitle_filter: Option<String>,
-    pub watch_source_fansub_filter: Option<String>,
-    pub watch_sources_filters_open: bool,
-
-    // 缓存 (Downloads & Local Library) state
-    pub cache_section: CacheViewSection,
-    pub selected_download_id: Option<DownloadId>,
-    pub download_filter: DownloadFilter,
-    pub download_search: String,
-    pub download_inspector_tab: DownloadInspectorTab,
-    pub cache_inspector_open: bool,
-    pub sequential_download_enabled: bool,
-    pub delete_confirm_target: Option<DeleteConfirmTarget>,
-    pub delete_confirm_remove_files: bool,
-    pub dht_nodes: u32,
-    pub free_disk_gib: f32,
-    pub free_disk_bytes: u64,
-    pub stream_cache_used_bytes: u64,
-    pub permanent_library_used_bytes: u64,
-
-    // 本地库 (Local Library) state
-    pub library_filter: LocalLibraryFilter,
-    pub library_view_mode: LocalLibraryViewMode,
-    pub add_library_dialog_open: bool,
-    pub local_media_items: Vec<LocalMediaItem>,
-    pub local_bindings: LocalBindingStore,
-    pub local_library_search: String,
-    pub local_library_sort: LocalLibrarySort,
-    pub local_episodes_drawer_group: Option<String>,
-    pub bangumi_bind_dialog_group: Option<String>,
-    pub bangumi_bind_query: String,
-    pub(crate) pending_local_library_scan: bool,
-    pub(crate) notify_local_scan_complete: bool,
-
-    // Async background tracking for sources & download enqueue/stream-start
-    pub(crate) pending_sources_queries: usize,
-    pub(crate) pending_sources_target: Option<(SubjectId, f32)>,
-    pub(crate) pending_autoplay_target: Option<(SubjectId, f32)>,
-    pub sources_subject_id: Option<SubjectId>,
-    pub sources_episode: Option<f32>,
-    pub last_source_failures: Vec<(String, String)>,
-    pub(crate) pending_subscription_syncs: usize,
-    pub source_dialog_open: bool,
-    pub source_dialog_tab: SourceDialogTab,
-    pub(crate) pending_download_ops: usize,
-    pub(crate) pending_stream_target: Option<(SubjectId, u64)>,
-
-    // Overlays & Toasts
-    pub command_palette_open: bool,
-    pub command_query: String,
-    pub new_download_dialog_open: bool,
-    pub new_download_draft: NewDownloadDraft,
-    pub rss_store: RssSubscriptionStore,
-    pub rss_rule_dialog_open: bool,
-    pub rss_editing_rule: Option<RssSubscriptionRule>,
-    pub rss_poll_busy: bool,
-    pub(crate) rss_poll_manual: bool,
-    pub(crate) last_rss_poll_at: Option<Instant>,
-    pub(crate) notified_rss_complete_uris: HashSet<String>,
-    pub(crate) pending_system_notifications: Vec<PendingSystemNotification>,
-    pub close_confirm_dialog_open: bool,
-    pub proxy_test_busy: bool,
-    pub proxy_test_result: Option<ProxyTestResult>,
-    pub detected_system_proxy: Option<String>,
-    pub settings_section: SettingsSection,
-    pub settings_show_all_sources: bool,
-    pub source_editing_id: Option<String>,
-    pub source_test_busy: HashSet<String>,
-    pub source_test_results: HashMap<String, ProxyTestResult>,
-    pub watch_osd_message: Option<(String, Instant)>,
     pub toasts: Vec<ToastMessage>,
     pub(crate) next_toast_id: u64,
-    pub(crate) next_task_seq: u64,
     pub(crate) last_live_tick_at: Option<Instant>,
-
-    // Pluggable live service integration hooks
     pub(crate) services: Arc<dyn AppServiceHooks>,
+
+    pub nav: NavState,
+    pub hydration: HydrationState,
+    pub account: AccountState,
+    pub discover: DiscoverState,
+    pub tracking: TrackingState,
+    pub player: PlayerState,
+    pub danmaku: DanmakuState,
+    pub watch: WatchState,
+    pub sources: SourcesState,
+    pub downloads: DownloadsState,
+    pub library: LibraryState,
+    pub rss: RssState,
+    pub palette: PaletteState,
+    pub system: SystemState,
 }
 
 /// Legacy alias retained for compatibility.
@@ -225,10 +57,10 @@ pub type AppState = AninekoApp;
 impl std::fmt::Debug for AninekoApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AninekoApp")
-            .field("route", &self.route)
+            .field("route", &self.nav.route)
             .field("subjects", &self.catalog.subjects.len())
             .field("downloads", &self.catalog.downloads.len())
-            .field("bangumi_hydrated", &self.bangumi_hydrated)
+            .field("bangumi_hydrated", &self.hydration.done)
             .field("toasts", &self.toasts.len())
             .finish()
     }
@@ -435,175 +267,59 @@ impl AninekoApp {
         let subject_index = build_subject_index(&catalog.subjects);
         let default_detail_id = catalog.subjects.first().map_or(0, |s| s.id);
         let mut app = Self {
-            route: Route::Tracking,
-            previous_route: Route::Tracking,
-            detail_return_route: Route::Tracking,
-            nav_back_stack: Vec::new(),
-            nav_forward_stack: Vec::new(),
-            detail_subject_id: default_detail_id,
-            discover_hero_index: 0,
-            home_layout_dialog_open: false,
-            schedule_watching_only: false,
-            schedule_selected_day: Self::today_air_day(),
-            schedule_view_mode: ScheduleViewMode::DailyGrid,
             settings,
             paths,
             catalog,
             subject_index,
             catalog_revision: 1,
             rec_cache: RwLock::new(None),
-            bangumi_hydrated: false,
-            bangumi_hydrating: false,
-            bangumi_hydration_error: None,
-            hydration_retry_requested: false,
-            cover_retry_requested: false,
-            detail_load_error: None,
-            trending_subject_ids,
-            top_ranked_subject_ids,
-            bangumi_dialog_open: false,
-            bangumi_auth_method: BangumiAuthMethod::AccessToken,
-            bangumi_token_input: String::new(),
-            bangumi_oauth_client_id: String::new(),
-            bangumi_oauth_client_secret: String::new(),
-            bangumi_auth_busy: false,
-            bangumi_oauth_waiting: false,
-            bangumi_auth_error: None,
-            bangumi_sync_busy: false,
-            bangumi_session_checking: false,
-            bangumi_cached_session_unverified: false,
-            pending_external_urls: Vec::new(),
-            discover_tab: DiscoverTab::Featured,
-            discover_day: AirDay::Friday,
-            discover_search_query: String::new(),
-            discover_season_year: DiscoverSeasonYear::Year(cur_year),
-            discover_quarter: cur_quarter,
-            discover_index_year: DiscoverSeasonYear::All,
-            discover_index_quarter: DiscoverQuarter::All,
-            featured_genre: "奇幻".to_owned(),
-            discover_genre: None,
-            discover_sort: DiscoverSort::Recommended,
-            discover_search_results: None,
-            discover_season_results: None,
-            discover_featured_genre_results: None,
-            discover_season_error: None,
-            discover_index_error: None,
-            discover_genre_error: None,
-            discover_season_has_more: false,
-            discover_index_has_more: false,
-            command_palette_remote_results: Vec::new(),
-            discover_query_seq: 0,
-            pending_season_query_id: None,
-            pending_index_query_id: None,
-            pending_genre_query_id: None,
-            pending_palette_query_id: None,
-            selected_collection_tab: CollectionStatus::Watching,
-            tracking_show_history: false,
-            tracking_view_mode: TrackingViewMode::PosterGrid,
-            tracking_visible_limit: 36,
             local_tracking: LocalTrackingState::default(),
             watch_history: Vec::new(),
-            pending_local_bangumi_merge: None,
             playback,
-            player_unavailable_reason,
-            player_runtime_info,
-            update_state: crate::updater::UpdateState::Idle,
-            update_rx: None,
-            danmaku_rule_draft: (DanmakuFilterKind::Keyword, String::new()),
-            danmaku_rule_error: None,
-            download_selection: None,
-            libmpv_install_state: crate::runtime_installer::LibmpvInstallState::Idle,
-            libmpv_install_rx: None,
-            current_playback_source_id: None,
-            playback_fallback_attempts: 0,
-            playback_tried_source_ids: HashSet::new(),
-            playback_bt_stall_since: None,
-            danmaku_engine: DanmakuLayoutEngine::new(DanmakuLayoutConfig::default()),
-            danmaku_comments: Vec::new(),
-            danmaku_source_label: String::new(),
-            danmaku_error: None,
-            danmaku_loading: false,
-            danmaku_send_draft: String::new(),
-            danmaku_fetched_key: None,
-            danmaku_last_overlay_hash: 0,
-            danmaku_last_overlay_push_at: None,
-            watch_side_tab: WatchSideTab::Episodes,
-            episode_display_mode: EpisodeDisplayMode::List,
-            detail_episode_mode: DetailEpisodeMode::Cards,
-            detail_episode_limit: 48,
-            watch_viewport_mode: WatchViewportMode::Normal,
-            watch_stage_hovered: false,
-            watch_overlay_panel: WatchOverlayPanel::None,
             source_memory: SourceMemoryStore::default(),
-            watch_source_search_query: String::new(),
-            watch_source_protocol_filter: None,
-            watch_source_resolution_filter: None,
-            watch_source_subtitle_filter: None,
-            watch_source_fansub_filter: None,
-            watch_sources_filters_open: false,
-            cache_section: CacheViewSection::Tasks,
-            selected_download_id,
-            download_filter: DownloadFilter::All,
-            download_search: String::new(),
-            download_inspector_tab: DownloadInspectorTab::Overview,
-            cache_inspector_open: false,
-            sequential_download_enabled: true,
-            delete_confirm_target: None,
-            delete_confirm_remove_files: false,
-            dht_nodes,
-            free_disk_gib,
-            free_disk_bytes,
-            stream_cache_used_bytes: 0,
-            permanent_library_used_bytes: 0,
-            library_filter: LocalLibraryFilter::All,
-            library_view_mode: LocalLibraryViewMode::PosterGrid,
-            add_library_dialog_open: false,
-            local_media_items: Vec::new(),
-            local_bindings: LocalBindingStore::default(),
-            local_library_search: String::new(),
-            local_library_sort: LocalLibrarySort::Title,
-            local_episodes_drawer_group: None,
-            bangumi_bind_dialog_group: None,
-            bangumi_bind_query: String::new(),
-            pending_local_library_scan: false,
-            notify_local_scan_complete: false,
-            pending_sources_queries: 0,
-            pending_sources_target: None,
-            pending_autoplay_target: None,
-            sources_subject_id: None,
-            sources_episode: None,
-            last_source_failures: Vec::new(),
-            pending_subscription_syncs: 0,
-            source_dialog_open: false,
-            source_dialog_tab: SourceDialogTab::CustomServer,
-            pending_download_ops: 0,
-            pending_stream_target: None,
-            command_palette_open: false,
-            command_query: String::new(),
-            new_download_dialog_open: false,
-            new_download_draft: NewDownloadDraft::default(),
-            rss_store: RssSubscriptionStore::default(),
-            rss_rule_dialog_open: false,
-            rss_editing_rule: None,
-            rss_poll_busy: false,
-            rss_poll_manual: false,
-            last_rss_poll_at: None,
-            notified_rss_complete_uris: HashSet::new(),
-            pending_system_notifications: Vec::new(),
-            close_confirm_dialog_open: false,
-            proxy_test_busy: false,
-            proxy_test_result: None,
-            detected_system_proxy: resolve_system_proxy_url(),
-            settings_section: SettingsSection::default(),
-            settings_show_all_sources: false,
-            source_editing_id: None,
-            source_test_busy: HashSet::new(),
-            source_test_results: HashMap::new(),
-            watch_osd_message: None,
             toasts: Vec::new(),
             next_toast_id: 1,
-            next_task_seq: 100,
             last_live_tick_at: None,
             services,
+            nav: NavState {
+                detail_subject_id: default_detail_id,
+                ..Default::default()
+            },
+            hydration: HydrationState::default(),
+            account: AccountState::default(),
+            discover: DiscoverState {
+                season_year: DiscoverSeasonYear::Year(cur_year),
+                quarter: cur_quarter,
+                trending_ids: trending_subject_ids,
+                top_ranked_ids: top_ranked_subject_ids,
+                ..Default::default()
+            },
+            tracking: TrackingState {
+                schedule_selected_day: Self::today_air_day(),
+                ..Default::default()
+            },
+            player: PlayerState {
+                unavailable_reason: player_unavailable_reason,
+                runtime_info: player_runtime_info,
+                ..Default::default()
+            },
+            danmaku: DanmakuState::default(),
+            watch: WatchState::default(),
+            sources: SourcesState::default(),
+            downloads: DownloadsState {
+                selected_id: selected_download_id,
+                dht_nodes,
+                free_disk_gib,
+                free_disk_bytes,
+                ..Default::default()
+            },
+            library: LibraryState::default(),
+            rss: RssState::default(),
+            palette: PaletteState::default(),
+            system: SystemState {
+                detected_system_proxy: resolve_system_proxy_url(),
+                ..Default::default()
+            },
         };
         if is_live && let Some(dl_snap) = app.services.poll_download_manager_snapshot() {
             app.apply_download_manager_snapshot(dl_snap);
@@ -657,7 +373,7 @@ impl AninekoApp {
                 app.clear_all_collection_flags();
             }
             if let Some(client_id) = app.settings.bangumi_oauth_client_id.clone() {
-                app.bangumi_oauth_client_id = client_id;
+                app.account.oauth_client_id = client_id;
             }
             app.playback.volume = app.settings.player.volume;
             app.playback.speed = app.settings.player.default_speed.clamp(0.25, 4.0);
@@ -675,7 +391,7 @@ impl AninekoApp {
                 app.playback.enhancement = telemetry;
             }
             if let Some(reason) = app.services.query_player_unavailable_reason() {
-                app.player_unavailable_reason = Some(reason);
+                app.player.unavailable_reason = Some(reason);
             }
             if app.services.is_live_runtime()
                 && let Some(free) = available_disk_space_bytes(Path::new(
@@ -685,20 +401,20 @@ impl AninekoApp {
                     available_disk_space_bytes(Path::new(&app.settings.download.stream_cache_dir))
                 })
             {
-                app.free_disk_bytes = free;
-                app.free_disk_gib = free as f32 / (1024.0 * 1024.0 * 1024.0);
+                app.downloads.free_disk_bytes = free;
+                app.downloads.free_disk_gib = free as f32 / (1024.0 * 1024.0 * 1024.0);
             }
         }
         if app.services.is_live_bangumi_service() {
             app.hydrate_from_cached_bangumi_state();
         }
-        app.local_bindings = load_local_bindings(&paths);
+        app.library.bindings = load_local_bindings(&paths);
         app.load_local_tracking_and_history();
         app.load_rss_store();
         app.load_source_memory();
         app.request_local_library_rescan(false);
         if app.settings.check_updates_on_start && app.services.is_live_runtime() {
-            app.update_rx = Some(crate::updater::spawn_check(
+            app.system.update_rx = Some(crate::updater::spawn_check(
                 app.settings.proxy.effective_http_proxy_url(),
             ));
         }
@@ -715,7 +431,7 @@ impl AninekoApp {
         let logged_in = cached.account.connected;
         if logged_in {
             self.settings.bangumi = cached.account;
-            self.bangumi_cached_session_unverified = true;
+            self.account.cached_session_unverified = true;
         }
 
         let subjects: Vec<BangumiSubject> = cached
@@ -743,19 +459,19 @@ impl AninekoApp {
             let top_ranked_ids: Vec<SubjectId> = ranked.into_iter().map(|s| s.id).collect();
 
             self.replace_subjects(subjects);
-            self.trending_subject_ids = trending_ids;
-            self.top_ranked_subject_ids = top_ranked_ids;
+            self.discover.trending_ids = trending_ids;
+            self.discover.top_ranked_ids = top_ranked_ids;
         }
 
         if !cached.schedule.is_empty() {
             self.catalog.schedule = cached.schedule;
-            if self.schedule_for_day(self.discover_day).is_empty()
+            if self.schedule_for_day(self.discover.day).is_empty()
                 && let Some(first_non_empty) =
                     self.catalog.schedule.iter().find(|d| !d.items.is_empty())
             {
-                self.discover_day = first_non_empty.day;
+                self.discover.day = first_non_empty.day;
             }
-            self.bangumi_hydrated = true;
+            self.hydration.done = true;
         }
     }
 
@@ -763,24 +479,24 @@ impl AninekoApp {
     /// allowing the UI to optimistically present the logged-in layout until proven unauthenticated.
     #[must_use]
     pub const fn is_bangumi_assumed_logged_in(&self) -> bool {
-        self.settings.bangumi.connected || self.bangumi_session_checking
+        self.settings.bangumi.connected || self.account.session_checking
     }
 
     /// Triggers asynchronous startup restoration of any saved Bangumi credential from the OS keyring.
     ///
     /// Returns `true` when a new background check was started. Idempotent while connected or checking.
     pub fn request_bangumi_session_restore(&mut self) -> bool {
-        if (self.settings.bangumi.connected && !self.bangumi_cached_session_unverified)
-            || self.bangumi_session_checking
+        if (self.settings.bangumi.connected && !self.account.cached_session_unverified)
+            || self.account.session_checking
         {
             return false;
         }
         if self.services.request_restore_bangumi_session() {
             let had_cached_session = self.settings.bangumi.connected;
-            self.bangumi_cached_session_unverified = false;
-            self.bangumi_sync_busy = true;
+            self.account.cached_session_unverified = false;
+            self.account.sync_busy = true;
             if !had_cached_session {
-                self.bangumi_session_checking = true;
+                self.account.session_checking = true;
             }
             true
         } else {
@@ -1052,29 +768,29 @@ impl AninekoApp {
 
         self.replace_subjects(final_subjects);
         if !trending_ids.is_empty() {
-            self.trending_subject_ids = trending_ids;
+            self.discover.trending_ids = trending_ids;
         }
         if !top_ranked_ids.is_empty() {
-            self.top_ranked_subject_ids = top_ranked_ids;
+            self.discover.top_ranked_ids = top_ranked_ids;
         } else {
             let mut ranked: Vec<&BangumiSubject> = self.catalog.subjects.iter().collect();
             ranked.sort_by_key(|s| s.rank.unwrap_or(u32::MAX));
-            self.top_ranked_subject_ids = ranked.into_iter().map(|s| s.id).collect();
+            self.discover.top_ranked_ids = ranked.into_iter().map(|s| s.id).collect();
         }
         if !payload.schedule.is_empty() {
             // Select the busiest day or keep Friday if it has entries.
             self.catalog.schedule = payload.schedule;
-            if self.schedule_for_day(self.discover_day).is_empty()
+            if self.schedule_for_day(self.discover.day).is_empty()
                 && let Some(first_non_empty) =
                     self.catalog.schedule.iter().find(|d| !d.items.is_empty())
             {
-                self.discover_day = first_non_empty.day;
+                self.discover.day = first_non_empty.day;
             }
         }
 
         // Ensure the default featured season starts on a rich populated 2026 quarter.
         if self
-            .seasonal_subjects(self.discover_season_year, self.discover_quarter)
+            .seasonal_subjects(self.discover.season_year, self.discover.quarter)
             .len()
             < 5
         {
@@ -1090,14 +806,14 @@ impl AninekoApp {
                     .len()
                     >= 5
                 {
-                    self.discover_season_year = DiscoverSeasonYear::Year(cur_year);
-                    self.discover_quarter = q;
+                    self.discover.season_year = DiscoverSeasonYear::Year(cur_year);
+                    self.discover.quarter = q;
                     break;
                 }
             }
         }
 
-        self.bangumi_hydrated = true;
+        self.hydration.done = true;
 
         // Re-sync active playback episode metadata with hydrated live Bangumi episodes.
         if let Some(sub) = self.subject(self.playback.subject_id).cloned()

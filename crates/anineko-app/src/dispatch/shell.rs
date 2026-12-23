@@ -16,11 +16,11 @@ impl AninekoApp {
                     self.open_anime_detail(subject_id);
                 }
                 Route::Watch(subject_id) => {
-                    let prev_route = self.route;
-                    if !matches!(self.route, Route::Watch(_)) {
-                        self.previous_route = self.route;
+                    let prev_route = self.nav.route;
+                    if !matches!(self.nav.route, Route::Watch(_)) {
+                        self.nav.previous_route = self.nav.route;
                     }
-                    self.route = Route::Watch(subject_id);
+                    self.nav.route = Route::Watch(subject_id);
                     self.push_nav_history(prev_route);
                     let opened_local_file = if self.playback.subject_id != subject_id
                         || (self.services.is_live_runtime()
@@ -46,8 +46,8 @@ impl AninekoApp {
                     }
                 }
                 other => {
-                    let prev_route = self.route;
-                    self.route = other;
+                    let prev_route = self.nav.route;
+                    self.nav.route = other;
                     self.push_nav_history(prev_route);
                 }
             },
@@ -55,47 +55,47 @@ impl AninekoApp {
                 self.open_anime_detail(subject_id);
             }
             ShellAction::GoBack => {
-                if let Some(target) = self.nav_back_stack.pop() {
-                    if self.route != target {
-                        self.nav_forward_stack.push(self.route);
-                        if self.nav_forward_stack.len() > 50 {
-                            self.nav_forward_stack.remove(0);
+                if let Some(target) = self.nav.back_stack.pop() {
+                    if self.nav.route != target {
+                        self.nav.forward_stack.push(self.nav.route);
+                        if self.nav.forward_stack.len() > 50 {
+                            self.nav.forward_stack.remove(0);
                         }
                     }
                     if let Route::Detail(sid) = target {
-                        self.detail_subject_id = sid;
+                        self.nav.detail_subject_id = sid;
                     }
-                    self.route = target;
+                    self.nav.route = target;
                 } else {
-                    let target = match self.route {
-                        Route::Watch(_) => match self.previous_route {
+                    let target = match self.nav.route {
+                        Route::Watch(_) => match self.nav.previous_route {
                             Route::Watch(_) => Route::Tracking,
                             other => other,
                         },
-                        Route::Detail(_) => match self.detail_return_route {
+                        Route::Detail(_) => match self.nav.detail_return_route {
                             Route::Detail(_) | Route::Watch(_) => Route::Tracking,
                             other => other,
                         },
-                        _ => match self.previous_route {
+                        _ => match self.nav.previous_route {
                             Route::Watch(_) | Route::Detail(_) => Route::Tracking,
                             other => other,
                         },
                     };
-                    self.route = target;
+                    self.nav.route = target;
                 }
             }
             ShellAction::GoForward => {
-                if let Some(target) = self.nav_forward_stack.pop() {
-                    if self.route != target {
-                        self.nav_back_stack.push(self.route);
-                        if self.nav_back_stack.len() > 50 {
-                            self.nav_back_stack.remove(0);
+                if let Some(target) = self.nav.forward_stack.pop() {
+                    if self.nav.route != target {
+                        self.nav.back_stack.push(self.nav.route);
+                        if self.nav.back_stack.len() > 50 {
+                            self.nav.back_stack.remove(0);
                         }
                     }
                     if let Route::Detail(sid) = target {
-                        self.detail_subject_id = sid;
+                        self.nav.detail_subject_id = sid;
                     }
-                    self.route = target;
+                    self.nav.route = target;
                 }
             }
             ShellAction::ToggleSidebarExpanded => {
@@ -107,15 +107,15 @@ impl AninekoApp {
                 self.persist_settings_quiet();
             }
             ShellAction::SetSettingsSection(section) => {
-                self.settings_section = section;
+                self.system.settings_section = section;
             }
             ShellAction::OpenHomeLayoutDialog => {
                 self.settings.home_sections =
                     normalize_home_sections(std::mem::take(&mut self.settings.home_sections));
-                self.home_layout_dialog_open = true;
+                self.tracking.home_layout_dialog_open = true;
             }
             ShellAction::CloseHomeLayoutDialog => {
-                self.home_layout_dialog_open = false;
+                self.tracking.home_layout_dialog_open = false;
             }
             ShellAction::ToggleHomeSection(kind) => {
                 self.settings.home_sections =
@@ -172,35 +172,35 @@ impl AninekoApp {
                 let _ = save_settings(&self.paths, &self.settings);
             }
             ShellAction::ToggleCommandPalette => {
-                self.command_palette_open = !self.command_palette_open;
-                if self.command_palette_open {
-                    self.command_query.clear();
+                self.palette.open = !self.palette.open;
+                if self.palette.open {
+                    self.palette.query.clear();
                 }
             }
             ShellAction::CloseCommandPalette => {
-                self.command_palette_open = false;
+                self.palette.open = false;
             }
             ShellAction::SetCommandQuery(q) => {
-                self.command_query = q;
-                let trimmed = self.command_query.trim().to_owned();
+                self.palette.query = q;
+                let trimmed = self.palette.query.trim().to_owned();
                 if self.services.is_live_runtime() && trimmed.chars().count() >= 2 {
                     self.trigger_palette_search(&trimmed);
                 } else {
-                    self.pending_palette_query_id = None;
+                    self.palette.pending_query_id = None;
                     if trimmed.is_empty() {
-                        self.command_palette_remote_results.clear();
+                        self.palette.remote_results.clear();
                     }
                 }
             }
             ShellAction::ExecuteCommand(cmd_id) => {
-                self.command_palette_open = false;
+                self.palette.open = false;
                 self.execute_command(&cmd_id);
             }
             ShellAction::DismissToast(id) => {
                 self.toasts.retain(|t| t.id != id);
             }
             ShellAction::ToggleSettingsShowAllSources => {
-                self.settings_show_all_sources = !self.settings_show_all_sources;
+                self.sources.show_all = !self.sources.show_all;
             }
             ShellAction::ResetOnboarding => {
                 self.settings.onboarding_completed = false;
@@ -212,20 +212,20 @@ impl AninekoApp {
                 );
             }
             ShellAction::OpenCloseConfirmDialog => {
-                self.close_confirm_dialog_open = true;
+                self.system.close_confirm_dialog_open = true;
             }
             ShellAction::CloseCloseConfirmDialog => {
-                self.close_confirm_dialog_open = false;
+                self.system.close_confirm_dialog_open = false;
             }
             ShellAction::ConfirmMinimizeToTray { remember } => {
-                self.close_confirm_dialog_open = false;
+                self.system.close_confirm_dialog_open = false;
                 if remember {
                     self.settings.close_behavior = anineko_core::CloseBehavior::MinimizeToTray;
                     self.persist_settings_quiet();
                 }
             }
             ShellAction::ConfirmExitApp { remember } => {
-                self.close_confirm_dialog_open = false;
+                self.system.close_confirm_dialog_open = false;
                 if remember {
                     self.settings.close_behavior = anineko_core::CloseBehavior::ExitImmediately;
                     self.persist_settings_quiet();

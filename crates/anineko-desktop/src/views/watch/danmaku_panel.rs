@@ -27,7 +27,7 @@ pub(super) fn danmaku_panel(app: &AninekoApp) -> (&'static str, view::AnyView) {
 
     let reload_btn = view::widget(
         secondary_button(
-            if app.danmaku_loading {
+            if app.danmaku.loading {
                 "匹配中…"
             } else {
                 "重新匹配弹幕"
@@ -45,19 +45,19 @@ pub(super) fn danmaku_panel(app: &AninekoApp) -> (&'static str, view::AnyView) {
         cx.dispatch_program_all(UiMsg::PickFile(PickPurpose::LocalDanmakuFile))
     });
 
-    let status_text = if app.danmaku_loading {
+    let status_text = if app.danmaku.loading {
         "正在向弹幕源检索匹配剧集…".to_owned()
-    } else if let Some(err) = &app.danmaku_error {
+    } else if let Some(err) = &app.danmaku.error {
         format!("弹幕加载提示：{err}")
-    } else if app.danmaku_comments.is_empty() {
+    } else if app.danmaku.comments.is_empty() {
         "暂无弹幕，可点击「重新匹配」或导入本地 XML / JSON 文件".to_owned()
     } else {
-        let src = if app.danmaku_source_label.is_empty() {
+        let src = if app.danmaku.source_label.is_empty() {
             "已就绪"
         } else {
-            app.danmaku_source_label.as_str()
+            app.danmaku.source_label.as_str()
         };
-        format!("{src} · 共 {} 条弹幕", app.danmaku_comments.len())
+        format!("{src} · 共 {} 条弹幕", app.danmaku.comments.len())
     };
 
     let mut opacity_pills = Vec::new();

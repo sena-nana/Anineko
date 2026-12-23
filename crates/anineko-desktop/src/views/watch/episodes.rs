@@ -50,7 +50,7 @@ pub(super) fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
     )
     .children((
         view::widget(summary),
-        episode_mode_switcher(app.episode_display_mode),
+        episode_mode_switcher(app.watch.episode_display_mode),
     ));
 
     // Strictly mutually exclusive: NEVER show grid and list simultaneously.
@@ -60,7 +60,7 @@ pub(super) fn build_episodes_tab(app: &AninekoApp) -> view::AnyView {
             .icon(PLAYLIST_ICON)
             .into_any()
     } else {
-        match app.episode_display_mode {
+        match app.watch.episode_display_mode {
             EpisodeDisplayMode::List => build_episodes_list_view(app, subject_id),
             EpisodeDisplayMode::Grid => build_episodes_grid_view(app, subject_id),
         }

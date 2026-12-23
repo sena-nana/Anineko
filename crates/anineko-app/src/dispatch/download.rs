@@ -92,7 +92,8 @@ impl AninekoApp {
                             StorageIntent::PermanentLibrary,
                             PathBuf::from(&self.settings.download.permanent_library_dir),
                         ) {
-                            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                            self.downloads.pending_ops =
+                                self.downloads.pending_ops.saturating_add(1);
                             self.push_toast(
                                 format!(
                                     "正在检索《{}》第 {} 话真实资源",
@@ -131,60 +132,60 @@ impl AninekoApp {
                 }
             }
             DownloadAction::SetCacheSection(section) => {
-                self.cache_section = section;
+                self.downloads.section = section;
                 match section {
                     CacheViewSection::Tasks => {
-                        if self.download_filter == DownloadFilter::RssSubscriptions {
-                            self.download_filter = DownloadFilter::All;
+                        if self.downloads.filter == DownloadFilter::RssSubscriptions {
+                            self.downloads.filter = DownloadFilter::All;
                         }
                     }
                     CacheViewSection::RssSubscriptions => {
-                        self.download_filter = DownloadFilter::RssSubscriptions;
+                        self.downloads.filter = DownloadFilter::RssSubscriptions;
                     }
                 }
             }
             DownloadAction::SelectDownload(id) => {
                 if self.catalog.downloads.iter().any(|d| d.id == id) {
                     // Selecting opens the inspector; selecting the same task again closes it.
-                    self.cache_inspector_open = !(self.cache_inspector_open
-                        && self.selected_download_id.as_ref() == Some(&id));
-                    self.selected_download_id = Some(id);
+                    self.downloads.inspector_open = !(self.downloads.inspector_open
+                        && self.downloads.selected_id.as_ref() == Some(&id));
+                    self.downloads.selected_id = Some(id);
                 }
             }
             DownloadAction::SetDownloadFilter(filter) => {
                 if filter == DownloadFilter::ArchivedLibrary {
                     self.navigate(Route::Library);
-                    self.library_filter = LocalLibraryFilter::Cached;
+                    self.library.filter = LocalLibraryFilter::Cached;
                     return;
                 }
                 if filter == DownloadFilter::RssSubscriptions {
-                    self.cache_section = CacheViewSection::RssSubscriptions;
-                    self.download_filter = filter;
+                    self.downloads.section = CacheViewSection::RssSubscriptions;
+                    self.downloads.filter = filter;
                     return;
                 }
-                self.cache_section = CacheViewSection::Tasks;
-                self.download_filter = filter;
+                self.downloads.section = CacheViewSection::Tasks;
+                self.downloads.filter = filter;
                 let visible_ids: Vec<DownloadId> = self
                     .filtered_downloads()
                     .into_iter()
                     .map(|t| t.id.clone())
                     .collect();
-                if let Some(selected) = &self.selected_download_id {
+                if let Some(selected) = &self.downloads.selected_id {
                     if !visible_ids.contains(selected) {
-                        self.selected_download_id = visible_ids.into_iter().next();
+                        self.downloads.selected_id = visible_ids.into_iter().next();
                     }
                 } else {
-                    self.selected_download_id = visible_ids.into_iter().next();
+                    self.downloads.selected_id = visible_ids.into_iter().next();
                 }
             }
             DownloadAction::SetDownloadSearch(query) => {
-                self.download_search = query;
+                self.downloads.search = query;
             }
             DownloadAction::SelectDownloadInspectorTab(tab) => {
-                self.download_inspector_tab = tab;
+                self.downloads.inspector_tab = tab;
             }
             DownloadAction::ToggleCacheInspector => {
-                self.cache_inspector_open = !self.cache_inspector_open;
+                self.downloads.inspector_open = !self.downloads.inspector_open;
             }
             DownloadAction::PauseDownload(id) => {
                 if let Some(name) = self.pause_download(&id) {
@@ -205,15 +206,15 @@ impl AninekoApp {
                 self.settings.download.max_active_downloads = max;
                 self.services.on_download_runtime_options_changed(
                     &self.settings.download,
-                    self.sequential_download_enabled,
+                    self.downloads.sequential,
                 );
                 self.persist_settings_quiet();
             }
             DownloadAction::SetDownloadSelecting(selecting) => {
-                self.download_selection = selecting.then(BTreeSet::new);
+                self.downloads.selection = selecting.then(BTreeSet::new);
             }
             DownloadAction::ToggleDownloadSelected(id) => {
-                let selection = self.download_selection.get_or_insert_default();
+                let selection = self.downloads.selection.get_or_insert_default();
                 if !selection.remove(&id) {
                     selection.insert(id);
                 }
@@ -224,7 +225,7 @@ impl AninekoApp {
                     .into_iter()
                     .map(|task| task.id.clone())
                     .collect();
-                let selection = self.download_selection.get_or_insert_default();
+                let selection = self.downloads.selection.get_or_insert_default();
                 if visible.is_subset(selection) {
                     selection.clear();
                 } else {
@@ -261,8 +262,9 @@ impl AninekoApp {
             DownloadAction::OpenDeleteSelectedDownloadsDialog => {
                 let ids = self.selected_downloads(|_| true);
                 if !ids.is_empty() {
-                    self.delete_confirm_target = Some(DeleteConfirmTarget::Downloads(ids));
-                    self.delete_confirm_remove_files = false;
+                    self.downloads.delete_confirm_target =
+                        Some(DeleteConfirmTarget::Downloads(ids));
+                    self.downloads.delete_confirm_remove_files = false;
                 }
             }
             DownloadAction::PauseAllDownloads => {
@@ -320,13 +322,13 @@ impl AninekoApp {
             }
             DownloadAction::OpenDeleteDownloadDialog(id) => {
                 if let Some(task) = self.catalog.downloads.iter().find(|t| t.id == id) {
-                    self.delete_confirm_target = Some(DeleteConfirmTarget::Download {
+                    self.downloads.delete_confirm_target = Some(DeleteConfirmTarget::Download {
                         id: task.id.clone(),
                         name: task.name.clone(),
                         intent: task.intent,
                         save_dir: task.save_dir.clone(),
                     });
-                    self.delete_confirm_remove_files = false;
+                    self.downloads.delete_confirm_remove_files = false;
                 }
             }
             DownloadAction::OpenDeleteLibraryEntryDialog(file_path) => {
@@ -339,39 +341,45 @@ impl AninekoApp {
                     let ep_part = entry
                         .episode
                         .map_or_else(|| "合集".into(), |e| format!("第 {} 话", format_ep(e)));
-                    self.delete_confirm_target = Some(DeleteConfirmTarget::ArchivedFile {
-                        title: format!("{} · {ep_part}", entry.subject_title),
-                        file_path: entry.file_path.clone(),
-                        intent: entry.intent,
-                    });
-                    self.delete_confirm_remove_files = false;
-                } else if let Some(item) = self.local_media_items.iter().find(|i| {
+                    self.downloads.delete_confirm_target =
+                        Some(DeleteConfirmTarget::ArchivedFile {
+                            title: format!("{} · {ep_part}", entry.subject_title),
+                            file_path: entry.file_path.clone(),
+                            intent: entry.intent,
+                        });
+                    self.downloads.delete_confirm_remove_files = false;
+                } else if let Some(item) = self.library.items.iter().find(|i| {
                     library::normalize_path_key(&i.path) == library::normalize_path_key(&file_path)
                 }) {
                     let intent = match item.origin {
                         anineko_core::LocalLibraryOrigin::Cached => StorageIntent::PermanentLibrary,
                         anineko_core::LocalLibraryOrigin::UserAdded => StorageIntent::StreamCache,
                     };
-                    self.delete_confirm_target = Some(DeleteConfirmTarget::ArchivedFile {
-                        title: format!("{} · 第 {} 话", item.title, format_ep(item.episode_number)),
-                        file_path: item.path.clone(),
-                        intent,
-                    });
-                    self.delete_confirm_remove_files = false;
+                    self.downloads.delete_confirm_target =
+                        Some(DeleteConfirmTarget::ArchivedFile {
+                            title: format!(
+                                "{} · 第 {} 话",
+                                item.title,
+                                format_ep(item.episode_number)
+                            ),
+                            file_path: item.path.clone(),
+                            intent,
+                        });
+                    self.downloads.delete_confirm_remove_files = false;
                 }
             }
             DownloadAction::OpenDeleteUserLibraryDirDialog(dir_path) => {
-                self.delete_confirm_target =
+                self.downloads.delete_confirm_target =
                     Some(DeleteConfirmTarget::UserLibraryDir { path: dir_path });
-                self.delete_confirm_remove_files = false;
+                self.downloads.delete_confirm_remove_files = false;
             }
             DownloadAction::OpenDeleteRssRuleDialog(rule_id) => {
-                if let Some(rule) = self.rss_store.rules.iter().find(|r| r.id == rule_id) {
-                    self.delete_confirm_target = Some(DeleteConfirmTarget::RssRule {
+                if let Some(rule) = self.rss.store.rules.iter().find(|r| r.id == rule_id) {
+                    self.downloads.delete_confirm_target = Some(DeleteConfirmTarget::RssRule {
                         id: rule.id.clone(),
                         name: rule.name.clone(),
                     });
-                    self.delete_confirm_remove_files = false;
+                    self.downloads.delete_confirm_remove_files = false;
                 }
             }
             DownloadAction::OpenDeleteStreamingSourceDialog(source_id) => {
@@ -381,11 +389,12 @@ impl AninekoApp {
                     .iter()
                     .find(|s| s.id == source_id)
                 {
-                    self.delete_confirm_target = Some(DeleteConfirmTarget::StreamingSource {
-                        id: src.id.clone(),
-                        name: src.name.clone(),
-                    });
-                    self.delete_confirm_remove_files = false;
+                    self.downloads.delete_confirm_target =
+                        Some(DeleteConfirmTarget::StreamingSource {
+                            id: src.id.clone(),
+                            name: src.name.clone(),
+                        });
+                    self.downloads.delete_confirm_remove_files = false;
                 }
             }
             DownloadAction::OpenDeleteSourceSubscriptionDialog(sub_id) => {
@@ -395,24 +404,25 @@ impl AninekoApp {
                     .iter()
                     .find(|s| s.id == sub_id)
                 {
-                    self.delete_confirm_target = Some(DeleteConfirmTarget::SourceSubscription {
-                        id: sub.id.clone(),
-                        name: sub.name.clone(),
-                    });
-                    self.delete_confirm_remove_files = false;
+                    self.downloads.delete_confirm_target =
+                        Some(DeleteConfirmTarget::SourceSubscription {
+                            id: sub.id.clone(),
+                            name: sub.name.clone(),
+                        });
+                    self.downloads.delete_confirm_remove_files = false;
                 }
             }
             DownloadAction::SetDeleteConfirmRemoveFiles(remove) => {
-                self.delete_confirm_remove_files = remove;
+                self.downloads.delete_confirm_remove_files = remove;
             }
             DownloadAction::CloseDeleteConfirmDialog => {
-                self.delete_confirm_target = None;
-                self.delete_confirm_remove_files = false;
+                self.downloads.delete_confirm_target = None;
+                self.downloads.delete_confirm_remove_files = false;
             }
             DownloadAction::ConfirmDeleteDialog => {
-                let target = self.delete_confirm_target.take();
-                let delete_files = self.delete_confirm_remove_files;
-                self.delete_confirm_remove_files = false;
+                let target = self.downloads.delete_confirm_target.take();
+                let delete_files = self.downloads.delete_confirm_remove_files;
+                self.downloads.delete_confirm_remove_files = false;
                 if let Some(target) = target {
                     match target {
                         DeleteConfirmTarget::Download { id, .. } => {
@@ -426,7 +436,7 @@ impl AninekoApp {
                             if delete_files {
                                 self.request_local_library_rescan(false);
                             }
-                            self.download_selection = None;
+                            self.downloads.selection = None;
                             self.push_toast(
                                 if delete_files {
                                     format!("已移除 {count} 个任务并删除本地文件")
@@ -573,7 +583,7 @@ impl AninekoApp {
                     .library
                     .retain(|entry| entry.intent != StorageIntent::StreamCache);
                 let removed = before.saturating_sub(self.catalog.library.len());
-                self.stream_cache_used_bytes = 0;
+                self.downloads.stream_cache_used_bytes = 0;
                 self.push_toast(
                     if removed > 0 {
                         format!("已清理 {removed} 项临时流缓存")
@@ -610,24 +620,24 @@ impl AninekoApp {
                 }
             }
             DownloadAction::SetSequentialDownload(enabled) => {
-                self.sequential_download_enabled = enabled;
+                self.downloads.sequential = enabled;
                 self.services
                     .on_download_runtime_options_changed(&self.settings.download, enabled);
             }
             DownloadAction::OpenNewDownloadDialog(uri) => {
-                self.new_download_dialog_open = true;
+                self.downloads.new_dialog_open = true;
                 if let Some(u) = uri {
-                    self.new_download_draft.uri = u;
+                    self.downloads.new_draft.uri = u;
                 }
             }
             DownloadAction::CloseNewDownloadDialog => {
-                self.new_download_dialog_open = false;
+                self.downloads.new_dialog_open = false;
             }
             DownloadAction::SetAutoHardlink(enabled) => {
                 self.settings.download.auto_hardlink_on_complete = enabled;
                 self.services.on_download_runtime_options_changed(
                     &self.settings.download,
-                    self.sequential_download_enabled,
+                    self.downloads.sequential,
                 );
                 self.persist_settings_quiet();
             }
@@ -635,7 +645,7 @@ impl AninekoApp {
                 self.settings.download.enable_dht = enabled;
                 self.services.on_download_runtime_options_changed(
                     &self.settings.download,
-                    self.sequential_download_enabled,
+                    self.downloads.sequential,
                 );
                 self.persist_settings_quiet();
                 self.push_toast(
@@ -691,7 +701,7 @@ impl AninekoApp {
 
     /// Selected tasks that still exist and whose state passes `filter`, in list order.
     fn selected_downloads(&self, filter: impl Fn(DownloadState) -> bool) -> Vec<DownloadId> {
-        let Some(selection) = &self.download_selection else {
+        let Some(selection) = &self.downloads.selection else {
             return Vec::new();
         };
         self.catalog
@@ -745,8 +755,8 @@ impl AninekoApp {
         let pos = self.catalog.downloads.iter().position(|t| &t.id == id)?;
         let removed = self.catalog.downloads.remove(pos);
         self.services.on_download_removed(id, delete_files);
-        if self.selected_download_id.as_ref() == Some(id) {
-            self.selected_download_id = self.catalog.downloads.first().map(|t| t.id.clone());
+        if self.downloads.selected_id.as_ref() == Some(id) {
+            self.downloads.selected_id = self.catalog.downloads.first().map(|t| t.id.clone());
         }
         Some(removed.name)
     }

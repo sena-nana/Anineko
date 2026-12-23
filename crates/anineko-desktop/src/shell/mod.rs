@@ -153,9 +153,9 @@ impl ChromeSnapshot {
             .or(app.settings.bangumi.username.as_deref())
             .map(ToOwned::to_owned);
         let sidebar = NavSidebarSnapshot {
-            route: app.route,
-            previous_route: app.previous_route,
-            detail_return_route: app.detail_return_route,
+            route: app.nav.route,
+            previous_route: app.nav.previous_route,
+            detail_return_route: app.nav.detail_return_route,
             active_dl_count: app.active_download_count(),
             failed_dl_count: app.failed_download_count(),
             today_schedule_count: app.today_schedule_count(),
@@ -163,11 +163,11 @@ impl ChromeSnapshot {
             appearance,
             bangumi_connected: app.settings.bangumi.connected,
             bangumi_assumed_logged_in: app.is_bangumi_assumed_logged_in(),
-            bangumi_sync_busy: app.bangumi_sync_busy,
-            bangumi_session_checking: app.bangumi_session_checking,
+            bangumi_sync_busy: app.account.sync_busy,
+            bangumi_session_checking: app.account.session_checking,
             bangumi_display_name,
         };
-        let leading_title = match app.route {
+        let leading_title = match app.nav.route {
             Route::Watch(_) => Some(
                 app.active_watch_subject_opt()
                     .map(|s| s.display_title().to_owned())
@@ -187,7 +187,7 @@ impl ChromeSnapshot {
         Self {
             sidebar,
             leading_title,
-            over_media: is_over_media_route(app.route),
+            over_media: is_over_media_route(app.nav.route),
             can_go_back: app.can_go_back(),
             can_go_forward: app.can_go_forward(),
         }
@@ -314,7 +314,7 @@ impl AninekoShell {
             .node_ref(leading_ref);
 
             // Floating transparent 36px AppTitleBar hovering over the top edge of the right workspace.
-            let initial_over_media = is_over_media_route(app.route);
+            let initial_over_media = is_over_media_route(app.nav.route);
             let title_bar = view::widget(
                 AppTitleBar::new("")
                     .transparent(true)
@@ -539,7 +539,7 @@ impl AninekoShell {
         );
         shell
             .app
-            .set_watch_surface_active(matches!(shell.app.route, Route::Watch(_)));
+            .set_watch_surface_active(matches!(shell.app.nav.route, Route::Watch(_)));
         shell.remount_chrome()?;
         shell.activate_route_page()?;
         shell.sync_overlays()?;
@@ -556,7 +556,7 @@ impl AninekoShell {
         self.live_polling = true;
         self.next_service_tick = Instant::now() + Duration::from_millis(16);
         self.app
-            .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
+            .set_watch_surface_active(matches!(self.app.nav.route, Route::Watch(_)));
         let started_restore = self.app.request_bangumi_session_restore();
         if started_restore {
             self.mark_all_cached_pages_dirty();
@@ -566,7 +566,7 @@ impl AninekoShell {
             let _ = self.sync_overlays();
             let _ = self.document.context_mut().flush_reactive();
         }
-        if matches!(self.app.route, Route::Discover) {
+        if matches!(self.app.nav.route, Route::Discover) {
             self.ensure_bangumi_hydration_started();
         }
     }
@@ -576,8 +576,8 @@ impl AninekoShell {
             return;
         }
         self.hydration_started = true;
-        if !self.app.bangumi_hydrated {
-            self.app.bangumi_hydrating = true;
+        if !self.app.hydration.done {
+            self.app.hydration.busy = true;
         }
         let services = self.app.services();
         let (tx, rx) = mpsc::channel();
@@ -633,12 +633,12 @@ impl AninekoShell {
         action: impl Into<AppAction>,
     ) -> Result<(), FrameworkError> {
         let action = action.into();
-        let prev_route = self.app.route;
+        let prev_route = self.app.nav.route;
         if matches!(&action, AppAction::Shell(ShellAction::Navigate(target)) if *target == prev_route && CachedPageKey::from_route(*target).is_some())
         {
             return Ok(());
         }
-        let prev_viewport_mode = self.app.watch_viewport_mode;
+        let prev_viewport_mode = self.app.watch.viewport_mode;
         let prev_special_viewport =
             matches!(prev_route, Route::Watch(_)) && prev_viewport_mode.is_special();
         let prev_playback_state = self.app.playback.state;
@@ -650,7 +650,7 @@ impl AninekoShell {
 
         let effects = ActionEffects::classify(
             &action,
-            self.app.route,
+            self.app.nav.route,
             self.watch_playback_handle.is_some(),
         );
         self.mark_stale_pages(&action);
@@ -672,14 +672,14 @@ impl AninekoShell {
                     .as_deref(),
             );
         }
-        if self.live_polling && matches!(self.app.route, Route::Discover) {
+        if self.live_polling && matches!(self.app.nav.route, Route::Discover) {
             self.ensure_bangumi_hydration_started();
         }
-        if self.app.route != prev_route {
+        if self.app.nav.route != prev_route {
             self.app
-                .set_watch_surface_active(matches!(self.app.route, Route::Watch(_)));
+                .set_watch_surface_active(matches!(self.app.nav.route, Route::Watch(_)));
         }
-        if self.app.route != prev_route || self.app.watch_viewport_mode != prev_viewport_mode {
+        if self.app.nav.route != prev_route || self.app.watch.viewport_mode != prev_viewport_mode {
             self.reset_watch_overlay_interaction();
         }
         let special_viewport = self.app.is_special_watch_viewport();
@@ -785,12 +785,12 @@ impl AninekoShell {
         } else if self.textures.has_ready_covers() {
             self.textures.poll_ready_uploads_only(gpu);
         }
-        if matches!(self.app.route, Route::Cache)
+        if matches!(self.app.nav.route, Route::Cache)
             && let Some(task) = self.app.selected_download()
         {
             self.textures.sync_piece_map(gpu, &task.piece_states);
         }
-        if matches!(self.app.route, Route::Watch(_)) {
+        if matches!(self.app.nav.route, Route::Watch(_)) {
             self.textures.ensure_player_frame(gpu);
             if let Some(slot) = self.app.video_frame_slot() {
                 self.textures.sync_video_frame(gpu, &slot);
@@ -800,14 +800,14 @@ impl AninekoShell {
     }
 
     fn watch_overlay_may_hide(&self) -> bool {
-        if !matches!(self.app.route, Route::Watch(_))
-            || self.app.watch_overlay_panel != WatchOverlayPanel::None
+        if !matches!(self.app.nav.route, Route::Watch(_))
+            || self.app.watch.overlay_panel != WatchOverlayPanel::None
             || self.app.playback.state != PlaybackState::Playing
             || self.watch_control_pointer_down
         {
             return false;
         }
-        if !self.app.is_special_watch_viewport() && self.app.watch_stage_hovered {
+        if !self.app.is_special_watch_viewport() && self.app.watch.stage_hovered {
             return false;
         }
         true
@@ -824,8 +824,8 @@ impl AninekoShell {
         {
             return shown;
         }
-        if matches!(self.app.route, Route::Watch(_))
-            && self.app.watch_overlay_panel != WatchOverlayPanel::None
+        if matches!(self.app.nav.route, Route::Watch(_))
+            && self.app.watch.overlay_panel != WatchOverlayPanel::None
         {
             return true;
         }
@@ -886,7 +886,7 @@ impl AninekoShell {
             return false;
         };
         let before = self.watch_overlay_visible();
-        self.app.watch_stage_hovered = true;
+        self.app.watch.stage_hovered = true;
         let may_hide = self.watch_overlay_may_hide();
         {
             let cx = self.document.context_mut();
@@ -906,7 +906,7 @@ impl AninekoShell {
             return false;
         };
         let before = self.watch_overlay_visible();
-        self.app.watch_stage_hovered = false;
+        self.app.watch.stage_hovered = false;
         {
             let cx = self.document.context_mut();
             let _ = cx.conceal_overlay(handle.transport);
@@ -1044,12 +1044,12 @@ impl AninekoShell {
     /// - `1500ms` when completely idle
     #[must_use]
     pub(crate) fn compute_wake_cadence(&self) -> Duration {
-        if matches!(self.app.route, Route::Watch(_))
+        if matches!(self.app.nav.route, Route::Watch(_))
             && self.app.playback.state == PlaybackState::Playing
         {
             return WAKE_CADENCE_WATCH_PLAYING;
         }
-        if self.app.bangumi_session_checking {
+        if self.app.account.session_checking {
             return WAKE_CADENCE_SESSION_CHECK;
         }
         let has_bg_work = self.app.has_active_background_work()
@@ -1085,9 +1085,9 @@ impl AninekoShell {
         );
         if next_bucket != self.last_grid_bucket {
             self.last_grid_bucket = next_bucket;
-            if CachedPageKey::from_route(self.app.route)
+            if CachedPageKey::from_route(self.app.nav.route)
                 .is_some_and(CachedPageKey::is_responsive_grid)
-                || matches!(self.app.route, Route::Detail(_))
+                || matches!(self.app.nav.route, Route::Detail(_))
             {
                 let _ = self.activate_route_page();
                 let _ = self.document.context_mut().flush_reactive();
@@ -1186,7 +1186,7 @@ impl AninekoShell {
         );
         self.last_grid_bucket = current_grid_bucket;
 
-        let target_key = CachedPageKey::from_route(self.app.route);
+        let target_key = CachedPageKey::from_route(self.app.nav.route);
         for (&key, slot) in &self.cached_pages {
             if Some(key) != target_key {
                 slot.visible_sig.set_if_changed(false);
@@ -1266,7 +1266,7 @@ impl AninekoShell {
             prev.unmount(cx)?;
         }
         let app_ref = &self.app;
-        if matches!(app_ref.route, Route::Watch(_)) {
+        if matches!(app_ref.nav.route, Route::Watch(_)) {
             let (mounted, handle) =
                 views::watch::mount_watch(cx, self.primary_host, app_ref, initial_overlay_visible)?;
             self.transient_page_view = Some(mounted);
@@ -1329,7 +1329,7 @@ impl AninekoShell {
     /// Brings dialogs and the command palette in line with application state.
     fn sync_overlays(&mut self) -> Result<bool, FrameworkError> {
         let cx = self.document.context_mut();
-        let palette_open = self.app.command_palette_open;
+        let palette_open = self.app.palette.open;
         if self.palette_shown != palette_open {
             self.palette_shown = palette_open;
             modals::set_overlay_open(cx, self.overlay_host, self.palette_entity, palette_open)?;
@@ -1338,8 +1338,8 @@ impl AninekoShell {
     }
 
     fn refresh_palette_items(&mut self) -> Result<(), FrameworkError> {
-        if self.app.command_palette_open {
-            let items = build_palette_items(&self.app, &self.app.command_query);
+        if self.app.palette.open {
+            let items = build_palette_items(&self.app, &self.app.palette.query);
             self.document
                 .context_mut()
                 .update_component(self.palette_entity, |pal, _| pal.items = items)?;
@@ -1349,11 +1349,11 @@ impl AninekoShell {
 
     /// Serves retries requested by the application layer since the last call.
     fn honor_retry_requests(&mut self) {
-        if std::mem::take(&mut self.app.cover_retry_requested) {
+        if std::mem::take(&mut self.app.hydration.cover_retry_requested) {
             self.textures.clear_failed_cover_cooldowns();
             self.visible_textures_dirty = true;
         }
-        if std::mem::take(&mut self.app.hydration_retry_requested) {
+        if std::mem::take(&mut self.app.hydration.retry_requested) {
             self.hydration_started = false;
             self.ensure_bangumi_hydration_started();
         }
@@ -1426,17 +1426,17 @@ impl AninekoShell {
             match rx.try_recv() {
                 Ok(payload) => {
                     self.hydration_rx = None;
-                    self.app.bangumi_hydrating = false;
+                    self.app.hydration.busy = false;
                     let empty_payload = payload.trending_subjects.is_empty()
                         && payload.top_ranked_subjects.is_empty()
                         && payload.calendar_subjects.is_empty();
                     let _ = self.app.apply_bangumi_hydration(payload);
                     if !empty_payload {
-                        self.app.bangumi_hydration_error = None;
+                        self.app.hydration.error = None;
                     } else if self.app.services().is_live_runtime()
                         && self.app.catalog.subjects.is_empty()
                     {
-                        self.app.bangumi_hydration_error =
+                        self.app.hydration.error =
                             Some("无法连接到 Bangumi 服务器或未返回推荐数据".to_owned());
                     }
                     self.mark_cached_page_dirty(CachedPageKey::Tracking);
@@ -1450,8 +1450,8 @@ impl AninekoShell {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.hydration_rx = None;
-                    self.app.bangumi_hydrating = false;
-                    self.app.bangumi_hydration_error =
+                    self.app.hydration.busy = false;
+                    self.app.hydration.error =
                         Some("Bangumi 数据初始化任务意外中止，请点击重试".to_owned());
                     self.mark_cached_page_dirty(CachedPageKey::Discover);
                     let _ = self.activate_route_page();
@@ -1504,11 +1504,11 @@ impl AninekoShell {
                 needs_redraw = true;
             }
 
-            if changes.needs_page_remount(self.app.route) {
+            if changes.needs_page_remount(self.app.nav.route) {
                 let _ = self.activate_route_page();
                 needs_redraw = true;
             } else if changes.playback_time_only
-                && matches!(self.app.route, Route::Watch(_))
+                && matches!(self.app.nav.route, Route::Watch(_))
                 && self.sync_watch_playback_in_place().unwrap_or(false)
             {
                 needs_redraw = true;
@@ -1533,7 +1533,7 @@ impl AninekoShell {
         }
 
         // 5. On Watch, redraw immediately when the background player has published a newer video frame.
-        if matches!(self.app.route, Route::Watch(_))
+        if matches!(self.app.nav.route, Route::Watch(_))
             && let Some(slot) = self.app.video_frame_slot()
             && self.textures.has_new_video_frame(&slot)
         {
@@ -1553,7 +1553,7 @@ impl AninekoShell {
                 return RuntimeProgramUpdate::redraw_all();
             }
             UiMsg::Action(AppAction::Settings(SettingsAction::InstallUpdate)) => {
-                let UpdateState::Ready { installer, .. } = &self.app.update_state else {
+                let UpdateState::Ready { installer, .. } = &self.app.system.update_state else {
                     return RuntimeProgramUpdate::default();
                 };
                 // Silent mode waits for this process to exit, then starts the new version.
@@ -1586,7 +1586,7 @@ impl AninekoShell {
                         }
                         return RuntimeProgramUpdate::default();
                     }
-                    if self.app.watch_stage_hovered == hovered {
+                    if self.app.watch.stage_hovered == hovered {
                         return RuntimeProgramUpdate::default();
                     }
                 }
@@ -1893,7 +1893,7 @@ fn apply_workspace_frame_style(stack: Stack, framed: bool) -> Stack {
 /// - Primary routes: completely clean (zero logo/search noise over Heroes).
 /// - Detail / Watch views: compact translucent `← 返回` + active anime title.
 fn build_top_leading(app: &AninekoApp) -> view::AnyView {
-    let over_media = is_over_media_route(app.route);
+    let over_media = is_over_media_route(app.nav.route);
     let make_nav_btn = |icon: nana_ui::Icon, tip: &'static str, disabled: bool| {
         let mut btn = IconButton::new(icon, tip)
             .kind(ButtonKind::Ghost)
@@ -1931,13 +1931,13 @@ fn build_top_leading(app: &AninekoApp) -> view::AnyView {
                 .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::GoForward)),
         ));
 
-    if matches!(app.route, Route::Watch(_) | Route::Detail(_)) {
-        let subject = if matches!(app.route, Route::Watch(_)) {
+    if matches!(app.nav.route, Route::Watch(_) | Route::Detail(_)) {
+        let subject = if matches!(app.nav.route, Route::Watch(_)) {
             app.active_watch_subject_opt()
         } else {
             Some(app.active_detail_subject())
         };
-        let fallback = if matches!(app.route, Route::Watch(_)) {
+        let fallback = if matches!(app.nav.route, Route::Watch(_)) {
             "观看"
         } else {
             "作品详情"

@@ -161,7 +161,7 @@ cargo build --profile dist -p anineko-desktop
 ### 本地配置与存储路径
 
 应用启动后通过 `AppPaths::resolve()`（`moe.anineko.Anineko`）自动管理本地路径：
-- **配置文件**：`%APPDATA%\anineko\Anineko\config\settings.json`（账号令牌、密码和密钥保存在 Windows 凭据管理器，不写入此文件）
+- **配置文件**：`%APPDATA%\anineko\Anineko\config\settings.json`（账号令牌、密码和密钥保存在 Windows 凭据管理器；直接写在订阅地址或接口参数里的令牌仍在此文件中，请勿公开分享，可改用应用内「导出备份」）
 - **应用数据与下载状态**：`%LOCALAPPDATA%\anineko\Anineko\data\`
 - **临时缓存**：`%LOCALAPPDATA%\anineko\Anineko\cache\`
 
@@ -203,7 +203,7 @@ cargo run -p anineko-desktop --features visual-capture -- --visual-capture visua
 - [x] **M3**：动态 `libmpv` + DX12/ANGLE 零拷贝播放管线
 - [x] 晴空蓝胶囊桌面 UI、统一观影页、流媒体风格找番与本地媒体库
 - [x] Animeko 协议订阅 / JSON API / 自建媒体库流媒体源聚合
-- [ ] Bangumi 观看进度自动回传与完整 OAuth2 登录向导
+- [x] Bangumi 观看进度回传（断网时暂存、之后补传）与 OAuth2 登录
 - [x] 自动追新订阅与定时 RSS 下载规则
 - [x] 持续集成（Windows）
 - [x] 安装包构建与应用内更新

@@ -56,9 +56,9 @@ impl AninekoApp {
             settings,
             watch_history: self.watch_history.clone(),
             local_tracking: self.local_tracking.clone(),
-            rss: self.rss_store.clone(),
+            rss: self.rss.store.clone(),
             source_memory: self.source_memory.clone(),
-            local_bindings: self.local_bindings.clone(),
+            local_bindings: self.library.bindings.clone(),
         };
         let mut backup = serde_json::to_value(&backup).map_err(|err| err.to_string())?;
         redact(&mut backup);
@@ -83,22 +83,22 @@ impl AninekoApp {
 
         let history = merge_history(&mut self.watch_history, backup.watch_history);
         merge_tracking(&mut self.local_tracking, backup.local_tracking);
-        merge_rss(&mut self.rss_store, backup.rss);
+        merge_rss(&mut self.rss.store, backup.rss);
         for (id, memory) in backup.source_memory.subjects {
             self.source_memory.subjects.entry(id).or_insert(memory);
         }
         for (key, id) in backup.local_bindings.bindings {
-            self.local_bindings.bindings.entry(key).or_insert(id);
+            self.library.bindings.bindings.entry(key).or_insert(id);
         }
         self.save_watch_history();
         self.save_local_tracking();
         self.save_rss_store();
         self.save_source_memory();
-        let _ = save_local_bindings(&self.paths, &self.local_bindings);
+        let _ = save_local_bindings(&self.paths, &self.library.bindings);
         self.apply_local_tracking_to_catalog();
         Ok(RestoreSummary {
             history,
-            missing_tokens: missing_tokens(&self.settings) + missing_tokens(&self.rss_store.rules),
+            missing_tokens: missing_tokens(&self.settings) + missing_tokens(&self.rss.store.rules),
         })
     }
 

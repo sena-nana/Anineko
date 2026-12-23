@@ -81,9 +81,9 @@ impl AninekoApp {
 
         self.apply_streaming_sources_update();
         if self.services.is_live_runtime()
-            && let Route::Detail(sid) | Route::Watch(sid) = self.route
+            && let Route::Detail(sid) | Route::Watch(sid) = self.nav.route
         {
-            let target_ep = self.sources_episode.or(Some(self.playback.episode_number));
+            let target_ep = self.sources.episode.or(Some(self.playback.episode_number));
             let _ = self.request_episode_sources(sid, target_ep);
         }
         self.push_toast(
@@ -133,10 +133,10 @@ impl AninekoApp {
         };
 
         if self.services.submit_download_enqueue(&req) {
-            self.pending_download_ops = self.pending_download_ops.saturating_add(1);
-            self.new_download_dialog_open = false;
-            self.new_download_draft.uri.clear();
-            self.new_download_draft.title_hint.clear();
+            self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
+            self.downloads.new_dialog_open = false;
+            self.downloads.new_draft.uri.clear();
+            self.downloads.new_draft.title_hint.clear();
             self.push_toast(
                 "正在加入纯 Rust 缓存队列",
                 Some(if !draft.title_hint.trim().is_empty() {
@@ -152,8 +152,8 @@ impl AninekoApp {
         let snapshot = if let Some(live) = self.services.on_download_enqueued(&req) {
             live
         } else {
-            self.next_task_seq += 1;
-            let seq = self.next_task_seq;
+            self.downloads.next_task_seq += 1;
+            let seq = self.downloads.next_task_seq;
             let backend = if uri.starts_with("magnet:") || uri.ends_with(".torrent") {
                 DownloadBackendKind::Librqbit
             } else if uri.contains(".m3u8") {
@@ -244,10 +244,10 @@ impl AninekoApp {
         let task_id = snapshot.id.clone();
         let task_name = snapshot.name.clone();
         self.catalog.downloads.insert(0, snapshot);
-        self.selected_download_id = Some(task_id);
-        self.new_download_dialog_open = false;
-        self.new_download_draft.uri.clear();
-        self.new_download_draft.title_hint.clear();
+        self.downloads.selected_id = Some(task_id);
+        self.downloads.new_dialog_open = false;
+        self.downloads.new_draft.uri.clear();
+        self.downloads.new_draft.title_hint.clear();
         self.push_toast(
             "已加入纯 Rust 缓存队列",
             Some(task_name),
@@ -283,7 +283,7 @@ impl AninekoApp {
                 StorageIntent::PermanentLibrary,
                 PathBuf::from(&self.settings.download.permanent_library_dir),
             ) {
-                self.pending_download_ops = self.pending_download_ops.saturating_add(1);
+                self.downloads.pending_ops = self.downloads.pending_ops.saturating_add(1);
                 self.push_toast(
                     format!(
                         "正在为《{}》检索真实资源（{count} 集）",
@@ -430,14 +430,15 @@ impl AninekoApp {
             self.settings.download.stream_cache_quota_gib,
         );
         if self.services.is_live_runtime() {
-            self.free_disk_bytes = available_disk_space_bytes(Path::new(
+            self.downloads.free_disk_bytes = available_disk_space_bytes(Path::new(
                 &self.settings.download.permanent_library_dir,
             ))
             .or_else(|| {
                 available_disk_space_bytes(Path::new(&self.settings.download.stream_cache_dir))
             })
             .unwrap_or(0);
-            self.free_disk_gib = self.free_disk_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+            self.downloads.free_disk_gib =
+                self.downloads.free_disk_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
         }
         match save_settings(&self.paths, &self.settings) {
             Ok(()) => {
@@ -457,21 +458,21 @@ impl AninekoApp {
     pub(crate) fn apply_proxy_change(&mut self) {
         let _ = save_settings(&self.paths, &self.settings);
         self.services.on_proxy_changed(&self.settings.proxy);
-        if self.services.is_live_runtime() && !self.bangumi_hydrated && !self.bangumi_hydrating {
-            self.bangumi_hydration_error = None;
-            self.hydration_retry_requested = true;
-            self.cover_retry_requested = true;
+        if self.services.is_live_runtime() && !self.hydration.done && !self.hydration.busy {
+            self.hydration.error = None;
+            self.hydration.retry_requested = true;
+            self.hydration.cover_retry_requested = true;
         }
     }
 
     pub fn take_pending_system_notifications(&mut self) -> Vec<PendingSystemNotification> {
-        std::mem::take(&mut self.pending_system_notifications)
+        std::mem::take(&mut self.system.pending_system_notifications)
     }
 
     /// Returns `true` when an RSS auto-follow rule exists for `subject_id`.
     #[must_use]
     pub fn has_rss_rule_for_subject(&self, subject_id: SubjectId) -> bool {
-        self.rss_store.rules.iter().any(|r| {
+        self.rss.store.rules.iter().any(|r| {
             matches!(
                 r.kind,
                 RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id
@@ -484,7 +485,7 @@ impl AninekoApp {
             &self.paths.rss_state_file(),
             RSS_STORE_SCHEMA_VERSION,
         ) {
-            self.rss_store = env.payload;
+            self.rss.store = env.payload;
         }
     }
 
@@ -493,7 +494,7 @@ impl AninekoApp {
             let _ = save_json_atomic(
                 &self.paths.rss_state_file(),
                 RSS_STORE_SCHEMA_VERSION,
-                &self.rss_store,
+                &self.rss.store,
             );
         }
     }
@@ -505,8 +506,9 @@ impl AninekoApp {
         subject_id: Option<SubjectId>,
         target_route: Option<Route>,
     ) {
-        if self.rss_store.windows_notifications_enabled {
-            self.pending_system_notifications
+        if self.rss.store.windows_notifications_enabled {
+            self.system
+                .pending_system_notifications
                 .push(PendingSystemNotification {
                     title: title.into(),
                     body: body.into(),
@@ -527,12 +529,13 @@ impl AninekoApp {
                 continue;
             }
             if task.source_uri.is_empty()
-                || self.notified_rss_complete_uris.contains(&task.source_uri)
+                || self.rss.notified_complete_uris.contains(&task.source_uri)
             {
                 continue;
             }
             if self
-                .rss_store
+                .rss
+                .store
                 .seen_episodes
                 .iter()
                 .any(|s| s.magnet_or_url == task.source_uri)
@@ -546,7 +549,7 @@ impl AninekoApp {
             }
         }
         for (uri, name, hardlinked, subject_id) in newly_completed {
-            self.notified_rss_complete_uris.insert(uri);
+            self.rss.notified_complete_uris.insert(uri);
             let detail = if hardlinked {
                 format!("{name} 已完成下载并硬链接入永久媒体库")
             } else {
@@ -569,7 +572,8 @@ impl AninekoApp {
 
     pub(crate) fn trigger_rss_poll_now(&mut self, notify_if_unavailable: bool) {
         let enabled_rules: Vec<RssSubscriptionRule> = self
-            .rss_store
+            .rss
+            .store
             .rules
             .iter()
             .filter(|r| r.enabled)
@@ -581,14 +585,14 @@ impl AninekoApp {
             }
             return;
         }
-        self.last_rss_poll_at = Some(Instant::now());
+        self.rss.last_poll_at = Some(Instant::now());
         if self.services.submit_rss_poll(
             enabled_rules,
-            self.rss_store.seen_episodes.clone(),
+            self.rss.store.seen_episodes.clone(),
             self.settings.clone(),
         ) {
-            self.rss_poll_busy = true;
-            self.rss_poll_manual = notify_if_unavailable;
+            self.rss.poll_busy = true;
+            self.rss.poll_manual = notify_if_unavailable;
             if notify_if_unavailable {
                 self.push_toast("正在后台检查 RSS 更新…", None, ToastSeverity::Info);
             }
@@ -616,7 +620,8 @@ impl AninekoApp {
 
         for res in results {
             let Some(rule) = self
-                .rss_store
+                .rss
+                .store
                 .rules
                 .iter_mut()
                 .find(|r| r.id == res.rule_id)
@@ -693,7 +698,7 @@ impl AninekoApp {
                         .map(|t| t.id.as_str().to_owned());
                 }
 
-                self.rss_store.seen_episodes.insert(
+                self.rss.store.seen_episodes.insert(
                     0,
                     RssSeenEpisodeRecord {
                         rule_id: hit.rule_id,
@@ -711,7 +716,7 @@ impl AninekoApp {
         }
 
         if any_changed {
-            self.rss_store.seen_episodes.truncate(MAX_RSS_SEEN_ITEMS);
+            self.rss.store.seen_episodes.truncate(MAX_RSS_SEEN_ITEMS);
             self.save_rss_store();
         }
         total_hits > 0 || any_changed

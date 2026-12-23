@@ -75,7 +75,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
                 CapsuleTabItem {
                     label: t.label_zh().to_owned(),
                     icon: Some(icon),
-                    active: app.discover_tab == t,
+                    active: app.discover.tab == t,
                     on_select: Box::new(move |cx| {
                         send_action(cx, DiscoverAction::SetDiscoverTab(t));
                     }),
@@ -85,10 +85,9 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     );
 
     let count = app.catalog.subjects.len();
-    let show_source_pill =
-        app.bangumi_hydrating || app.has_pending_discover_queries() || count == 0;
+    let show_source_pill = app.hydration.busy || app.has_pending_discover_queries() || count == 0;
     let status_badge = show_source_pill.then(|| {
-        let (source_hint, tone) = if app.bangumi_hydrating || app.has_pending_discover_queries() {
+        let (source_hint, tone) = if app.hydration.busy || app.has_pending_discover_queries() {
             (format!("Bangumi 同步中… · {count} 部"), StatusTone::Info)
         } else {
             (
@@ -113,13 +112,14 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     .children((page_header("找番", status_badge, sub_tabs),));
 
     let cols = poster_cols_for_width(content_width);
-    let active_error = match app.discover_tab {
+    let active_error = match app.discover.tab {
         DiscoverTab::Featured => app
-            .bangumi_hydration_error
+            .hydration
+            .error
             .clone()
-            .or_else(|| app.discover_genre_error.clone()),
-        DiscoverTab::Seasonal => app.discover_season_error.clone(),
-        DiscoverTab::Index => app.discover_index_error.clone(),
+            .or_else(|| app.discover.genre_error.clone()),
+        DiscoverTab::Seasonal => app.discover.season_error.clone(),
+        DiscoverTab::Index => app.discover.index_error.clone(),
     };
     let error_banner =
         active_error.map(|err| {
@@ -154,7 +154,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             ))
             .into_any()
         });
-    let root_content = match app.discover_tab {
+    let root_content = match app.discover.tab {
         DiscoverTab::Featured => build_featured_view(app, error_banner, cols),
         DiscoverTab::Seasonal => {
             build_subpage_scroll_body(error_banner, build_seasonal_view(app, cols))
@@ -223,7 +223,7 @@ fn build_featured_view(
     error_banner: Option<view::AnyView>,
     cols: usize,
 ) -> view::AnyView {
-    let mut seasonal = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+    let mut seasonal = app.seasonal_subjects(app.discover.season_year, app.discover.quarter);
     let trending = app.trending_subjects();
     if seasonal.is_empty() {
         seasonal = trending.clone();
@@ -271,7 +271,7 @@ fn build_discover_spotlight_hero(
         return None;
     }
     let len = pool.len().min(5);
-    let idx = app.discover_hero_index % len;
+    let idx = app.discover.hero_index % len;
     let subject = pool[idx];
     let subject_id = subject.id;
 
@@ -360,8 +360,8 @@ fn build_featured_seasonal_shelf(
     cols: usize,
     seasonal: &[&BangumiSubject],
 ) -> view::AnyView {
-    let active_year = app.discover_season_year;
-    let active_quarter = app.discover_quarter;
+    let active_year = app.discover.season_year;
+    let active_quarter = app.discover.quarter;
 
     let season_tabs = capsule_tab_bar(
         quick_featured_seasons()
@@ -409,7 +409,7 @@ fn build_featured_seasonal_shelf(
         tiles_or_empty(
             tiles,
             cols,
-            if app.bangumi_hydrating {
+            if app.hydration.busy {
                 "正在从 Bangumi 获取实时数据…"
             } else {
                 "该季度暂无番剧记录"
@@ -471,7 +471,7 @@ fn build_featured_genre_shelf(
     cols: usize,
     trending: &[&BangumiSubject],
 ) -> view::AnyView {
-    let active_genre = app.featured_genre.clone();
+    let active_genre = app.discover.featured_genre.clone();
 
     let left = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
         l.align_items = AlignSpec::Center;
@@ -541,7 +541,7 @@ fn build_featured_top_ranked_shelf(app: &AninekoApp, cols: usize) -> view::AnyVi
         tiles_or_empty(
             tiles,
             cols,
-            if app.bangumi_hydrating {
+            if app.hydration.busy {
                 "正在从 Bangumi 获取实时数据…"
             } else {
                 "暂无排名数据"
@@ -562,7 +562,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     .with(|row| {
         row.add(filter_row_label("年份"));
         for year in DiscoverSeasonYear::seasonal_choices() {
-            let selected = app.discover_season_year == year;
+            let selected = app.discover.season_year == year;
             row.add(filter_pill(year.label_zh(), selected, move |cx| {
                 send_action(cx, DiscoverAction::SetDiscoverSeasonYear(year));
             }));
@@ -576,7 +576,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     .with(|row| {
         row.add(filter_row_label("季度"));
         for quarter in DiscoverQuarter::seasonal_choices() {
-            let selected = app.discover_quarter == quarter;
+            let selected = app.discover.quarter == quarter;
             row.add(filter_pill(
                 quarter.seasonal_label_zh(),
                 selected,
@@ -587,9 +587,9 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         }
     });
 
-    let results = app.seasonal_subjects(app.discover_season_year, app.discover_quarter);
+    let results = app.seasonal_subjects(app.discover.season_year, app.discover.quarter);
     let earliest_cutoff = DiscoverSeasonYear::earliest_listed_year().saturating_sub(1);
-    let season_caption = match (app.discover_season_year, app.discover_quarter) {
+    let season_caption = match (app.discover.season_year, app.discover.quarter) {
         (DiscoverSeasonYear::Earlier, _) => {
             format!("{earliest_cutoff} 年及更早 · 共 {} 部", results.len())
         }
@@ -608,7 +608,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     .with(|row| {
         row.add(filter_row_label("排序"));
         for sort in DiscoverSort::seasonal_choices() {
-            let selected = app.discover_sort == sort;
+            let selected = app.discover.sort == sort;
             row.add(filter_pill(sort.seasonal_label_zh(), selected, move |cx| {
                 send_action(cx, DiscoverAction::SetDiscoverSort(sort));
             }));
@@ -647,7 +647,7 @@ fn build_seasonal_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         filter_card.into_any(),
         tiles_or_skeleton(tiles, cols, empty_hint, app.has_pending_discover_queries()),
     ];
-    if app.discover_season_has_more {
+    if app.discover.season_has_more {
         children.push(build_load_more_row(app.has_pending_discover_queries()));
     }
 
@@ -675,11 +675,11 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     }))
     .with(|row| {
         row.add(filter_row_label("类型"));
-        row.add(filter_pill("全部", app.discover_genre.is_none(), |cx| {
+        row.add(filter_pill("全部", app.discover.genre.is_none(), |cx| {
             send_action(cx, DiscoverAction::SetDiscoverGenre(None))
         }));
         for genre in DISCOVER_GENRES {
-            let selected = app.discover_genre.as_deref() == Some(genre);
+            let selected = app.discover.genre.as_deref() == Some(genre);
             row.add(filter_pill(genre, selected, move |cx| {
                 send_action(cx, DiscoverAction::SetDiscoverGenre(Some(genre.to_owned())));
             }));
@@ -693,7 +693,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     .with(|row| {
         row.add(filter_row_label("年份"));
         for year in DiscoverSeasonYear::all() {
-            let selected = app.discover_index_year == year;
+            let selected = app.discover.index_year == year;
             row.add(filter_pill(year.label_zh(), selected, move |cx| {
                 send_action(cx, DiscoverAction::SetDiscoverIndexYear(year));
             }));
@@ -707,7 +707,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     .with(|row| {
         row.add(filter_row_label("季度"));
         for quarter in DiscoverQuarter::all() {
-            let selected = app.discover_index_quarter == quarter;
+            let selected = app.discover.index_quarter == quarter;
             row.add(filter_pill(quarter.label_zh(), selected, move |cx| {
                 send_action(cx, DiscoverAction::SetDiscoverIndexQuarter(quarter));
             }));
@@ -723,7 +723,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     .with(|row| {
         row.add(filter_row_label("排序"));
         for sort in DiscoverSort::all() {
-            let selected = app.discover_sort == sort;
+            let selected = app.discover.sort == sort;
             row.add(filter_pill(sort.label_zh(), selected, move |cx| {
                 send_action(cx, DiscoverAction::SetDiscoverSort(sort));
             }));
@@ -735,9 +735,9 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         l.flex_shrink = Some(0.0);
     }))
     .with(|row| {
-        if !app.discover_search_query.trim().is_empty() {
+        if !app.discover.search_query.trim().is_empty() {
             row.add(accent_pill_badge(
-                format!("搜索：{}", app.discover_search_query),
+                format!("搜索：{}", app.discover.search_query),
                 false,
             ));
             row.add(
@@ -772,7 +772,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
     let tiles: Vec<view::AnyView> = results
         .into_iter()
         .map(|s| {
-            let sub = if app.discover_sort == DiscoverSort::Rank {
+            let sub = if app.discover.sort == DiscoverSort::Rank {
                 format_rank_subtitle(s)
             } else {
                 format_seasonal_subtitle(s)
@@ -791,7 +791,7 @@ fn build_index_view(app: &AninekoApp, cols: usize) -> view::AnyView {
         filters_card.into_any(),
         tiles_or_skeleton(tiles, cols, empty_hint, app.has_pending_discover_queries()),
     ];
-    if app.discover_index_has_more {
+    if app.discover.index_has_more {
         children.push(build_load_more_row(app.has_pending_discover_queries()));
     }
 

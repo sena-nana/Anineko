@@ -12,55 +12,55 @@ impl AninekoApp {
     pub(super) fn dispatch_account(&mut self, action: AccountAction) {
         match action {
             AccountAction::OpenBangumiAccountDialog => {
-                self.bangumi_dialog_open = true;
-                self.bangumi_auth_error = None;
-                if self.bangumi_oauth_client_id.is_empty()
+                self.account.dialog_open = true;
+                self.account.auth_error = None;
+                if self.account.oauth_client_id.is_empty()
                     && let Some(saved_id) = &self.settings.bangumi_oauth_client_id
                 {
-                    self.bangumi_oauth_client_id = saved_id.clone();
+                    self.account.oauth_client_id = saved_id.clone();
                 }
             }
             AccountAction::CloseBangumiAccountDialog => {
-                self.bangumi_dialog_open = false;
-                self.bangumi_token_input.clear();
-                self.bangumi_oauth_client_secret.clear();
-                self.bangumi_auth_error = None;
-                if self.bangumi_oauth_waiting {
+                self.account.dialog_open = false;
+                self.account.token_input.clear();
+                self.account.oauth_client_secret.clear();
+                self.account.auth_error = None;
+                if self.account.oauth_waiting {
                     self.services.cancel_bangumi_oauth_login();
-                    self.bangumi_oauth_waiting = false;
-                    self.bangumi_auth_busy = false;
+                    self.account.oauth_waiting = false;
+                    self.account.auth_busy = false;
                 }
             }
             AccountAction::SetBangumiAuthMethod(method) => {
-                self.bangumi_auth_method = method;
-                self.bangumi_auth_error = None;
+                self.account.auth_method = method;
+                self.account.auth_error = None;
             }
             AccountAction::SetBangumiTokenInput(token) => {
-                self.bangumi_token_input = token;
-                self.bangumi_auth_error = None;
+                self.account.token_input = token;
+                self.account.auth_error = None;
             }
             AccountAction::SetBangumiOAuthClientId(client_id) => {
-                self.bangumi_oauth_client_id = client_id;
-                self.bangumi_auth_error = None;
+                self.account.oauth_client_id = client_id;
+                self.account.auth_error = None;
             }
             AccountAction::SetBangumiOAuthClientSecret(client_secret) => {
-                self.bangumi_oauth_client_secret = client_secret;
-                self.bangumi_auth_error = None;
+                self.account.oauth_client_secret = client_secret;
+                self.account.auth_error = None;
             }
             AccountAction::SubmitBangumiTokenLogin => {
-                if self.bangumi_auth_busy {
+                if self.account.auth_busy {
                     return;
                 }
-                let token = self.bangumi_token_input.trim().to_owned();
+                let token = self.account.token_input.trim().to_owned();
                 if token.is_empty() {
-                    self.bangumi_auth_error = Some("请输入 Bangumi Personal Access Token".into());
+                    self.account.auth_error = Some("请输入 Bangumi Personal Access Token".into());
                     return;
                 }
-                self.bangumi_auth_error = None;
-                self.bangumi_token_input.clear();
+                self.account.auth_error = None;
+                self.account.token_input.clear();
 
                 if self.services.submit_bangumi_token_login(&token) {
-                    self.bangumi_auth_busy = true;
+                    self.account.auth_busy = true;
                 } else if let Some(account) = self.services.on_bangumi_connect(&token, None) {
                     let display = account
                         .nickname
@@ -69,7 +69,7 @@ impl AninekoApp {
                         .unwrap_or_else(|| "Bangumi".into());
                     self.settings.bangumi = account;
                     self.settings.bangumi_last_sync_unix = Some(now_unix_secs());
-                    self.bangumi_dialog_open = false;
+                    self.account.dialog_open = false;
                     let _ = save_settings(&self.paths, &self.settings);
                     self.push_toast(
                         format!("已登录 Bangumi · {display}"),
@@ -85,52 +85,52 @@ impl AninekoApp {
                         connected: true,
                     };
                     self.settings.bangumi_last_sync_unix = Some(now_unix_secs());
-                    self.bangumi_dialog_open = false;
+                    self.account.dialog_open = false;
                     self.push_toast("Bangumi 令牌已配置（离线模式）", None, ToastSeverity::Info);
                 } else {
-                    self.bangumi_auth_error =
+                    self.account.auth_error =
                         Some("无法验证 Bangumi 令牌，请检查网络或令牌是否有效".into());
                 }
             }
             AccountAction::StartBangumiOAuthLogin => {
-                if self.bangumi_auth_busy || self.bangumi_oauth_waiting {
+                if self.account.auth_busy || self.account.oauth_waiting {
                     return;
                 }
-                let client_id = self.bangumi_oauth_client_id.trim().to_owned();
-                let client_secret = self.bangumi_oauth_client_secret.trim().to_owned();
+                let client_id = self.account.oauth_client_id.trim().to_owned();
+                let client_secret = self.account.oauth_client_secret.trim().to_owned();
                 if client_id.is_empty() {
-                    self.bangumi_auth_error = Some("请输入 Bangumi OAuth2 App ID".into());
+                    self.account.auth_error = Some("请输入 Bangumi OAuth2 App ID".into());
                     return;
                 }
                 if client_secret.is_empty() {
-                    self.bangumi_auth_error = Some("请输入 Bangumi OAuth2 App Secret".into());
+                    self.account.auth_error = Some("请输入 Bangumi OAuth2 App Secret".into());
                     return;
                 }
-                self.bangumi_auth_error = None;
+                self.account.auth_error = None;
                 self.settings.bangumi_oauth_client_id = Some(client_id.clone());
-                self.bangumi_oauth_client_secret.clear();
+                self.account.oauth_client_secret.clear();
                 let _ = save_settings(&self.paths, &self.settings);
 
                 if self
                     .services
                     .start_bangumi_oauth_login(&client_id, &client_secret)
                 {
-                    self.bangumi_auth_busy = true;
-                    self.bangumi_oauth_waiting = true;
+                    self.account.auth_busy = true;
+                    self.account.oauth_waiting = true;
                 } else {
-                    self.bangumi_auth_error =
+                    self.account.auth_error =
                         Some("当前处于离线模式，无法启动本地 OAuth2 浏览器授权".into());
                 }
             }
             AccountAction::CancelBangumiOAuthLogin => {
                 self.services.cancel_bangumi_oauth_login();
-                self.bangumi_oauth_waiting = false;
-                self.bangumi_auth_busy = false;
-                self.bangumi_oauth_client_secret.clear();
-                self.bangumi_auth_error = Some("已取消浏览器授权".into());
+                self.account.oauth_waiting = false;
+                self.account.auth_busy = false;
+                self.account.oauth_client_secret.clear();
+                self.account.auth_error = Some("已取消浏览器授权".into());
             }
             AccountAction::SyncBangumiCollections => {
-                if self.bangumi_session_checking || self.bangumi_sync_busy {
+                if self.account.session_checking || self.account.sync_busy {
                     return;
                 }
                 if !self.settings.bangumi.connected {
@@ -142,7 +142,7 @@ impl AninekoApp {
                     return;
                 }
                 if self.services.request_sync_bangumi_collections() {
-                    self.bangumi_sync_busy = true;
+                    self.account.sync_busy = true;
                 } else {
                     self.settings.bangumi_last_sync_unix = Some(now_unix_secs());
                     self.push_toast("已完成本地追番列表刷新", None, ToastSeverity::Info);
@@ -184,14 +184,14 @@ impl AninekoApp {
                 self.services.on_bangumi_disconnect();
                 self.settings.bangumi = BangumiAccountConfig::default();
                 self.settings.bangumi_last_sync_unix = None;
-                self.bangumi_auth_busy = false;
-                self.bangumi_oauth_waiting = false;
-                self.bangumi_sync_busy = false;
-                self.bangumi_session_checking = false;
-                self.bangumi_cached_session_unverified = false;
-                self.bangumi_auth_error = None;
-                self.bangumi_token_input.clear();
-                self.bangumi_oauth_client_secret.clear();
+                self.account.auth_busy = false;
+                self.account.oauth_waiting = false;
+                self.account.sync_busy = false;
+                self.account.session_checking = false;
+                self.account.cached_session_unverified = false;
+                self.account.auth_error = None;
+                self.account.token_input.clear();
+                self.account.oauth_client_secret.clear();
                 self.clear_all_collection_flags();
                 let _ = save_settings(&self.paths, &self.settings);
                 self.push_toast(

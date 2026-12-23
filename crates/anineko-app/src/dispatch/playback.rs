@@ -19,13 +19,13 @@ impl AninekoApp {
                 episode_id,
                 source_id,
             } => {
-                let prev_route = self.route;
-                if !matches!(self.route, Route::Watch(_)) {
-                    self.previous_route = self.route;
+                let prev_route = self.nav.route;
+                if !matches!(self.nav.route, Route::Watch(_)) {
+                    self.nav.previous_route = self.nav.route;
                 }
                 let opened_local_file =
                     self.activate_watch_subject(subject_id, episode_id, source_id.as_deref(), true);
-                self.route = Route::Watch(subject_id);
+                self.nav.route = Route::Watch(subject_id);
                 self.push_nav_history(prev_route);
                 if self.services.is_live_runtime() {
                     if self
@@ -58,7 +58,7 @@ impl AninekoApp {
                 self.save_current_playback_resume(true);
                 self.playback.auto_next_countdown_secs = None;
                 self.playback.state = PlaybackState::Paused;
-                self.playback_bt_stall_since = None;
+                self.player.bt_stall_since = None;
                 self.services.on_playback_set_playing(false);
                 if let Some(dl_id) = self.playback.download_id.take() {
                     self.services.on_stop_streaming(&dl_id);
@@ -204,7 +204,7 @@ impl AninekoApp {
                         });
                         self.select_subtitle_track(Some(next_id));
                     }
-                    self.watch_overlay_panel = WatchOverlayPanel::None;
+                    self.watch.overlay_panel = WatchOverlayPanel::None;
                     self.push_toast(
                         format!("已加载外挂字幕：{name}"),
                         None,
@@ -213,14 +213,14 @@ impl AninekoApp {
                 }
             }
             PlaybackAction::ToggleWatchOverlayPanel(panel) => {
-                self.watch_overlay_panel = if self.watch_overlay_panel == panel {
+                self.watch.overlay_panel = if self.watch.overlay_panel == panel {
                     WatchOverlayPanel::None
                 } else {
                     panel
                 };
             }
             PlaybackAction::CloseWatchOverlayPanel => {
-                self.watch_overlay_panel = WatchOverlayPanel::None;
+                self.watch.overlay_panel = WatchOverlayPanel::None;
             }
             PlaybackAction::CancelAutoNext => {
                 self.playback.auto_next_countdown_secs = None;
@@ -249,7 +249,7 @@ impl AninekoApp {
                 }
             }
             PlaybackAction::SelectWatchSideTab(tab) => {
-                self.watch_side_tab = tab;
+                self.watch.side_tab = tab;
                 if tab == WatchSideTab::Sources {
                     let sid = self.active_watch_subject().id;
                     let ep = self.playback.episode_number;
@@ -257,16 +257,16 @@ impl AninekoApp {
                 }
             }
             PlaybackAction::SetEpisodeDisplayMode(mode) => {
-                self.episode_display_mode = mode;
+                self.watch.episode_display_mode = mode;
             }
             PlaybackAction::SetDetailEpisodeMode(mode) => {
-                self.detail_episode_mode = mode;
+                self.watch.detail_episode_mode = mode;
             }
             PlaybackAction::SetWatchViewportMode(mode) => {
                 self.set_watch_viewport_mode(mode);
             }
             PlaybackAction::TogglePageFullscreen => {
-                let next = if self.watch_viewport_mode == WatchViewportMode::PageFullscreen {
+                let next = if self.watch.viewport_mode == WatchViewportMode::PageFullscreen {
                     WatchViewportMode::Normal
                 } else {
                     WatchViewportMode::PageFullscreen
@@ -274,7 +274,7 @@ impl AninekoApp {
                 self.set_watch_viewport_mode(next);
             }
             PlaybackAction::ToggleMonitorFullscreen => {
-                let next = if self.watch_viewport_mode == WatchViewportMode::MonitorFullscreen {
+                let next = if self.watch.viewport_mode == WatchViewportMode::MonitorFullscreen {
                     WatchViewportMode::Normal
                 } else {
                     WatchViewportMode::MonitorFullscreen
@@ -282,7 +282,7 @@ impl AninekoApp {
                 self.set_watch_viewport_mode(next);
             }
             PlaybackAction::TogglePip => {
-                let next = if self.watch_viewport_mode == WatchViewportMode::Pip {
+                let next = if self.watch.viewport_mode == WatchViewportMode::Pip {
                     WatchViewportMode::Normal
                 } else {
                     WatchViewportMode::Pip
@@ -290,18 +290,18 @@ impl AninekoApp {
                 self.set_watch_viewport_mode(next);
             }
             PlaybackAction::ExitSpecialViewportMode => {
-                self.watch_viewport_mode = WatchViewportMode::Normal;
-                self.watch_stage_hovered = false;
+                self.watch.viewport_mode = WatchViewportMode::Normal;
+                self.watch.stage_hovered = false;
             }
             PlaybackAction::ClosePipAndPause => {
-                self.watch_viewport_mode = WatchViewportMode::Normal;
-                self.watch_stage_hovered = false;
+                self.watch.viewport_mode = WatchViewportMode::Normal;
+                self.watch.stage_hovered = false;
                 if self.playback.state == PlaybackState::Playing {
                     self.set_playback_playing(false);
                 }
             }
             PlaybackAction::SetWatchStageHovered(hovered) => {
-                self.watch_stage_hovered = hovered;
+                self.watch.stage_hovered = hovered;
             }
             PlaybackAction::MarkCurrentEpisodeWatched => {
                 let subject_id = self.playback.subject_id;
@@ -404,10 +404,10 @@ impl AninekoApp {
                 self.push_toast("正在重新检测并加载播放引擎…", None, ToastSeverity::Info);
             }
             PlaybackAction::InstallLibmpvRuntime => {
-                if !self.libmpv_install_state.is_busy() {
+                if !self.player.install_state.is_busy() {
                     let (tx, rx) = std::sync::mpsc::channel();
-                    self.libmpv_install_rx = Some(rx);
-                    self.libmpv_install_state =
+                    self.player.install_rx = Some(rx);
+                    self.player.install_state =
                         crate::runtime_installer::LibmpvInstallState::FetchingRelease;
                     let runtime_dir = anineko_media::managed_runtime_dir()
                         .unwrap_or_else(|| self.paths.data_dir.join("runtime"));
@@ -422,9 +422,9 @@ impl AninekoApp {
             }
             PlaybackAction::RetryCurrentPlaybackSource => {
                 self.playback.last_playback_error = None;
-                self.playback_fallback_attempts = 0;
-                self.playback_bt_stall_since = None;
-                if let Some(src_id) = self.current_playback_source_id.clone() {
+                self.player.fallback_attempts = 0;
+                self.player.bt_stall_since = None;
+                if let Some(src_id) = self.player.current_source_id.clone() {
                     let sid = self.playback.subject_id;
                     let ep_id = self.playback.episode_id;
                     let _ = self.activate_watch_subject(sid, Some(ep_id), Some(&src_id), true);

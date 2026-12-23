@@ -127,7 +127,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
 fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
     let mut right = Vec::new();
     if app.settings.bangumi.connected {
-        let sync_label = if app.bangumi_sync_busy {
+        let sync_label = if app.account.sync_busy {
             "同步中…"
         } else {
             "同步"
@@ -172,13 +172,13 @@ fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
-    if app.settings.onboarding_completed || app.bangumi_session_checking {
+    if app.settings.onboarding_completed || app.account.session_checking {
         return None;
     }
 
     let dir_done = !app.settings.user_library_dirs.is_empty();
     let bangumi_done = app.settings.bangumi.connected;
-    let engine_done = app.player_runtime_info.available || app.enabled_online_source_count() > 0;
+    let engine_done = app.player.runtime_info.available || app.enabled_online_source_count() > 0;
 
     let step_pill = |num: &str, label: &str, done: bool, action: AppAction| -> view::AnyView {
         let dot = view::widget(
@@ -572,7 +572,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         .into_iter()
         .enumerate()
         .map(|(idx, st)| {
-            let label = if app.bangumi_session_checking {
+            let label = if app.account.session_checking {
                 st.label_zh().to_owned()
             } else {
                 format!("{} ({})", st.label_zh(), collection_counts[idx])
@@ -580,7 +580,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
             CapsuleTabItem {
                 label,
                 icon: None,
-                active: !app.tracking_show_history && app.selected_collection_tab == st,
+                active: !app.tracking.show_history && app.tracking.collection_tab == st,
                 on_select: Box::new(move |cx| {
                     send_action(cx, TrackingAction::SetCollectionTab(st));
                 }),
@@ -594,7 +594,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
             format!("观看历史 ({})", app.watch_history.len())
         },
         icon: Some(CLOCK_ICON),
-        active: app.tracking_show_history,
+        active: app.tracking.show_history,
         on_select: Box::new(|cx| {
             send_action(cx, TrackingAction::OpenTrackingHistoryTab);
         }),
@@ -605,7 +605,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         CapsuleTabItem {
             label: "海报网格".into(),
             icon: Some(LAYOUT_GRID_ICON),
-            active: app.tracking_view_mode == TrackingViewMode::PosterGrid,
+            active: app.tracking.view_mode == TrackingViewMode::PosterGrid,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -616,7 +616,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         CapsuleTabItem {
             label: "追番条".into(),
             icon: Some(LIST_ICON),
-            active: app.tracking_view_mode == TrackingViewMode::TrackingRows,
+            active: app.tracking.view_mode == TrackingViewMode::TrackingRows,
             on_select: Box::new(|cx| {
                 send_action(
                     cx,
@@ -627,7 +627,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
     ]);
 
     let mut right_items: Vec<view::AnyView> = Vec::new();
-    if app.tracking_show_history {
+    if app.tracking.show_history {
         if !app.watch_history.is_empty() {
             right_items.push(
                 view::widget(secondary_button("清空历史", ControlSize::Small).icon(TRASH_ICON))
@@ -661,11 +661,11 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
     .children((state_tabs, right_controls));
 
     let cols = poster_cols_for_width(content_width);
-    let subjects = app.subjects_in_collection(app.selected_collection_tab);
-    let content: view::AnyView = if app.tracking_show_history {
+    let subjects = app.subjects_in_collection(app.tracking.collection_tab);
+    let content: view::AnyView = if app.tracking.show_history {
         build_watch_history_view(&app.watch_history)
-    } else if app.bangumi_session_checking || (app.bangumi_sync_busy && subjects.is_empty()) {
-        build_loading_placeholder(app.tracking_view_mode, cols)
+    } else if app.account.session_checking || (app.account.sync_busy && subjects.is_empty()) {
+        build_loading_placeholder(app.tracking.view_mode, cols)
     } else if subjects.is_empty() {
         let discover_btn = view::widget(secondary_button("前往找番发现新番 →", ControlSize::Small))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, ShellAction::Navigate(Route::Discover)));
@@ -686,7 +686,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         };
         empty_state(format!(
             "「{}」暂无番剧",
-            app.selected_collection_tab.label_zh()
+            app.tracking.collection_tab.label_zh()
         ))
         .message("在「找番」发现喜欢的动画加入追番，或登录 Bangumi 同步云端记录")
         .icon(CALENDAR_ICON)
@@ -694,9 +694,9 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
         .into_any()
     } else {
         let total = subjects.len();
-        let shown = total.min(app.tracking_visible_limit);
+        let shown = total.min(app.tracking.visible_limit);
         let visible_slice = &subjects[..shown];
-        let list_view = match app.tracking_view_mode {
+        let list_view = match app.tracking.view_mode {
             TrackingViewMode::PosterGrid => {
                 let tiles = visible_slice
                     .iter()
