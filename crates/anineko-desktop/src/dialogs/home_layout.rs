@@ -1,18 +1,19 @@
 use crate::capsule::subtle_row;
 use crate::design::{
-    ARROW_DOWN_ICON, ARROW_UP_ICON, GRIP_ICON, muted_text, primary_button, secondary_button,
+    ARROW_DOWN_ICON, ARROW_UP_ICON, GRIP_ICON, muted_text, prose_text, secondary_button,
     styled_text,
 };
+use crate::layout::{TITLE_GAP, cluster, column, dialog_footer};
 use crate::views::send_action;
 use anineko_app::{AninekoApp, ShellAction};
 use anineko_core::HomeSectionKind;
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{self, IntoView, footer_bar, signal, switch};
+use nana_ui::runtime::view::{self, IntoView, signal, switch};
 use nana_ui::runtime::{
     Activate, AlignSpec, ControlSize, IconButton, IconGlyph, JustifySpec, LengthSpec, NodeStyle,
     ReorderItem, ReorderList, ReorderListEvent, SemanticColorRole, Stack, ToggleChanged,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 pub(crate) fn home_section_key(kind: HomeSectionKind) -> &'static str {
     match kind {
@@ -65,7 +66,7 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
         .children((label, desc));
 
         let mut up_btn = IconButton::new(ARROW_UP_ICON, "上移模块")
-            .kind(ButtonKind::Subtle)
+            .kind(ButtonKind::Ghost)
             .size(ControlSize::Small);
         up_btn.disabled = idx == 0;
         let up_view = view::widget(up_btn).on_cx::<Activate>(move |_, _, cx| {
@@ -73,7 +74,7 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
         });
 
         let mut down_btn = IconButton::new(ARROW_DOWN_ICON, "下移模块")
-            .kind(ButtonKind::Subtle)
+            .kind(ButtonKind::Ghost)
             .size(ControlSize::Small);
         down_btn.disabled = idx + 1 >= total;
         let down_view = view::widget(down_btn).on_cx::<Activate>(move |_, _, cx| {
@@ -87,11 +88,10 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
                 send_action(cx, ShellAction::ToggleHomeSection(kind));
             });
 
-        let controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-            l.flex_shrink = Some(0.0);
-        }))
-        .children((up_view, down_view, toggle));
+        let controls = view::widget(cluster(SpacingRole::Label)).children((
+            view::widget(cluster(SpacingRole::IconTools)).children((up_view, down_view)),
+            toggle,
+        ));
 
         let grip_icon = view::widget(IconGlyph::new(GRIP_ICON).size(14.0).style(NodeStyle {
             foreground: Some(SemanticColorRole::Muted),
@@ -100,7 +100,7 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
 
         rows.push(
             view::widget(
-                subtle_row(SpacingStep::Md, SpacingStep::Md, SpacingStep::Sm).with_layout(|l| {
+                subtle_row(SpacingStep::Md, SpacingStep::Xl, SpacingStep::Md).with_layout(|l| {
                     l.justify_content = JustifySpec::SpaceBetween;
                     l.align_items = AlignSpec::Center;
                 }),
@@ -113,7 +113,7 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
     let reorder_list = view::widget(
         ReorderList::new(reorder_items)
             .live_rows(true)
-            .spacing(nana_ui::theme::space::SM)
+            .spacing(nana_ui::theme::space::XS)
             .label("首页模块顺序"),
     )
     .on_cx::<ReorderListEvent>(|_, ev, cx| {
@@ -132,34 +132,25 @@ pub(crate) fn build_home_layout_dialog_body(app: &AninekoApp) -> view::AnyView {
     })
     .children(rows);
 
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .children((
-        view::widget(muted_text(
-            "拖拽或使用上下箭头调整首页各内容板块顺序，并用开关控制显示状态，变更立即保存。",
-        )),
-        reorder_list,
-    ))
-    .into_any()
+    view::widget(column(TITLE_GAP))
+        .children((
+            view::widget(prose_text(
+                "拖拽或使用上下箭头调整首页各内容板块顺序，并用开关控制显示状态，变更立即保存。",
+            )),
+            reorder_list,
+        ))
+        .into_any()
 }
 
 pub(crate) fn build_home_layout_dialog_footer() -> view::AnyView {
-    let reset_btn = view::widget(secondary_button("恢复默认", ControlSize::Small))
+    let reset_btn = view::widget(secondary_button("恢复默认", ControlSize::Medium))
         .on_cx::<Activate>(|_, _, cx| {
             send_action(cx, ShellAction::ResetHomeSections);
         });
-    let done_btn =
-        view::widget(primary_button("完成", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+    let done_btn = view::widget(secondary_button("完成", ControlSize::Medium)).on_cx::<Activate>(
+        |_, _, cx| {
             send_action(cx, ShellAction::CloseHomeLayoutDialog);
-        });
-    view::widget(footer_bar().with_layout(|l| {
-        l.justify_content = JustifySpec::SpaceBetween;
-        l.align_items = AlignSpec::Center;
-    }))
-    .children((reset_btn, done_btn))
-    .into_any()
+        },
+    );
+    dialog_footer(Some(reset_btn.into_any()), vec![done_btn.into_any()])
 }

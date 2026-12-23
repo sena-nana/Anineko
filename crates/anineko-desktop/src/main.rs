@@ -5,6 +5,7 @@ mod capsule;
 mod cover_loader;
 mod design;
 mod dialogs;
+mod layout;
 mod notify;
 mod shell;
 mod shortcuts;

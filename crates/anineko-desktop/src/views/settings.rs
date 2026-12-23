@@ -15,28 +15,28 @@ use nana_ui::runtime::view::{
     self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, FlexWrap, JustifySpec,
-    LengthSpec, PopoverPlacement, RadiusTier, ScrollAxes, ScrollView, SelectChanged, SelectOption,
-    SemanticColorRole, SidebarRow, SidebarRowIcon, SidebarRowState, Stack, TextChanged, TextInput,
-    ToggleChanged,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, LengthSpec, PopoverPlacement,
+    RadiusTier, SelectChanged, SelectOption, SemanticColorRole, SidebarRow, SidebarRowIcon,
+    SidebarRowState, Stack, TextChanged, TextInput, ToggleChanged,
 };
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::capsule::{
-    CapsuleTabItem, accent_icon_glyph, accent_pill_badge, capsule_tab_bar, emerald_pill_badge,
-    warning_pill_badge,
+    CapsuleTabItem, accent_pill_badge, capsule_tab_bar, emerald_pill_badge, warning_pill_badge,
 };
 use crate::design::{
     ADJUSTMENTS_ICON, DOTS_ICON, DOWNLOAD_ICON, FOLDER_OPEN_ICON, GPU_ICON, KEYBOARD_ICON,
-    LINK_ICON, MOON_ICON, PALETTE_ICON, PLAY_ICON, REFRESH_ICON, SERVER_ICON, SETTINGS_ICON,
-    SUN_ICON, TOOL_ICON, TRASH_ICON, USER_ICON, VSR_ICON, primary_button, quiet_badge,
-    secondary_button, styled_text,
+    LINK_ICON, MOON_ICON, PALETTE_ICON, PLAY_ICON, REFRESH_ICON, SERVER_ICON, SUN_ICON, TOOL_ICON,
+    TRASH_ICON, USER_ICON, VSR_ICON, page_header, primary_button, quiet_badge, secondary_button,
 };
+use crate::layout::{SECTION_GAP, buttons, cluster, column, page, page_scroll, wrap_row};
 use crate::views::settings_groups::{
-    backup_group, bandwidth_group, concurrency_group, danmaku_provider_group, danmaku_rules_group,
-    shortcut_groups, update_group,
+    CONTROL_WIDTH, backup_group, bandwidth_group, concurrency_group, danmaku_provider_group,
+    danmaku_rules_group, shortcut_groups, update_group,
 };
-use crate::views::{PickPurpose, UiMsg, page_bottom_padding, send_action, titlebar_clearance};
+use crate::views::{PickPurpose, UiMsg, send_action};
+
+const CATEGORY_WIDTH: f32 = 196.0;
 
 pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     // 1. Appearance & Windows Material Group
@@ -74,12 +74,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     };
     let mat_sig = signal(Some(mat_val));
     let material_select = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.max_width = Some(LengthSpec::Px(220.0));
+        l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
         l.flex_shrink = Some(0.0);
     }))
     .children((select()
         .label("Windows 窗口材质")
-        .fit_options(true)
         .options(vec![
             SelectOption::new("mica", "Windows Mica (推荐)"),
             SelectOption::new("acrylic", "Acrylic 半透明磨砂"),
@@ -114,13 +113,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         } else {
             "立即同步"
         };
-        let controls = view::widget(Stack::row(0.0).gap_step(SpacingRole::Buttons).with_layout(
-            |l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            },
-        ))
-        .children((
+        let controls = view::widget(cluster(SpacingRole::Buttons)).children((
             view::widget(secondary_button(sync_label, ControlSize::Small).icon(REFRESH_ICON))
                 .on_cx::<Activate>(|_, _, cx| {
                 send_action(cx, AccountAction::SyncBangumiCollections);
@@ -180,7 +173,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     .hint(Some(Arc::from(
                         "切换跟随系统、深色或浅色外观（快捷键 Ctrl+T 循环切换）",
                     )))
-                    .control(theme_pills),
+                    .stacked(true)
+.control(theme_pills),
             ),
             group_row_on_line(
                 settings_row("窗口背景材质")
@@ -274,6 +268,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                     .hint(Some(Arc::from(
                         "有下载或播放任务时可选择最小化到托盘继续后台运行，或直接退出",
                     )))
+                    .stacked(true)
                     .control(close_behavior_pills),
             ),
             group_row_on_line(
@@ -300,11 +295,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let dht_sig = signal(app.settings.download.enable_dht);
 
     let perm_dir = app.settings.download.permanent_library_dir.clone();
-    let perm_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children((
+    let perm_controls = view::widget(buttons()).children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
             let dir = perm_dir.clone();
@@ -316,11 +307,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     ));
 
     let cache_dir = app.settings.download.stream_cache_dir.clone();
-    let cache_controls = view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.flex_shrink = Some(0.0);
-    }))
-    .children((
+    let cache_controls = view::widget(buttons()).children((
         view::widget(secondary_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
             .on_cx::<Activate>({
             let dir = cache_dir.clone();
@@ -348,12 +335,11 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         );
     }
     let quota_select = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.max_width = Some(LengthSpec::Px(220.0));
+        l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
         l.flex_shrink = Some(0.0);
     }))
     .children((select()
         .label("临时流缓存配额")
-        .fit_options(true)
         .options(quota_options)
         .model(quota_sig)
         .on_cx::<SelectChanged>(|_, ev, cx| {
@@ -373,13 +359,13 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         vec![
             group_row_on_line(
                 settings_row("永久媒体库根目录")
-                    .hint(Some(Arc::from(perm_dir)))
+                    .hint((!perm_dir.is_empty()).then(|| Arc::from(perm_dir)))
                     .hint_is_path(true)
                     .control(perm_controls),
             ),
             group_row_on_line(
                 settings_row("边下边播临时缓存目录")
-                    .hint(Some(Arc::from(cache_dir)))
+                    .hint((!cache_dir.is_empty()).then(|| Arc::from(cache_dir)))
                     .hint_is_path(true)
                     .control(cache_controls),
             ),
@@ -620,7 +606,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let mut install_runtime_btn = if runtime_available && !install_busy {
         secondary_button("重新检测", ControlSize::Small)
     } else {
-        primary_button(
+        secondary_button(
             if install_busy {
                 "安装中…"
             } else {
@@ -631,12 +617,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     }
     .icon(REFRESH_ICON);
     install_runtime_btn.disabled = install_busy;
-    let runtime_controls = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .with_layout(|l| l.align_items = AlignSpec::Center),
-    )
-    .children((
+    let runtime_controls = view::widget(buttons()).children((
         view::widget(install_runtime_btn).on_cx::<Activate>(move |_, _, cx| {
             if runtime_available {
                 send_action(cx, PlaybackAction::ReloadPlayerRuntime);
@@ -675,6 +656,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .hint(Some(Arc::from(
                     "新开剧集时自动应用默认倍速（播放页支持 0.5x–2.0x 与快捷键即时切换）",
                 )))
+                .stacked(true)
                 .control(speed_pills),
         ),
         group_row_on_line(
@@ -721,6 +703,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         player_rows.push(group_row_on_line(
             settings_row("自动点格子进度阈值")
                 .hint(Some(Arc::from("推荐 85%：避开片尾曲与下集预告干扰")))
+                .stacked(true)
                 .control(threshold_pills),
         ));
     }
@@ -734,6 +717,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .hint(Some(Arc::from(
                 "支持 NVIDIA RTX D3D11 VSR、Anime4K GLSL 着色器与高质量缩放，不兼容时自动安全回退",
             )))
+            .stacked(true)
             .control(vsr_pills),
     ));
     if current_vsr == SuperResolutionPreference::Anime4k {
@@ -755,6 +739,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .hint(Some(Arc::from(
                     "仅在超分辨率选择「Anime4K GLSL」时注入 libmpv GLSL 着色器管线",
                 )))
+                .stacked(true)
                 .control(anime4k_preset_pills),
         ));
     }
@@ -776,6 +761,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .hint(Some(Arc::from(
                     "L1 柔和 · L2 均衡（推荐）· L3 清晰 · L4 极致，实时同步至 libmpv 管线",
                 )))
+                .stacked(true)
                 .control(vsr_level_pills),
         ));
     }
@@ -794,14 +780,16 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .hint(Some(Arc::from(
                     "当剧集缺少章节与 AniSkip 数据时按固定秒数提供「跳过片头」能力",
                 )))
-                .control(fixed_skip_pills),
+                .stacked(true)
+.control(fixed_skip_pills),
         ),
         group_row_on_line(
             settings_row("自动 HDR / 色调映射")
                 .hint(Some(Arc::from(
                     "自动检测显示 HDR 能力，支持直通或 BT.2446a 色调映射",
                 )))
-                .control(hdr_pills),
+                .stacked(true)
+.control(hdr_pills),
         ),
     ]);
 
@@ -884,6 +872,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 }
                 ProxyMode::Custom => "使用下方自定义 HTTP / SOCKS5 代理，本地回环流始终绕过",
             })))
+            .stacked(true)
             .control(proxy_mode_pills),
     )];
 
@@ -955,7 +944,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         let host_port_controls =
             view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
-                l.width = Some(LengthSpec::Px(260.0));
+                l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
             }))
             .children((host_input, port_input));
         let host_invalid = proxy.host.trim().is_empty();
@@ -1001,7 +990,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         let auth_controls =
             view::widget(Stack::row(0.0).gap_step(SpacingStep::Sm).with_layout(|l| {
                 l.align_items = AlignSpec::Center;
-                l.width = Some(LengthSpec::Px(260.0));
+                l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
             }))
             .children((user_input, pass_input));
         proxy_rows.push(group_row_on_line(
@@ -1054,33 +1043,15 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         .filter(|s| !s.kind.is_online_streaming())
         .count();
 
-    let source_toolbar = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingRole::Buttons)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-                l.row_gap = Some(LengthSpec::Px(8.0));
-            }),
-    )
-    .with(|row| {
-        if online_enabled == 0 {
-            row.add(
-                view::widget(
-                    primary_button("添加自建库 / 在线源", ControlSize::Small).icon(SERVER_ICON),
-                )
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(
-                        cx,
-                        SourceAction::OpenSourceDialog(SourceDialogTab::CustomServer),
-                    );
-                }),
-            );
-        }
+    let source_toolbar = view::widget(wrap_row(SpacingRole::Buttons)).with(|row| {
+        // Without an online source nothing can be streamed, so that is the step to push.
+        let add_server = if online_enabled == 0 {
+            primary_button("添加自建库 / 在线源", ControlSize::Small)
+        } else {
+            secondary_button("添加自建库 / 在线源", ControlSize::Small)
+        };
         row.add(
-            view::widget(secondary_button("添加自建库/API", ControlSize::Small).icon(SERVER_ICON))
-                .on_cx::<Activate>(|_, _, cx| {
+            view::widget(add_server.icon(SERVER_ICON)).on_cx::<Activate>(|_, _, cx| {
                 send_action(
                     cx,
                     SourceAction::OpenSourceDialog(SourceDialogTab::CustomServer),
@@ -1130,7 +1101,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     let pref_fansub_sig = signal(app.settings.preferred_fansub_groups.join(", "));
     let pref_sub_sig = signal(app.settings.preferred_subtitle_langs.join(", "));
     let pref_fansub_input = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(320.0));
+        l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
     }))
     .children((view::widget(
         TextInput::new("")
@@ -1145,7 +1116,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         );
     }),));
     let pref_sub_input = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.width = Some(LengthSpec::Px(320.0));
+        l.width = Some(LengthSpec::Px(CONTROL_WIDTH));
     }))
     .children((view::widget(
         TextInput::new("")
@@ -1202,13 +1173,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             accent_pill_badge("待同步", false)
         };
 
-        let controls = view::widget(Stack::row(0.0).gap_step(SpacingRole::Cluster).with_layout(
-            |l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            },
-        ))
-        .children((
+        let controls = view::widget(cluster(SpacingRole::Cluster)).children((
             status_badge,
             view::widget(secondary_button("刷新", ControlSize::Small)).on_cx::<Activate>(
                 move |_, _, cx| {
@@ -1302,13 +1267,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             )
         };
 
-        let controls = view::widget(Stack::row(0.0).gap_step(SpacingRole::Cluster).with_layout(
-            |l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            },
-        ))
-        .with(|row| {
+        let controls = view::widget(cluster(SpacingRole::Cluster)).with(|row| {
             if has_ads_tag {
                 row.add(warning_pill_badge("含广告"));
             }
@@ -1484,31 +1443,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         }
     };
 
-    let header = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-            }),
-    )
-    .children((
-        view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {
-            l.align_items = AlignSpec::Center;
-        }))
-        .children((
-            accent_icon_glyph(SETTINGS_ICON, 22.0),
-            view::widget(styled_text(
-                "应用设置",
-                TypeRole::Title,
-                TextWeight::Bold,
-                None,
-                Some(1),
-            )),
-        )),
-        emerald_pill_badge("所有变更自动保存"),
-    ));
+    let header = page_header("应用设置", None, emerald_pill_badge("所有变更自动保存"));
 
     let category_rail = view::widget(
         Stack::column(0.0)
@@ -1517,7 +1452,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .surface(SemanticColorRole::Surface)
             .radius(RadiusTier::Lg)
             .with_layout(|l| {
-                l.width = Some(LengthSpec::Px(196.0));
+                l.width = Some(LengthSpec::Px(CATEGORY_WIDTH));
                 l.flex_shrink = Some(0.0);
                 l.align_items = AlignSpec::Stretch;
             }),
@@ -1551,20 +1486,15 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         }
     });
 
-    let right_col = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingRole::GroupInPage)
-            .with_layout(|l| {
-                l.flex_grow = Some(1.0);
-                l.min_width = Some(LengthSpec::Px(0.0));
-                l.align_items = AlignSpec::Stretch;
-            }),
-    )
+    let right_col = view::widget(column(SpacingRole::GroupInPage).with_layout(|l| {
+        l.flex_grow = Some(1.0);
+        l.flex_basis = Some(LengthSpec::Px(0.0));
+    }))
     .children(active_groups);
 
     let two_col = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xl)
+            .gap_step(SECTION_GAP)
             .width(LengthSpec::Fill)
             .with_layout(|l| {
                 l.align_items = AlignSpec::Start;
@@ -1573,32 +1503,8 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
     )
     .children((category_rail, right_col));
 
-    let rail = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingRole::GroupInPage)
-            .padding_step(SpacingStep::Page, SpacingStep::Xl)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.max_width = Some(LengthSpec::Px(1060.0));
-                l.align_items = AlignSpec::Stretch;
-                page_bottom_padding(l);
-            }),
+    page(
+        vec![header],
+        page_scroll("应用设置", vec![two_col.into_any()]),
     )
-    .children((titlebar_clearance(), header, two_col));
-
-    let centered_rail = view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
-        l.align_items = AlignSpec::Center;
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
-    .children((rail,));
-
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("应用设置");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.height = Some(LengthSpec::Fill);
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.min_height = Some(LengthSpec::Px(0.0));
-    }
-    view::widget(scroll).children((centered_rail,)).into_any()
 }

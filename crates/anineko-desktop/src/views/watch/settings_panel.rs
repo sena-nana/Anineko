@@ -1,21 +1,18 @@
 //! Player settings: tracks, subtitles, aspect ratio and picture enhancement.
 
-use std::sync::Arc;
-
 use anineko_app::{AninekoApp, AppAction, PlaybackAction, TrackKind};
 use anineko_core::{Anime4kPreset, AspectRatioMode, SuperResolutionPreference};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
-use nana_ui::runtime::{
-    Activate, Button, ControlSize, FlexWrap, LengthSpec, ScrollAxes, ScrollView, Stack,
-};
-use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
+use nana_ui::runtime::{Activate, Button, ControlSize};
+use nana_ui::theme::SpacingRole;
 
 use crate::design::{
-    CHECK_ICON, CLOSE_ICON, FOLDER_OPEN_ICON, HDR_ICON, VSR_ICON, hairline_divider, muted_text,
-    secondary_button, styled_text,
+    CHECK_ICON, CLOSE_ICON, FOLDER_OPEN_ICON, HDR_ICON, VSR_ICON, muted_text, prose_text,
+    secondary_button,
 };
 
+use crate::layout::{capped_scroll, column, panel_group};
 use crate::views::{PickPurpose, UiMsg, send_action};
 
 use super::*;
@@ -192,103 +189,60 @@ pub(super) fn settings_panel(app: &AninekoApp) -> (&'static str, view::AnyView) 
         SuperResolutionPreference::Off | SuperResolutionPreference::QualityScaler => None,
     };
     let status_note = if let Some(reason) = &enh.fallback_reason {
-        muted_text(reason.clone())
+        prose_text(reason.clone())
     } else {
-        muted_text(format!(
+        prose_text(format!(
             "当前生效：{} · {} · GPU：{}",
             enh.vsr_effective_label, enh.hdr_effective_label, enh.gpu_name
         ))
     };
-    let content = view::widget(Stack::column(0.0).gap_step(SpacingStep::Sm)).with(|col| {
-        col.add(view::widget(styled_text(
-            "音轨 (快捷键 A)",
-            TypeRole::Meta,
-            TextWeight::Semibold,
-            None,
-            None,
-        )));
-        col.add(pill_rows(audio_btns));
-        col.add(view::widget(styled_text(
-            "字幕 (快捷键 S)",
-            TypeRole::Meta,
-            TextWeight::Semibold,
-            None,
-            None,
-        )));
-        col.add(pill_rows(sub_btns));
-        if app.playback.active_subtitle_track.is_some() {
-            let delay = app.playback.subtitle_delay_secs;
-            let scale = app.playback.subtitle_scale;
-            col.add(stepper_row(
-                "字幕延迟",
-                format!("{delay:+.1} 秒"),
-                delay.abs() < 0.05,
-                [
-                    AppAction::Playback(PlaybackAction::SetSubtitleDelay(delay - 0.5)),
-                    AppAction::Playback(PlaybackAction::SetSubtitleDelay(0.0)),
-                    AppAction::Playback(PlaybackAction::SetSubtitleDelay(delay + 0.5)),
-                ],
-            ));
-            col.add(stepper_row(
-                "字幕大小",
-                format!("{:.0}%", scale * 100.0),
-                (scale - 1.0).abs() < 0.01,
-                [
-                    AppAction::Playback(PlaybackAction::SetSubtitleScale(scale - 0.1)),
-                    AppAction::Playback(PlaybackAction::SetSubtitleScale(1.0)),
-                    AppAction::Playback(PlaybackAction::SetSubtitleScale(scale + 0.1)),
-                ],
-            ));
-        }
-        col.add(hairline_divider());
-        col.add(view::widget(styled_text(
-            "画面比例",
-            TypeRole::Meta,
-            TextWeight::Semibold,
-            None,
-            None,
-        )));
-        col.add(pill_rows(
-            AspectRatioMode::all()
-                .into_iter()
-                .map(|mode| {
-                    choice_pill(
-                        mode.short_label_zh(),
-                        app.playback.aspect_ratio == mode,
-                        AppAction::Playback(PlaybackAction::SetAspectRatio(mode)),
-                    )
-                })
-                .collect(),
+    let mut subtitle_rows = vec![pill_rows(sub_btns)];
+    if app.playback.active_subtitle_track.is_some() {
+        let delay = app.playback.subtitle_delay_secs;
+        let scale = app.playback.subtitle_scale;
+        subtitle_rows.push(stepper_row(
+            "字幕延迟",
+            format!("{delay:+.1} 秒"),
+            delay.abs() < 0.05,
+            [
+                AppAction::Playback(PlaybackAction::SetSubtitleDelay(delay - 0.5)),
+                AppAction::Playback(PlaybackAction::SetSubtitleDelay(0.0)),
+                AppAction::Playback(PlaybackAction::SetSubtitleDelay(delay + 0.5)),
+            ],
         ));
-        col.add(hairline_divider());
-        col.add(view::widget(styled_text(
-            "画质增强",
-            TypeRole::Meta,
-            TextWeight::Semibold,
-            None,
-            None,
-        )));
-        col.add(
-            view::widget(
-                Stack::row(0.0)
-                    .gap_step(SpacingRole::Buttons)
-                    .with_layout(|l| l.flex_wrap = FlexWrap::Wrap),
-            )
-            .children((vsr_btn, hdr_btn)),
-        );
-        if let Some(pills) = detail_pills {
-            col.add(pills);
-        }
-        col.add(view::widget(status_note));
-    });
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("播放设置");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.max_height = Some(LengthSpec::Px(400.0));
+        subtitle_rows.push(stepper_row(
+            "字幕大小",
+            format!("{:.0}%", scale * 100.0),
+            (scale - 1.0).abs() < 0.01,
+            [
+                AppAction::Playback(PlaybackAction::SetSubtitleScale(scale - 0.1)),
+                AppAction::Playback(PlaybackAction::SetSubtitleScale(1.0)),
+                AppAction::Playback(PlaybackAction::SetSubtitleScale(scale + 0.1)),
+            ],
+        ));
     }
+    let aspect_pills = AspectRatioMode::all()
+        .into_iter()
+        .map(|mode| {
+            choice_pill(
+                mode.short_label_zh(),
+                app.playback.aspect_ratio == mode,
+                AppAction::Playback(PlaybackAction::SetAspectRatio(mode)),
+            )
+        })
+        .collect();
+    let mut picture_rows = vec![pill_rows(vec![vsr_btn.into_any(), hdr_btn.into_any()])];
+    picture_rows.extend(detail_pills);
+    picture_rows.push(view::widget(status_note).into_any());
+
+    let content = view::widget(column(SpacingRole::GroupInPane)).children((
+        panel_group("音轨 (快捷键 A)", vec![pill_rows(audio_btns)]),
+        panel_group("字幕 (快捷键 S)", subtitle_rows),
+        panel_group("画面比例", vec![pill_rows(aspect_pills)]),
+        panel_group("画质增强", picture_rows),
+    ));
     (
         "播放设置",
-        view::widget(scroll).children((content,)).into_any(),
+        capped_scroll("播放设置", PANEL_BODY_MAX_HEIGHT, content),
     )
 }

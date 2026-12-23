@@ -5,9 +5,9 @@
     "crates/anineko-desktop/src"
   ],
   "totals": {
-    "color_literal": 78,
-    "design_number": 36,
+    "color_literal": 76,
+    "design_number": 43,
     "motion": 14,
-    "pixel_length": 154
+    "pixel_length": 52
   }
 }

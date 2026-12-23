@@ -8,17 +8,18 @@ use anineko_core::{SourceProtocol, StorageIntent};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, callout, empty_state, signal};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, ControlSize, FlexWrap, JustifySpec, LengthSpec, SemanticColorRole,
-    Stack, StatusTone, TextChanged, TextInput, TextSubmitted,
+    Activate, AlignSpec, Button, ControlSize, LengthSpec, SemanticColorRole, Stack, StatusTone,
+    TextChanged, TextSubmitted,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
-use crate::capsule::{accent_pill_badge, emerald_pill_badge, filter_pill, subtle_row};
+use crate::capsule::{accent_pill_badge, emerald_pill_badge, filter_pill, plain_row};
 use crate::design::{
     ALERT_TRIANGLE_ICON, FILTER_ICON, INFO_CIRCLE_ICON, LINK_ICON, REFRESH_ICON, SERVER_ICON,
     muted_text, primary_button, quiet_badge, secondary_button, styled_text,
 };
 
+use crate::layout::{LIST_GAP, TITLE_GAP, buttons, column, labelled_row, split_row};
 use crate::views::send_action;
 
 use super::*;
@@ -65,26 +66,10 @@ pub(crate) fn build_sources_tab(
                 );
             });
 
-    let header_actions = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
-            .with_layout(|l| l.align_items = AlignSpec::Center),
-    )
-    .children((add_online_btn, refresh_btn));
-
-    let header_row = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-            }),
-    )
-    .children((
+    let header_row = split_row(
         view::widget(muted_text("多源流媒体实时检索与评分排序")),
-        header_actions,
-    ));
+        view::widget(buttons()).children((add_online_btn, refresh_btn)),
+    );
 
     let active_filter_count = usize::from(app.watch_source_protocol_filter.is_some())
         + usize::from(app.watch_source_resolution_filter.is_some())
@@ -93,25 +78,17 @@ pub(crate) fn build_sources_tab(
     let has_active_filter = active_filter_count > 0;
 
     let query_sig = signal(app.watch_source_search_query.clone());
-    let search_input = view::widget(Stack::row(0.0).with_layout(|l| {
-        l.flex_grow = Some(1.0);
-        l.min_width = Some(LengthSpec::Px(0.0));
-    }))
-    .children((view::widget(
-        TextInput::new("")
-            .placeholder("自定义关键词 / 别名重搜…")
-            .size(ControlSize::Small),
-    )
-    .model(query_sig)
-    .on_cx::<TextChanged>(|_, ev, cx| {
-        send_action(
-            cx,
-            SourceAction::SetWatchSourceSearchQuery(ev.value.as_str().to_owned()),
-        );
-    })
-    .on_cx::<TextSubmitted>(|_, _, cx| {
-        send_action(cx, SourceAction::TriggerWatchSourceCustomSearch);
-    }),));
+    let search_input = view::widget(row_input("自定义关键词 / 别名重搜…"))
+        .model(query_sig)
+        .on_cx::<TextChanged>(|_, ev, cx| {
+            send_action(
+                cx,
+                SourceAction::SetWatchSourceSearchQuery(ev.value.as_str().to_owned()),
+            );
+        })
+        .on_cx::<TextSubmitted>(|_, _, cx| {
+            send_action(cx, SourceAction::TriggerWatchSourceCustomSearch);
+        });
     let search_btn =
         view::widget(secondary_button("搜索", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
             send_action(cx, SourceAction::TriggerWatchSourceCustomSearch)
@@ -136,12 +113,9 @@ pub(crate) fn build_sources_tab(
         .on_cx::<Activate>(|_, _, cx| send_action(cx, SourceAction::SaveWatchSourceAlias));
     let search_row = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Xs)
+            .gap_step(SpacingRole::Buttons)
             .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_wrap = FlexWrap::Wrap;
-            }),
+            .with_layout(|l| l.align_items = AlignSpec::Center),
     )
     .with(|row| {
         row.add(search_input);
@@ -212,7 +186,7 @@ pub(crate) fn build_sources_tab(
 
     let res_pills = vec![
         make_chip(
-            "全清晰度".into(),
+            "全部".into(),
             app.watch_source_resolution_filter.is_none(),
             AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(None)),
         ),
@@ -234,7 +208,7 @@ pub(crate) fn build_sources_tab(
 
     let sub_pills = vec![
         make_chip(
-            "全字幕".into(),
+            "全部".into(),
             app.watch_source_subtitle_filter.is_none(),
             AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(None)),
         ),
@@ -283,35 +257,34 @@ pub(crate) fn build_sources_tab(
         fansub_pills.push(make_chip(fg, active, action));
     }
 
-    let mut primary_filters = proto_pills;
-    primary_filters.extend(res_pills);
+    let filter_row = |label, chips| labelled_row(label, PANEL_LABEL_WIDTH, chips);
+    let mut filters = vec![
+        filter_row("协议", proto_pills),
+        filter_row("清晰度", res_pills),
+        filter_row("字幕", sub_pills),
+    ];
+    if !fansub_pills.is_empty() {
+        filters.push(filter_row("字幕组", fansub_pills));
+    }
 
-    let mut secondary_filters = sub_pills;
-    secondary_filters.extend(fansub_pills);
-
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Stretch;
-                l.padding_bottom = Some(LengthSpec::Px(8.0));
-            }),
-    )
+    view::widget(column(TITLE_GAP))
     .with(|col| {
-        col.add(header_row);
-        col.add(search_row);
+        col.add(view::widget(column(SpacingRole::Label)).children((header_row, search_row)));
         if app.watch_sources_filters_open {
-            col.add(pill_rows(primary_filters));
-            col.add(pill_rows(secondary_filters));
             if has_active_filter {
-                col.add(
-                    view::widget(secondary_button("重置过滤", ControlSize::Small))
+                filters.push(
+                    view::widget(buttons())
+                        .children((view::widget(secondary_button(
+                            "重置过滤",
+                            ControlSize::Small,
+                        ))
                         .on_cx::<Activate>(|_, _, cx| {
                             send_action(cx, SourceAction::ClearWatchSourceFilters);
-                        }),
+                        }),))
+                        .into_any(),
                 );
             }
+            col.add(view::widget(column(SpacingRole::Attach)).children(filters));
         }
         if enabled_online_count == 0 && !app.has_pending_sources_queries() {
             col.add(
@@ -394,6 +367,7 @@ pub(crate) fn build_sources_tab(
             );
             return;
         }
+        let mut rows = Vec::new();
         for src in sources {
             let sid = src.id.clone();
             let src_uri = src.uri.clone();
@@ -417,11 +391,7 @@ pub(crate) fn build_sources_tab(
                 )
             });
 
-            let row = view::widget(subtle_row(
-                SpacingStep::Sm,
-                SpacingStep::Md,
-                SpacingStep::Sm,
-            ))
+            let row = view::widget(plain_row(SpacingStep::Xl))
             .children((
                 view::widget(
                     Stack::column(0.0)
@@ -479,6 +449,7 @@ pub(crate) fn build_sources_tab(
                         src.video_codec.as_deref().unwrap_or("HEVC")
                     ))),
                 )),
+                view::widget(buttons()).children((
                 {
                     let is_active = pb.source_label == src.title || pb.source_label == sid;
                     view::widget(
@@ -516,9 +487,11 @@ pub(crate) fn build_sources_tab(
                         );
                     },
                 ),
+                )),
             ));
-            col.add(row);
+            rows.push(row.into_any());
         }
+        col.add(view::widget(column(LIST_GAP)).children(rows));
     })
     .into_any()
 }

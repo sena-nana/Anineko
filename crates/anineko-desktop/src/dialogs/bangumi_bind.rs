@@ -2,19 +2,22 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anineko_app::{AninekoApp, LibraryAction, is_synthetic_local_subject_id};
-use nana_ui::runtime::view::{self, IntoView, empty_state, footer_bar, signal};
+use nana_ui::runtime::view::{self, IntoView, empty_state, signal};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, TextInput, TextSubmitted, WhiteSpaceSpec,
+    Activate, AlignSpec, ControlSize, LengthSpec, SemanticColorRole, Stack, TextInput,
+    TextSubmitted, WhiteSpaceSpec,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
 
-use crate::capsule::subtle_row;
+use crate::capsule::plain_row;
 use crate::design::{
     CHECK_ICON, LINK_ICON, SEARCH_ICON, TRASH_ICON, muted_text, primary_button, quiet_badge,
     secondary_button, styled_text,
 };
+use crate::layout::{LIST_GAP, TITLE_GAP, capped_scroll, cluster, column, dialog_footer};
 use crate::views::send_action;
+
+const RESULTS_MAX_HEIGHT: f32 = 340.0;
 
 pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView {
     let Some(group_key) = app.bangumi_bind_dialog_group.clone() else {
@@ -31,7 +34,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
 
     let search_bar = view::widget(
         Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
+            .gap_step(SpacingStep::Md)
             .width(LengthSpec::Fill)
             .with_layout(|l| l.align_items = AlignSpec::Center),
     )
@@ -41,7 +44,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
             .on_cx::<TextSubmitted>(|_, ev, cx| {
                 send_action(cx, LibraryAction::SetBangumiBindQuery(ev.value.to_string()));
             }),
-        view::widget(primary_button("检索", ControlSize::Small).icon(SEARCH_ICON))
+        view::widget(primary_button("检索", ControlSize::Medium).icon(SEARCH_ICON))
             .on_cx::<Activate>(move |_, _, cx| {
                 send_action(cx, LibraryAction::SetBangumiBindQuery(query_sig.get()));
             }),
@@ -74,13 +77,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
         }
     }
 
-    let rows = view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Xs)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .with(|col| {
+    let rows = view::widget(column(LIST_GAP)).with(|col| {
         if candidates.is_empty() {
             col.add(
                 empty_state("暂无匹配的 Bangumi 条目，可修改关键词搜索")
@@ -121,11 +118,7 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
 
             let mut bind_btn = secondary_button("关联", ControlSize::Small).icon(CHECK_ICON);
             Arc::make_mut(&mut bind_btn.style.layout).white_space = WhiteSpaceSpec::Nowrap;
-            let right = view::widget(Stack::row(0.0).gap_step(SpacingStep::Xs).with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.flex_shrink = Some(0.0);
-            }))
-            .children((
+            let right = view::widget(cluster(SpacingStep::Md)).children((
                 quiet_badge(
                     format!("#{sid}"),
                     SemanticColorRole::Surface,
@@ -142,41 +135,22 @@ pub(crate) fn build_bangumi_bind_dialog_body(app: &AninekoApp) -> view::AnyView 
                 }),
             ));
 
-            col.add(
-                view::widget(subtle_row(
-                    SpacingStep::Md,
-                    SpacingStep::Sm,
-                    SpacingStep::Xs,
-                ))
-                .children((left, right)),
-            );
+            col.add(view::widget(plain_row(SpacingStep::Xl)).children((left, right)));
         }
     });
-
-    let mut scroll = ScrollView::new(ScrollAxes::Vertical).label("Bangumi 条目检索");
-    {
-        let l = Arc::make_mut(&mut scroll.style.layout);
-        l.width = Some(LengthSpec::Fill);
-        l.max_height = Some(LengthSpec::Px(340.0));
-    }
 
     let hint = app
         .find_local_library_group(&group_key)
         .map(|g| format!("正在为「{}」匹配 Bangumi 番剧元数据与封面", g.title))
         .unwrap_or_else(|| "手动指定对应 Bangumi 条目".to_owned());
 
-    view::widget(
-        Stack::column(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| l.align_items = AlignSpec::Stretch),
-    )
-    .children((
-        view::widget(muted_text(hint)),
-        search_bar,
-        view::widget(scroll).children((rows,)),
-    ))
-    .into_any()
+    view::widget(column(TITLE_GAP))
+        .children((
+            view::widget(muted_text(hint)),
+            search_bar,
+            capped_scroll("Bangumi 条目检索", RESULTS_MAX_HEIGHT, rows),
+        ))
+        .into_any()
 }
 
 pub(crate) fn build_bangumi_bind_dialog_footer(app: &AninekoApp) -> view::AnyView {
@@ -185,29 +159,17 @@ pub(crate) fn build_bangumi_bind_dialog_footer(app: &AninekoApp) -> view::AnyVie
             .and_then(|g| g.subject_id)
             .is_some()
     });
-    let has_unbind = unbind_group.is_some();
-    let cancel_btn =
-        view::widget(secondary_button("取消", ControlSize::Small)).on_cx::<Activate>(|_, _, cx| {
+    let unbind = unbind_group.map(|group_key| {
+        view::widget(secondary_button("解除手动关联", ControlSize::Medium).icon(TRASH_ICON))
+            .on_cx::<Activate>(move |_, _, cx| {
+                send_action(cx, LibraryAction::UnbindLocalGroup(group_key.clone()));
+            })
+            .into_any()
+    });
+    let cancel = view::widget(secondary_button("取消", ControlSize::Medium))
+        .on_cx::<Activate>(|_, _, cx| {
             send_action(cx, LibraryAction::CloseBangumiBindDialog);
-        });
-    view::widget(footer_bar().with_layout(move |l| {
-        l.justify_content = if has_unbind {
-            JustifySpec::SpaceBetween
-        } else {
-            JustifySpec::End
-        };
-        l.align_items = AlignSpec::Center;
-    }))
-    .with(|bar| {
-        if let Some(group_key) = unbind_group {
-            bar.add(
-                view::widget(secondary_button("解除手动关联", ControlSize::Small).icon(TRASH_ICON))
-                    .on_cx::<Activate>(move |_, _, cx| {
-                        send_action(cx, LibraryAction::UnbindLocalGroup(group_key.clone()));
-                    }),
-            );
-        }
-        bar.add(cancel_btn);
-    })
-    .into_any()
+        })
+        .into_any();
+    dialog_footer(unbind, vec![cancel])
 }
