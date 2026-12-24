@@ -18,7 +18,7 @@ function Assert($condition, $message) {
     Write-Host "ok: $message"
 }
 
-function New-Setup($version, $flags = @()) {
+function New-Setup($version, [string[]]$flags = @()) {
     # Writes its version next to itself, then runs for as many seconds as it is told.
     @"
 fn main() {
