@@ -95,16 +95,11 @@ pub(crate) fn build_watch_overlay_card(app: &AninekoApp) -> Option<view::AnyView
             ),
         ),
         WatchOverlayPanel::Sources => (
-            "切换数据源",
+            "片源",
             capped_scroll(
-                "悬浮数据源列表",
+                "片源",
                 PANEL_BODY_MAX_HEIGHT,
-                build_sources_tab(
-                    app,
-                    app.active_watch_subject().id,
-                    app.playback.episode_id,
-                    app.playback.episode_number,
-                ),
+                build_current_source_panel(app),
             ),
         ),
         WatchOverlayPanel::Speed => {

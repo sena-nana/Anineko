@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
     AirDay, BangumiAccountConfig, BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus,
-    ScheduleDay, ScheduleEntry, SubjectImages, season_from_titles,
+    RelatedSubject, ScheduleDay, ScheduleEntry, SubjectImages, season_from_titles,
+    special_episode_number,
 };
 use serde::{Deserialize, Serialize};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -752,13 +753,40 @@ impl BangumiClient {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<EpisodeInfo>, TrackerError> {
+        self.fetch_episodes_of_type(subject_id, 0, limit, offset)
+    }
+
+    /// Specials (`type=1`), numbered apart from regular episodes.
+    pub fn fetch_specials(&self, subject_id: u64) -> Result<Vec<EpisodeInfo>, TrackerError> {
+        let mut specials = self.fetch_episodes_of_type(subject_id, 1, 100, 0)?;
+        number_specials(&mut specials);
+        Ok(specials)
+    }
+
+    fn fetch_episodes_of_type(
+        &self,
+        subject_id: u64,
+        episode_type: u8,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<EpisodeInfo>, TrackerError> {
         let url = format!(
-            "{}/v0/episodes?subject_id={subject_id}&type=0&limit={}&offset={offset}",
+            "{}/v0/episodes?subject_id={subject_id}&type={episode_type}&limit={}&offset={offset}",
             self.api_base,
             limit.clamp(1, 200)
         );
         let body = self.get_text(&url, Some(subject_id))?;
         parse_episodes_json(&body)
+    }
+
+    /// `GET /v0/subjects/{id}/subjects` — other anime tied to this one, story order first.
+    pub fn fetch_related_subjects(
+        &self,
+        subject_id: u64,
+    ) -> Result<Vec<RelatedSubject>, TrackerError> {
+        let url = format!("{}/v0/subjects/{subject_id}/subjects", self.api_base);
+        let body = self.get_text(&url, Some(subject_id))?;
+        parse_related_subjects_json(&body)
     }
 
     /// Fetches a subject's detail along with its episode list (and user episode progress if authenticated).
@@ -768,11 +796,15 @@ impl BangumiClient {
     ) -> Result<BangumiSubject, TrackerError> {
         let mut subject = self.fetch_subject(subject_id)?;
         let mut episodes = self.fetch_episodes(subject_id, 100, 0)?;
+        // Extras never keep the main episodes from showing.
+        subject.specials = self.fetch_specials(subject_id).unwrap_or_default();
+        subject.related = self.fetch_related_subjects(subject_id).unwrap_or_default();
 
         if self.has_token()
             && let Ok(user_eps) = self.fetch_user_episode_collections(subject_id)
         {
             apply_user_episode_collections(&mut episodes, &user_eps);
+            apply_user_episode_collections(&mut subject.specials, &user_eps);
         }
 
         recalculate_subject_episode_counts(&mut subject, &episodes);
@@ -1245,7 +1277,7 @@ pub fn calendar_to_schedule_days(calendar: &[(AirDay, Vec<BangumiSubject>)]) -> 
                     title: sub.name.clone(),
                     title_cn: sub.name_cn.clone(),
                     poster_url: sub.images.poster_url.clone(),
-                    air_time: sub.air_time.clone().unwrap_or_else(|| "23:00".to_owned()),
+                    air_time: sub.air_time.clone().unwrap_or_default(),
                     latest_episode: sub.aired_episodes.max(1),
                     score: sub.score,
                     has_source: false,
@@ -1254,6 +1286,72 @@ pub fn calendar_to_schedule_days(calendar: &[(AirDay, Vec<BangumiSubject>)]) -> 
                 .collect(),
         })
         .collect()
+}
+
+/// Moves specials to their own number range. A special without a usable number gets its position.
+fn number_specials(specials: &mut [EpisodeInfo]) {
+    let distinct = |eps: &[EpisodeInfo]| {
+        eps.iter()
+            .enumerate()
+            .all(|(i, ep)| ep.number > 0.0 && eps[..i].iter().all(|prev| prev.number != ep.number))
+    };
+    let keep = distinct(specials);
+    for (i, ep) in specials.iter_mut().enumerate() {
+        let n = if keep { ep.number } else { (i + 1) as f32 };
+        ep.number = special_episode_number(n);
+    }
+}
+
+/// Relations worth showing, in display order. Character cameos and crossovers are noise.
+const SHOWN_RELATIONS: [&str; 9] = [
+    "前传",
+    "续集",
+    "主线故事",
+    "番外篇",
+    "衍生",
+    "总集篇",
+    "全集",
+    "不同演绎",
+    "相同世界观",
+];
+
+/// Parses `GET /v0/subjects/{id}/subjects`, keeping related anime only.
+pub fn parse_related_subjects_json(json: &str) -> Result<Vec<RelatedSubject>, TrackerError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        id: u64,
+        #[serde(rename = "type", default)]
+        subject_type: u8,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        name_cn: String,
+        #[serde(default)]
+        relation: String,
+        #[serde(default)]
+        images: Option<RawImages>,
+    }
+    let raw: Vec<Raw> =
+        serde_json::from_str(json).map_err(|err| TrackerError::InvalidResponse(err.to_string()))?;
+    let mut related: Vec<(usize, RelatedSubject)> = raw
+        .into_iter()
+        .filter(|item| item.subject_type == BANGUMI_SUBJECT_TYPE_ANIME)
+        .filter_map(|item| {
+            let order = SHOWN_RELATIONS.iter().position(|r| *r == item.relation)?;
+            Some((
+                order,
+                RelatedSubject {
+                    id: item.id,
+                    name: item.name,
+                    name_cn: item.name_cn,
+                    relation: item.relation,
+                    images: item.images.unwrap_or_default().into_domain(None),
+                },
+            ))
+        })
+        .collect();
+    related.sort_by_key(|(order, _)| *order);
+    Ok(related.into_iter().map(|(_, item)| item).collect())
 }
 
 /// Merges authenticated episode collection progress into a subject's episode list.
@@ -1673,6 +1771,8 @@ impl RawSubject {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: Vec::new(),
         }
     }
@@ -1781,6 +1881,8 @@ impl RawUserCollection {
                 user_rate: None,
                 user_comment: None,
                 user_tags: Vec::new(),
+                specials: Vec::new(),
+                related: Vec::new(),
                 episodes: Vec::new(),
             },
         };

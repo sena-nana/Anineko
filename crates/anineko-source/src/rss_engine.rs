@@ -460,6 +460,7 @@ mod tests {
                 season: Some(2),
                 offset: 28,
                 episode_count: 10,
+                ..SeasonContext::default()
             },
             ..Default::default()
         };

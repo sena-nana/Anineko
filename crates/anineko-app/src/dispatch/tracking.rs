@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anineko_core::EpisodeStatus;
+use anineko_core::{CollectionStatus, EpisodeStatus};
 
 use crate::actions::{PlaybackAction, TrackingAction};
 use crate::formatters::*;
@@ -73,6 +73,7 @@ impl AninekoApp {
             }
             TrackingAction::SetSubjectCollection { subject_id, status } => {
                 let is_cloud = self.settings.bangumi.connected;
+                let before = self.subject(subject_id).and_then(|s| s.collection);
                 let subject_clone = if let Some(subject) = self.subject_mut(subject_id) {
                     subject.collection = Some(status);
                     Some(subject.clone())
@@ -107,6 +108,10 @@ impl AninekoApp {
                         detail,
                         ToastSeverity::Success,
                     );
+                    self.sync_follow_rule(subject_id, before, Some(status));
+                    if status == CollectionStatus::Watching {
+                        self.follow(FollowTarget::Subject(subject_id));
+                    }
                 }
             }
             TrackingAction::SetEpisodeStatus {
@@ -161,15 +166,10 @@ impl AninekoApp {
                 }
             }
             TrackingAction::QuickCheckInNext(subject_id) => {
-                let next_ep = self.subject(subject_id).and_then(|s| {
-                    s.episodes
-                        .iter()
-                        .find(|ep| {
-                            ep.status != EpisodeStatus::Watched
-                                && ep.status != EpisodeStatus::Unaired
-                        })
-                        .map(|ep| ep.id)
-                });
+                let next_ep = self
+                    .subject(subject_id)
+                    .and_then(|s| s.next_episode())
+                    .map(|ep| ep.id);
                 if let Some(episode_id) = next_ep {
                     self.dispatch(TrackingAction::SetEpisodeStatus {
                         subject_id,
@@ -180,6 +180,18 @@ impl AninekoApp {
                     self.push_toast("已放送集数全部看过", None, ToastSeverity::Info);
                 }
             }
+            TrackingAction::FollowAllAiring => self.follow(FollowTarget::AllAiring),
+            TrackingAction::SetFollowMode(mode) => {
+                self.settings.follow_mode = Some(mode);
+                self.persist_settings_quiet();
+                if let Some(target) = self.tracking.follow_prompt.take() {
+                    self.follow(target);
+                }
+            }
+            TrackingAction::SetSubjectFollowMode { subject_id, mode } => {
+                self.set_subject_follow_mode(subject_id, mode);
+            }
+            TrackingAction::CloseFollowPrompt => self.tracking.follow_prompt = None,
             TrackingAction::ResumeWatchHistory(entry_id) => {
                 if let Some(entry) = self
                     .watch_history

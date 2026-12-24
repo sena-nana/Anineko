@@ -439,6 +439,9 @@ impl AninekoApp {
                 self.watch.source_subtitle_filter = None;
                 self.watch.source_fansub_filter = None;
             }
+            SourceAction::ToggleWatchSourceAdvanced => {
+                self.watch.source_advanced_open = !self.watch.source_advanced_open;
+            }
             SourceAction::ToggleWatchSourceFilters => {
                 self.watch.source_filters_open = !self.watch.source_filters_open;
             }

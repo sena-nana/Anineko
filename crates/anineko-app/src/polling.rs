@@ -12,7 +12,7 @@ use crate::state::AninekoApp;
 use crate::types::*;
 use anineko_core::{
     BangumiAccountConfig, BangumiSubject, CollectionStatus, DownloadState, EpisodeStatus,
-    LocalLibraryFilter, today_unix_day,
+    LocalLibraryFilter, now_unix_minute,
 };
 use anineko_download::DownloadManagerSnapshot;
 use anineko_media::{MediaPlaybackHeaders, PlaybackState};
@@ -118,9 +118,15 @@ impl AninekoApp {
     pub fn tick_live_services_detailed(&mut self) -> TickChanges {
         let mut changes = TickChanges::default();
 
-        // Past midnight, episodes airing today become watchable.
-        if self.services.is_live_runtime() && self.aired_day != today_unix_day() {
+        if self.services.is_live_runtime()
+            && self.aired_minute != now_unix_minute()
+            && self.refresh_aired_episodes()
+        {
             self.bump_catalog_revision();
+            changes.bangumi_changed = true;
+        }
+        if let Some(slots) = self.services.poll_air_times() {
+            self.apply_air_times(slots);
             changes.bangumi_changed = true;
         }
 
@@ -231,7 +237,7 @@ impl AninekoApp {
                             || self.playback.download_id.as_ref() == Some(&download_id))
                     {
                         let _ = self.try_fallback_next_source(
-                            "本地边下边播流启动失败，请尝试切换其他数据源".into(),
+                            "本地边下边播流启动失败，请换一个片源".into(),
                         );
                         changes.playback_structural = true;
                     }
@@ -559,6 +565,14 @@ impl AninekoApp {
                 if matches_target && (is_live || !resp.items.is_empty()) {
                     let mut items = resp.items;
                     self.apply_source_memory_bonus(resp.subject_id, &mut items);
+                    // An empty answer from unreachable sources says nothing about the episode.
+                    if !items.is_empty() || resp.failures.is_empty() {
+                        self.remember_release(
+                            resp.subject_id,
+                            resp.episode_number,
+                            !items.is_empty(),
+                        );
+                    }
                     self.sources.subject_id = Some(resp.subject_id);
                     self.sources.episode = Some(resp.episode_number);
                     self.sources.last_failures = resp.failures;
@@ -678,6 +692,12 @@ impl AninekoApp {
                     ToastSeverity::Success,
                 );
             }
+        }
+
+        let states = self.episode_state_fingerprint();
+        if self.episode_states != states {
+            self.episode_states = states;
+            changes.episode_states_changed = true;
         }
 
         changes
@@ -1048,6 +1068,12 @@ impl AninekoApp {
         collections: Vec<BangumiSubject>,
         synced_at_unix: u64,
     ) {
+        let before: Vec<(SubjectId, Option<CollectionStatus>)> = self
+            .catalog
+            .subjects
+            .iter()
+            .map(|s| (s.id, s.collection))
+            .collect();
         self.clear_all_collection_flags();
         for mut incoming in collections {
             if incoming.display_title().trim().is_empty() {
@@ -1140,6 +1166,11 @@ impl AninekoApp {
             }
         }
         self.bump_catalog_revision();
+        // A status changed on the website pauses or resumes the rule just like one changed here.
+        for (id, status) in before {
+            let after = self.subject(id).and_then(|s| s.collection);
+            self.sync_follow_rule(id, status, after);
+        }
         self.settings.bangumi_last_sync_unix = Some(synced_at_unix);
         let _ = save_settings(&self.paths, &self.settings);
     }
@@ -1150,6 +1181,7 @@ impl AninekoApp {
         }
         let sid = incoming.id;
         if let Some(existing) = self.subject_mut(sid) {
+            incoming.keep_extras_of(existing);
             if incoming.collection.is_none() {
                 incoming.collection = existing.collection;
             }
@@ -1205,9 +1237,7 @@ impl AninekoApp {
         if self.playback.subject_id == sid
             && let Some(sub) = self.subject(sid).cloned()
             && let Some(ep) = sub
-                .episodes
-                .iter()
-                .find(|e| (e.number - self.playback.episode_number).abs() < 0.05)
+                .episode_by_number(self.playback.episode_number)
                 .or_else(|| sub.episodes.first())
         {
             let old_ep_id = self.playback.episode_id;
@@ -1477,9 +1507,10 @@ impl AninekoApp {
         episode_id: u64,
         status: EpisodeStatus,
     ) -> Option<(String, f32)> {
+        let before = self.subject(subject_id)?.collection;
         let (title, ep_num) = {
             let subject = self.subject_mut(subject_id)?;
-            let ep = subject.episodes.iter_mut().find(|e| e.id == episode_id)?;
+            let ep = subject.episode_mut(episode_id)?;
             ep.status = status;
             let ep_num = ep.number;
             subject.watched_episodes = subject
@@ -1497,6 +1528,8 @@ impl AninekoApp {
             (subject.display_title().to_owned(), ep_num)
         };
         self.bump_catalog_revision();
+        let after = self.subject(subject_id)?.collection;
+        self.sync_follow_rule(subject_id, before, after);
         Some((title, ep_num))
     }
 }

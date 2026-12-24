@@ -27,7 +27,7 @@ use std::time::Duration;
 use anineko_app::{
     AccountAction, AninekoApp, AppAction, AppServiceHooks, DanmakuAction, DiscoverAction,
     DiscoverQuarter, DiscoverSeasonYear, DiscoverTab, DownloadAction, DownloadFilter,
-    EpisodeDisplayMode, LibraryAction, LiveRuntimeConfig, LiveServiceHooks,
+    EpisodeDisplayMode, FollowTarget, LibraryAction, LiveRuntimeConfig, LiveServiceHooks,
     LocalBangumiMergeSummary, LocalLibraryFilter, LocalLibraryOrigin, LocalMediaItem,
     PlaybackAction, Route, RssAction, ScheduleViewMode, SettingsAction, SettingsSection,
     ShellAction, SourceAction, SourceDialogTab, TrackingAction, TrackingViewMode,
@@ -106,6 +106,7 @@ enum DialogCase {
     LocalEpisodes,
     BangumiBind,
     CloseConfirm,
+    Follow,
 }
 
 impl DialogCase {
@@ -151,6 +152,10 @@ impl DialogCase {
             }
             .into(),
             Self::CloseConfirm => ShellAction::OpenCloseConfirmDialog.into(),
+            Self::Follow => {
+                shell.app.tracking.follow_prompt = Some(FollowTarget::AllAiring);
+                TrackingAction::SetTrackingViewMode(shell.app.tracking.view_mode).into()
+            }
         };
         shell.apply_action(action)?;
         Ok(())
@@ -902,6 +907,15 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
             )
         },
         CaptureScenario {
+            dialog: Some(DialogCase::Follow),
+            ..make(
+                "dialog-follow-dark.png",
+                FixtureStage::Populated,
+                Route::Tracking,
+                ThemePreference::Dark,
+            )
+        },
+        CaptureScenario {
             dialog: Some(DialogCase::LocalEpisodes),
             ..make(
                 "dialog-local-episodes-dark.png",
@@ -1300,6 +1314,41 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
         }
     }
 
+    // 1a. Specials and a sequel for the detail page.
+    let related: Vec<_> = app
+        .catalog
+        .subjects
+        .iter()
+        .filter(|s| s.id != watch_subject_id)
+        .take(2)
+        .zip(["前传", "续集"])
+        .map(|(s, relation)| anineko_core::RelatedSubject {
+            id: s.id,
+            name: s.name.clone(),
+            name_cn: s.name_cn.clone(),
+            relation: relation.into(),
+            images: s.images.clone(),
+        })
+        .collect();
+    if let Some(sub) = app
+        .catalog
+        .subjects
+        .iter_mut()
+        .find(|s| s.id == watch_subject_id)
+    {
+        if sub.related.is_empty() {
+            sub.related = related;
+        }
+        if sub.specials.is_empty() {
+            sub.specials = sub.episodes.iter().take(2).cloned().collect();
+            for (i, ep) in sub.specials.iter_mut().enumerate() {
+                ep.id = 90_000_000 + i as u64;
+                ep.number = anineko_core::special_episode_number((i + 1) as f32);
+                ep.status = EpisodeStatus::Unwatched;
+            }
+        }
+    }
+
     // 1b. Ensure Weekly Schedule has populated entries built from hydrated subjects if empty.
     if app.catalog.schedule.is_empty() && !app.catalog.subjects.is_empty() {
         let times = ["21:30", "22:00", "23:00", "23:30", "00:00", "01:05"];
@@ -1353,6 +1402,7 @@ fn seed_populated_fixtures(shell: &mut AninekoShell, watch_subject_id: u64) {
             action: RssRuleAction::AutoDownload,
             created_at_unix: 1_735_000_000,
             last_checked_unix: Some(1_735_000_600),
+            paused_by_collection: false,
             season: Default::default(),
         });
     }

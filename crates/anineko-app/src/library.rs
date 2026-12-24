@@ -364,7 +364,7 @@ pub fn build_cached_local_items_strict(
 
     // 4. Catalog subjects with EpisodeStatus::Cached.
     for subject in &catalog.subjects {
-        for ep in &subject.episodes {
+        for ep in subject.all_episodes() {
             if ep.status != EpisodeStatus::Cached {
                 continue;
             }

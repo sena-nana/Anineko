@@ -8,7 +8,7 @@ use crate::services::{
     BangumiHooks, DanmakuHooks, DownloadHooks, LibraryHooks, NetworkHooks, PlaybackHooks,
     SourceHooks,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
@@ -37,13 +37,14 @@ use anineko_media::{
 };
 use anineko_source::{
     MockHlsAdapter, OnlineSourceProvider, SourceAggregator, SourcePreference, SourceQuery,
-    default_source_agent_with_proxy, evaluate_rss_candidates,
+    build_source_agent_with_proxy, default_source_agent_with_proxy, evaluate_rss_candidates,
     fetch_animeko_subscription_with_proxy, fetch_rss_feed_with_agent, match_release,
 };
 use anineko_tracker::{
     AniSkipCacheStore, BangumiClient, BangumiClientConfig, BangumiSort, BangumiTracker,
-    OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, SessionRestoreOutcome, StoredToken,
-    TrackerError, TrackerService, calendar_to_schedule_days, fetch_aniskip_segments,
+    BroadcastCache, OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, SessionRestoreOutcome,
+    StoredToken, TrackerError, TrackerService, calendar_to_schedule_days, fetch_aniskip_segments,
+    fetch_broadcast_slots,
 };
 
 use crate::SubjectId;
@@ -145,7 +146,7 @@ impl LiveRuntimeConfig {
 pub struct LiveServiceHooks {
     tokio_rt: tokio::runtime::Runtime,
     offline_mode: bool,
-    proxy: RwLock<NetworkProxySettings>,
+    proxy: Arc<RwLock<NetworkProxySettings>>,
     streaming_sources_cache: RwLock<Vec<StreamingSourceConfig>>,
     tracker: Arc<TrackerService>,
     sources: RwLock<Arc<SourceAggregator>>,
@@ -186,6 +187,7 @@ pub struct LiveServiceHooks {
     aniskip_rx: Mutex<mpsc::Receiver<SkipSegmentsResponse>>,
     danmaku_tx: mpsc::Sender<DanmakuFetchResult>,
     danmaku_rx: Mutex<mpsc::Receiver<DanmakuFetchResult>>,
+    air_times_rx: Mutex<mpsc::Receiver<BTreeMap<u64, u16>>>,
     oauth_cancel: Mutex<Option<Arc<AtomicBool>>>,
     shut_down: AtomicBool,
 }
@@ -370,6 +372,14 @@ impl LiveServiceHooks {
         let (rss_tx, rss_rx) = mpsc::channel();
         let (aniskip_tx, aniskip_rx) = mpsc::channel();
         let (danmaku_tx, danmaku_rx) = mpsc::channel();
+        let proxy = Arc::new(RwLock::new(config.settings.proxy.clone()));
+        let (air_times_tx, air_times_rx) = mpsc::channel();
+        tokio_rt.spawn(keep_air_times_fresh(
+            config.paths.broadcast_cache_file(),
+            Arc::clone(&proxy),
+            config.offline_mode,
+            air_times_tx,
+        ));
         let aniskip_cache_path = config.paths.aniskip_cache_file();
         let initial_aniskip_cache =
             anineko_core::storage::load_json_versioned::<AniSkipCacheStore>(&aniskip_cache_path, 1)
@@ -382,7 +392,7 @@ impl LiveServiceHooks {
         Ok(Arc::new(Self {
             tokio_rt,
             offline_mode: config.offline_mode,
-            proxy: RwLock::new(config.settings.proxy.clone()),
+            proxy,
             streaming_sources_cache: RwLock::new(config.settings.streaming_sources.clone()),
             tracker,
             sources,
@@ -423,6 +433,7 @@ impl LiveServiceHooks {
             aniskip_rx: Mutex::new(aniskip_rx),
             danmaku_tx,
             danmaku_rx: Mutex::new(danmaku_rx),
+            air_times_rx: Mutex::new(air_times_rx),
             oauth_cancel: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         }))
@@ -724,7 +735,7 @@ impl BangumiHooks for LiveServiceHooks {
         let tx = self.bangumi_tx.clone();
 
         self.tokio_rt.spawn_blocking(move || {
-            let session = match OAuthLoopbackSession::bind_ephemeral() {
+            let session = match OAuthLoopbackSession::bind_registered() {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = tx.send(BangumiAsyncEvent::AuthFailed(tracker_error_zh(&err)));
@@ -853,6 +864,10 @@ impl BangumiHooks for LiveServiceHooks {
             out.push(ev);
         }
         out
+    }
+
+    fn poll_air_times(&self) -> Option<BTreeMap<u64, u16>> {
+        self.air_times_rx.lock().ok()?.try_iter().last()
     }
 
     fn on_bangumi_disconnect(&self) {
@@ -2515,5 +2530,56 @@ fn tracker_error_zh(err: &TrackerError) -> String {
         TrackerError::EpisodeNotFound(id) => format!("未找到章节 #{id}"),
         TrackerError::InvalidResponse(msg) => format!("Bangumi 响应解析失败：{msg}"),
         TrackerError::Storage(msg) => format!("本地凭据/缓存读写失败：{msg}"),
+    }
+}
+
+/// Publishes the cached broadcast times at once and refreshes them weekly.
+async fn keep_air_times_fresh(
+    path: PathBuf,
+    proxy: Arc<RwLock<NetworkProxySettings>>,
+    offline: bool,
+    tx: mpsc::Sender<BTreeMap<u64, u16>>,
+) {
+    const REFRESH_AFTER_SECS: u64 = 7 * 86_400;
+    const RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
+
+    let mut cache = anineko_core::storage::load_json_versioned::<BroadcastCache>(&path, 1)
+        .ok()
+        .flatten()
+        .map(|env| env.payload)
+        .unwrap_or_default();
+    if !cache.slots.is_empty() && tx.send(cache.slots.clone()).is_err() {
+        return;
+    }
+    if offline {
+        return;
+    }
+    loop {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if now.saturating_sub(cache.fetched_at_unix) >= REFRESH_AFTER_SECS {
+            let proxy_url = proxy.read().ok().and_then(|p| p.effective_http_proxy_url());
+            let fetched = tokio::task::spawn_blocking(move || {
+                let agent = build_source_agent_with_proxy(
+                    Duration::from_secs(8),
+                    Duration::from_secs(90),
+                    proxy_url.as_deref(),
+                );
+                fetch_broadcast_slots(&agent, anineko_core::today_unix_day())
+            })
+            .await;
+            if let Ok(Ok(slots)) = fetched {
+                cache = BroadcastCache {
+                    fetched_at_unix: now,
+                    slots,
+                };
+                let _ = anineko_core::storage::save_json_atomic(&path, 1, &cache);
+                if tx.send(cache.slots.clone()).is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(RETRY_AFTER).await;
     }
 }

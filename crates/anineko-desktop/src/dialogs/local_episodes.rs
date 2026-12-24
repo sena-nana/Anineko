@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, DownloadAction, LibraryAction, compact_display_path, format_bytes, format_ep,
+    AninekoApp, DownloadAction, LibraryAction, compact_display_path, episode_label, format_bytes,
     local_group_binding_key,
 };
 use nana_ui::runtime::view::{self, IntoView, empty_state};
@@ -134,7 +134,7 @@ pub(crate) fn build_local_episodes_dialog_body(app: &AninekoApp) -> view::AnyVie
                 l.min_width = Some(LengthSpec::Px(0.0));
             }))
             .children((
-                accent_pill_badge(format!("第 {} 话", format_ep(ep_num)), false),
+                accent_pill_badge(episode_label(ep_num), false),
                 view::widget(muted_text(tech_str)),
                 quiet_badge(
                     format_bytes(ep.size_bytes),

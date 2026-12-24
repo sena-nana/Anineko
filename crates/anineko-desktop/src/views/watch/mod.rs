@@ -9,6 +9,7 @@
 //!   and `增强` (`Enhancement`).
 
 mod banners;
+mod current_source;
 mod danmaku_panel;
 mod episodes;
 mod panels;
@@ -49,6 +50,7 @@ use panels::*;
 use settings_panel::settings_panel;
 use transport::*;
 
+use current_source::build_current_source_panel;
 pub(crate) use episodes::*;
 pub(crate) use panels::build_watch_overlay_card;
 pub(crate) use sources::build_sources_tab;

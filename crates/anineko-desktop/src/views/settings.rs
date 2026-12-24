@@ -32,7 +32,7 @@ use crate::design::{
 use crate::layout::{SECTION_GAP, buttons, cluster, column, page, page_scroll, wrap_row};
 use crate::views::settings_groups::{
     CONTROL_WIDTH, backup_group, bandwidth_group, concurrency_group, danmaku_provider_group,
-    danmaku_rules_group, shortcut_groups, update_group,
+    danmaku_rules_group, follow_group, shortcut_groups, update_group,
 };
 use crate::views::{PickPurpose, UiMsg, send_action};
 
@@ -144,9 +144,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             });
         group_row_on_line(
             settings_row("Bangumi 账号同步")
-                .hint(Some(Arc::from(
-                    "未登录 · 支持 Personal Access Token 或 OAuth2，凭据保存在 Windows 凭据管理器",
-                )))
+                .hint(Some(Arc::from("未登录 · 登录后自动同步追番和看到第几话")))
                 .control(login_btn),
         )
     };
@@ -174,7 +172,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         "切换跟随系统、深色或浅色外观（快捷键 Ctrl+T 循环切换）",
                     )))
                     .stacked(true)
-.control(theme_pills),
+                    .control(theme_pills),
             ),
             group_row_on_line(
                 settings_row("窗口背景材质")
@@ -193,7 +191,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             group_row_on_line(
                 settings_row("首页模块布局")
                     .hint(Some(Arc::from(
-                        "自定义首页的接着看与待看更新、继续观看、追番墙、今日放送与本地库模块的显隐和顺序",
+                        "自定义首页的接着看、本周更新、追番墙、今日放送与本地库模块的显隐和顺序",
                     )))
                     .control(home_layout_btn),
             ),
@@ -339,7 +337,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         l.flex_shrink = Some(0.0);
     }))
     .children((select()
-        .label("临时流缓存配额")
+        .label("临时缓存配额")
         .options(quota_options)
         .model(quota_sig)
         .on_cx::<SelectChanged>(|_, ev, cx| {
@@ -355,7 +353,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             });
 
     let download_group = settings_group(
-        Some("双域存储与下载引擎".into()),
+        Some("存储位置".into()),
         vec![
             group_row_on_line(
                 settings_row("永久媒体库根目录")
@@ -393,20 +391,23 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                         |_, ev, cx| send_action(cx, DownloadAction::SetAutoHardlink(ev.checked)),
                     )),
             ),
-            group_row_on_line(
-                settings_row("启用 BT 分布式节点网络 (DHT / UPnP)")
-                    .hint(Some(Arc::from(
-                        "开启节点发现以提升冷门番剧种子与磁力链接的下载速度",
-                    )))
-                    .control(
-                        switch("")
-                            .model(dht_sig)
-                            .on_cx::<ToggleChanged>(|_, ev, cx| {
-                                send_action(cx, DownloadAction::SetDhtEnabled(ev.checked))
-                            }),
-                    ),
-            ),
         ],
+    );
+    let engine_group = settings_group(
+        Some("下载引擎".into()),
+        vec![group_row_on_line(
+            settings_row("启用 BT 分布式节点网络 (DHT / UPnP)")
+                .hint(Some(Arc::from(
+                    "开启节点发现以提升冷门番剧种子与磁力链接的下载速度",
+                )))
+                .control(
+                    switch("")
+                        .model(dht_sig)
+                        .on_cx::<ToggleChanged>(|_, ev, cx| {
+                            send_action(cx, DownloadAction::SetDhtEnabled(ev.checked))
+                        }),
+                ),
+        )],
     );
 
     // 3. DX12 Player & Video Enhancement Group (VSR + Auto HDR)
@@ -633,60 +634,40 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(|_, _, cx| cx.dispatch_program_all(UiMsg::OpenLibmpvRuntimeDir)),
     ));
 
-    let mut player_rows = vec![
-        group_row_on_line(
-            settings_row("播放内核状态")
-                .hint(Some(Arc::from(runtime_hint)))
-                .control(runtime_controls),
-        ),
-        group_row_on_line(
-            settings_row("DX12 硬件零拷贝渲染")
-                .hint(Some(Arc::from(
-                    "优先使用 GPU 显存直通渲染降低功耗，遇到显卡兼容性问题时可关闭以切换至软件渲染",
-                )))
-                .control(
-                    switch("")
-                        .model(dx12_sig)
-                        .on_cx::<ToggleChanged>(|_, ev, cx| {
-                            send_action(cx, PlaybackAction::SetDx12ZeroCopy(ev.checked))
-                        }),
-                ),
-        ),
-        group_row_on_line(
-            settings_row("默认播放倍速")
-                .hint(Some(Arc::from(
-                    "新开剧集时自动应用默认倍速（播放页支持 0.5x–2.0x 与快捷键即时切换）",
-                )))
-                .stacked(true)
-                .control(speed_pills),
-        ),
-        group_row_on_line(
-            settings_row("播完自动连播下一话")
-                .hint(Some(Arc::from(
-                    "单集结束时弹出 5 秒倒计时悬浮条，支持取消或立即播放下一话",
-                )))
-                .control(
-                    switch("")
-                        .model(auto_next_sig)
-                        .on_cx::<ToggleChanged>(|_, ev, cx| {
-                            send_action(cx, PlaybackAction::SetAutoPlayNext(ev.checked))
-                        }),
-                ),
-        ),
-        group_row_on_line(
-            settings_row("达到阈值自动点格子（标为已看）")
-                .hint(Some(Arc::from(
-                    "播放进度达到设定百分比时自动标记本话为已看（同步云端或本地进度）",
-                )))
-                .control(
-                    switch("")
-                        .model(auto_mark_sig)
-                        .on_cx::<ToggleChanged>(|_, ev, cx| {
-                            send_action(cx, PlaybackAction::SetAutoMarkWatched(ev.checked))
-                        }),
-                ),
-        ),
-    ];
+    let mut player_rows =
+        vec![
+            group_row_on_line(
+                settings_row("播放内核状态")
+                    .hint(Some(Arc::from(runtime_hint)))
+                    .control(runtime_controls),
+            ),
+            group_row_on_line(
+                settings_row("默认播放倍速")
+                    .hint(Some(Arc::from(
+                        "新开剧集时自动应用默认倍速（播放页支持 0.5x–2.0x 与快捷键即时切换）",
+                    )))
+                    .stacked(true)
+                    .control(speed_pills),
+            ),
+            group_row_on_line(
+                settings_row("播完自动连播下一话")
+                    .hint(Some(Arc::from(
+                        "单集结束时弹出 5 秒倒计时悬浮条，支持取消或立即播放下一话",
+                    )))
+                    .control(switch("").model(auto_next_sig).on_cx::<ToggleChanged>(
+                        |_, ev, cx| send_action(cx, PlaybackAction::SetAutoPlayNext(ev.checked)),
+                    )),
+            ),
+            group_row_on_line(
+                settings_row("达到阈值自动点格子（标为已看）")
+                    .hint(Some(Arc::from(
+                        "播放进度达到设定百分比时自动标记本话为已看（同步云端或本地进度）",
+                    )))
+                    .control(switch("").model(auto_mark_sig).on_cx::<ToggleChanged>(
+                        |_, ev, cx| send_action(cx, PlaybackAction::SetAutoMarkWatched(ev.checked)),
+                    )),
+            ),
+        ];
     if app.settings.player.auto_mark_watched {
         let threshold_pills = capsule_tab_bar(
             [0.75_f32, 0.85, 0.90, 0.95]
@@ -708,12 +689,26 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .control(threshold_pills),
         ));
     }
-    player_rows.push(group_row_on_line(
+    // Picture processing works on its own; choosing a method by hand belongs under `高级`.
+    let mut picture_rows = vec![group_row_on_line(
+        settings_row("DX12 硬件零拷贝渲染")
+            .hint(Some(Arc::from(
+                "优先使用 GPU 显存直通渲染降低功耗，遇到显卡兼容性问题时可关闭以切换至软件渲染",
+            )))
+            .control(
+                switch("")
+                    .model(dx12_sig)
+                    .on_cx::<ToggleChanged>(|_, ev, cx| {
+                        send_action(cx, PlaybackAction::SetDx12ZeroCopy(ev.checked))
+                    }),
+            ),
+    )];
+    picture_rows.push(group_row_on_line(
         settings_row("硬件与显示器能力检测")
             .hint(Some(Arc::from(capability_hint)))
             .control(capability_badges),
     ));
-    player_rows.push(group_row_on_line(
+    picture_rows.push(group_row_on_line(
         settings_row("超分辨率（NVIDIA RTX VSR / Anime4K / 高质量缩放）")
             .hint(Some(Arc::from(
                 "支持 NVIDIA RTX D3D11 VSR、Anime4K GLSL 着色器与高质量缩放，不兼容时自动安全回退",
@@ -735,7 +730,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 })
                 .collect(),
         );
-        player_rows.push(group_row_on_line(
+        picture_rows.push(group_row_on_line(
             settings_row("Anime4K 着色器预设")
                 .hint(Some(Arc::from(
                     "仅在超分辨率选择「Anime4K GLSL」时注入 libmpv GLSL 着色器管线",
@@ -757,7 +752,7 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 })
                 .collect(),
         );
-        player_rows.push(group_row_on_line(
+        picture_rows.push(group_row_on_line(
             settings_row("VSR 锐化等级 (1–4)")
                 .hint(Some(Arc::from(
                     "L1 柔和 · L2 均衡（推荐）· L3 清晰 · L4 极致，实时同步至 libmpv 管线",
@@ -784,20 +779,19 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
                 .stacked(true)
 .control(fixed_skip_pills),
         ),
-        group_row_on_line(
-            settings_row("自动 HDR / 色调映射")
-                .hint(Some(Arc::from(
-                    "自动检测显示 HDR 能力，支持直通或 BT.2446a 色调映射",
-                )))
-                .stacked(true)
-.control(hdr_pills),
-        ),
     ]);
 
-    let player_group = settings_group(
-        Some("播放引擎与画质增强 (DX12 · 超分 · HDR)".into()),
-        player_rows,
-    );
+    picture_rows.push(group_row_on_line(
+        settings_row("自动 HDR / 色调映射")
+            .hint(Some(Arc::from(
+                "自动检测显示 HDR 能力，支持直通或 BT.2446a 色调映射",
+            )))
+            .stacked(true)
+            .control(hdr_pills),
+    ));
+
+    let player_group = settings_group(Some("播放".into()), player_rows);
+    let picture_group = settings_group(Some("画质增强（超分辨率 · HDR）".into()), picture_rows);
 
     // Network Proxy Settings Group
     let proxy = &app.settings.proxy;
@@ -1421,14 +1415,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
 
     let active_groups: Vec<view::AnyView> = match app.system.settings_section {
         SettingsSection::General => {
-            vec![appearance_group.into_any(), startup_tray_group.into_any()]
+            vec![
+                follow_group(app),
+                appearance_group.into_any(),
+                startup_tray_group.into_any(),
+            ]
         }
         SettingsSection::Playback => {
-            vec![
-                player_group.into_any(),
-                danmaku_rules_group(app),
-                danmaku_provider_group(app),
-            ]
+            vec![player_group.into_any(), danmaku_rules_group(app)]
         }
         SettingsSection::Download => vec![
             download_group.into_any(),
@@ -1440,7 +1434,14 @@ pub(crate) fn view(app: &AninekoApp) -> view::AnyView {
         SettingsSection::Account => vec![account_group.into_any()],
         SettingsSection::Shortcuts => shortcut_groups(),
         SettingsSection::Advanced => {
-            vec![update_group(app), backup_group(), advanced_group.into_any()]
+            vec![
+                update_group(app),
+                picture_group.into_any(),
+                engine_group.into_any(),
+                danmaku_provider_group(app),
+                backup_group(),
+                advanced_group.into_any(),
+            ]
         }
     };
 

@@ -1,17 +1,19 @@
 //! Home dashboard (`Route::Tracking`).
 //!
 //! A fixed header (today's summary, sync, layout) followed by the user-ordered modules from
-//! `app.settings.home_sections`: focus + pending updates, continue watching, the five-state
+//! `app.settings.home_sections`: the episode to play now, this week's updates, the five-state
 //! collection wall with history, today's schedule and the local library shortcut.
 
 use std::sync::Arc;
 
 use anineko_app::{
     AccountAction, AninekoApp, AppAction, ContinueWatchingItem, LibraryAction, LocalLibraryFilter,
-    PlaybackAction, Route, ShellAction, TrackingAction, TrackingViewMode, format_ep, format_mm_ss,
+    PlaybackAction, Route, ShellAction, TrackingAction, TrackingViewMode, episode_label, format_ep,
+    format_mm_ss,
 };
 use anineko_core::{
-    BangumiSubject, CollectionStatus, EpisodeStatus, HomeSectionKind, WatchHistoryEntry,
+    BangumiSubject, CollectionStatus, EpisodeState, EpisodeStatus, HomeSectionKind,
+    WatchHistoryEntry,
 };
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, progress};
@@ -31,12 +33,12 @@ use crate::design::{
     primary_button, secondary_button, section_header, styled_text,
 };
 use crate::layout::{
-    GRID_GAP, buttons, cluster, column, page, page_scroll, section, split_row, with_load_more,
+    buttons, cluster, column, page, page_scroll, section, split_row, with_load_more,
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::{
-    ART_LABEL_INSET, continue_watching_cols_for_width, grid_filler, home_focus,
-    poster_cols_for_width, poster_rows, poster_tile, poster_tile_with_action, send_action,
+    ART_LABEL_INSET, home_focus, poster_cols_for_width, poster_rows, poster_tile,
+    poster_tile_with_action, schedule_sub_line, send_action,
 };
 
 pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
@@ -51,12 +53,22 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
             continue;
         }
         match sec.kind {
-            HomeSectionKind::Hero => section_views.push(home_focus::section(app, content_width)),
-            HomeSectionKind::ContinueWatching => {
-                if let Some(v) = build_continue_watching_section(app, content_width) {
+            // Until the first sync settles, nothing collected does not mean nothing followed.
+            HomeSectionKind::Hero
+                if app.home_focus_item().is_none()
+                    && (app.account.session_checking || app.account.sync_busy) => {}
+            HomeSectionKind::Hero => section_views.push(home_focus::focus_section(app)),
+            HomeSectionKind::WeekUpdates => {
+                if let Some(v) = home_focus::updates_section(app, content_width) {
                     section_views.push(v);
                 }
             }
+            // The main card already says what to do when nothing has been collected yet.
+            HomeSectionKind::TrackingGrid
+                if app.total_bangumi_collection_count() == 0
+                    && app.watch_history.is_empty()
+                    && !app.account.session_checking
+                    && !app.account.sync_busy => {}
             HomeSectionKind::TrackingGrid => {
                 section_views.push(build_tracking_grid_section(app, content_width));
             }
@@ -76,7 +88,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     if section_views.len() == fixed_sections {
         section_views.push(
             empty_state("首页模块已全部隐藏")
-                .message("点击右上角「首页布局」可重新开启接着看、继续观看与我的追番模块")
+                .message("点击右上角「首页布局」可重新开启接着看、本周更新与我的追番模块")
                 .icon(ADJUSTMENTS_ICON)
                 .action(
                     view::widget(primary_button("自定义首页布局", ControlSize::Small))
@@ -120,13 +132,17 @@ fn build_dashboard_header(app: &AninekoApp) -> view::AnyView {
 
     let today = AninekoApp::today_air_day();
     let airing = app.today_schedule_count();
-    let pending = app.pending_update_items().len();
+    let ready = app
+        .pending_update_items()
+        .iter()
+        .filter(|item| item.state == EpisodeState::Ready)
+        .count();
     let mut summary = vec![today.label_zh().to_owned()];
     if airing > 0 {
         summary.push(format!("今日放送 {airing} 部"));
     }
-    if pending > 0 {
-        summary.push(format!("{pending} 部有新话待看"));
+    if ready > 0 {
+        summary.push(format!("{ready} 部有新话可以看"));
     }
 
     page_header(
@@ -302,54 +318,6 @@ fn build_onboarding_strip(app: &AninekoApp) -> Option<view::AnyView> {
     )
 }
 
-/// Started episodes other than the one the focus card already offers.
-fn build_continue_watching_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
-    let focus_visible = app
-        .settings
-        .home_sections
-        .iter()
-        .any(|s| s.visible && s.kind == HomeSectionKind::Hero);
-    let focus = app.home_focus_item().filter(|_| focus_visible);
-    let mut items = app.continue_watching_items();
-    items.retain(|item| {
-        item.progress_ratio > 0.0
-            && focus.as_ref().is_none_or(|f| {
-                (f.subject_id, f.episode_id, &f.title)
-                    != (item.subject_id, item.episode_id, &item.title)
-            })
-    });
-    if items.is_empty() {
-        return None;
-    }
-
-    let cols = continue_watching_cols_for_width(content_width);
-    let cards: Vec<view::AnyView> = items
-        .iter()
-        .take(cols)
-        .map(continue_watching_card)
-        .collect();
-    let missing = cols.saturating_sub(cards.len());
-    let row = view::widget(
-        Stack::row(0.0)
-            .gap_step(GRID_GAP)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Start;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .with(|r| {
-        for card in cards {
-            r.add(card);
-        }
-        for _ in 0..missing {
-            r.add(grid_filler());
-        }
-    });
-
-    Some(section(section_header("继续观看", "", ()), row))
-}
-
 pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyView {
     let subject_id = item.subject_id;
     let resume = home_focus::resume_action(item);
@@ -411,7 +379,7 @@ pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyVi
     );
 
     let mut ep_pill_txt = on_media_text(
-        format!("第 {} 话", format_ep(item.episode_number)),
+        episode_label(item.episode_number),
         TypeRole::Meta,
         TextWeight::Bold,
         Some(1),
@@ -455,7 +423,7 @@ pub(super) fn continue_watching_card(item: &ContinueWatchingItem) -> view::AnyVi
         }),
     ));
 
-    let ep_base = format!("第 {} 话", format_ep(item.episode_number));
+    let ep_base = episode_label(item.episode_number);
     let sub_title = item.episode_title.trim();
     let ep_heading = if sub_title.is_empty() || sub_title == ep_base {
         ep_base
@@ -652,7 +620,7 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
                         } else {
                             format!("已看 {} 话", s.watched_episodes)
                         };
-                        tracking_poster_tile(s, sub_line)
+                        tracking_poster_tile(app, s, sub_line)
                     })
                     .collect();
                 poster_rows(tiles, cols)
@@ -677,16 +645,19 @@ fn build_tracking_grid_section(app: &AninekoApp, content_width: f32) -> view::An
 }
 
 /// Collection poster with a one-click "play next episode" button over the artwork.
-fn tracking_poster_tile(subject: &BangumiSubject, sub_line: String) -> view::AnyView {
+fn tracking_poster_tile(
+    app: &AninekoApp,
+    subject: &BangumiSubject,
+    sub_line: String,
+) -> view::AnyView {
     let next = subject
-        .episodes
-        .iter()
-        .find(|e| !matches!(e.status, EpisodeStatus::Watched | EpisodeStatus::Unaired));
+        .next_episode()
+        .filter(|ep| app.episode_state(subject, ep) == EpisodeState::Ready);
     let Some(next) = next else {
         return poster_tile(subject, Some(sub_line), true);
     };
     let (subject_id, episode_id) = (subject.id, next.id);
-    let tip = format!("播放第 {} 话", format_ep(next.number));
+    let tip = format!("播放{}", episode_label(next.number));
     let mut btn = IconButton::new(PLAY_ICON, format!("{} · {tip}", subject.display_title()))
         .kind(ButtonKind::Ghost)
         .size(ControlSize::Small)
@@ -727,13 +698,7 @@ fn build_today_schedule_section(app: &AninekoApp, content_width: f32) -> Option<
         .take(cols)
         .filter_map(|e| {
             app.subject(e.subject_id).map(|sub| {
-                let air = e.air_time.trim();
-                let sub_line = match (e.latest_episode > 0, !air.is_empty()) {
-                    (true, true) => format!("第 {} 话 · {air}", e.latest_episode),
-                    (true, false) => format!("第 {} 话", e.latest_episode),
-                    (false, true) => air.to_owned(),
-                    (false, false) => format!("★ {:.1}", sub.score),
-                };
+                let sub_line = schedule_sub_line(app, e, sub);
                 poster_tile(sub, Some(sub_line), false)
             })
         })

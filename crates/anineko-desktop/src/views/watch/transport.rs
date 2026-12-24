@@ -294,7 +294,7 @@ pub(super) fn build_transport_trailing_controls(
     );
 
     let sources_pill = transport_status_pill(
-        "数据源".to_owned(),
+        "片源".to_owned(),
         SERVER_ICON,
         app.watch.overlay_panel == WatchOverlayPanel::Sources,
         false,

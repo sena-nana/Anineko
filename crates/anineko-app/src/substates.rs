@@ -1,6 +1,6 @@
 //! The parts of [`AninekoApp`](crate::AninekoApp), one per domain.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use anineko_core::{
@@ -47,10 +47,27 @@ pub struct HydrationState {
     pub detail_error: Option<(SubjectId, String)>,
 }
 
+/// Bangumi app credentials built into a release. Bangumi requires the secret for the token
+/// exchange, so anyone can read it out of the executable; it only identifies the app.
+#[derive(Clone, Copy)]
+pub(crate) struct BuiltinOauthClient {
+    pub id: &'static str,
+    pub secret: &'static str,
+}
+
+impl BuiltinOauthClient {
+    fn from_build() -> Option<Self> {
+        let id = option_env!("ANINEKO_BANGUMI_CLIENT_ID")?.trim();
+        let secret = option_env!("ANINEKO_BANGUMI_CLIENT_SECRET")?.trim();
+        (!id.is_empty() && !secret.is_empty()).then_some(Self { id, secret })
+    }
+}
+
 /// Bangumi account dialog and sync. Secrets stay in memory and are cleared on close and submit.
 pub struct AccountState {
     pub dialog_open: bool,
     pub auth_method: BangumiAuthMethod,
+    pub(crate) builtin_client: Option<BuiltinOauthClient>,
     pub token_input: String,
     pub oauth_client_id: String,
     pub oauth_client_secret: String,
@@ -65,9 +82,15 @@ pub struct AccountState {
 
 impl Default for AccountState {
     fn default() -> Self {
+        let builtin_client = BuiltinOauthClient::from_build();
         Self {
+            builtin_client,
             dialog_open: false,
-            auth_method: BangumiAuthMethod::AccessToken,
+            auth_method: if builtin_client.is_some() {
+                BangumiAuthMethod::OneClick
+            } else {
+                BangumiAuthMethod::AccessToken
+            },
             token_input: String::new(),
             oauth_client_id: String::new(),
             oauth_client_secret: String::new(),
@@ -79,6 +102,14 @@ impl Default for AccountState {
             cached_session_unverified: false,
             pending_local_merge: None,
         }
+    }
+}
+
+impl AccountState {
+    /// Whether this build can sign in without the user creating anything on Bangumi.
+    #[must_use]
+    pub const fn one_click_available(&self) -> bool {
+        self.builtin_client.is_some()
     }
 }
 
@@ -146,6 +177,8 @@ impl Default for DiscoverState {
 /// 首页、放送表 and 我的追番.
 pub struct TrackingState {
     pub home_layout_dialog_open: bool,
+    /// Waiting for the user to choose what following does with new episodes.
+    pub follow_prompt: Option<FollowTarget>,
     pub schedule_watching_only: bool,
     pub schedule_selected_day: AirDay,
     pub schedule_view_mode: ScheduleViewMode,
@@ -159,6 +192,7 @@ impl Default for TrackingState {
     fn default() -> Self {
         Self {
             home_layout_dialog_open: false,
+            follow_prompt: None,
             schedule_watching_only: false,
             schedule_selected_day: AirDay::Monday,
             schedule_view_mode: ScheduleViewMode::DailyGrid,
@@ -247,6 +281,7 @@ pub struct WatchState {
     pub source_subtitle_filter: Option<String>,
     pub source_fansub_filter: Option<String>,
     pub source_filters_open: bool,
+    pub source_advanced_open: bool,
 }
 
 impl Default for WatchState {
@@ -266,6 +301,7 @@ impl Default for WatchState {
             source_subtitle_filter: None,
             source_fansub_filter: None,
             source_filters_open: false,
+            source_advanced_open: false,
         }
     }
 }
@@ -278,6 +314,8 @@ pub struct SourcesState {
     pub subject_id: Option<SubjectId>,
     pub episode: Option<f32>,
     pub last_failures: Vec<(String, String)>,
+    /// Whether the last search for an episode (number × 10) found a release.
+    pub(crate) releases: BTreeMap<(SubjectId, i32), bool>,
     pub(crate) pending_subscription_syncs: usize,
     pub dialog_open: bool,
     pub dialog_tab: SourceDialogTab,
@@ -296,6 +334,7 @@ impl Default for SourcesState {
             subject_id: None,
             episode: None,
             last_failures: Vec::new(),
+            releases: BTreeMap::new(),
             pending_subscription_syncs: 0,
             dialog_open: false,
             dialog_tab: SourceDialogTab::CustomServer,

@@ -6,6 +6,7 @@
 //! [`crate::live::LiveServiceHooks`]; offline preview, unit tests, and
 //! `--visual-capture` use [`NoopServiceHooks`] for deterministic zero-I/O execution.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -171,6 +172,8 @@ pub struct PendingSystemNotification {
     pub subject_id: Option<SubjectId>,
     pub target_route: Option<crate::Route>,
     pub cover_path: Option<String>,
+    /// Episode to play when the notification is clicked.
+    pub play_episode: Option<u64>,
 }
 
 /// Runtime availability and active backend metadata for the `libmpv` player engine.
@@ -288,6 +291,11 @@ pub trait BangumiHooks: Send + Sync {
     /// Non-blocking drain of completed asynchronous Bangumi account & sync events.
     fn poll_bangumi_events(&self) -> Vec<BangumiAsyncEvent> {
         Vec::new()
+    }
+
+    /// Weekly broadcast slots, once loaded from disk or refreshed online.
+    fn poll_air_times(&self) -> Option<BTreeMap<SubjectId, u16>> {
+        None
     }
 
     /// Disconnects the Bangumi account and clears persisted credentials.

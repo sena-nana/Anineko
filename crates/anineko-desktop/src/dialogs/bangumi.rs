@@ -10,7 +10,9 @@ use crate::layout::{
     buttons, cluster, column, dialog_body, dialog_footer, field, info_block, soft_block, wrap_row,
 };
 use crate::views::{UiMsg, send_action};
-use anineko_app::{AccountAction, AninekoApp, BangumiAuthMethod, TrackingAction};
+use anineko_app::{
+    AccountAction, AninekoApp, BangumiAuthMethod, OAUTH_CALLBACK_PORT, TrackingAction,
+};
 use anineko_core::CollectionStatus;
 use nana_ui::runtime::view::{self, IntoView, callout, text_input};
 use nana_ui::runtime::{
@@ -118,31 +120,19 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             .into_any();
     }
 
-    // Disconnected state: capsule tab bar (AccessToken vs OAuth2)
-    let method_tabs = capsule_tab_bar_fill(vec![
-        CapsuleTabItem {
-            label: BangumiAuthMethod::AccessToken.label_zh().into(),
-            icon: None,
-            active: app.account.auth_method == BangumiAuthMethod::AccessToken,
-            on_select: Box::new(|cx| {
-                send_action(
-                    cx,
-                    AccountAction::SetBangumiAuthMethod(BangumiAuthMethod::AccessToken),
-                );
-            }),
-        },
-        CapsuleTabItem {
-            label: BangumiAuthMethod::OAuth2.label_zh().into(),
-            icon: None,
-            active: app.account.auth_method == BangumiAuthMethod::OAuth2,
-            on_select: Box::new(|cx| {
-                send_action(
-                    cx,
-                    AccountAction::SetBangumiAuthMethod(BangumiAuthMethod::OAuth2),
-                );
-            }),
-        },
-    ]);
+    let method_tabs = capsule_tab_bar_fill(
+        [BangumiAuthMethod::AccessToken, BangumiAuthMethod::OAuth2]
+            .into_iter()
+            .map(|method| CapsuleTabItem {
+                label: method.label_zh().into(),
+                icon: None,
+                active: app.account.auth_method == method,
+                on_select: Box::new(move |cx| {
+                    send_action(cx, AccountAction::SetBangumiAuthMethod(method));
+                }),
+            })
+            .collect(),
+    );
 
     let error_banner = app
         .account
@@ -150,7 +140,30 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
         .as_ref()
         .map(|err| callout(ALERT_CIRCLE_ICON, StatusTone::Danger, err.clone()).into_any());
 
+    let waiting_banner = app.account.oauth_waiting.then(|| {
+        callout(
+            INFO_CIRCLE_ICON,
+            StatusTone::Info,
+            "已在浏览器打开 Bangumi，在那边点「允许」就会自动回来",
+        )
+        .into_any()
+    });
+
     match app.account.auth_method {
+        BangumiAuthMethod::OneClick => view::widget(dialog_body())
+            .with(|col| {
+                col.add(info_block(
+                    "登录后自动同步追番和看到第几话",
+                    "会在浏览器打开 Bangumi，点一次「允许」就好。登录信息只保存在这台电脑的 Windows 凭据管理器。",
+                ));
+                if let Some(wait) = waiting_banner {
+                    col.add(wait);
+                }
+                if let Some(banner) = error_banner {
+                    col.add(banner);
+                }
+            })
+            .into_any(),
         BangumiAuthMethod::AccessToken => {
             let guide_box = view::widget(soft_block(SpacingRole::GroupInCard)).children((
                 view::widget(column(SpacingRole::Cluster)).children((
@@ -205,10 +218,10 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
             .children((
                 view::widget(column(SpacingRole::Cluster)).children((
                 view::widget(body_text(
-                    "使用本地环回回调 (http://127.0.0.1:<端口>/oauth/callback) 在系统浏览器中完成 Bangumi OAuth2 授权。",
+                    format!("在 Bangumi 开发者平台创建应用，回调地址填 http://127.0.0.1:{OAUTH_CALLBACK_PORT}/oauth/callback"),
                 )),
                 view::widget(prose_text(
-                    "App Secret 仅用于本次令牌交换，关闭窗口即刻从内存清除，绝不写入 settings.json。",
+                    "App Secret 只保存在 Windows 凭据管理器，用来自动续期登录，不会写进 settings.json。",
                 )),
                 )),
                 view::widget(buttons())
@@ -248,15 +261,6 @@ pub(crate) fn build_bangumi_dialog_body(app: &AninekoApp, form: BangumiForm) -> 
                     AccountAction::SetBangumiOAuthClientSecret(ev.value.clone()),
                 );
                 send_action(cx, AccountAction::StartBangumiOAuthLogin);
-            });
-
-            let waiting_banner = app.account.oauth_waiting.then(|| {
-                callout(
-                    INFO_CIRCLE_ICON,
-                    StatusTone::Info,
-                    "等待浏览器回调中… 请在已打开的 Bangumi 页面点击允许授权",
-                )
-                .into_any()
             });
 
             view::widget(dialog_body())
@@ -318,40 +322,62 @@ pub(crate) fn build_bangumi_dialog_footer(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
             .into_any()
     };
-    let actions = match app.account.auth_method {
-        BangumiAuthMethod::AccessToken => vec![
-            close_button("取消"),
-            submit(
-                if app.account.auth_busy {
-                    "验证中…"
-                } else {
-                    "验证并登录"
-                },
-                None,
-                AccountAction::SubmitBangumiTokenLogin,
-            ),
-        ],
-        BangumiAuthMethod::OAuth2 if app.account.oauth_waiting => vec![
-            view::widget(secondary_button("取消授权", ControlSize::Medium))
-                .on_cx::<Activate>(|_, _, cx| {
-                    send_action(cx, AccountAction::CancelBangumiOAuthLogin);
-                })
-                .into_any(),
-        ],
-        BangumiAuthMethod::OAuth2 => vec![
-            close_button("取消"),
-            submit(
-                if app.account.auth_busy {
-                    "授权中…"
-                } else {
-                    "在浏览器中授权"
-                },
-                Some(LINK_ICON),
-                AccountAction::StartBangumiOAuthLogin,
-            ),
-        ],
+    if app.account.oauth_waiting {
+        return dialog_footer(
+            None,
+            vec![
+                view::widget(secondary_button("取消登录", ControlSize::Medium))
+                    .on_cx::<Activate>(|_, _, cx| {
+                        send_action(cx, AccountAction::CancelBangumiOAuthLogin);
+                    })
+                    .into_any(),
+            ],
+        );
+    }
+    let busy = app.account.auth_busy;
+    let primary = match app.account.auth_method {
+        BangumiAuthMethod::OneClick => submit(
+            if busy {
+                "登录中…"
+            } else {
+                "用 Bangumi 登录"
+            },
+            Some(LINK_ICON),
+            AccountAction::StartBangumiOAuthLogin,
+        ),
+        BangumiAuthMethod::AccessToken => submit(
+            if busy {
+                "验证中…"
+            } else {
+                "验证并登录"
+            },
+            None,
+            AccountAction::SubmitBangumiTokenLogin,
+        ),
+        BangumiAuthMethod::OAuth2 => submit(
+            if busy {
+                "授权中…"
+            } else {
+                "在浏览器中授权"
+            },
+            Some(LINK_ICON),
+            AccountAction::StartBangumiOAuthLogin,
+        ),
     };
-    dialog_footer(None, actions)
+    // Builds without their own Bangumi app have nothing to switch back to.
+    let switch = app.account.one_click_available().then(|| {
+        let (label, method) = if app.account.auth_method == BangumiAuthMethod::OneClick {
+            ("其他登录方式", BangumiAuthMethod::AccessToken)
+        } else {
+            ("返回一键登录", BangumiAuthMethod::OneClick)
+        };
+        view::widget(secondary_button(label, ControlSize::Medium))
+            .on_cx::<Activate>(move |_, _, cx| {
+                send_action(cx, AccountAction::SetBangumiAuthMethod(method));
+            })
+            .into_any()
+    });
+    dialog_footer(switch, vec![close_button("取消"), primary])
 }
 
 fn close_button(label: &'static str) -> view::AnyView {

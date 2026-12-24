@@ -61,6 +61,7 @@ fn every_modal_opens_and_closes_through_its_own_actions() {
     let subject_id = app.catalog.subjects[0].id;
     let download_id = app.catalog.downloads[0].id.clone();
     let group_key = local_group_key(&app);
+    let airing_id = airing_subject(&app);
     let mut shell = AninekoShell::mount(app).expect("mount shell");
     for (kind, open) in [
         (
@@ -108,6 +109,13 @@ fn every_modal_opens_and_closes_through_its_own_actions() {
             ModalKind::CloseConfirm,
             AppAction::Shell(ShellAction::OpenCloseConfirmDialog),
         ),
+        (
+            ModalKind::Follow,
+            AppAction::Tracking(TrackingAction::SetSubjectCollection {
+                subject_id: airing_id,
+                status: CollectionStatus::Watching,
+            }),
+        ),
     ] {
         shell.apply_action(open).expect("open modal");
         assert_eq!(shell.app.active_modal(), Some(kind));
@@ -119,6 +127,16 @@ fn every_modal_opens_and_closes_through_its_own_actions() {
         assert!(!shell.modals.is_shown(shell.document.context(), kind));
     }
     assert!(shell.app.subject(subject_id).is_some());
+}
+
+/// A show still being broadcast that nobody follows yet.
+fn airing_subject(app: &AninekoApp) -> u64 {
+    app.catalog
+        .subjects
+        .iter()
+        .find(|s| app.is_airing(s) && app.follow_rule(s.id).is_none())
+        .expect("the demo catalog has an airing show")
+        .id
 }
 
 #[test]
@@ -618,7 +636,7 @@ fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_
         "sidebar account control should assume logged-in sync during startup check: {texts:?}"
     );
     assert!(
-        !texts.iter().any(|t| t == "前往找番发现新番 →"),
+        !texts.iter().any(|t| t == "去找番"),
         "must NOT show empty state before startup session check settles"
     );
     assert!(
@@ -686,7 +704,7 @@ fn startup_session_check_renders_placeholder_then_opens_login_dialog_on_missing_
         .is_empty()
     {
         assert!(
-            after_texts.iter().any(|t| t == "前往找番发现新番 →"),
+            after_texts.iter().any(|t| t == "去找番"),
             "empty state action should appear once SessionMissing ends startup check: {after_texts:?}"
         );
     }

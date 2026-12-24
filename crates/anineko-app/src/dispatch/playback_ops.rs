@@ -41,7 +41,7 @@ impl AninekoApp {
         };
         let is_live = self.services.is_live_runtime();
         let target_ep = episode_id
-            .and_then(|eid| subject.episodes.iter().find(|e| e.id == eid).cloned())
+            .and_then(|eid| subject.episode(eid).cloned())
             .or_else(|| {
                 subject
                     .episodes
@@ -658,16 +658,13 @@ impl AninekoApp {
         let (ep_id, ep_title, resume_pos) = self
             .subject(resolved_sid)
             .and_then(|sub| {
-                sub.episodes
-                    .iter()
-                    .find(|ep| (ep.number - episode_number).abs() < 0.05)
-                    .map(|ep| {
-                        (
-                            ep.id,
-                            ep.display_title().to_owned(),
-                            ep.resume_position_secs.unwrap_or(0.0),
-                        )
-                    })
+                sub.episode_by_number(episode_number).map(|ep| {
+                    (
+                        ep.id,
+                        ep.display_title().to_owned(),
+                        ep.resume_position_secs.unwrap_or(0.0),
+                    )
+                })
             })
             .unwrap_or_else(|| {
                 (
@@ -797,9 +794,7 @@ impl AninekoApp {
             let ep_id = self
                 .subject(sid)
                 .and_then(|sub| {
-                    sub.episodes
-                        .iter()
-                        .find(|ep| (ep.number - ep_num).abs() < 0.05)
+                    sub.episode_by_number(ep_num)
                         .or_else(|| sub.episodes.first())
                         .map(|ep| ep.id)
                 })
@@ -823,13 +818,8 @@ impl AninekoApp {
                 }
                 let ep_title = self
                     .subject(sid)
-                    .and_then(|sub| {
-                        sub.episodes
-                            .iter()
-                            .find(|ep| ep.id == ep_id)
-                            .map(|ep| ep.display_title().to_owned())
-                    })
-                    .unwrap_or_else(|| format!("第 {} 话", format_ep(ep_num)));
+                    .and_then(|sub| sub.episode(ep_id).map(|ep| ep.display_title().to_owned()))
+                    .unwrap_or_else(|| episode_label(ep_num));
                 self.save_current_playback_resume(true);
                 let resume_pos = self.local_tracking.get_resume(sid, ep_id).unwrap_or(0.0);
                 let speed = self.settings.player.default_speed.clamp(0.25, 4.0);
@@ -940,7 +930,7 @@ impl AninekoApp {
                 subject_id: synthetic_sid,
                 episode_id: ep_id,
                 episode_number: ep_num,
-                episode_title: format!("第 {} 话", format_ep(ep_num)),
+                episode_title: episode_label(ep_num),
                 source_label: format!("本地边下边播 · {}", compact_display_path(&task.name, 28)),
                 stream_uri: String::new(),
                 download_id: Some(task.id.clone()),
@@ -1079,6 +1069,8 @@ impl AninekoApp {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes,
         });
         synthetic_id

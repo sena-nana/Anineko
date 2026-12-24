@@ -45,7 +45,7 @@ struct PickerSpec {
 const fn picker_spec(purpose: PickPurpose) -> PickerSpec {
     let (kind, title, filter): (_, _, Option<(&str, &[&str])>) = match purpose {
         PickPurpose::LocalLibraryFolder => (FileDialogKind::PickFolder, "选择本地番剧目录", None),
-        PickPurpose::StreamCacheDir => (FileDialogKind::PickFolder, "选择临时流缓存文件夹", None),
+        PickPurpose::StreamCacheDir => (FileDialogKind::PickFolder, "选择临时缓存文件夹", None),
         PickPurpose::PermanentLibraryDir => {
             (FileDialogKind::PickFolder, "选择永久媒体库根目录", None)
         }

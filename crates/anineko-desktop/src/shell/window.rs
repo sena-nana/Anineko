@@ -133,6 +133,16 @@ impl AninekoShell {
                 ToastNavEvent::OpenDetail(sid) => {
                     let _ = self.apply_action(ShellAction::OpenAnimeDetail(sid));
                 }
+                ToastNavEvent::PlayEpisode {
+                    subject_id,
+                    episode_id,
+                } => {
+                    let _ = self.apply_action(PlaybackAction::PlayEpisode {
+                        subject_id,
+                        episode_id: Some(episode_id),
+                        source_id: None,
+                    });
+                }
                 ToastNavEvent::OpenCache => {
                     let _ = self.apply_action(ShellAction::Navigate(Route::Cache));
                 }

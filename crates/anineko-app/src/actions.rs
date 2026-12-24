@@ -178,6 +178,16 @@ pub enum TrackingAction {
         status: EpisodeStatus,
     },
     QuickCheckInNext(SubjectId),
+    /// Follows every airing anime in `在看` that is not followed yet.
+    FollowAllAiring,
+    /// Sets what following does by default, and finishes a follow that was waiting for it.
+    SetFollowMode(RssRuleAction),
+    /// Overrides one anime; `None` stops watching for its new episodes.
+    SetSubjectFollowMode {
+        subject_id: SubjectId,
+        mode: Option<RssRuleAction>,
+    },
+    CloseFollowPrompt,
     ResumeWatchHistory(String),
     RemoveWatchHistoryEntry(String),
     ClearWatchHistory,
@@ -260,6 +270,8 @@ pub enum PlaybackAction {
     ReloadPlayerRuntime,
     InstallLibmpvRuntime,
     RetryCurrentPlaybackSource,
+    /// `换一个`: plays the next-best source of the current episode, wrapping around.
+    PlayNextSource,
     SetCustomLibmpvPath(Option<String>),
     SetSuperResolution(SuperResolutionPreference),
     SetVsrQuality(u8),
@@ -458,6 +470,8 @@ pub enum SourceAction {
     SetWatchSourceFansubFilter(Option<String>),
     ClearWatchSourceFilters,
     ToggleWatchSourceFilters,
+    /// Shows or hides the full source list below the current source.
+    ToggleWatchSourceAdvanced,
     SetPreferredFansubGroups(String),
     SetPreferredSubtitleLangs(String),
 }
@@ -465,8 +479,6 @@ pub enum SourceAction {
 /// Auto-follow (RSS) rules and polling.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RssAction {
-    QuickFollowCurrentAnimeRss,
-    QuickFollowAnimeRss(SubjectId),
     OpenRssRuleDialog(Option<String>),
     CloseRssRuleDialog,
     SaveRssRule(Box<RssSubscriptionRule>),

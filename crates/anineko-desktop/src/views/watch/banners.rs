@@ -198,7 +198,7 @@ pub(super) fn build_stage_center_overlay(
         } else {
             actions.push(
                 view::widget(
-                    media_secondary_button("切换数据源", ControlSize::Small).icon(SERVER_ICON),
+                    media_secondary_button("换一个片源", ControlSize::Small).icon(SERVER_ICON),
                 )
                 .on_cx::<Activate>(|_, _, cx| {
                     send_action(

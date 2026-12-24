@@ -5,6 +5,7 @@
 pub mod actions;
 mod backup;
 pub mod dispatch;
+mod follow;
 pub mod formatters;
 pub mod keymap;
 pub mod library;
@@ -37,10 +38,10 @@ pub use anineko_media::{
     PlaybackState, TrackKind, VideoBackendKind, VideoFrameSlot, managed_runtime_dir,
 };
 pub use anineko_tracker::{
-    AnimeSubject, BangumiSort, SkipSegment, SkipSegmentKind, SkipSegmentSource,
+    AnimeSubject, BangumiSort, OAUTH_CALLBACK_PORT, SkipSegment, SkipSegmentKind, SkipSegmentSource,
 };
 pub use formatters::{
-    backend_short_label, compact_display_path, format_bytes, format_ep,
+    backend_short_label, compact_display_path, episode_label, format_bytes, format_ep,
     format_episode_compact_label, format_episode_heading, format_eta, format_mm_ss, format_speed,
     format_speed_cap, resolve_task_local_video_path, speed_limit_summary,
 };
@@ -64,13 +65,13 @@ pub use types::{
     BangumiAuthMethod, BangumiHydrationPayload, CacheViewSection, CommandEntry, CommandKind,
     ContinueWatchingItem, DISCOVER_GENRES, DeleteConfirmTarget, DetailEpisodeMode, DiscoverQuarter,
     DiscoverSeasonYear, DiscoverSort, DiscoverTab, DownloadFilter, DownloadInspectorTab,
-    EnhancementTelemetry, EpisodeDisplayMode, LibraryKpiSummary, LocalBangumiMergeSummary,
-    LocalLibrarySort, NavRoute, NewDownloadDraft, PLAYBACK_SPEED_PRESETS, PendingUpdateItem,
-    PlaybackSession, PlaybackViewState, Route, SYNTHETIC_LOCAL_SUBJECT_ID_BASE, ScheduleViewMode,
-    SettingsSection, SourceDialogTab, SubjectId, TickChanges, ToastMessage, ToastSeverity,
-    TrackingViewMode, WatchOverlayPanel, WatchSideTab, WatchSourceProtocolFilter,
-    WatchViewportMode, current_year_and_quarter_utc, fetch_bangumi_hydration,
-    is_synthetic_local_subject_id,
+    EnhancementTelemetry, EpisodeDisplayMode, FollowTarget, HomeUpdateItem, LibraryKpiSummary,
+    LibraryProgress, LocalBangumiMergeSummary, LocalLibrarySort, NavRoute, NewDownloadDraft,
+    PLAYBACK_SPEED_PRESETS, PendingUpdateItem, PlaybackSession, PlaybackViewState, Route,
+    SYNTHETIC_LOCAL_SUBJECT_ID_BASE, ScheduleViewMode, SettingsSection, SourceDialogTab, SubjectId,
+    TickChanges, ToastMessage, ToastSeverity, TrackingViewMode, WatchOverlayPanel, WatchSideTab,
+    WatchSourceProtocolFilter, WatchViewportMode, current_year_and_quarter_utc,
+    fetch_bangumi_hydration, is_synthetic_local_subject_id,
 };
 pub use updater::UpdateState;
 #[cfg(test)]
@@ -623,6 +624,8 @@ mod tests {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: Vec::new(),
         }
     }
@@ -1210,6 +1213,23 @@ mod tests {
         live_app.dispatch(AccountAction::CancelBangumiOAuthLogin);
         assert!(!live_app.account.oauth_waiting);
         assert_eq!(stub.cancelled.load(Ordering::SeqCst), 1);
+
+        // A build with its own Bangumi app needs no typed credentials and keeps them out of settings.
+        live_app.account.builtin_client = Some(substates::BuiltinOauthClient {
+            id: "builtin-id",
+            secret: "builtin-secret",
+        });
+        assert!(live_app.account.one_click_available());
+        live_app.dispatch(AccountAction::SetBangumiAuthMethod(
+            BangumiAuthMethod::OneClick,
+        ));
+        live_app.dispatch(AccountAction::StartBangumiOAuthLogin);
+        assert!(live_app.account.oauth_waiting);
+        assert_eq!(
+            live_app.settings.bangumi_oauth_client_id.as_deref(),
+            Some("bgm12345")
+        );
+        live_app.dispatch(AccountAction::CancelBangumiOAuthLogin);
 
         // Real AuthSucceeded populates account & collections and closes dialog.
         stub.events
@@ -3084,16 +3104,19 @@ mod tests {
         app.dispatch(ShellAction::Navigate(Route::Watch(400_602)));
 
         // 1. Quick-follow creates SingleAnime rule persisted to rss_subscriptions.json
-        assert!(!app.has_rss_rule_for_subject(400_602));
-        app.dispatch(RssAction::QuickFollowCurrentAnimeRss);
-        assert!(app.has_rss_rule_for_subject(400_602));
+        assert!(!app.follow_rule(400_602).is_some());
+        app.dispatch(TrackingAction::SetSubjectFollowMode {
+            subject_id: 400_602,
+            mode: Some(RssRuleAction::AutoDownload),
+        });
+        assert!(app.follow_rule(400_602).is_some());
         assert_eq!(app.rss.store.rules.len(), 1);
         let rule_id = app.rss.store.rules[0].id.clone();
 
         // Reload restores RSS store from disk
         let reopened =
             AninekoApp::load_or_default(paths.clone(), Arc::new(NoopServiceHooks)).unwrap();
-        assert!(reopened.has_rss_rule_for_subject(400_602));
+        assert!(reopened.follow_rule(400_602).is_some());
 
         // 2. Applying poll results queues AutoDownload + PendingSystemNotification
         let dl_before = app.catalog.downloads.len();
@@ -3139,9 +3162,12 @@ mod tests {
         assert!(app.apply_rss_poll_results(vec![poll]));
         assert_eq!(app.rss.store.seen_episodes.len(), 1);
         assert_eq!(app.catalog.downloads.len(), dl_before + 1);
-        let sys_notifs = app.take_pending_system_notifications();
-        assert_eq!(sys_notifs.len(), 1);
+        // Nothing to watch yet: the notification comes when the file is complete.
         assert!(app.take_pending_system_notifications().is_empty());
+        app.catalog.downloads[0].state = DownloadState::Completed;
+        app.notify_completed_rss_downloads();
+        app.notify_completed_rss_downloads();
+        assert_eq!(app.take_pending_system_notifications().len(), 1);
 
         // 3. Rule CRUD & toggle/poll settings
         app.dispatch(RssAction::ToggleRssRuleEnabled(rule_id.clone()));
@@ -3164,6 +3190,7 @@ mod tests {
             action: RssRuleAction::NotifyOnly,
             created_at_unix: 0,
             last_checked_unix: None,
+            paused_by_collection: false,
             season: Default::default(),
         };
         app.dispatch(RssAction::SaveRssRule(Box::new(custom_rule)));
@@ -3518,12 +3545,12 @@ mod tests {
         // 3. Home sections toggle & reorder & reset
         assert_eq!(app.settings.home_sections[0].kind, HomeSectionKind::Hero);
         app.dispatch(ShellAction::MoveHomeSection {
-            kind: HomeSectionKind::ContinueWatching,
+            kind: HomeSectionKind::WeekUpdates,
             delta: -1,
         });
         assert_eq!(
             app.settings.home_sections[0].kind,
-            HomeSectionKind::ContinueWatching
+            HomeSectionKind::WeekUpdates
         );
         app.dispatch(ShellAction::ToggleHomeSection(HomeSectionKind::Hero));
         let hero_cfg = app
@@ -3776,7 +3803,10 @@ mod tests {
             Arc::new(NoopServiceHooks),
         );
         app.dispatch(ShellAction::Navigate(Route::Watch(400_602)));
-        app.dispatch(RssAction::QuickFollowCurrentAnimeRss);
+        app.dispatch(TrackingAction::SetSubjectFollowMode {
+            subject_id: 400_602,
+            mode: Some(RssRuleAction::AutoDownload),
+        });
         let rule_id = app.rss.store.rules[0].id.clone();
 
         let err_res = RssPollResult {
@@ -4363,6 +4393,7 @@ mod tests {
             action: anineko_core::RssRuleAction::NotifyOnly,
             created_at_unix: 0,
             last_checked_unix: None,
+            paused_by_collection: false,
             season: Default::default(),
         });
         app.dispatch(AppAction::Download(

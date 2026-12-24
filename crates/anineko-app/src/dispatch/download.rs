@@ -69,7 +69,7 @@ impl AninekoApp {
                 let Some(subject) = self.subject(subject_id).cloned() else {
                     return;
                 };
-                if let Some(ep) = subject.episodes.iter().find(|e| e.id == episode_id) {
+                if let Some(ep) = subject.episode(episode_id) {
                     let ep_num = ep.number.round() as u32;
                     if self.services.is_live_runtime() {
                         if let Some(src) = self
@@ -338,9 +338,7 @@ impl AninekoApp {
                     .iter()
                     .find(|e| e.file_path == file_path)
                 {
-                    let ep_part = entry
-                        .episode
-                        .map_or_else(|| "合集".into(), |e| format!("第 {} 话", format_ep(e)));
+                    let ep_part = entry.episode.map_or_else(|| "合集".into(), episode_label);
                     self.downloads.delete_confirm_target =
                         Some(DeleteConfirmTarget::ArchivedFile {
                             title: format!("{} · {ep_part}", entry.subject_title),
@@ -586,9 +584,9 @@ impl AninekoApp {
                 self.downloads.stream_cache_used_bytes = 0;
                 self.push_toast(
                     if removed > 0 {
-                        format!("已清理 {removed} 项临时流缓存")
+                        format!("已清理 {removed} 项临时缓存")
                     } else {
-                        "已触发临时流缓存清理".into()
+                        "已触发临时缓存清理".into()
                     },
                     Some("永久媒体库硬链接文件不受影响".into()),
                     ToastSeverity::Success,
@@ -665,7 +663,7 @@ impl AninekoApp {
                 let clamped = gib.clamp(4, 512);
                 self.settings.download.stream_cache_quota_gib = clamped;
                 self.apply_storage_domain_change(
-                    &format!("已更新流缓存配额为 {clamped} GiB"),
+                    &format!("已更新临时缓存配额为 {clamped} GiB"),
                     self.settings.download.stream_cache_dir.clone(),
                 );
             }

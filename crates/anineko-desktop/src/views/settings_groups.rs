@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use anineko_app::keymap::{SHORTCUTS, ShortcutScope};
 use anineko_app::{
-    AninekoApp, AppAction, DanmakuAction, DownloadAction, SettingsAction, UpdateState,
-    format_speed_cap,
+    AninekoApp, AppAction, DanmakuAction, DownloadAction, SettingsAction, TrackingAction,
+    UpdateState, format_speed_cap,
 };
-use anineko_core::{DanmakuFilterKind, SpeedLimitMode};
+use anineko_core::{DanmakuFilterKind, RssRuleAction, SpeedLimitMode};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
     self, IntoView, group_row_on_line, select, settings_group, settings_row, signal, switch,
@@ -423,6 +423,39 @@ pub(super) fn danmaku_provider_group(app: &AninekoApp) -> view::AnyView {
                     )),
             ),
         ],
+    )
+    .into_any()
+}
+
+/// `追番`: what happens by default when a followed show has a new episode.
+pub(super) fn follow_group(app: &AninekoApp) -> view::AnyView {
+    let modes = capsule_tab_bar(
+        [
+            ("自动下载", RssRuleAction::AutoDownload),
+            ("仅提醒", RssRuleAction::NotifyOnly),
+        ]
+        .into_iter()
+        .map(|(label, mode)| CapsuleTabItem {
+            label: label.into(),
+            icon: None,
+            active: app.settings.follow_mode == Some(mode),
+            on_select: Box::new(move |cx| {
+                send_action(cx, TrackingAction::SetFollowMode(mode));
+            }),
+        })
+        .collect(),
+    );
+    settings_group(
+        Some("追番".into()),
+        vec![group_row_on_line(
+            settings_row("有新一话时")
+                .hint(Some(Arc::from(if app.settings.follow_mode.is_none() {
+                    "还没选过，第一次点「追这部」时会问一次"
+                } else {
+                    "对之后追的番生效；已经在追的，可以在详情页单独改"
+                })))
+                .control(modes),
+        )],
     )
     .into_any()
 }

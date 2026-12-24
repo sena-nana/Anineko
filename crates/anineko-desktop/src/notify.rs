@@ -12,6 +12,7 @@ const APP_USER_MODEL_ID: &str = "moe.anineko.Anineko";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastNavEvent {
     OpenDetail(u64),
+    PlayEpisode { subject_id: u64, episode_id: u64 },
     OpenCache,
     ShowApp,
 }
@@ -68,16 +69,26 @@ pub(crate) fn push_toast_nav_event(ev: ToastNavEvent) {
 pub fn parse_toast_launch_args(args: &str) -> ToastNavEvent {
     let mut action = "";
     let mut subject_id: Option<u64> = None;
+    let mut episode_id: Option<u64> = None;
     for pair in args.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k.trim() {
                 "action" => action = v.trim(),
                 "subject_id" => subject_id = v.trim().parse::<u64>().ok(),
+                "episode_id" => episode_id = v.trim().parse::<u64>().ok(),
                 _ => {}
             }
         }
     }
     match action {
+        "play" => match (subject_id, episode_id) {
+            (Some(subject_id), Some(episode_id)) => ToastNavEvent::PlayEpisode {
+                subject_id,
+                episode_id,
+            },
+            (Some(subject_id), None) => ToastNavEvent::OpenDetail(subject_id),
+            _ => ToastNavEvent::ShowApp,
+        },
         "open_detail" => subject_id.map_or(ToastNavEvent::ShowApp, ToastNavEvent::OpenDetail),
         "open_cache" => ToastNavEvent::OpenCache,
         _ => ToastNavEvent::ShowApp,
@@ -247,6 +258,17 @@ mod tests {
 
         assert_eq!(
             parse_toast_launch_args("action=open_detail&subject_id=400602"),
+            ToastNavEvent::OpenDetail(400_602)
+        );
+        assert_eq!(
+            parse_toast_launch_args("action=play&subject_id=400602&episode_id=7"),
+            ToastNavEvent::PlayEpisode {
+                subject_id: 400_602,
+                episode_id: 7
+            }
+        );
+        assert_eq!(
+            parse_toast_launch_args("action=play&subject_id=400602"),
             ToastNavEvent::OpenDetail(400_602)
         );
         assert_eq!(

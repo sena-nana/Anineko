@@ -269,6 +269,36 @@ pub struct BangumiSubject {
     #[serde(default)]
     pub user_tags: Vec<String>,
     pub episodes: Vec<EpisodeInfo>,
+    /// Specials (`SP`), numbered from [`SPECIAL_EPISODE_BASE`](crate::SPECIAL_EPISODE_BASE) and
+    /// kept apart so they never count towards progress.
+    #[serde(default)]
+    pub specials: Vec<EpisodeInfo>,
+    /// Prequels, sequels, side stories and films.
+    #[serde(default)]
+    pub related: Vec<RelatedSubject>,
+}
+
+/// Another anime tied to a subject.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelatedSubject {
+    pub id: u64,
+    pub name: String,
+    pub name_cn: String,
+    /// Bangumi's label, such as `续集` or `番外篇`.
+    pub relation: String,
+    pub images: SubjectImages,
+}
+
+impl RelatedSubject {
+    #[must_use]
+    pub fn display_title(&self) -> &str {
+        if self.name_cn.trim().is_empty() {
+            &self.name
+        } else {
+            &self.name_cn
+        }
+    }
 }
 
 impl BangumiSubject {
@@ -1612,6 +1642,8 @@ pub struct RssSubscriptionRule {
     pub action: RssRuleAction,
     pub created_at_unix: u64,
     pub last_checked_unix: Option<u64>,
+    /// Switched off because the anime left `在看`; following it again switches the rule back on.
+    pub paused_by_collection: bool,
     /// Episode numbering of the followed subject, filled in from the catalog before each check.
     #[serde(skip)]
     pub season: SeasonContext,
@@ -1632,6 +1664,7 @@ impl Default for RssSubscriptionRule {
             action: RssRuleAction::AutoDownload,
             created_at_unix: 0,
             last_checked_unix: None,
+            paused_by_collection: false,
             season: SeasonContext::default(),
         }
     }
@@ -2038,7 +2071,9 @@ pub fn default_streaming_sources() -> Vec<StreamingSourceConfig> {
 #[serde(rename_all = "snake_case")]
 pub enum HomeSectionKind {
     Hero,
-    ContinueWatching,
+    /// Saved as `continue_watching` before the home page was merged.
+    #[serde(alias = "continue_watching")]
+    WeekUpdates,
     TrackingGrid,
     TodaySchedule,
     LocalLibraryQuick,
@@ -2049,7 +2084,7 @@ impl HomeSectionKind {
     pub const fn all() -> [Self; 5] {
         [
             Self::Hero,
-            Self::ContinueWatching,
+            Self::WeekUpdates,
             Self::TrackingGrid,
             Self::TodaySchedule,
             Self::LocalLibraryQuick,
@@ -2059,8 +2094,8 @@ impl HomeSectionKind {
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Hero => "接着看与待看更新",
-            Self::ContinueWatching => "继续观看",
+            Self::Hero => "接着看",
+            Self::WeekUpdates => "本周更新",
             Self::TrackingGrid => "我的追番墙",
             Self::TodaySchedule => "今日放送预览",
             Self::LocalLibraryQuick => "本地库快捷入口",
@@ -2070,9 +2105,9 @@ impl HomeSectionKind {
     #[must_use]
     pub const fn description_zh(self) -> &'static str {
         match self {
-            Self::Hero => "一键续播上次看到的位置，并列出已放送但还没看的更新",
-            Self::ContinueWatching => "其余看到一半的番剧，按最近观看排序",
-            Self::TrackingGrid => "按 Bangumi 5 态标签与观看历史浏览 6 列海报墙",
+            Self::Hero => "一键播放上次看到的位置，或下一话可以看的更新",
+            Self::WeekUpdates => "在看的新番各更新到哪一话，能不能看，下一话什么时候放送",
+            Self::TrackingGrid => "按 Bangumi 5 态标签与观看历史浏览海报墙",
             Self::TodaySchedule => "展示今日放送新番条带，并快速跳转 7 日完整周历",
             Self::LocalLibraryQuick => "展示最近已缓存或本地添加的番剧卡片",
         }
@@ -2099,7 +2134,7 @@ impl HomeSectionConfig {
 pub fn default_home_sections() -> Vec<HomeSectionConfig> {
     vec![
         HomeSectionConfig::new(HomeSectionKind::Hero, true),
-        HomeSectionConfig::new(HomeSectionKind::ContinueWatching, true),
+        HomeSectionConfig::new(HomeSectionKind::WeekUpdates, true),
         HomeSectionConfig::new(HomeSectionKind::TrackingGrid, true),
         HomeSectionConfig::new(HomeSectionKind::TodaySchedule, true),
         HomeSectionConfig::new(HomeSectionKind::LocalLibraryQuick, false),
@@ -2137,6 +2172,9 @@ pub struct AppSettings {
     /// Whether the user has completed or dismissed the first-run onboarding card on Home.
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// What following an airing anime does with new episodes; `None` until the user is asked.
+    #[serde(default)]
+    pub follow_mode: Option<RssRuleAction>,
     /// Ordered Home Dashboard modules and their visibility flags.
     #[serde(default = "default_home_sections")]
     pub home_sections: Vec<HomeSectionConfig>,
@@ -2201,6 +2239,7 @@ impl Default for AppSettings {
             window_material: WindowMaterialPreference::Mica,
             sidebar_expanded: true,
             onboarding_completed: false,
+            follow_mode: None,
             home_sections: default_home_sections(),
             window_width: 1280.0,
             window_height: 820.0,
@@ -2398,6 +2437,8 @@ pub fn demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: frieren_episodes,
         },
         BangumiSubject {
@@ -2426,6 +2467,8 @@ pub fn demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: dungeon_episodes,
         },
         BangumiSubject {
@@ -2459,6 +2502,8 @@ pub fn demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: makeine_episodes,
         },
         BangumiSubject {
@@ -2486,6 +2531,8 @@ pub fn demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: Vec::new(),
         },
     ];
@@ -2870,7 +2917,7 @@ mod tests {
             vec![
                 HomeSectionConfig::new(HomeSectionKind::TrackingGrid, false),
                 HomeSectionConfig::new(HomeSectionKind::Hero, true),
-                HomeSectionConfig::new(HomeSectionKind::ContinueWatching, true),
+                HomeSectionConfig::new(HomeSectionKind::WeekUpdates, true),
                 HomeSectionConfig::new(HomeSectionKind::TodaySchedule, true),
                 HomeSectionConfig::new(HomeSectionKind::LocalLibraryQuick, false),
             ]

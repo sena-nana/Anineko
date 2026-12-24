@@ -18,7 +18,7 @@ use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 pub(crate) fn home_section_key(kind: HomeSectionKind) -> &'static str {
     match kind {
         HomeSectionKind::Hero => "hero",
-        HomeSectionKind::ContinueWatching => "continue_watching",
+        HomeSectionKind::WeekUpdates => "week_updates",
         HomeSectionKind::TrackingGrid => "tracking_grid",
         HomeSectionKind::TodaySchedule => "today_schedule",
         HomeSectionKind::LocalLibraryQuick => "local_library_quick",
@@ -28,7 +28,7 @@ pub(crate) fn home_section_key(kind: HomeSectionKind) -> &'static str {
 pub(crate) fn home_section_from_key(key: &str) -> Option<HomeSectionKind> {
     match key {
         "hero" => Some(HomeSectionKind::Hero),
-        "continue_watching" => Some(HomeSectionKind::ContinueWatching),
+        "week_updates" => Some(HomeSectionKind::WeekUpdates),
         "tracking_grid" => Some(HomeSectionKind::TrackingGrid),
         "today_schedule" => Some(HomeSectionKind::TodaySchedule),
         "local_library_quick" => Some(HomeSectionKind::LocalLibraryQuick),

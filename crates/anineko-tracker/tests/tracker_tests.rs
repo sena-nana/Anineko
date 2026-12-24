@@ -13,9 +13,10 @@ use anineko_tracker::{
     OAuthLoopbackSession, SearchSort, SearchSubjectsRequest, SessionRestoreOutcome, StoredToken,
     TokenStore, TrackerError, TrackerService, apply_user_episode_collections,
     calendar_to_schedule_days, matches_air_date_bounds, parse_calendar_json, parse_episodes_json,
-    parse_oauth_token_response_json, parse_search_response_json, parse_subject_json,
-    parse_user_collections_json, parse_user_collections_page_json, parse_user_episodes_json,
-    parse_user_profile_json, season_air_date_bounds, year_air_date_bounds,
+    parse_oauth_token_response_json, parse_related_subjects_json, parse_search_response_json,
+    parse_subject_json, parse_user_collections_json, parse_user_collections_page_json,
+    parse_user_episodes_json, parse_user_profile_json, season_air_date_bounds,
+    year_air_date_bounds,
 };
 
 const CALENDAR_FIXTURE: &str = r#"[
@@ -1370,14 +1371,9 @@ fn debounced_cache_coalesces_rapid_fetches_and_flushes_on_demand_and_drop() {
     let addr = listener.local_addr().expect("local addr");
 
     let handle = thread::spawn(move || {
-        // Expect 6 HTTP requests:
-        // 1. GET /calendar
-        // 2. GET /v0/subjects/512345
-        // 3. GET /v0/episodes?subject_id=512345...
-        // 4. POST /v0/search/subjects
-        // 5. GET /v0/subjects/512347
-        // 6. GET /v0/episodes?subject_id=512347...
-        for _ in 0..6 {
+        // The calendar, one search, and for each of the two subjects its detail, episodes,
+        // specials and related subjects.
+        for _ in 0..10 {
             let (mut stream, _) = listener.accept().expect("accept");
             let req = read_http_request(&mut stream);
             let first_line = req.lines().next().unwrap_or("");
@@ -1387,6 +1383,8 @@ fn debounced_cache_coalesces_rapid_fetches_and_flushes_on_demand_and_drop() {
                 ("200 OK", subject_512345)
             } else if first_line.starts_with("GET /v0/subjects/512347 ") {
                 ("200 OK", subject_512347)
+            } else if first_line.contains("/subjects HTTP") && first_line.starts_with("GET ") {
+                ("200 OK", "[]")
             } else if first_line.starts_with("GET /v0/episodes?") {
                 ("200 OK", empty_eps)
             } else if first_line.starts_with("POST /v0/search/subjects") {
@@ -1762,4 +1760,49 @@ fn flush_pending_updates_stops_on_first_network_error_and_keeps_remaining_queue(
 
     handle.join().expect("server thread finished");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn numbers_specials_apart_and_keeps_related_anime_in_story_order() {
+    let related = parse_related_subjects_json(
+        r#"[
+            {"id":3,"type":2,"name":"C","name_cn":"","relation":"角色出演"},
+            {"id":4,"type":1,"name":"Book","relation":"前传"},
+            {"id":2,"type":2,"name":"B","name_cn":"第二季","relation":"续集"},
+            {"id":1,"type":2,"name":"A","name_cn":"第零季","relation":"前传"}
+        ]"#,
+    )
+    .expect("parse related subjects");
+    assert_eq!(related.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+
+    let body = r#"{"data":[
+        {"id":11,"type":1,"sort":1,"name":"OVA 1","airdate":"2026-01-01"},
+        {"id":12,"type":1,"sort":2,"name":"OVA 2","airdate":"2026-02-01"}
+    ],"total":2,"limit":100,"offset":0}"#;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("write");
+        request
+    });
+    let client = BangumiClient::new(BangumiClientConfig {
+        api_base: format!("http://{addr}"),
+        ..BangumiClientConfig::default()
+    });
+    let specials = client.fetch_specials(7).expect("fetch specials");
+    assert!(server.join().expect("server").contains("type=1"));
+    assert_eq!(
+        specials
+            .iter()
+            .map(|ep| anineko_core::special_episode_index(ep.number))
+            .collect::<Vec<_>>(),
+        [Some(1.0), Some(2.0)]
+    );
 }

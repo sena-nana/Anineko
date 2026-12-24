@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anineko_core::{
     BangumiSubject, DownloadBackendKind, DownloadFileEntry, DownloadTaskSnapshot, EpisodeInfo,
-    EpisodeStatus, MediaSourceItem,
+    EpisodeStatus, MediaSourceItem, special_episode_index,
 };
 use anineko_media::{MediaPlaybackHeaders, MediaTrack, TrackKind};
 
@@ -288,6 +288,15 @@ pub(crate) fn synth_episodes_for_subject(subject: &BangumiSubject, total: u32) -
 // Formatting Helpers (shared between app logic & NanaUI desktop views)
 // -----------------------------------------------------------------------------
 
+/// `第 3 话`, or `SP 1` for a special.
+#[must_use]
+pub fn episode_label(ep: f32) -> String {
+    match special_episode_index(ep) {
+        Some(n) => format!("SP {}", format_ep(n)),
+        None => format!("第 {} 话", format_ep(ep)),
+    }
+}
+
 #[must_use]
 pub fn format_ep(ep: f32) -> String {
     if (ep - ep.round()).abs() < 0.01 {
@@ -357,12 +366,12 @@ pub fn backend_short_label(kind: DownloadBackendKind) -> &'static str {
 /// leading `第 N 话` / `第 N 集` prefix that may arrive from external APIs.
 #[must_use]
 pub fn format_episode_heading(episode_number: f32, raw_title: &str) -> String {
-    let ep_str = format_ep(episode_number);
+    let label = episode_label(episode_number);
     let cleaned = strip_leading_episode_prefix(raw_title);
     if cleaned.is_empty() {
-        format!("第 {ep_str} 话")
+        label
     } else {
-        format!("第 {ep_str} 话 · {cleaned}")
+        format!("{label} · {cleaned}")
     }
 }
 
@@ -370,6 +379,9 @@ pub fn format_episode_heading(episode_number: f32, raw_title: &str) -> String {
 /// zero-padding whole episode numbers below 10 and stripping redundant leading prefixes.
 #[must_use]
 pub fn format_episode_compact_label(episode_number: f32, raw_title: &str) -> String {
+    if special_episode_index(episode_number).is_some() {
+        return format_episode_heading(episode_number, raw_title);
+    }
     let num_str = if (episode_number.fract()).abs() < 0.05 {
         format!("{:02}", episode_number.round() as u32)
     } else {

@@ -120,6 +120,11 @@ impl AppPaths {
     }
 
     #[must_use]
+    pub fn broadcast_cache_file(&self) -> PathBuf {
+        self.cache_dir.join("broadcast_times.json")
+    }
+
+    #[must_use]
     pub fn aniskip_cache_file(&self) -> PathBuf {
         self.cache_dir.join("aniskip_cache.json")
     }

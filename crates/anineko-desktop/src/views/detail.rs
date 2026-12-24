@@ -2,8 +2,8 @@
 //!
 //! Seanime-inspired standalone anime detail screen:
 //! - Full-bleed atmospheric blurred Hero header (`backdrop:{sid}` + 2:3 crisp poster,
-//!   Bangumi score/rank/studio metadata, 5-state collection pills, primary `继续播放`/`立即观看`
-//!   CTA entering pure cinema `Route::Watch(sid)`, and batch cache / permanent / RSS actions)
+//!   Bangumi score/rank/studio metadata, then exactly two main buttons: `播放第 N 话` and
+//!   `追这部`; everything else lives in `更多操作`)
 //! - Synopsis & clickable genre tags card (`surface_card`)
 //! - Action & mode switcher bar (`选集` | `数据源`, and `卡片` | `列表` | `格子`)
 //! - Default 3-column Seanime compact episode cards (`#111114` flat `1px BorderSoft` cards)
@@ -11,10 +11,13 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, DetailEpisodeMode, DiscoverAction, DownloadAction, PlaybackAction, Route,
-    RssAction, ShellAction, TrackingAction, WatchSideTab, format_ep,
+    AninekoApp, AppAction, DetailEpisodeMode, DiscoverAction, DownloadAction, LocalMediaItem,
+    PlaybackAction, Route, ShellAction, TrackingAction, WatchSideTab, episode_label, format_bytes,
 };
-use anineko_core::{BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeStatus};
+use anineko_core::{
+    BangumiSubject, CollectionStatus, EpisodeInfo, EpisodeState, EpisodeStatus, RssRuleAction,
+    StorageIntent, special_episode_index,
+};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, callout, empty_state, signal};
 use nana_ui::runtime::{
@@ -34,11 +37,11 @@ use crate::capsule::{
 use crate::design::{
     ALERT_TRIANGLE_ICON, ARCHIVE_ICON, BOOK_ICON, CHECK_ICON, CIRCLE_ARROW_DOWN_ICON,
     CIRCLE_CHECK_ICON, CIRCLE_ICON, CLOUD_DOWNLOAD_ICON, DOWNLOAD_ICON, HAIRLINE, LAYOUT_GRID_ICON,
-    LIST_ICON, PLAY_ICON, PLAYLIST_ICON, REFRESH_ICON, SERVER_ICON, STAR_ICON,
+    LIST_ICON, PLAY_ICON, PLAYLIST_ICON, PLUS_ICON, REFRESH_ICON, SERVER_ICON, STAR_ICON,
     apply_badge_dark_scrim_style, apply_media_poster_border_style, body_text, hero_bottom_fade,
-    hero_left_scrim, hero_top_scrim, media_filter_pill, media_primary_button,
-    media_secondary_button, media_secondary_trigger_style, muted_text, on_media_text,
-    overlay_hit_button, quiet_badge, secondary_button, styled_text,
+    hero_left_scrim, hero_top_scrim, media_primary_button, media_secondary_button,
+    media_secondary_trigger_style, muted_text, on_media_text, overlay_hit_button, quiet_badge,
+    secondary_button, section_header, styled_text,
 };
 use crate::layout::{
     GRID_GAP, PAGE_INSET, SECTION_GAP, TITLE_GAP, column, fill_scroll, group_title, page_body,
@@ -46,7 +49,7 @@ use crate::layout::{
 };
 use crate::textures::{backdrop_slot, poster_slot};
 use crate::views::watch::{build_episodes_grid_view, build_episodes_list_view, build_sources_tab};
-use crate::views::{grid_filler, send_action};
+use crate::views::{episode_state_role, grid_filler, send_action};
 
 const POSTER_WIDTH: f32 = 168.0;
 const POSTER_HEIGHT: f32 = 252.0;
@@ -203,107 +206,13 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         ))
         .into_any(),
     );
-    let rating_label = match subject.user_rate {
-        Some(r) => format!("我的评分：{r} 分"),
-        None => "评分 / 短评".to_owned(),
-    };
-    meta_items.push(
-        view::widget(media_secondary_button(rating_label, ControlSize::Small).icon(STAR_ICON))
-            .on_cx::<Activate>(|_, _, cx| {
-                send_action(cx, PlaybackAction::SelectWatchSideTab(WatchSideTab::Info));
-            })
-            .into_any(),
-    );
-
     let meta_row = view::widget(wrap_row(SpacingRole::Label)).children(meta_items);
 
-    // 5-state Bangumi collection selector pills
-    let collection_row = view::widget(wrap_row(SpacingRole::Cluster)).with(|row| {
-        for status in CollectionStatus::all() {
-            let active = subject.collection == Some(status);
-            row.add(media_filter_pill(status.label_zh(), active, move |cx| {
-                send_action(
-                    cx,
-                    TrackingAction::SetSubjectCollection { subject_id, status },
-                );
-            }));
-        }
-    });
-
-    // Determine the best target episode to play/resume
-    let target_ep = subject
-        .episodes
-        .iter()
-        .find(|e| e.status != EpisodeStatus::Watched && e.status != EpisodeStatus::Unaired)
-        .or_else(|| subject.episodes.first());
-    let play_ep_id = target_ep.map(|e| e.id);
-    let play_label = match target_ep {
-        Some(ep) => format!("立即播放 · 第 {} 话", format_ep(ep.number)),
-        None => "立即播放".to_owned(),
-    };
-
-    let play_btn =
-        view::widget(media_primary_button(play_label, ControlSize::Medium).icon(PLAY_ICON))
-            .on_cx::<Activate>(move |_, _, cx| {
-                send_action(
-                    cx,
-                    PlaybackAction::PlayEpisode {
-                        subject_id,
-                        episode_id: play_ep_id,
-                        source_id: None,
-                    },
-                );
-            });
-
-    let unwatched_count = subject.unwatched_aired_count();
-    let batch_label = if unwatched_count > 0 {
-        format!("批量缓存未看集 ({unwatched_count})")
-    } else {
-        "批量缓存未看集".to_owned()
-    };
-    let batch_btn = view::widget(
-        media_secondary_button(batch_label, ControlSize::Medium)
-            .icon(DOWNLOAD_ICON)
-            .disabled(unwatched_count == 0),
-    )
-    .on_cx::<Activate>(move |_, _, cx| {
-        send_action(cx, DownloadAction::BatchCacheUnwatched(subject_id));
-    });
-
-    let more_menu =
-        view::widget(
-            ActionMenu::new()
-                .trigger("更多操作")
-                .trigger_kind(ButtonKind::Ghost)
-                // As tall as the two buttons beside it.
-                .trigger_style({
-                    let mut style = media_secondary_trigger_style();
-                    Arc::make_mut(&mut style.layout).height =
-                        Some(LengthSpec::Px(ControlSize::Medium.height_in(UI_METRICS)));
-                    style
-                }),
-        )
-        .children((
-            view::widget(ActionMenuItem::new("标记下集已看").leading(CHECK_ICON))
-                .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(cx, TrackingAction::QuickCheckInNext(subject_id));
-                }),
-            view::widget(ActionMenuItem::new("转永久保留").leading(ARCHIVE_ICON))
-                .on_cx::<Activate>(move |_, _, cx| {
-                    send_action(
-                        cx,
-                        DownloadAction::PromoteSubjectStreamToPermanent(subject_id),
-                    );
-                }),
-            view::widget(ActionMenuItem::new("RSS 追新").leading(REFRESH_ICON)).on_cx::<Activate>(
-                move |_, _, cx| {
-                    send_action(cx, RssAction::QuickFollowAnimeRss(subject_id));
-                },
-            ),
-        ));
-
-    let action_row =
-        view::widget(wrap_row(SpacingRole::Buttons)).children((play_btn, batch_btn, more_menu));
+    let action_row = view::widget(wrap_row(SpacingRole::Buttons)).children((
+        play_button(app, subject),
+        follow_button(app, subject),
+        more_menu(app, subject),
+    ));
 
     let info_col = view::widget(
         Stack::column(0.0)
@@ -325,7 +234,6 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
             }));
             copy.add(meta_row);
         }),
-        collection_row,
         action_row,
     ));
 
@@ -349,7 +257,6 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
     }))
     .children((titlebar_clearance(), content_row));
 
-    let _ = app;
     view::widget(Stack::column(0.0).width(LengthSpec::Fill).with_layout(|l| {
         l.position = PositionSpec::Relative;
         l.min_height = Some(LengthSpec::Px(HERO_MIN_HEIGHT));
@@ -367,6 +274,176 @@ fn build_detail_hero(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyVie
         hero_fg,
     ))
     .into_any()
+}
+
+/// `播放第 N 话`: the next unwatched episode, or the first one once everything has been seen.
+fn play_button(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyView {
+    let subject_id = subject.id;
+    let next = subject.next_episode();
+    let caught_up = next.is_none() && subject.upcoming_episode().is_some();
+    let target = next
+        .or_else(|| subject.episodes.first())
+        .filter(|_| !caught_up);
+    let label = match target {
+        _ if caught_up => {
+            let ep = subject.upcoming_episode().map_or(1.0, |ep| ep.number);
+            match app.next_air_label(subject) {
+                Some(when) => format!("{}{when}放送", episode_label(ep)),
+                None => format!("{}还没放送", episode_label(ep)),
+            }
+        }
+        Some(ep) if ep.resume_position_secs.is_some_and(|at| at > 1.0) => {
+            format!("继续播放{}", episode_label(ep.number))
+        }
+        Some(ep) if next.is_none() => format!("重看{}", episode_label(ep.number)),
+        Some(ep) => format!("播放{}", episode_label(ep.number)),
+        None => "播放".to_owned(),
+    };
+    let episode_id = target.map(|ep| ep.id);
+    view::widget(
+        media_primary_button(label, ControlSize::Medium)
+            .icon(PLAY_ICON)
+            .disabled(caught_up),
+    )
+    .on_cx::<Activate>(move |_, _, cx| {
+        send_action(
+            cx,
+            PlaybackAction::PlayEpisode {
+                subject_id,
+                episode_id,
+                source_id: None,
+            },
+        );
+    })
+    .into_any()
+}
+
+/// Dark-banner menu trigger as tall as the buttons beside it.
+fn media_menu(label: impl Into<String>) -> ActionMenu {
+    ActionMenu::new()
+        .trigger(label.into())
+        .trigger_kind(ButtonKind::Ghost)
+        .trigger_style({
+            let mut style = media_secondary_trigger_style();
+            Arc::make_mut(&mut style.layout).height =
+                Some(LengthSpec::Px(ControlSize::Medium.height_in(UI_METRICS)));
+            style
+        })
+}
+
+fn menu_item(item: ActionMenuItem, action: impl Into<AppAction>) -> view::AnyView {
+    let action = action.into();
+    view::widget(item)
+        .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
+        .into_any()
+}
+
+/// `追这部` until the show is in a collection; then its status, and what happens with new episodes.
+fn follow_button(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyView {
+    let subject_id = subject.id;
+    let follow = TrackingAction::SetSubjectCollection {
+        subject_id,
+        status: CollectionStatus::Watching,
+    };
+    let Some(current) = subject.collection else {
+        return view::widget(media_secondary_button("追这部", ControlSize::Medium).icon(PLUS_ICON))
+            .on_cx::<Activate>(move |_, _, cx| send_action(cx, follow.clone()))
+            .into_any();
+    };
+
+    let airing = current == CollectionStatus::Watching && app.is_airing(subject);
+    let mode = app.subject_follow_mode(subject_id);
+    let label = match (current, airing) {
+        (CollectionStatus::Watching, true) => match mode {
+            Some(RssRuleAction::AutoDownload) => "在追 · 自动下载".to_owned(),
+            Some(RssRuleAction::NotifyOnly) => "在追 · 更新提醒".to_owned(),
+            None => "在追 · 未开提醒".to_owned(),
+        },
+        (CollectionStatus::Watching, false) => "在追".to_owned(),
+        (other, _) => other.label_zh().to_owned(),
+    };
+    view::widget(media_menu(label))
+        .with(|menu| {
+            if airing {
+                for (text, value) in [
+                    ("新一话自动下载", Some(RssRuleAction::AutoDownload)),
+                    ("新一话仅提醒", Some(RssRuleAction::NotifyOnly)),
+                    ("新一话不提醒", None),
+                ] {
+                    menu.add(menu_item(
+                        ActionMenuItem::new(text).radio(mode == value),
+                        TrackingAction::SetSubjectFollowMode {
+                            subject_id,
+                            mode: value,
+                        },
+                    ));
+                }
+            }
+            for status in CollectionStatus::all() {
+                let text = match status {
+                    CollectionStatus::Watching => "标为在追",
+                    CollectionStatus::Wish => "标为想看",
+                    CollectionStatus::Done => "标为看过",
+                    CollectionStatus::OnHold => "搁置",
+                    CollectionStatus::Dropped => "抛弃",
+                };
+                menu.add(menu_item(
+                    ActionMenuItem::new(text).radio(current == status),
+                    TrackingAction::SetSubjectCollection { subject_id, status },
+                ));
+            }
+        })
+        .into_any()
+}
+
+fn more_menu(app: &AninekoApp, subject: &BangumiSubject) -> view::AnyView {
+    let subject_id = subject.id;
+    let next = subject.next_episode();
+    let unwatched = subject.unwatched_aired_count();
+    let streamed = app.catalog.downloads.iter().any(|task| {
+        task.subject_id == Some(subject_id) && task.intent == StorageIntent::StreamCache
+    });
+    view::widget(media_menu("更多操作"))
+        .with(|menu| {
+            if let Some(ep) = next {
+                menu.add(menu_item(
+                    ActionMenuItem::new(format!("标记{}已看", episode_label(ep.number)))
+                        .leading(CHECK_ICON),
+                    TrackingAction::QuickCheckInNext(subject_id),
+                ));
+            }
+            if unwatched > 0 {
+                menu.add(menu_item(
+                    ActionMenuItem::new(format!("下载没看的 {unwatched} 话"))
+                        .leading(DOWNLOAD_ICON),
+                    DownloadAction::BatchCacheUnwatched(subject_id),
+                ));
+            }
+            if streamed {
+                menu.add(menu_item(
+                    ActionMenuItem::new("永久保留看过的视频").leading(ARCHIVE_ICON),
+                    DownloadAction::PromoteSubjectStreamToPermanent(subject_id),
+                ));
+            }
+            if subject.collection.is_none() {
+                menu.add(menu_item(
+                    ActionMenuItem::new("标为想看").leading(BOOK_ICON),
+                    TrackingAction::SetSubjectCollection {
+                        subject_id,
+                        status: CollectionStatus::Wish,
+                    },
+                ));
+            }
+            menu.add(menu_item(
+                ActionMenuItem::new(match subject.user_rate {
+                    Some(rate) => format!("我的评分：{rate} 分"),
+                    None => "评分与短评".to_owned(),
+                })
+                .leading(STAR_ICON),
+                PlaybackAction::SelectWatchSideTab(WatchSideTab::Info),
+            ));
+        })
+        .into_any()
 }
 
 fn build_user_review_card(subject: &BangumiSubject) -> view::AnyView {
@@ -515,7 +592,7 @@ fn build_detail_control_bar(app: &AninekoApp, subject: &BangumiSubject) -> view:
             }),
         },
         CapsuleTabItem {
-            label: "数据源".to_owned(),
+            label: "片源".to_owned(),
             icon: Some(SERVER_ICON),
             active: app.watch.side_tab == WatchSideTab::Sources,
             on_select: Box::new(|cx| {
@@ -593,7 +670,7 @@ fn build_detail_main_body(
                     .icon(PLAYLIST_ICON)
                     .into_any();
             }
-            match app.watch.detail_episode_mode {
+            let episodes = match app.watch.detail_episode_mode {
                 DetailEpisodeMode::Cards => build_episode_cards_grid(app, subject, content_width),
                 DetailEpisodeMode::List => view::widget(list_card())
                     .children((build_episodes_list_view(app, subject_id),))
@@ -601,22 +678,35 @@ fn build_detail_main_body(
                 DetailEpisodeMode::Grid => view::widget(surface_card(None))
                     .children((build_episodes_grid_view(app, subject_id),))
                     .into_any(),
-            }
+            };
+            view::widget(column(SECTION_GAP))
+                .with(|col| {
+                    col.add(episodes);
+                    if !subject.specials.is_empty() {
+                        col.add(section(
+                            section_header("番外与 OVA", "不计入观看进度", ()),
+                            episode_cards(app, subject, &subject.specials, content_width),
+                        ));
+                    }
+                    if !subject.related.is_empty() {
+                        col.add(section(
+                            section_header("相关动画", "", ()),
+                            related_cards(subject, content_width),
+                        ));
+                    }
+                })
+                .into_any()
         }
         WatchSideTab::Sources => {
-            let (ep_id, ep_num) =
-                if app.playback.subject_id == subject_id && app.playback.episode_id > 0 {
-                    (app.playback.episode_id, app.playback.episode_number)
-                } else if let Some(ep) = subject
-                    .episodes
-                    .iter()
-                    .find(|e| e.status != EpisodeStatus::Watched)
-                    .or_else(|| subject.episodes.first())
-                {
-                    (ep.id, ep.number)
-                } else {
-                    (subject_id.saturating_mul(100).saturating_add(1), 1.0)
-                };
+            let (ep_id, ep_num) = if app.playback.subject_id == subject_id
+                && app.playback.episode_id > 0
+            {
+                (app.playback.episode_id, app.playback.episode_number)
+            } else if let Some(ep) = subject.next_episode().or_else(|| subject.episodes.first()) {
+                (ep.id, ep.number)
+            } else {
+                (subject_id.saturating_mul(100).saturating_add(1), 1.0)
+            };
             view::widget(surface_card(None))
                 .children((build_sources_tab(app, subject_id, ep_id, ep_num),))
                 .into_any()
@@ -636,39 +726,9 @@ fn build_episode_cards_grid(
     subject: &BangumiSubject,
     content_width: f32,
 ) -> view::AnyView {
-    let subject_id = subject.id;
-    let pb = &app.playback;
-    let cols = if content_width < 920.0 { 2 } else { 3 };
     let total = subject.episodes.len();
     let shown = total.min(app.watch.detail_episode_limit);
-    let visible_episodes = &subject.episodes[..shown];
-
-    let mut rows = Vec::new();
-    for chunk in visible_episodes.chunks(cols) {
-        let missing = cols.saturating_sub(chunk.len());
-        let row = view::widget(
-            Stack::row(0.0)
-                .gap_step(EPISODE_GAP)
-                .width(LengthSpec::Fill)
-                .with_layout(|l| {
-                    l.align_items = AlignSpec::Stretch;
-                    l.min_width = Some(LengthSpec::Px(0.0));
-                }),
-        )
-        .with(|r| {
-            for ep in chunk {
-                let active = subject_id == pb.subject_id
-                    && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05);
-                r.add(episode_compact_card(subject_id, ep, active));
-            }
-            for _ in 0..missing {
-                r.add(grid_filler());
-            }
-        });
-        rows.push(row.into_any());
-    }
-
-    let grid = view::widget(column(EPISODE_GAP)).children(rows).into_any();
+    let grid = episode_cards(app, subject, &subject.episodes[..shown], content_width);
     if total <= shown {
         return grid;
     }
@@ -684,7 +744,142 @@ fn build_episode_cards_grid(
     )
 }
 
-fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::AnyView {
+const fn detail_cols(content_width: f32) -> usize {
+    if content_width < 920.0 { 2 } else { 3 }
+}
+
+fn card_rows(cards: Vec<view::AnyView>, cols: usize) -> view::AnyView {
+    let mut cards = cards.into_iter().peekable();
+    let mut rows = Vec::new();
+    while cards.peek().is_some() {
+        let chunk: Vec<_> = cards.by_ref().take(cols).collect();
+        let missing = cols - chunk.len();
+        rows.push(
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(EPISODE_GAP)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Stretch;
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                    }),
+            )
+            .with(|row| {
+                for card in chunk {
+                    row.add(card);
+                }
+                for _ in 0..missing {
+                    row.add(grid_filler());
+                }
+            })
+            .into_any(),
+        );
+    }
+    view::widget(column(EPISODE_GAP)).children(rows).into_any()
+}
+
+fn episode_cards(
+    app: &AninekoApp,
+    subject: &BangumiSubject,
+    episodes: &[EpisodeInfo],
+    content_width: f32,
+) -> view::AnyView {
+    let pb = &app.playback;
+    let cards = episodes
+        .iter()
+        .map(|ep| {
+            let active = subject.id == pb.subject_id
+                && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05);
+            let file = app
+                .library
+                .items
+                .iter()
+                .find(|item| {
+                    item.subject_id == Some(subject.id)
+                        && (item.episode_number - ep.number).abs() < 0.05
+                })
+                .map(file_summary);
+            episode_compact_card(subject.id, ep, app.episode_state(subject, ep), active, file)
+        })
+        .collect();
+    card_rows(cards, detail_cols(content_width))
+}
+
+/// `1080p · HEVC · 1.2 GiB` of a local file.
+fn file_summary(item: &LocalMediaItem) -> String {
+    [item.resolution.as_deref(), item.codec.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .chain((item.size_bytes > 0).then(|| format_bytes(item.size_bytes)))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Sequels, prequels and spin-offs; opening one loads its details.
+fn related_cards(subject: &BangumiSubject, content_width: f32) -> view::AnyView {
+    let cards = subject
+        .related
+        .iter()
+        .map(|related| {
+            let id = related.id;
+            let mut card = surface_card(SpacingStep::Xl);
+            card.style =
+                std::mem::take(&mut card.style).padding_step(SpacingStep::Xl, SpacingStep::Lg);
+            {
+                let l = Arc::make_mut(&mut card.style.layout);
+                l.position = PositionSpec::Relative;
+                l.direction = Some(nana_ui::runtime::FlexDirection::Row);
+                l.align_items = AlignSpec::Center;
+                l.flex_grow = Some(1.0);
+                l.flex_basis = Some(LengthSpec::Px(0.0));
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }
+            let hit = overlay_hit_button(
+                format!("查看 {} 详情", related.display_title()),
+                Some(RadiusTier::Lg),
+                |s| s.interaction.hovered.background = Some(SemanticColorRole::Hover),
+            );
+            let mut title = styled_text(
+                related.display_title(),
+                TypeRole::Body,
+                TextWeight::Semibold,
+                None,
+                Some(1),
+            );
+            {
+                let l = Arc::make_mut(&mut title.style.layout);
+                l.pointer_events = Some(PointerEventsSpec::None);
+                l.flex_grow = Some(1.0);
+                l.min_width = Some(LengthSpec::Px(0.0));
+            }
+            view::widget(card)
+                .children((
+                    view::widget(hit).on_cx::<Activate>(move |_, _, cx| {
+                        send_action(cx, ShellAction::OpenAnimeDetail(id));
+                    }),
+                    quiet_badge(
+                        related.relation.clone(),
+                        SemanticColorRole::Subtle,
+                        SemanticColorRole::Muted,
+                    ),
+                    view::widget(title),
+                ))
+                .into_any()
+        })
+        .collect();
+    card_rows(cards, detail_cols(content_width))
+}
+
+fn episode_compact_card(
+    subject_id: u64,
+    ep: &EpisodeInfo,
+    state: EpisodeState,
+    active: bool,
+    file: Option<String>,
+) -> view::AnyView {
     let ep_id = ep.id;
     let is_watched = ep.status == EpisodeStatus::Watched;
     let is_unaired = ep.status == EpisodeStatus::Unaired;
@@ -694,16 +889,19 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         EpisodeStatus::Watched
     };
 
-    let ep_badge_num = format!("{:02}", ep.number.round() as u32);
+    let ep_badge_num = special_episode_index(ep.number).map_or_else(
+        || format!("{:02}", ep.number.round() as u32),
+        |index| format!("SP{index}"),
+    );
     let num_fg = if active {
         SemanticColorRole::AccentText
     } else {
-        match ep.status {
-            EpisodeStatus::Watched => SemanticColorRole::Success,
-            EpisodeStatus::Cached => SemanticColorRole::AccentOnSoft,
-            EpisodeStatus::Downloading => SemanticColorRole::Warning,
-            EpisodeStatus::Unwatched => SemanticColorRole::Text,
-            EpisodeStatus::Unaired => SemanticColorRole::Faint,
+        match state {
+            EpisodeState::Watched => SemanticColorRole::Success,
+            EpisodeState::Ready => SemanticColorRole::AccentOnSoft,
+            EpisodeState::Downloading => SemanticColorRole::Warning,
+            EpisodeState::Waiting => SemanticColorRole::Text,
+            EpisodeState::Unaired => SemanticColorRole::Faint,
         }
     };
     let mut num_txt = styled_text(
@@ -725,25 +923,25 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     if active {
         tile_style.background = Some(SemanticColorRole::Accent);
     } else {
-        match ep.status {
-            EpisodeStatus::Watched => {
+        match state {
+            EpisodeState::Watched => {
                 tile_style.interaction.base.background_mix =
                     Some(SemanticColorMix::alpha(SemanticColorRole::Success, 0.12));
                 tile_style.border = Some(SemanticColorRole::Success);
             }
-            EpisodeStatus::Cached => {
+            EpisodeState::Ready => {
                 tile_style.background = Some(SemanticColorRole::Selected);
                 tile_style.border = Some(SemanticColorRole::Accent);
             }
-            EpisodeStatus::Downloading => {
+            EpisodeState::Downloading => {
                 tile_style.background = Some(SemanticColorRole::WarningSoft);
                 tile_style.border = Some(SemanticColorRole::Warning);
             }
-            EpisodeStatus::Unwatched => {
+            EpisodeState::Waiting => {
                 tile_style.background = Some(SemanticColorRole::Subtle);
                 tile_style.border = Some(SemanticColorRole::BorderSoft);
             }
-            EpisodeStatus::Unaired => {
+            EpisodeState::Unaired => {
                 tile_style.background = Some(SemanticColorRole::Background);
                 tile_style.border = Some(SemanticColorRole::BorderSoft);
             }
@@ -772,24 +970,20 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         .duration_secs
         .map(|s| format!("{}m", (s / 60).max(1)))
         .unwrap_or_else(|| "24m".to_owned());
-    let mut ep_meta = muted_text(format!("第 {} 话 · {dur_str}", format_ep(ep.number)));
+    let mut ep_meta = muted_text(match file {
+        Some(file) => format!("{} · {file}", episode_label(ep.number)),
+        None => format!("{} · {dur_str}", episode_label(ep.number)),
+    });
     Arc::make_mut(&mut ep_meta.style.layout).pointer_events = Some(PointerEventsSpec::None);
     let status_badge = if active {
         accent_pill_badge("播放中", true)
     } else {
-        match ep.status {
-            EpisodeStatus::Watched => quiet_badge(
-                "已看",
-                SemanticColorRole::Subtle,
-                SemanticColorRole::Success,
-            ),
-            EpisodeStatus::Cached => accent_pill_badge("已缓存", false),
-            EpisodeStatus::Downloading => warning_pill_badge("下载中"),
-            EpisodeStatus::Unwatched => {
-                quiet_badge("未看", SemanticColorRole::Subtle, SemanticColorRole::Muted)
-            }
-            EpisodeStatus::Unaired => {
-                quiet_badge("未播", SemanticColorRole::Subtle, SemanticColorRole::Faint)
+        let label = state.label_zh();
+        match state {
+            EpisodeState::Ready => accent_pill_badge(label, false),
+            EpisodeState::Downloading => warning_pill_badge(label),
+            EpisodeState::Watched | EpisodeState::Waiting | EpisodeState::Unaired => {
+                quiet_badge(label, SemanticColorRole::Subtle, episode_state_role(state))
             }
         }
     };
@@ -807,7 +1001,7 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     .children((view::widget(ep_meta), status_badge));
 
     let ep_title_str = if ep.display_title().trim().is_empty() {
-        format!("第 {} 话", format_ep(ep.number))
+        episode_label(ep.number)
     } else {
         ep.display_title().to_owned()
     };
@@ -860,7 +1054,7 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
         EpisodeStatus::Downloading => CLOUD_DOWNLOAD_ICON,
         _ => DOWNLOAD_ICON,
     };
-    let mut cache_btn = IconButton::new(cache_icon, "缓存本集")
+    let mut cache_btn = IconButton::new(cache_icon, "下载本集")
         .kind(ButtonKind::Ghost)
         .size(ControlSize::Small)
         .icon_size(15.0)
@@ -923,7 +1117,7 @@ fn episode_compact_card(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view
     .children((top_meta_line, title_and_actions));
 
     let hit = overlay_hit_button(
-        format!("播放 第 {} 话", format_ep(ep.number)),
+        format!("播放 {}", episode_label(ep.number)),
         Some(RadiusTier::Lg),
         |s| {
             s.interaction.hovered.border_mix = Some(nana_ui::theme::SemanticColorMix::alpha(

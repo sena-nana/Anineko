@@ -18,7 +18,7 @@ function Assert($condition, $message) {
     Write-Host "ok: $message"
 }
 
-function New-Setup($version) {
+function New-Setup($version, $flags = @()) {
     # Writes its version next to itself, then runs for as many seconds as it is told.
     @"
 fn main() {
@@ -30,7 +30,7 @@ fn main() {
 "@ | Set-Content "$work\app.rs"
     rustc "$work\app.rs" -o "$work\app-$version.exe"
     makensis -V2 -INPUTCHARSET UTF8 "-DVERSION=$version" "-DEXE=$work\app-$version.exe" `
-        "-DOUT=$work\setup-$version.exe" "$PSScriptRoot\anineko.nsi" | Out-Host
+        "-DOUT=$work\setup-$version.exe" @flags "$PSScriptRoot\anineko.nsi" | Out-Host
     "$work\setup-$version.exe"
 }
 
@@ -51,7 +51,22 @@ if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
     $env:PATH += ";${env:ProgramFiles(x86)}\NSIS"
 }
 $old = New-Setup "0.0.1"
-$new = New-Setup "0.0.2"
+
+$certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Anineko Test" `
+    -CertStoreLocation Cert:\CurrentUser\My
+$env:SIGN_TEST = "1"
+$env:SIGN_PFX_PASSWORD = "test"
+$pfx = "$work\test.pfx"
+Export-PfxCertificate $certificate -FilePath $pfx `
+    -Password (ConvertTo-SecureString $env:SIGN_PFX_PASSWORD -AsPlainText -Force) | Out-Null
+$env:SIGN_PFX_BASE64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx))
+Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
+$new = New-Setup "0.0.2" "-DSIGN"
+
+function Test-Signed($file) {
+    (Get-AuthenticodeSignature $file).SignerCertificate.Thumbprint -eq $certificate.Thumbprint
+}
+Assert (Test-Signed $new) "installer is signed"
 New-Item -ItemType Directory -Force (Split-Path $userFile) | Out-Null
 Set-Content $userFile "user data"
 
@@ -64,6 +79,7 @@ Wait-Until "silent install starts the app" { Test-Path "$app\started-0.0.1" }
 Start-Process $exe "6"
 Start-Sleep 1
 Assert ((Install $new) -eq 0) "upgrade waits for the running app"
+Assert (Test-Signed "$app\uninstall.exe") "uninstaller is signed"
 Assert ((Get-ItemProperty $uninstallKey).DisplayVersion -eq "0.0.2") "new version is registered"
 Wait-Until "upgrade starts the new version" { Test-Path "$app\started-0.0.2" }
 

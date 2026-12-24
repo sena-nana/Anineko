@@ -8,8 +8,9 @@ pub mod parser;
 pub mod storage;
 
 pub use episodes::{
-    LocalEpisode, SeasonContext, season_from_title, season_from_titles, title_before_season,
-    today_unix_day,
+    EpisodeState, LocalEpisode, SPECIAL_EPISODE_BASE, SeasonContext, format_iso_day,
+    now_unix_minute, parse_iso_day, season_from_title, season_from_titles, special_episode_index,
+    special_episode_number, title_before_season, today_unix_day,
 };
 pub use model::{
     AirDay, Anime4kPreset, AppSettings, AspectRatioMode, BangumiAccountConfig, BangumiSubject,
@@ -20,13 +21,13 @@ pub use model::{
     LocalEpisodeFile, LocalLibraryFilter, LocalLibraryGroup, LocalLibraryOrigin,
     LocalLibraryViewMode, LocalMediaItem, LocalTrackingState, MediaSourceItem,
     NetworkProxySettings, PeerInfo, PieceState, PlayerSettings, ProxyMode, ProxyProtocol,
-    RssRuleAction, RssRuleKind, RssSeenEpisodeRecord, RssSubscriptionRule, RssSubscriptionStore,
-    ScheduleDay, ScheduleEntry, SourceMemoryStore, SourceProtocol, SourceSubscriptionConfig,
-    SpeedLimitMode, SpeedLimitSchedule, SpeedSample, StorageIntent, StreamingSourceConfig,
-    StreamingSourceKind, SubjectImages, SubjectSourceMemory, SuperResolutionPreference,
-    ThemePreference, TrackerInfo, WatchHistoryEntry, WindowMaterialPreference,
-    default_home_sections, default_streaming_sources, demo_catalog, is_loopback_or_local_uri,
-    normalize_home_sections, resolve_system_proxy_url,
+    RelatedSubject, RssRuleAction, RssRuleKind, RssSeenEpisodeRecord, RssSubscriptionRule,
+    RssSubscriptionStore, ScheduleDay, ScheduleEntry, SourceMemoryStore, SourceProtocol,
+    SourceSubscriptionConfig, SpeedLimitMode, SpeedLimitSchedule, SpeedSample, StorageIntent,
+    StreamingSourceConfig, StreamingSourceKind, SubjectImages, SubjectSourceMemory,
+    SuperResolutionPreference, ThemePreference, TrackerInfo, WatchHistoryEntry,
+    WindowMaterialPreference, default_home_sections, default_streaming_sources, demo_catalog,
+    is_loopback_or_local_uri, normalize_home_sections, resolve_system_proxy_url,
 };
 pub use naming::{
     format_jellyfin_episode_path, format_jellyfin_relative_path, sanitize_windows_filename,

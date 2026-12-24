@@ -6,7 +6,7 @@ use anineko_app::{
     AninekoApp, DownloadAction, EpisodeDisplayMode, PlaybackAction, Route, ShellAction,
     TrackingAction, format_episode_compact_label,
 };
-use anineko_core::{EpisodeInfo, EpisodeStatus};
+use anineko_core::{EpisodeInfo, EpisodeState, EpisodeStatus, special_episode_index};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
@@ -23,7 +23,7 @@ use crate::design::{
 };
 
 use crate::layout::{LIST_GAP, TITLE_GAP, cluster, column, split_row, wrap_row};
-use crate::views::send_action;
+use crate::views::{episode_state_role, send_action};
 
 const STATUS_ICON_SIZE: f32 = 22.0;
 /// Icon tools inside a 28px row.
@@ -103,11 +103,14 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
     let subject = app.active_watch_subject();
 
     let legend = view::widget(wrap_row(SpacingStep::Xl)).children((
-        legend_dot_item(SemanticColorRole::Success, "已看"),
-        legend_dot_item(SemanticColorRole::Accent, "已缓存"),
-        legend_dot_item(SemanticColorRole::Warning, "下载中"),
-        legend_dot_item(SemanticColorRole::Text, "未看"),
-        legend_dot_item(SemanticColorRole::Faint, "未播"),
+        legend_dot_item(SemanticColorRole::Accent, EpisodeState::Ready.label_zh()),
+        legend_dot_item(
+            SemanticColorRole::Warning,
+            EpisodeState::Downloading.label_zh(),
+        ),
+        legend_dot_item(SemanticColorRole::Text, EpisodeState::Waiting.label_zh()),
+        legend_dot_item(SemanticColorRole::Success, EpisodeState::Watched.label_zh()),
+        legend_dot_item(SemanticColorRole::Faint, EpisodeState::Unaired.label_zh()),
     ));
 
     let point_grid = view::widget(wrap_row(SpacingRole::Cluster)).with(|grid| {
@@ -115,6 +118,7 @@ pub(crate) fn build_episodes_grid_view(app: &AninekoApp, subject_id: u64) -> vie
             grid.add(episode_grid_chip(
                 subject_id,
                 ep,
+                app.episode_state(subject, ep),
                 subject_id == pb.subject_id
                     && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05),
             ));
@@ -137,15 +141,21 @@ pub(crate) fn build_episodes_list_view(app: &AninekoApp, subject_id: u64) -> vie
             for ep in &subject.episodes {
                 let active = subject_id == pb.subject_id
                     && (ep.id == pb.episode_id || (ep.number - pb.episode_number).abs() < 0.05);
-                col.add(episode_single_line_row(subject_id, ep, active));
+                col.add(episode_single_line_row(
+                    subject_id,
+                    ep,
+                    app.episode_state(subject, ep),
+                    active,
+                ));
             }
         })
         .into_any()
 }
 
-pub(super) fn episode_single_line_row(
+fn episode_single_line_row(
     subject_id: u64,
     ep: &EpisodeInfo,
+    state: EpisodeState,
     active: bool,
 ) -> view::AnyView {
     let ep_id = ep.id;
@@ -157,21 +167,15 @@ pub(super) fn episode_single_line_row(
         EpisodeStatus::Watched
     };
 
-    let (status_icon, status_role, status_tip) = match ep.status {
-        EpisodeStatus::Watched => (CIRCLE_CHECK_ICON, SemanticColorRole::Success, "状态：已看"),
-        EpisodeStatus::Cached => (
-            CIRCLE_ARROW_DOWN_ICON,
-            SemanticColorRole::AccentOnSoft,
-            "状态：已缓存（本地离线可播）",
-        ),
-        EpisodeStatus::Downloading => (
-            CLOUD_DOWNLOAD_ICON,
-            SemanticColorRole::Warning,
-            "状态：正在下载缓存",
-        ),
-        EpisodeStatus::Unwatched => (CIRCLE_ICON, SemanticColorRole::Muted, "状态：未看"),
-        EpisodeStatus::Unaired => (CLOCK_ICON, SemanticColorRole::Faint, "状态：尚未放送"),
+    let status_icon = match state {
+        EpisodeState::Watched => CIRCLE_CHECK_ICON,
+        EpisodeState::Ready => CIRCLE_ARROW_DOWN_ICON,
+        EpisodeState::Downloading => CLOUD_DOWNLOAD_ICON,
+        EpisodeState::Waiting => CIRCLE_ICON,
+        EpisodeState::Unaired => CLOCK_ICON,
     };
+    let status_role = episode_state_role(state);
+    let status_tip = state.label_zh();
 
     let mut status_indicator = IconButton::new(status_icon, status_tip)
         .kind(ButtonKind::Ghost)
@@ -323,9 +327,17 @@ pub(super) fn compact_episode_icon_btn(
     btn
 }
 
-pub(super) fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool) -> view::AnyView {
+fn episode_grid_chip(
+    subject_id: u64,
+    ep: &EpisodeInfo,
+    state: EpisodeState,
+    active: bool,
+) -> view::AnyView {
     let ep_id = ep.id;
-    let label = format!("{:02}", ep.number.round() as u32);
+    let label = special_episode_index(ep.number).map_or_else(
+        || format!("{:02}", ep.number.round() as u32),
+        |n| format!("SP{n}"),
+    );
 
     let mut btn = Button::new(label)
         .kind(if active {
@@ -334,7 +346,7 @@ pub(super) fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool)
             ButtonKind::Ghost
         })
         .size(ControlSize::Small)
-        .disabled(ep.status == EpisodeStatus::Unaired);
+        .disabled(state == EpisodeState::Unaired);
     if !active {
         btn = btn.colors_from_style();
     }
@@ -350,8 +362,8 @@ pub(super) fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool)
         }
     }
     if !active {
-        match ep.status {
-            EpisodeStatus::Watched => {
+        match state {
+            EpisodeState::Watched => {
                 btn.style.foreground = Some(SemanticColorRole::Success);
                 btn.style.border = Some(SemanticColorRole::Success);
                 btn.style.interaction.base.background_mix =
@@ -359,28 +371,28 @@ pub(super) fn episode_grid_chip(subject_id: u64, ep: &EpisodeInfo, active: bool)
                 btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
                 btn.style.interaction.pressed.background = Some(SemanticColorRole::Active);
             }
-            EpisodeStatus::Cached => {
+            EpisodeState::Ready => {
                 btn.style.background = Some(SemanticColorRole::Selected);
                 btn.style.foreground = Some(SemanticColorRole::AccentOnSoft);
                 btn.style.border = Some(SemanticColorRole::Accent);
                 btn.style.interaction.hovered.background = Some(SemanticColorRole::SelectedHover);
                 btn.style.interaction.pressed.background = Some(SemanticColorRole::SelectedPressed);
             }
-            EpisodeStatus::Downloading => {
+            EpisodeState::Downloading => {
                 btn.style.background = Some(SemanticColorRole::WarningSoft);
                 btn.style.foreground = Some(SemanticColorRole::Warning);
                 btn.style.border = Some(SemanticColorRole::Warning);
                 btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
                 btn.style.interaction.pressed.background = Some(SemanticColorRole::Active);
             }
-            EpisodeStatus::Unwatched => {
+            EpisodeState::Waiting => {
                 btn.style.background = Some(SemanticColorRole::Subtle);
                 btn.style.foreground = Some(SemanticColorRole::Text);
                 btn.style.border = Some(SemanticColorRole::BorderSoft);
                 btn.style.interaction.hovered.background = Some(SemanticColorRole::Hover);
                 btn.style.interaction.pressed.background = Some(SemanticColorRole::Active);
             }
-            EpisodeStatus::Unaired => {
+            EpisodeState::Unaired => {
                 btn.style.background = Some(SemanticColorRole::Background);
                 btn.style.foreground = Some(SemanticColorRole::Faint);
                 btn.style.border = Some(SemanticColorRole::BorderSoft);

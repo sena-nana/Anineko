@@ -34,7 +34,7 @@ pub use bt_sites::{
 };
 pub use custom_api::{CustomHttpApiProvider, parse_custom_api_json};
 pub use dmhy::{DEFAULT_DMHY_BASE, DmhyProvider, parse_dmhy_rss};
-pub use http::default_source_agent_with_proxy;
+pub use http::{build_source_agent_with_proxy, default_source_agent_with_proxy};
 pub use media_server::{AlistProvider, JellyfinEmbyProvider, WebDavProvider};
 pub use mikan::{DEFAULT_MIKAN_BASE, MikanProvider, parse_mikan_rss};
 pub use online::{

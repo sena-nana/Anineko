@@ -24,15 +24,17 @@ pub enum ModalKind {
     LocalEpisodes,
     BangumiBind,
     CloseConfirm,
+    Follow,
 }
 
 impl ModalKind {
     /// All modals in Esc-dismiss priority order (first open entry is closed first).
     ///
     /// Confirmations come before the surfaces they can be opened from.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CloseConfirm,
         Self::DeleteConfirm,
+        Self::Follow,
         Self::BangumiBind,
         Self::NewDownload,
         Self::AddLibrary,
@@ -65,6 +67,7 @@ impl ModalKind {
             Self::LocalEpisodes => AppAction::Library(LibraryAction::CloseLocalEpisodesDrawer),
             Self::BangumiBind => AppAction::Library(LibraryAction::CloseBangumiBindDialog),
             Self::CloseConfirm => AppAction::Shell(ShellAction::CloseCloseConfirmDialog),
+            Self::Follow => AppAction::Tracking(TrackingAction::CloseFollowPrompt),
         }
     }
 }
@@ -85,6 +88,7 @@ impl AninekoApp {
             ModalKind::LocalEpisodes => self.library.drawer_group.is_some(),
             ModalKind::BangumiBind => self.library.bind_dialog_group.is_some(),
             ModalKind::CloseConfirm => self.system.close_confirm_dialog_open,
+            ModalKind::Follow => self.tracking.follow_prompt.is_some(),
         }
     }
 
@@ -145,6 +149,9 @@ mod tests {
                 ModalKind::LocalEpisodes => app.library.drawer_group = Some("g".into()),
                 ModalKind::BangumiBind => app.library.bind_dialog_group = Some("g".into()),
                 ModalKind::CloseConfirm => app.system.close_confirm_dialog_open = true,
+                ModalKind::Follow => {
+                    app.tracking.follow_prompt = Some(crate::types::FollowTarget::AllAiring)
+                }
             }
             assert_eq!(app.active_modal(), Some(kind));
             assert!(app.blocks_shortcuts());

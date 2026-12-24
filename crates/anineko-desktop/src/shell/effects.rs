@@ -129,6 +129,7 @@ fn is_overlay_only(action: &AppAction) -> bool {
             | AppAction::Library(LibraryAction::CloseBangumiBindDialog)
             | AppAction::Library(LibraryAction::SetBangumiBindQuery(_))
             | AppAction::Tracking(TrackingAction::DismissLocalBangumiMerge)
+            | AppAction::Tracking(TrackingAction::CloseFollowPrompt)
             | AppAction::Shell(ShellAction::OpenCloseConfirmDialog)
             | AppAction::Shell(ShellAction::CloseCloseConfirmDialog)
             | AppAction::Shell(ShellAction::ConfirmMinimizeToTray { .. })
@@ -145,6 +146,7 @@ fn watch_update(action: &AppAction) -> Option<WatchUpdate> {
         AppAction::Playback(PlaybackAction::ToggleWatchOverlayPanel(_))
         | AppAction::Playback(PlaybackAction::CloseWatchOverlayPanel)
         | AppAction::Source(SourceAction::ToggleWatchSourceFilters)
+        | AppAction::Source(SourceAction::ToggleWatchSourceAdvanced)
         | AppAction::Source(SourceAction::SetWatchSourceProtocolFilter(_))
         | AppAction::Source(SourceAction::SetWatchSourceResolutionFilter(_))
         | AppAction::Source(SourceAction::SetWatchSourceSubtitleFilter(_))
@@ -261,6 +263,7 @@ pub(super) fn stale_pages(action: &AppAction) -> &'static [CachedPageKey] {
         | AppAction::Rss(RssAction::OpenRssRuleDialog(_))
         | AppAction::Rss(RssAction::CloseRssRuleDialog)
         | AppAction::Tracking(TrackingAction::DismissLocalBangumiMerge)
+        | AppAction::Tracking(TrackingAction::CloseFollowPrompt)
         | AppAction::Source(SourceAction::SetWatchSourceSearchQuery(_))
         | AppAction::Source(SourceAction::TriggerWatchSourceCustomSearch)
         | AppAction::Source(SourceAction::SaveWatchSourceAlias)
@@ -270,6 +273,8 @@ pub(super) fn stale_pages(action: &AppAction) -> &'static [CachedPageKey] {
         | AppAction::Source(SourceAction::SetWatchSourceFansubFilter(_))
         | AppAction::Source(SourceAction::ClearWatchSourceFilters)
         | AppAction::Source(SourceAction::ToggleWatchSourceFilters)
+        | AppAction::Source(SourceAction::ToggleWatchSourceAdvanced)
+        | AppAction::Playback(PlaybackAction::PlayNextSource)
         | AppAction::Source(SourceAction::RefreshEpisodeSources { .. })
         | AppAction::Playback(PlaybackAction::SetWatchViewportSize { .. })
         | AppAction::Playback(PlaybackAction::TakeScreenshot)
@@ -328,13 +333,23 @@ pub(super) fn stale_pages(action: &AppAction) -> &'static [CachedPageKey] {
 
         AppAction::Discover(DiscoverAction::RetryBangumiHydration) => &[Discover, Tracking],
 
-        AppAction::Tracking(TrackingAction::SetSubjectCollection { .. })
-        | AppAction::Tracking(TrackingAction::UpdateSubjectReview { .. })
+        // The collection drives the follow rules listed under downloads.
+        AppAction::Tracking(TrackingAction::SetSubjectCollection { .. }) => {
+            &[Tracking, Schedule, Discover, Library, Cache]
+        }
+
+        AppAction::Tracking(TrackingAction::FollowAllAiring)
+        | AppAction::Tracking(TrackingAction::SetFollowMode(_))
+        | AppAction::Tracking(TrackingAction::SetSubjectFollowMode { .. }) => {
+            &[Tracking, Cache, Settings]
+        }
+
+        AppAction::Tracking(TrackingAction::UpdateSubjectReview { .. })
         | AppAction::Tracking(TrackingAction::SetEpisodeStatus { .. })
         | AppAction::Tracking(TrackingAction::QuickCheckInNext(_))
         | AppAction::Playback(PlaybackAction::MarkCurrentEpisodeWatched)
         | AppAction::Tracking(TrackingAction::ConfirmMergeLocalToBangumi) => {
-            &[Tracking, Schedule, Discover]
+            &[Tracking, Schedule, Discover, Library, Cache]
         }
 
         AppAction::Download(DownloadAction::SetCacheSection(_))
@@ -354,8 +369,6 @@ pub(super) fn stale_pages(action: &AppAction) -> &'static [CachedPageKey] {
         | AppAction::Download(DownloadAction::ResumeAllDownloads)
         | AppAction::Download(DownloadAction::SetFilePriority { .. })
         | AppAction::Download(DownloadAction::SetSequentialDownload(_))
-        | AppAction::Rss(RssAction::QuickFollowCurrentAnimeRss)
-        | AppAction::Rss(RssAction::QuickFollowAnimeRss(_))
         | AppAction::Rss(RssAction::SaveRssRule(_))
         | AppAction::Rss(RssAction::DeleteRssRule(_))
         | AppAction::Rss(RssAction::ToggleRssRuleEnabled(_))

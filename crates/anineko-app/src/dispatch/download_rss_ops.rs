@@ -416,7 +416,7 @@ impl AninekoApp {
         let normalized = target.to_string_lossy().into_owned();
         if is_stream_cache {
             self.settings.download.stream_cache_dir = normalized.clone();
-            self.apply_storage_domain_change("已更新临时流缓存目录", normalized);
+            self.apply_storage_domain_change("已更新临时缓存目录", normalized);
         } else {
             self.settings.download.permanent_library_dir = normalized.clone();
             self.apply_storage_domain_change("已更新永久媒体库目录", normalized);
@@ -469,17 +469,6 @@ impl AninekoApp {
         std::mem::take(&mut self.system.pending_system_notifications)
     }
 
-    /// Returns `true` when an RSS auto-follow rule exists for `subject_id`.
-    #[must_use]
-    pub fn has_rss_rule_for_subject(&self, subject_id: SubjectId) -> bool {
-        self.rss.store.rules.iter().any(|r| {
-            matches!(
-                r.kind,
-                RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id
-            )
-        })
-    }
-
     pub(crate) fn load_rss_store(&mut self) {
         if let Ok(Some(env)) = load_json_versioned::<RssSubscriptionStore>(
             &self.paths.rss_state_file(),
@@ -499,74 +488,86 @@ impl AninekoApp {
         }
     }
 
-    pub(crate) fn push_system_notification_with_context(
+    /// Announces a playable episode. Clicking the notification plays it.
+    fn notify_episode_ready(
         &mut self,
-        title: impl Into<String>,
-        body: impl Into<String>,
         subject_id: Option<SubjectId>,
-        target_route: Option<Route>,
+        number: Option<f32>,
+        fallback_title: &str,
+        how: &str,
     ) {
+        let subject = subject_id.and_then(|sid| self.subject(sid));
+        let episode = number
+            .and_then(|n| subject?.episode_by_number(n))
+            .map(|ep| ep.id);
+        let title = match (subject, number) {
+            (Some(subject), Some(n)) => {
+                format!(
+                    "《{}》{}可以看了",
+                    subject.display_title(),
+                    episode_label(n)
+                )
+            }
+            _ => format!("{fallback_title} 可以看了"),
+        };
+        let action = if episode.is_some() {
+            "，点击播放"
+        } else {
+            ""
+        };
+        let body = format!("{how}{action}");
+        self.push_toast(title.clone(), Some(how.to_owned()), ToastSeverity::Success);
         if self.rss.store.windows_notifications_enabled {
             self.system
                 .pending_system_notifications
                 .push(PendingSystemNotification {
-                    title: title.into(),
-                    body: body.into(),
+                    title,
+                    body,
                     subject_id,
-                    target_route,
+                    target_route: subject_id.map(Route::Detail).or(Some(Route::Cache)),
                     cover_path: None,
+                    play_episode: episode,
                 });
         }
     }
 
     pub(crate) fn notify_completed_rss_downloads(&mut self) {
-        let mut newly_completed: Vec<(String, String, bool, Option<SubjectId>)> = Vec::new();
-        for task in &self.catalog.downloads {
-            if !matches!(
-                task.state,
-                DownloadState::Completed | DownloadState::Seeding
-            ) {
-                continue;
-            }
-            if task.source_uri.is_empty()
-                || self.rss.notified_complete_uris.contains(&task.source_uri)
-            {
-                continue;
-            }
-            if self
-                .rss
-                .store
-                .seen_episodes
-                .iter()
-                .any(|s| s.magnet_or_url == task.source_uri)
-            {
-                newly_completed.push((
+        let seen = &self.rss.store.seen_episodes;
+        let completed: Vec<_> = self
+            .catalog
+            .downloads
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task.state,
+                    DownloadState::Completed | DownloadState::Seeding
+                ) && !task.source_uri.is_empty()
+                    && !self.rss.notified_complete_uris.contains(&task.source_uri)
+            })
+            .filter_map(|task| {
+                let record = seen.iter().find(|s| s.magnet_or_url == task.source_uri)?;
+                // Records are newest first: an older one for the same episode was announced already.
+                let upgrade = seen
+                    .iter()
+                    .skip_while(|s| *s != record)
+                    .skip(1)
+                    .any(|s| s.episode_key == record.episode_key);
+                Some((
                     task.source_uri.clone(),
                     task.name.clone(),
-                    task.hardlink_target.is_some(),
                     task.subject_id,
-                ));
-            }
-        }
-        for (uri, name, hardlinked, subject_id) in newly_completed {
+                    task.episode_number,
+                    upgrade,
+                ))
+            })
+            .collect();
+        for (uri, name, subject_id, number, upgrade) in completed {
             self.rss.notified_complete_uris.insert(uri);
-            let detail = if hardlinked {
-                format!("{name} 已完成下载并硬链接入永久媒体库")
+            if upgrade {
+                self.push_toast("已换成更好的版本", Some(name), ToastSeverity::Success);
             } else {
-                format!("{name} 已完成下载")
-            };
-            self.push_toast(
-                "RSS 新番下载完成",
-                Some(detail.clone()),
-                ToastSeverity::Success,
-            );
-            let route = subject_id.map(Route::Detail).or(Some(Route::Cache));
-            self.push_system_notification_with_context(
-                "Anineko · 新番下载完成",
-                detail,
-                subject_id,
-                route,
-            );
+                self.notify_episode_ready(subject_id, number, &name, "已下载完成");
+            }
         }
     }
 
@@ -664,29 +665,32 @@ impl AninekoApp {
             for hit in res.matched {
                 total_hits += 1;
                 let washout = matches!(hit.decision, RssMatchDecision::UpgradeWashout { .. });
-                let ep_text = hit
-                    .episode_number
-                    .map(|e| format!("第 {} 话", format_ep(e)))
-                    .unwrap_or_else(|| hit.item.title.clone());
-                let action_suffix = match (rule_action, washout) {
-                    (RssRuleAction::AutoDownload, true) => "（发现洗版升级，已自动入库下载）",
-                    (RssRuleAction::AutoDownload, false) => "（已自动加入下载队列）",
-                    (RssRuleAction::NotifyOnly, true) => "（发现更佳洗版资源）",
-                    (RssRuleAction::NotifyOnly, false) => "（新番更新提醒）",
-                };
-                let toast_title = format!("RSS 追新 · {rule_name}");
-                let toast_body = format!("{ep_text} · {}{action_suffix}", hit.item.title);
-                self.push_toast(
-                    toast_title.clone(),
-                    Some(toast_body.clone()),
-                    ToastSeverity::Success,
-                );
-                self.push_system_notification_with_context(
-                    toast_title,
-                    toast_body,
-                    hit.subject_id,
-                    hit.subject_id.map(Route::Detail).or(Some(Route::Cache)),
-                );
+                match rule_action {
+                    RssRuleAction::AutoDownload => {
+                        let episode = hit.episode_number.map(episode_label).unwrap_or_default();
+                        let verb = if washout {
+                            "找到更好的版本"
+                        } else {
+                            "开始下载"
+                        };
+                        self.push_toast(
+                            format!("{verb}：{rule_name} {episode}"),
+                            Some(hit.item.title.clone()),
+                            ToastSeverity::Info,
+                        );
+                    }
+                    // A better release of an episode already announced is not news.
+                    RssRuleAction::NotifyOnly if washout => {}
+                    RssRuleAction::NotifyOnly => {
+                        let source = hit.item.fansub_group.as_deref().unwrap_or("片源");
+                        self.notify_episode_ready(
+                            hit.subject_id,
+                            hit.episode_number,
+                            &rule_name,
+                            &format!("{source} 已发布"),
+                        );
+                    }
+                }
 
                 let mut dl_id_str = None;
                 if rule_action == RssRuleAction::AutoDownload

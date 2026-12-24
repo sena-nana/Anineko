@@ -1,9 +1,15 @@
-; Per-user installer. Build: makensis -DVERSION=x.y.z -DEXE=<path to anineko-desktop.exe> -DOUT=<setup.exe> anineko.nsi
+; Per-user installer. Build: makensis -DVERSION=x.y.z -DEXE=<path to anineko-desktop.exe> -DOUT=<setup.exe> [-DSIGN] anineko.nsi
 ; "/S" is what the in-app updater runs: it waits for the running app to exit and starts the new one.
 Unicode true
 ManifestDPIAware true
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+
+; -DSIGN signs the uninstaller and the installer; the caller signs EXE beforehand.
+!ifdef SIGN
+  !uninstfinalize 'pwsh -NoProfile -File "${__FILEDIR__}\sign.ps1" "%1"' = 0
+  !finalize 'pwsh -NoProfile -File "${__FILEDIR__}\sign.ps1" "%1"' = 0
+!endif
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"

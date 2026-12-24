@@ -8,7 +8,7 @@ use nana_ui::runtime::view::{self, IntoView, css, heading_row};
 use nana_ui::runtime::{
     AlignSpec, Button, ControlSize, LayoutStyle, LengthSpec, MediaTransportIcons, NodeStyle,
     PositionSpec, RadiusTier, SemanticColorRole, SemanticPaint, Stack, StatusBadge, StatusTone,
-    Text, ViewContext, WhiteSpaceSpec, WordBreakSpec,
+    Text, WhiteSpaceSpec, WordBreakSpec,
 };
 use nana_ui::theme::{SemanticColorMix, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 
@@ -444,26 +444,6 @@ pub(crate) fn media_secondary_button(label: impl Into<String>, size: ControlSize
     apply_media_scrim_style(l, 0.64, 0.18);
     l.flex_shrink = Some(0.0);
     btn
-}
-
-/// Restrained selector pill for dark Hero/media headers (`ButtonKind::Selected` when active).
-pub(crate) fn media_filter_pill(
-    label: impl Into<String>,
-    selected: bool,
-    on_click: impl Fn(&mut ViewContext<'_, Button>) + Send + 'static,
-) -> view::AnyView {
-    let btn = if selected {
-        let mut b = Button::new(label.into())
-            .kind(ButtonKind::Selected)
-            .size(ControlSize::Small);
-        Arc::make_mut(&mut b.style.layout).flex_shrink = Some(0.0);
-        b
-    } else {
-        media_secondary_button(label, ControlSize::Small)
-    };
-    view::widget(btn)
-        .on_cx::<nana_ui::runtime::Activate>(move |_, _, cx| on_click(cx))
-        .into_any()
 }
 
 /// Builds a full-bleed `Absolute` overlay [`Button`] hit target opted into

@@ -1,7 +1,7 @@
 //! 媒体库的「下载任务」与「自动追新」两个标签页。
 //!
 //! The task list keeps to what decides the next step (state, progress, speed, ETA); protocol,
-//! upload and peer figures live in the inspector, which opens when a task is selected.
+//! upload, piece and peer figures live in `技术详情`, opened from a task's menu.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -153,7 +153,7 @@ fn build_toolbar(app: &AninekoApp) -> view::AnyView {
             .on_cx::<Activate>(move |_, _, cx| {
                 cx.dispatch_program_all(UiMsg::OpenLocalPath(cache_dir.clone()));
             }),
-        view::widget(ActionMenuItem::new("清理流缓存").leading(TRASH_ICON))
+        view::widget(ActionMenuItem::new("清理临时缓存").leading(TRASH_ICON))
             .on_cx::<Activate>(|_, _, cx| send_action(cx, DownloadAction::ClearStreamCache)),
     ));
 
@@ -303,7 +303,7 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
 
     let rules_panel = if app.rss.store.rules.is_empty() {
         empty_state("还没有自动追新规则")
-            .message("可在番剧观看页点击「自动追新」一键订阅，或点击右上角「新建规则」添加全局或单番订阅。")
+            .message("在番剧详情页点「追这部」就会自动建好。只有想按自己的 RSS 地址或过滤规则下载时才需要「新建规则」。")
             .icon(REFRESH_ICON)
             .into_any()
     } else {
@@ -334,6 +334,9 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
                     SemanticColorRole::Muted,
                 );
                 let mut detail_parts = Vec::new();
+                if rule.paused_by_collection && !rule.enabled {
+                    detail_parts.push("已不在「在看」，改回后自动恢复".to_owned());
+                }
                 match &rule.rss_url {
                     Some(u) if !u.trim().is_empty() => {
                         detail_parts.push(compact_display_path(u, 48))
@@ -475,7 +478,16 @@ fn build_rss_subscriptions_body(app: &AninekoApp) -> view::AnyView {
 }
 
 fn build_task_table(app: &AninekoApp) -> view::AnyView {
-    let tasks = app.filtered_downloads();
+    let mut tasks = app.filtered_downloads();
+    // What needs attention and what is moving come first; the order within a group stays.
+    tasks.sort_by_key(|task| TaskGroup::of(task.state));
+    let group_count = |group| {
+        tasks
+            .iter()
+            .filter(|t| TaskGroup::of(t.state) == group)
+            .count()
+    };
+    let group_counts = TaskGroup::ALL.map(|group| (group, group_count(group)));
     // The highlight marks the task shown in the inspector, so it goes away with it.
     let selected_id = app
         .downloads
@@ -522,7 +534,17 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             tbl.add(empty_row);
             return;
         }
+        let mut shown_group = None;
         for task in tasks {
+            let group = TaskGroup::of(task.state);
+            if shown_group != Some(group) {
+                shown_group = Some(group);
+                let count = group_counts
+                    .iter()
+                    .find_map(|(g, count)| (*g == group).then_some(*count))
+                    .unwrap_or_default();
+                tbl.add(group_row(group, count));
+            }
             let tid = task.id.clone();
             let selecting = app.downloads.selection.is_some();
             let selected = match &app.downloads.selection {
@@ -530,8 +552,8 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 None => selected_id == Some(&task.id),
             };
             let intent_label = match task.intent {
-                StorageIntent::StreamCache => "流缓存",
-                StorageIntent::PermanentLibrary => "永久库",
+                StorageIntent::StreamCache => Some("临时缓存"),
+                StorageIntent::PermanentLibrary => None,
             };
             let pct = format!("{:.0}%", task.progress * 100.0);
 
@@ -540,7 +562,7 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                 .clone()
                 .unwrap_or_else(|| task.save_dir.clone());
 
-            let row_hit = overlay_hit_button(format!("选择任务 {}", task.name), None, |s| {
+            let row_hit = overlay_hit_button(format!("打开 {}", task.name), None, |s| {
                 s.interaction.hovered.background = Some(if selected {
                     SemanticColorRole::SelectedHover
                 } else {
@@ -591,11 +613,13 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                     ));
                 }
                 row.add(view::widget(title_txt));
-                row.add(quiet_badge(
-                    intent_label,
-                    SemanticColorRole::Subtle,
-                    SemanticColorRole::Muted,
-                ));
+                if let Some(label) = intent_label {
+                    row.add(quiet_badge(
+                        label,
+                        SemanticColorRole::Subtle,
+                        SemanticColorRole::Muted,
+                    ));
+                }
             });
 
             let name_col = view::widget(
@@ -727,6 +751,13 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
                             }),
                     );
                 }
+                let details = tid.clone();
+                menu.add(
+                    view::widget(ActionMenuItem::new("技术详情").leading(CHART_LINE_ICON))
+                        .on_cx::<Activate>(move |_, _, cx| {
+                            send_action(cx, DownloadAction::SelectDownload(details.clone()));
+                        }),
+                );
                 let tid = tid.clone();
                 menu.add(
                     view::widget(ActionMenuItem::new("删除任务…").leading(TRASH_ICON))
@@ -771,16 +802,13 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
             .children((
                 view::widget(row_hit).on_cx::<Activate>({
                     let tid = tid.clone();
-                    move |_, _, cx| {
-                        let id = tid.clone();
-                        send_action(
-                            cx,
-                            if selecting {
-                                DownloadAction::ToggleDownloadSelected(id)
-                            } else {
-                                DownloadAction::SelectDownload(id)
-                            },
-                        );
+                    let subject_id = task.subject_id.filter(|&id| app.subject(id).is_some());
+                    move |_, _, cx| match subject_id {
+                        _ if selecting => {
+                            send_action(cx, DownloadAction::ToggleDownloadSelected(tid.clone()));
+                        }
+                        Some(id) => send_action(cx, ShellAction::OpenAnimeDetail(id)),
+                        None => send_action(cx, DownloadAction::SelectDownload(tid.clone())),
                     }
                 }),
                 name_col,
@@ -819,6 +847,59 @@ fn build_task_table(app: &AninekoApp) -> view::AnyView {
     view::widget(table_card)
         .children((view::widget(scroll).children((table,)),))
         .into_any()
+}
+
+/// Order and headings of the task list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TaskGroup {
+    Failed,
+    Active,
+    Waiting,
+    Finished,
+}
+
+impl TaskGroup {
+    const ALL: [Self; 4] = [Self::Failed, Self::Active, Self::Waiting, Self::Finished];
+
+    const fn of(state: DownloadState) -> Self {
+        match state {
+            DownloadState::Error => Self::Failed,
+            DownloadState::Downloading | DownloadState::ResolvingMetadata => Self::Active,
+            DownloadState::Completed | DownloadState::Seeding => Self::Finished,
+            _ => Self::Waiting,
+        }
+    }
+
+    const fn heading(self) -> (&'static str, SemanticColorRole) {
+        match self {
+            Self::Failed => ("需要处理", SemanticColorRole::Danger),
+            Self::Active => ("正在下载", SemanticColorRole::AccentOnSoft),
+            Self::Waiting => ("排队与暂停", SemanticColorRole::Muted),
+            Self::Finished => ("已完成", SemanticColorRole::Muted),
+        }
+    }
+}
+
+fn group_row(group: TaskGroup, count: usize) -> view::AnyView {
+    let (label, color) = group.heading();
+    view::widget(
+        Stack::row(0.0)
+            .padding_step(CARD_INSET, SpacingStep::Sm)
+            .width(LengthSpec::Fill)
+            .surface(SemanticColorRole::Subtle)
+            .with_layout(|l| {
+                l.align_items = AlignSpec::Center;
+                l.flex_shrink = Some(0.0);
+            }),
+    )
+    .children((view::widget(styled_text(
+        format!("{label} {count}"),
+        TypeRole::Meta,
+        TextWeight::Semibold,
+        Some(color),
+        Some(1),
+    )),))
+    .into_any()
 }
 
 fn table_header_cell(label: &str, width_px: Option<f32>) -> view::El<TableCell> {
@@ -868,7 +949,10 @@ fn table_passive_cell(
 
 fn build_inspector(app: &AninekoApp) -> view::AnyView {
     let task = app.selected_download();
-    let title_str = task.map_or("未选择任务", |t| t.name.as_str());
+    let title_str = task.map_or_else(
+        || "未选择任务".to_owned(),
+        |t| format!("技术详情 · {}", t.name),
+    );
 
     let insp_tabs = capsule_tab_bar(
         DownloadInspectorTab::all()
@@ -893,7 +977,7 @@ fn build_inspector(app: &AninekoApp) -> view::AnyView {
     );
 
     let close_btn = view::widget(
-        IconButton::new(CLOSE_ICON, "收起任务详情")
+        IconButton::new(CLOSE_ICON, "收起技术详情")
             .kind(ButtonKind::Ghost)
             .size(ControlSize::Small)
             .with_tooltip("收起"),
@@ -1123,7 +1207,7 @@ fn build_inspector_overview(task: &DownloadTaskSnapshot, quota_gib: u32) -> view
     ));
 
     let intent_str = match task.intent {
-        StorageIntent::StreamCache => format!("流缓存 (LRU {quota_gib} GiB)"),
+        StorageIntent::StreamCache => format!("临时缓存 (LRU {quota_gib} GiB)"),
         StorageIntent::PermanentLibrary => "永久媒体库 (硬链接)".to_owned(),
     };
     let hash_short = task
@@ -1493,7 +1577,7 @@ fn build_view_local_status_bar(app: &AninekoApp) -> view::AnyView {
         ))),
         nowrap(muted_text(speed_label)),
         nowrap(muted_text(format!(
-            "流缓存 {} / {} GiB",
+            "临时缓存 {} / {} GiB",
             format_bytes(cache_bytes),
             app.settings.download.stream_cache_quota_gib
         ))),

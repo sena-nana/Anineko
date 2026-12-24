@@ -43,18 +43,14 @@ pub(super) fn collect_visible_texture_plan(app: &AninekoApp) -> VisibleTexturesP
                             .home_focus_item()
                             .and_then(|item| app.subject(item.subject_id));
                         extend_unique(&mut seen_backdrops, &mut backdrops, focus, 1);
-                        let updates = app
-                            .pending_update_items()
-                            .into_iter()
-                            .filter_map(|item| app.subject(item.subject_id));
-                        extend_unique(&mut seen_posters, &mut posters, updates, 8);
+                        extend_unique(&mut seen_posters, &mut posters, focus, 1);
                     }
-                    HomeSectionKind::ContinueWatching => {
-                        let cw = app
-                            .continue_watching_items()
+                    HomeSectionKind::WeekUpdates => {
+                        let updates = app
+                            .home_update_items()
                             .into_iter()
                             .filter_map(|item| app.subject(item.subject_id));
-                        extend_unique(&mut seen_backdrops, &mut backdrops, cw, 8);
+                        extend_unique(&mut seen_posters, &mut posters, updates, 16);
                     }
                     HomeSectionKind::TrackingGrid => {
                         extend_unique(

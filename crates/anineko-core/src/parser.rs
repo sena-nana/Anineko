@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::episodes::{special_episode_index, special_episode_number};
+
 /// Structured metadata extracted from a torrent or media release filename.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ParsedAnimeTitle {
@@ -72,8 +74,15 @@ pub fn parse_anime_title(input: &str) -> ParsedAnimeTitle {
 
         if seg.bracketed {
             // Try parsing as a pure episode / episode-range bracket first (e.g. `[08]`, `[03v3]`, `[01-12]`, `[12.5]`).
-            if let Some((ep, rev)) = parse_exact_episode_token(trimmed) {
-                if parsed.episode.is_none() {
+            if let Some((ep, rev)) =
+                parse_special_token(trimmed).or_else(|| parse_exact_episode_token(trimmed))
+            {
+                // `[OVA][01]`: the marker comes first and the number after it.
+                if parsed.episode == Some(special_episode_number(1.0))
+                    && special_episode_index(ep).is_none()
+                {
+                    parsed.episode = Some(special_episode_number(ep));
+                } else if parsed.episode.is_none() {
                     parsed.episode = Some(ep);
                 }
                 if rev.is_some() {
@@ -284,6 +293,31 @@ fn parse_exact_episode_token(text: &str) -> Option<(f32, Option<u8>)> {
         return None;
     }
     Some((value, rev))
+}
+
+/// Parses `SP`, `SP01`, `OVA 2`, `OAD` or `特别篇` into a special's stored number.
+fn parse_special_token(text: &str) -> Option<(f32, Option<u8>)> {
+    let lower = text.trim().to_ascii_lowercase();
+    let rest = [
+        "special",
+        "sp",
+        "ova",
+        "oad",
+        "特别篇",
+        "特別篇",
+        "番外篇",
+        "番外",
+    ]
+    .iter()
+    .find_map(|mark| lower.strip_prefix(mark))?;
+    let (number, rev) = split_revision(rest.trim_start_matches([' ', '-', '.', '_', '#']));
+    if number.is_empty() {
+        return Some((special_episode_number(1.0), rev));
+    }
+    if number.len() > 4 || !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    Some((special_episode_number(number.parse().ok()?), rev))
 }
 
 fn split_revision(token: &str) -> (&str, Option<u8>) {
@@ -566,7 +600,7 @@ fn extract_bare_episode_and_season(segment: &str, parsed: &mut ParsedAnimeTitle)
     if let Some(&last) = tokens.last()
         && let Some((season, ep, rev)) = parse_sxe_token(last)
     {
-        parsed.season = Some(season);
+        parsed.season = season;
         parsed.episode = Some(ep);
         if rev.is_some() {
             parsed.revision = rev;
@@ -577,7 +611,9 @@ fn extract_bare_episode_and_season(segment: &str, parsed: &mut ParsedAnimeTitle)
     // Check trailing ` - <episode>` or ` - <start>-<end>` separator.
     if let Some((left, right)) = text.rsplit_once(" - ") {
         let right_trimmed = right.trim();
-        if let Some((ep, rev)) = parse_exact_episode_token(right_trimmed) {
+        if let Some((ep, rev)) =
+            parse_special_token(right_trimmed).or_else(|| parse_exact_episode_token(right_trimmed))
+        {
             if parsed.episode.is_none() {
                 parsed.episode = Some(ep);
             }
@@ -591,7 +627,7 @@ fn extract_bare_episode_and_season(segment: &str, parsed: &mut ParsedAnimeTitle)
             }
             text = left.trim().to_owned();
         } else if let Some((season, ep, rev)) = parse_sxe_token(right_trimmed) {
-            parsed.season = Some(season);
+            parsed.season = season;
             parsed.episode = Some(ep);
             if rev.is_some() {
                 parsed.revision = rev;
@@ -600,11 +636,31 @@ fn extract_bare_episode_and_season(segment: &str, parsed: &mut ParsedAnimeTitle)
         }
     }
 
+    // Check a trailing `SP1`, `SP 01` or `OVA`, or the marker left in front of a number: `OVA - 02`.
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for take in [2, 1] {
+        let Some(split) = words.len().checked_sub(take).filter(|&n| n > 0) else {
+            continue;
+        };
+        let Some((special, rev)) = parse_special_token(&words[split..].join(" ")) else {
+            continue;
+        };
+        parsed.episode = Some(match parsed.episode {
+            Some(ep) if special_episode_index(ep).is_none() => special_episode_number(ep),
+            Some(ep) => ep,
+            None => special,
+        });
+        parsed.revision = parsed.revision.or(rev);
+        text = words[..split].join(" ");
+        break;
+    }
+
     // Check trailing `S02` or `Season 2` on the remaining bare title.
     strip_trailing_season(&text, &mut parsed.season)
 }
 
-fn parse_sxe_token(token: &str) -> Option<(u32, f32, Option<u8>)> {
+/// Parses `S02E04v2`. Season 0 holds specials, so `S00E01` is a special without a season.
+fn parse_sxe_token(token: &str) -> Option<(Option<u32>, f32, Option<u8>)> {
     let lower = token.trim().to_ascii_lowercase();
     let rest = lower.strip_prefix('s')?;
     let e_pos = rest.find('e')?;
@@ -619,7 +675,10 @@ fn parse_sxe_token(token: &str) -> Option<(u32, f32, Option<u8>)> {
         return None;
     }
     let ep: f32 = ep_num_str.parse().ok()?;
-    Some((season, ep, rev))
+    Some(match season {
+        0 => (None, special_episode_number(ep), rev),
+        _ => (Some(season), ep, rev),
+    })
 }
 
 fn strip_trailing_season(text: &str, season_out: &mut Option<u32>) -> String {
@@ -674,6 +733,32 @@ fn split_multilingual_titles(combined: &str, season: &mut Option<u32>) -> (Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_specials_apart_from_regular_episodes() {
+        for (title, special) in [
+            ("[VCB-Studio] Show [SP01][Ma10p_1080p]", 1.0),
+            ("[Group] Show [OVA][02][1080p]", 2.0),
+            ("[Group] Show - SP2v2 [1080p]", 2.0),
+            ("[Group] Show OVA - 02 [1080p]", 2.0),
+            ("[Group] Show SP [1080p]", 1.0),
+            ("[Group] Show 特别篇 [1080p]", 1.0),
+            ("Show - S00E03.mkv", 3.0),
+        ] {
+            let parsed = parse_anime_title(title);
+            assert_eq!(
+                parsed.episode,
+                Some(special_episode_number(special)),
+                "{title}"
+            );
+            assert_eq!(parsed.title, "Show", "{title}");
+        }
+        assert_eq!(
+            parse_anime_title("[Group] SPY×FAMILY - 03 [1080p]").episode,
+            Some(3.0)
+        );
+        assert_eq!(parse_anime_title("[Group] Sparrow [1080p]").episode, None);
+    }
 
     #[test]
     fn parses_lolihouse_release() {

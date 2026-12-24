@@ -8,19 +8,6 @@ use crate::types::*;
 impl AninekoApp {
     pub(super) fn dispatch_rss(&mut self, action: RssAction) {
         match action {
-            RssAction::QuickFollowCurrentAnimeRss => {
-                let sid = self.active_watch_subject().id;
-                let ep_hint = self.playback.episode_number.max(1.0);
-                self.quick_follow_anime_rss(sid, ep_hint);
-            }
-            RssAction::QuickFollowAnimeRss(subject_id) => {
-                let ep_hint = if self.playback.subject_id == subject_id {
-                    self.playback.episode_number.max(1.0)
-                } else {
-                    1.0
-                };
-                self.quick_follow_anime_rss(subject_id, ep_hint);
-            }
             RssAction::OpenRssRuleDialog(rule_id) => {
                 self.rss.editing_rule = rule_id
                     .as_deref()
@@ -64,6 +51,7 @@ impl AninekoApp {
             RssAction::ToggleRssRuleEnabled(rule_id) => {
                 if let Some(rule) = self.rss.store.rules.iter_mut().find(|r| r.id == rule_id) {
                     rule.enabled = !rule.enabled;
+                    rule.paused_by_collection = false;
                     self.save_rss_store();
                 }
             }

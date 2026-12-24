@@ -52,7 +52,7 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>媒体库 · 下载任务（选中任务查看速率曲线与分片位图）</b><br />
+      <b>媒体库 · 下载任务（按状态分组，速率曲线与分片位图在「技术详情」）</b><br />
       <img src="docs/screenshots/cache-dark.png" alt="媒体库的下载任务" width="100%" />
     </td>
     <td width="50%" align="center">
@@ -67,7 +67,9 @@
 ## 核心特性
 
 ### 1. 首页与 Bangumi 追番管理
-- **接着看**：一键续播最近看到的位置，看完后自动指向下一话；**待看更新** 列出已放送但还没看的番剧，可直接播放或标记看过。
+- **接着看**：首页只推荐一件事，点一下就续播或播放新的一话；**本周更新** 列出其余在追的番，并标出未放送、等资源、下载中还是可以看。
+- **追这部**：一个按钮同时加入「在看」并留意新集，只在第一次问是仅提醒还是自动下载；看完、搁置或抛弃后自动停下。点击新集通知直接播放。
+- **放送日历**：显示具体播出时间和每部在追番剧的状态。
 - 支持 **在看 / 想看 / 看过 / 搁置 / 抛弃** 五类追番状态分组与实时筛选。
 - 提供 **海报网格** 与 **追番条** 双视图切换，直连 Bangumi 在线条目、评分、简介与高清封面。
 - 追番同步凭据安全托管于 Windows OS 凭据存储。
@@ -77,7 +79,7 @@
 - **多维检索视图**：涵盖 **按季度**（年份 × 季度 × 排序胶囊筛选 + 5 列封面网格）、**每日放送** 时间表及 **分类索引**。
 
 ### 3. 统一观影与数据源
-- **详情与播放合一**：集选集导航、数据源选择、追番操作与作品元信息于同一页面，告别多级页面跳转。
+- **详情与播放合一**：集选集导航、番外与 OVA、相关动画、追番操作与作品元信息于同一页面。播放时只显示当前片源和「换一个」，完整列表在「高级」。
 - **双模式选集**：右上角一键切换单行状态图标 **列表** 与胶囊 **格子** 视图。
 - **流媒体与多协议数据源聚合**：支持 Animeko 订阅源（`json-api` / `rss`）、自建媒体库（Jellyfin / Emby / WebDAV / Alist）、自定义 HTTP API，以及 Mikan / Mikanime / DMHY / Animes.Garden / ACG.RIP / Nyaa / 萌番组 / 爱恋漫猫等多站磁力源并发聚合与智能评分排序。
 
@@ -190,6 +192,13 @@ cargo run -p anineko-desktop --features visual-capture -- --visual-capture visua
 2. 推送同名标签（如 `v0.2.0`）。[release.yml](./.github/workflows/release.yml) 会运行测试、构建安装包并创建草稿发布。
 3. 检查草稿后发布。发布之后，应用内「检查更新」才会看到新版本。
 
+发布流程会读取以下可选的仓库 Secrets，缺少时照常构建并给出警告：
+
+| Secret | 作用 |
+| :--- | :--- |
+| `BANGUMI_CLIENT_ID`、`BANGUMI_CLIENT_SECRET` | 一键登录。在 [Bangumi 开发者平台](https://bgm.tv/dev/app) 创建应用，回调地址填 `http://127.0.0.1:38479/oauth/callback`。凭据会编译进程序，任何人都能提取，请使用专门的应用 |
+| `SIGN_PFX_BASE64`、`SIGN_PFX_PASSWORD` | 用 PFX 证书签名程序、安装包和卸载程序。使用云签名服务时，改写 [sign.ps1](./packaging/windows/sign.ps1) 即可 |
+
 > [!NOTE]
 > Workspace 根 [Cargo.toml](./Cargo.toml) 中所有 `nana-*` 依赖均统一锁定到同一个 Git commit，以确保 `Cargo.lock` 中仅存在单一版本的 `nana-wgpu` 与 `ureq`。修改依赖时请保持统一版本对齐。
 
@@ -207,7 +216,8 @@ cargo run -p anineko-desktop --features visual-capture -- --visual-capture visua
 - [x] 自动追新订阅与定时 RSS 下载规则
 - [x] 持续集成（Windows）
 - [x] 安装包构建与应用内更新
-- [ ] 安装包代码签名
+- [x] 「追这部」、每集统一状态、番外与续作、具体播出时间
+- [x] 安装包代码签名流程（正式签名需要配置证书）
 
 产品定位、用户故事与后续计划见 [产品定位](./docs/design/product-positioning.md)。更完整的检查结论与待办见 [整体检查：架构、产品与交互](./docs/design/product-architecture-review.md)。
 
@@ -234,6 +244,7 @@ cargo run -p anineko-desktop --features visual-capture -- --visual-capture visua
 - **[Animeko (`open-ani/animeko`)](https://github.com/open-ani/animeko)** — 本项目设计理念、界面交互与功能规划的核心灵感来源
 - **[NanaUI](https://github.com/sena-nana/NanaUI)** — 现代化纯 Rust GPU 桌面 UI 框架
 - **[Bangumi 番组计划](https://bgm.tv/)** — 番剧条目与资料元数据服务
+- **[bangumi-data](https://github.com/bangumi-data/bangumi-data)** — 番剧播出时间数据（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)），应用只取其中的每周播出时刻
 - **[librqbit](https://github.com/ikatson/rqbit)** — 纯 Rust 高性能 BitTorrent 引擎
 - **[mpv](https://mpv.io/)** — 强大可靠的跨平台开源媒体播放内核
 

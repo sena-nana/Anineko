@@ -174,7 +174,7 @@ impl AninekoApp {
                 .collect();
             for (sid, watched_ids) in watched_map {
                 if let Some(sub) = self.subject_mut(sid) {
-                    for ep in &mut sub.episodes {
+                    for ep in sub.episodes.iter_mut().chain(&mut sub.specials) {
                         if watched_ids.contains(&ep.id) {
                             ep.status = EpisodeStatus::Watched;
                         }
@@ -198,7 +198,7 @@ impl AninekoApp {
             if let Some((sid_str, ep_str)) = key.split_once(':')
                 && let (Ok(sid), Ok(ep_id)) = (sid_str.parse::<u64>(), ep_str.parse::<u64>())
                 && let Some(sub) = self.subject_mut(sid)
-                && let Some(ep) = sub.episodes.iter_mut().find(|e| e.id == ep_id)
+                && let Some(ep) = sub.episode_mut(ep_id)
             {
                 ep.resume_position_secs = Some(secs);
             }
@@ -306,7 +306,7 @@ impl AninekoApp {
         if sid > 0 && ep_id > 0 {
             self.local_tracking.set_resume(sid, ep_id, pos);
             if let Some(sub) = self.subject_mut(sid)
-                && let Some(ep) = sub.episodes.iter_mut().find(|e| e.id == ep_id)
+                && let Some(ep) = sub.episode_mut(ep_id)
             {
                 ep.resume_position_secs = Some(pos);
             }
@@ -338,7 +338,7 @@ impl AninekoApp {
         self.playback.auto_marked_current_ep = true;
         let already_watched = self
             .subject(sid)
-            .and_then(|s| s.episodes.iter().find(|e| e.id == ep_id))
+            .and_then(|s| s.episode(ep_id))
             .is_some_and(|e| e.status == EpisodeStatus::Watched);
         if !already_watched {
             self.dispatch(TrackingAction::SetEpisodeStatus {
@@ -387,7 +387,7 @@ impl AninekoApp {
             for ep_id in ep_ids {
                 let needs_update = self
                     .subject(sid)
-                    .and_then(|sub| sub.episodes.iter().find(|e| e.id == ep_id))
+                    .and_then(|sub| sub.episode(ep_id))
                     .is_none_or(|ep| ep.status != EpisodeStatus::Watched);
                 if needs_update {
                     let _ = self.mutate_episode_status(sid, ep_id, EpisodeStatus::Watched);

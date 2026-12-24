@@ -50,6 +50,8 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: build_episodes(425_998, 24, 16, 20, Some(17), "药屋少女的呢喃"),
         },
         BangumiSubject {
@@ -77,6 +79,8 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: build_episodes(328_609, 12, 9, 12, Some(10), "孤独摇滚！"),
         },
         BangumiSubject {
@@ -104,6 +108,8 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: build_episodes(431_767, 13, 4, 13, None, "哭泣少女乐队"),
         },
         BangumiSubject {
@@ -131,6 +137,8 @@ pub fn rich_demo_catalog() -> DemoCatalog {
             user_rate: None,
             user_comment: None,
             user_tags: Vec::new(),
+            specials: Vec::new(),
+            related: Vec::new(),
             episodes: build_episodes(454_684, 25, 0, 14, None, "关于地球的运动"),
         },
     ];

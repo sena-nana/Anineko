@@ -1501,6 +1501,7 @@ fn upsert_subject_preserving_local(
     mut incoming: BangumiSubject,
 ) -> BangumiSubject {
     if let Some(existing) = map.get(&incoming.id) {
+        incoming.keep_extras_of(existing);
         if incoming.collection.is_none() {
             incoming.collection = existing.collection;
         }

@@ -96,8 +96,17 @@ impl AninekoApp {
                 if self.account.auth_busy || self.account.oauth_waiting {
                     return;
                 }
-                let client_id = self.account.oauth_client_id.trim().to_owned();
-                let client_secret = self.account.oauth_client_secret.trim().to_owned();
+                let builtin = self
+                    .account
+                    .builtin_client
+                    .filter(|_| self.account.auth_method == BangumiAuthMethod::OneClick);
+                let (client_id, client_secret) = match builtin {
+                    Some(client) => (client.id.to_owned(), client.secret.to_owned()),
+                    None => (
+                        self.account.oauth_client_id.trim().to_owned(),
+                        self.account.oauth_client_secret.trim().to_owned(),
+                    ),
+                };
                 if client_id.is_empty() {
                     self.account.auth_error = Some("请输入 Bangumi OAuth2 App ID".into());
                     return;
@@ -107,7 +116,9 @@ impl AninekoApp {
                     return;
                 }
                 self.account.auth_error = None;
-                self.settings.bangumi_oauth_client_id = Some(client_id.clone());
+                if builtin.is_none() {
+                    self.settings.bangumi_oauth_client_id = Some(client_id.clone());
+                }
                 self.account.oauth_client_secret.clear();
                 let _ = save_settings(&self.paths, &self.settings);
 

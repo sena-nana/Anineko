@@ -17,6 +17,9 @@ use crate::TrackerError;
 use crate::bangumi::{DEFAULT_OAUTH_BASE, OAuthConfig};
 
 const CALLBACK_PATH: &str = "/oauth/callback";
+/// Port of the login callback. Bangumi only redirects to the exact address registered for the
+/// app, so it has to stay the same.
+pub const OAUTH_CALLBACK_PORT: u16 = 38_479;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -30,6 +33,11 @@ pub struct OAuthLoopbackSession {
 }
 
 impl OAuthLoopbackSession {
+    /// Binds [`OAUTH_CALLBACK_PORT`], the port of the registered callback address.
+    pub fn bind_registered() -> Result<Self, TrackerError> {
+        Self::bind_port(OAUTH_CALLBACK_PORT)
+    }
+
     /// Binds an ephemeral local loopback port (`127.0.0.1:0`) with a fresh CSRF `state` token.
     pub fn bind_ephemeral() -> Result<Self, TrackerError> {
         Self::bind_port(0)

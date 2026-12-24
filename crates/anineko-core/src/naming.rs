@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::episodes::special_episode_index;
+
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -66,7 +68,10 @@ pub fn format_jellyfin_relative_path(
     extension: &str,
 ) -> PathBuf {
     let series = sanitize_windows_filename(series_title);
-    let season_num = season.max(1);
+    // Jellyfin and Plex keep specials in season 0.
+    let special = special_episode_index(episode);
+    let season_num = if special.is_some() { 0 } else { season.max(1) };
+    let episode = special.unwrap_or(episode);
     let season_dir = format!("Season {season_num:02}");
     let ep_tag = format_episode_number(episode);
     let ext = sanitize_extension(extension);
@@ -132,6 +137,23 @@ fn sanitize_extension(ext: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specials_go_to_season_zero() {
+        let path = format_jellyfin_relative_path(
+            "Show",
+            2,
+            crate::episodes::special_episode_number(1.0),
+            None,
+            "mkv",
+        );
+        assert_eq!(
+            path,
+            PathBuf::from("Show")
+                .join("Season 00")
+                .join("Show - S00E01.mkv")
+        );
+    }
 
     #[test]
     fn sanitizes_windows_illegal_chars_and_trailing_dots() {

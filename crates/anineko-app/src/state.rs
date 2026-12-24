@@ -26,7 +26,11 @@ pub struct AninekoApp {
     pub(crate) subject_index: HashMap<SubjectId, usize>,
     pub(crate) catalog_revision: u64,
     /// Day (UTC+8, since 1970-01-01) the aired state of the catalog was last derived for.
-    pub(crate) aired_day: i64,
+    pub(crate) aired_minute: i64,
+    /// Last [`Self::episode_state_fingerprint`].
+    pub(crate) episode_states: u64,
+    /// Weekly broadcast slots by subject, see [`Self::apply_air_times`].
+    pub(crate) air_times: BTreeMap<SubjectId, u16>,
     pub(crate) rec_cache: RwLock<Option<RecommendationCache>>,
     pub local_tracking: LocalTrackingState,
     pub watch_history: Vec<WatchHistoryEntry>,
@@ -274,7 +278,9 @@ impl AninekoApp {
             catalog,
             subject_index,
             catalog_revision: 1,
-            aired_day: 0,
+            aired_minute: 0,
+            episode_states: 0,
+            air_times: BTreeMap::new(),
             rec_cache: RwLock::new(None),
             local_tracking: LocalTrackingState::default(),
             watch_history: Vec::new(),
@@ -468,6 +474,7 @@ impl AninekoApp {
 
         if !cached.schedule.is_empty() {
             self.catalog.schedule = cached.schedule;
+            self.place_schedule_by_air_time();
             if self.schedule_for_day(self.discover.day).is_empty()
                 && let Some(first_non_empty) =
                     self.catalog.schedule.iter().find(|d| !d.items.is_empty())
@@ -551,6 +558,7 @@ impl AninekoApp {
                 incoming.collection = None;
             }
             if let Some(prev) = prev_map.get(&incoming.id) {
+                incoming.keep_extras_of(prev);
                 if is_authenticated && incoming.collection.is_none() {
                     incoming.collection = prev.collection;
                 }
@@ -621,6 +629,7 @@ impl AninekoApp {
                 }
             }
             if let Some(existing) = merged_map.get_mut(&incoming.id) {
+                incoming.keep_extras_of(existing);
                 // Keep richer metadata (summary, studio, tags, episodes, collection) when merging.
                 if incoming.summary.trim().is_empty() {
                     incoming.summary = existing.summary.clone();
@@ -783,6 +792,7 @@ impl AninekoApp {
         if !payload.schedule.is_empty() {
             // Select the busiest day or keep Friday if it has entries.
             self.catalog.schedule = payload.schedule;
+            self.place_schedule_by_air_time();
             if self.schedule_for_day(self.discover.day).is_empty()
                 && let Some(first_non_empty) =
                     self.catalog.schedule.iter().find(|d| !d.items.is_empty())
@@ -821,9 +831,7 @@ impl AninekoApp {
         // Re-sync active playback episode metadata with hydrated live Bangumi episodes.
         if let Some(sub) = self.subject(self.playback.subject_id).cloned()
             && let Some(ep) = sub
-                .episodes
-                .iter()
-                .find(|e| (e.number - self.playback.episode_number).abs() < 0.05)
+                .episode_by_number(self.playback.episode_number)
                 .or_else(|| sub.episodes.first())
         {
             self.playback.episode_id = ep.id;

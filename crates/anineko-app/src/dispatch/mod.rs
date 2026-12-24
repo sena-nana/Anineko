@@ -13,11 +13,10 @@ mod shell;
 mod source;
 mod tracking;
 
-use anineko_core::{EpisodeStatus, RssRuleAction, RssRuleKind, RssSubscriptionRule};
+use anineko_core::EpisodeStatus;
 use anineko_media::PlaybackState;
 
 use crate::actions::AppAction;
-use crate::formatters::*;
 use crate::persistence::save_settings;
 use crate::state::AninekoApp;
 use crate::types::*;
@@ -78,72 +77,6 @@ impl AninekoApp {
         self.services
             .on_download_speed_settings_changed(&self.settings.download);
         self.persist_settings_quiet();
-    }
-
-    pub(crate) fn quick_follow_anime_rss(&mut self, subject_id: SubjectId, episode_hint: f32) {
-        let Some(subject) = self.subject(subject_id).cloned() else {
-            return;
-        };
-        let title = subject.display_title().trim().to_owned();
-        if subject_id == 0 || title.is_empty() {
-            return;
-        }
-        if let Some(existing) = self.rss.store.rules.iter().find(|r| {
-            matches!(r.kind, RssRuleKind::SingleAnime { subject_id: sid, .. } if sid == subject_id)
-        }) {
-            let name = existing.name.clone();
-            self.downloads.section = CacheViewSection::RssSubscriptions;
-            self.downloads.filter = DownloadFilter::RssSubscriptions;
-            self.push_toast(
-                format!("已开启「{name}」RSS 自动追新"),
-                Some("可在「媒体库 → 自动追新」查看或编辑规则".into()),
-                ToastSeverity::Info,
-            );
-            return;
-        }
-        let ep_opt = (episode_hint > 0.0).then_some(episode_hint);
-        let current_src = self
-            .sources_for_episode(subject_id, ep_opt)
-            .into_iter()
-            .next()
-            .cloned();
-        let fansub = current_src.as_ref().and_then(|s| s.fansub_group.clone());
-        let resolution = current_src
-            .as_ref()
-            .and_then(|s| s.resolution.clone())
-            .or_else(|| Some("1080p".into()));
-        let min_ep = episode_hint.max(1.0);
-        let rule_id = format!("rss-bg-{subject_id}-{}", now_unix_secs());
-        let rule = RssSubscriptionRule {
-            id: rule_id,
-            name: title.clone(),
-            enabled: true,
-            kind: RssRuleKind::SingleAnime {
-                subject_id,
-                title: title.clone(),
-                min_episode: min_ep,
-            },
-            rss_url: None,
-            include_regex: String::new(),
-            exclude_regex: String::new(),
-            preferred_fansub: fansub,
-            preferred_resolution: resolution,
-            action: RssRuleAction::AutoDownload,
-            created_at_unix: now_unix_secs(),
-            last_checked_unix: None,
-            season: subject.season_context(),
-        };
-        self.rss.store.rules.insert(0, rule);
-        self.save_rss_store();
-        self.trigger_rss_poll_now(false);
-        self.push_toast(
-            format!("已开启《{title}》RSS 自动追新"),
-            Some(format!(
-                "将从第 {} 话起自动检测并下载入库",
-                format_ep(min_ep)
-            )),
-            ToastSeverity::Success,
-        );
     }
 
     pub(crate) fn set_watch_viewport_mode(&mut self, mode: WatchViewportMode) {

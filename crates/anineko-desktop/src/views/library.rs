@@ -8,7 +8,8 @@
 //!   removal; never deletes disk files).
 //! - Poster Grid mode (default): airy 5-column 2:3 posters reusing real Bangumi covers when
 //!   `subject_id` matches, with top-right origin pill (`已缓存` soft azure / `本地添加` soft emerald),
-//!   bottom-left episode & size pill (`N 话 · 1.25 GiB`), and 2 clean caption lines below.
+//!   bottom-left `看到第 N 话`, and the title with how many episodes are left to watch below.
+//!   Codec and size are on the detail page and in the file list.
 //! - File List mode: compact single-line rows with origin badge, parsed title/episode,
 //!   resolution/codec tags, file size, compact path, and `▷ 播放` button.
 
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use anineko_app::{
     AninekoApp, AppAction, DownloadAction, LibraryAction, LocalLibraryFilter, LocalLibraryGroup,
     LocalLibraryOrigin, LocalLibrarySort, LocalLibraryViewMode, LocalMediaItem, ShellAction,
-    compact_display_path, format_bytes, format_ep, local_group_binding_key,
+    compact_display_path, episode_label, format_bytes, format_ep, local_group_binding_key,
 };
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView, empty_state, progress, signal};
@@ -62,7 +63,7 @@ pub(crate) fn view(app: &AninekoApp, content_width: f32) -> view::AnyView {
     } else {
         match app.library.view_mode {
             LocalLibraryViewMode::PosterGrid => {
-                let tiles = groups.iter().map(local_poster_tile).collect();
+                let tiles = groups.iter().map(|g| local_poster_tile(app, g)).collect();
                 poster_rows(tiles, cols)
             }
             LocalLibraryViewMode::FileList => build_file_list(&files),
@@ -226,7 +227,7 @@ fn build_filter_search_row(app: &AninekoApp) -> view::AnyView {
     split_row(left_cluster, sort_tabs)
 }
 
-fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
+fn local_poster_tile(app: &AninekoApp, group: &LocalLibraryGroup) -> view::AnyView {
     let first_ep = group.episodes.first();
     let play_subject_id = group.subject_id;
     let play_title = group.title.clone();
@@ -341,11 +342,11 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
         }
     };
 
-    let meta_str = format!(
-        "{} 话 · {}",
-        group.episode_count,
-        format_bytes(group.total_size_bytes)
-    );
+    let progress = app.library_group_progress(group);
+    let meta_str = match progress.reached {
+        Some(ep) => format!("看到{}", episode_label(ep)),
+        None => "还没看".to_owned(),
+    };
     let mut bottom_text = if group.subject_id.is_some() {
         on_media_text(meta_str, TypeRole::Meta, TextWeight::Bold, Some(1))
     } else {
@@ -408,32 +409,9 @@ fn local_poster_tile(group: &LocalLibraryGroup) -> view::AnyView {
     let title_group_key = group_key.clone();
     let title_ep_count = group.episode_count;
 
-    let mut tech_parts = Vec::new();
-    if let Some(ep) = first_ep {
-        if let Some(res) = ep
-            .resolution
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tech_parts.push(res.to_owned());
-        }
-        if let Some(codec) = ep.codec.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            tech_parts.push(codec.to_owned());
-        }
-        if let Some(fg) = ep
-            .fansub_group
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tech_parts.push(fg.to_owned());
-        }
-    }
-    let sub_line = if !tech_parts.is_empty() {
-        tech_parts.join(" · ")
-    } else {
-        compact_display_path(&group.directory, 22)
+    let sub_line = match progress.watchable {
+        0 => format!("本地 {} 话都看完了", group.episode_count),
+        n => format!("还有 {n} 话可以看"),
     };
     let mut title_text = styled_text(
         &group.title,
@@ -561,7 +539,7 @@ fn build_file_list(files: &[&LocalMediaItem]) -> view::AnyView {
                 };
 
                 let ep_tag = quiet_badge(
-                    format!("第 {} 话", format_ep(item.episode_number)),
+                    episode_label(item.episode_number),
                     SemanticColorRole::Surface,
                     SemanticColorRole::Text,
                 );
@@ -818,7 +796,7 @@ fn build_archived_section(app: &AninekoApp) -> Option<view::AnyView> {
             }))
             .children((
                 view::widget(muted_text(format!(
-                    "临时流缓存 ({} GiB 上限)",
+                    "临时缓存 ({} GiB 上限)",
                     app.settings.download.stream_cache_quota_gib
                 ))),
                 view::widget(ghost_button("打开目录", ControlSize::Small).icon(FOLDER_OPEN_ICON))
@@ -879,7 +857,7 @@ fn build_archived_section(app: &AninekoApp) -> Option<view::AnyView> {
                             SemanticColorRole::Success,
                         )
                     } else {
-                        warning_pill_badge("流缓存")
+                        warning_pill_badge("临时缓存")
                     };
                     let row = view::widget(list_row(SpacingStep::Xl)).children((
                         view::widget(Stack::row(0.0).gap_step(SpacingStep::Md).with_layout(|l| {

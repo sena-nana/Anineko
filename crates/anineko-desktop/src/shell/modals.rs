@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, BangumiAuthMethod, DeleteConfirmTarget, DownloadAction, LocalBangumiMergeSummary,
-    LocalLibraryGroup, ModalKind, SourceDialogTab, SubjectId,
+    AninekoApp, BangumiAuthMethod, DeleteConfirmTarget, DownloadAction, FollowTarget,
+    LocalBangumiMergeSummary, LocalLibraryGroup, ModalKind, SourceDialogTab, SubjectId,
 };
 use anineko_core::{CollectionStatus, HomeSectionConfig};
 use nana_ui::runtime::view::{self, IntoView, Signal, signal};
@@ -41,6 +41,7 @@ enum ModalContent {
     },
     Merge(Option<LocalBangumiMergeSummary>),
     HomeLayout(Vec<HomeSectionConfig>),
+    Follow(Option<FollowTarget>),
     LocalEpisodes(Option<Box<LocalLibraryGroup>>),
     BangumiBind {
         group: Option<String>,
@@ -71,6 +72,7 @@ impl ModalContent {
             ModalKind::NewDownload | ModalKind::AddLibrary | ModalKind::CloseConfirm => {
                 Self::Static
             }
+            ModalKind::Follow => Self::Follow(app.tracking.follow_prompt),
             ModalKind::BangumiAccount => {
                 let account = &app.settings.bangumi;
                 let statuses = CollectionStatus::all();
@@ -347,6 +349,10 @@ impl ModalSlot {
                 build_bangumi_bind_dialog_body(app),
                 Some(build_bangumi_bind_dialog_footer(app)),
             ),
+            ModalKind::Follow => (
+                build_follow_dialog_body(app),
+                Some(build_follow_dialog_footer()),
+            ),
             ModalKind::CloseConfirm => (
                 build_close_confirm_dialog_body(app, forms.close_remember),
                 Some(build_close_confirm_dialog_footer(forms.close_remember)),
@@ -378,6 +384,7 @@ const fn title_zh(kind: ModalKind) -> &'static str {
         ModalKind::LocalEpisodes => "本地剧集列表",
         ModalKind::BangumiBind => "关联 Bangumi 条目",
         ModalKind::CloseConfirm => "关闭主窗口",
+        ModalKind::Follow => "开启追番",
     }
 }
 

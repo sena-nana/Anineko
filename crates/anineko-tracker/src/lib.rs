@@ -3,6 +3,7 @@
 
 pub mod aniskip;
 pub mod bangumi;
+pub mod broadcast;
 pub mod oauth;
 pub mod service;
 pub mod token_store;
@@ -27,12 +28,13 @@ pub use bangumi::{
     OAuthTokenResponse, SearchFilter, SearchResult, SearchSort, SearchSubjectsRequest,
     UserCollectionsPage, UserEpisodeCollection, apply_user_episode_collections,
     calendar_to_schedule_days, matches_air_date_bounds, parse_calendar_json, parse_episodes_json,
-    parse_oauth_token_response_json, parse_search_response_json, parse_subject_json,
-    parse_user_collections_json, parse_user_collections_page_json, parse_user_episodes_json,
-    parse_user_profile_json, recalculate_subject_episode_counts, season_air_date_bounds,
-    year_air_date_bounds,
+    parse_oauth_token_response_json, parse_related_subjects_json, parse_search_response_json,
+    parse_subject_json, parse_user_collections_json, parse_user_collections_page_json,
+    parse_user_episodes_json, parse_user_profile_json, recalculate_subject_episode_counts,
+    season_air_date_bounds, year_air_date_bounds,
 };
-pub use oauth::OAuthLoopbackSession;
+pub use broadcast::{BroadcastCache, fetch_broadcast_slots, parse_broadcast_slots};
+pub use oauth::{OAUTH_CALLBACK_PORT, OAuthLoopbackSession};
 pub use service::{
     SessionRestoreOutcome, TRACKER_CACHE_SCHEMA_VERSION, TrackerCache, TrackerService,
 };

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use anineko_app::{AninekoApp, DiscoverAction, ScheduleViewMode, ShellAction};
-use anineko_core::{AirDay, CollectionStatus, ScheduleEntry};
+use anineko_core::{AirDay, CollectionStatus, EpisodeState, ScheduleEntry};
 use nana_ui::runtime::view::{self, IntoView, empty_state};
 use nana_ui::runtime::{
     Activate, AlignSpec, JustifySpec, LengthSpec, OverflowSpec, PointerEventsSpec, PositionSpec,
@@ -24,7 +24,9 @@ use crate::design::{
     quiet_badge, styled_text,
 };
 use crate::layout::{cluster, page, page_scroll};
-use crate::views::{poster_cols_for_width, poster_rows, poster_tile, send_action};
+use crate::views::{
+    poster_cols_for_width, poster_rows, poster_tile, schedule_sub_line, send_action,
+};
 
 const DAY_COLUMN_MIN_WIDTH: f32 = 168.0;
 const DAY_COLUMN_GAP: SpacingStep = SpacingStep::Md;
@@ -173,23 +175,8 @@ fn build_daily_grid_body(app: &AninekoApp, content_width: f32) -> view::AnyView 
             .iter()
             .filter_map(|entry| {
                 let sub = app.subject(entry.subject_id)?;
-                let air = entry.air_time.trim();
                 let is_watching = sub.collection == Some(CollectionStatus::Watching);
-                let mut parts = Vec::new();
-                if is_watching {
-                    parts.push("在追".to_owned());
-                }
-                if entry.latest_episode > 0 {
-                    parts.push(format!("第 {} 话", entry.latest_episode));
-                }
-                if !air.is_empty() {
-                    parts.push(air.to_owned());
-                }
-                let sub_line = if parts.is_empty() {
-                    format!("★ {:.1}", sub.score)
-                } else {
-                    parts.join(" · ")
-                };
+                let sub_line = schedule_sub_line(app, entry, sub);
                 Some(poster_tile(sub, Some(sub_line), is_watching))
             })
             .collect();
@@ -379,7 +366,18 @@ fn schedule_compact_row(app: &AninekoApp, entry: &ScheduleEntry) -> view::AnyVie
         l.pointer_events = Some(PointerEventsSpec::None);
     }
 
-    let trailing_str = if entry.latest_episode > 0 {
+    // On air in the order of the day; the state only matters for what the user follows.
+    let state = app
+        .subject(subject_id)
+        .filter(|_| is_watching)
+        .and_then(|s| app.week_episode(s))
+        .filter(|(_, state)| *state != EpisodeState::Unaired)
+        .map(|(_, state)| state.label_zh());
+    let trailing_str = if let Some(state) = state {
+        state.to_owned()
+    } else if !entry.air_time.trim().is_empty() {
+        entry.air_time.trim().to_owned()
+    } else if entry.latest_episode > 0 {
         format!("E{}", entry.latest_episode)
     } else if entry.score > 0.0 {
         format!("★ {:.1}", entry.score)

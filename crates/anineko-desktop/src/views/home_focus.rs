@@ -1,90 +1,112 @@
-//! Top of the home page: one episode to resume, next to the inbox of aired-but-unwatched episodes.
+//! Top of the home page: the one episode to play now, then `本周更新`, everything else the user
+//! follows this week.
 
 use std::sync::Arc;
 
 use anineko_app::{
-    AninekoApp, AppAction, ContinueWatchingItem, LibraryAction, PendingUpdateItem, PlaybackAction,
-    Route, ShellAction, TrackingAction, format_ep, format_mm_ss, is_synthetic_local_subject_id,
+    AninekoApp, AppAction, ContinueWatchingItem, HomeUpdateItem, LibraryAction, PlaybackAction,
+    Route, ShellAction, TrackingAction, episode_label, format_mm_ss, is_synthetic_local_subject_id,
 };
-use anineko_core::EpisodeStatus;
+use anineko_core::{CollectionStatus, EpisodeState};
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
-    Activate, AlignSpec, ContentFit, ControlSize, IconButton, JustifySpec, LengthSpec, RadiusTier,
-    SemanticColorRole, Stack, Thumbnail,
+    Activate, AlignSpec, ContentFit, ControlSize, IconButton, LengthSpec, RadiusTier, Stack,
+    Thumbnail,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
-use crate::capsule::framed_surface_card;
+use crate::capsule::surface_card;
 use crate::design::{
     CALENDAR_ICON, CHECK_ICON, DISCOVER_ICON, PLAY_ICON, media_primary_button,
     media_secondary_button, meta_text, muted_text, overlay_hit_button, primary_button,
-    secondary_button, section_title, styled_text,
+    secondary_button, section_header, styled_text,
 };
-use crate::layout::{GRID_GAP, LIST_GAP, TITLE_GAP, buttons, cluster, column};
+use crate::layout::{GRID_GAP, buttons, cluster, column, section};
 use crate::textures::poster_slot;
 use crate::views::tracking::continue_watching_card;
-use crate::views::{hero_banner_card, send_action};
+use crate::views::{episode_state_role, grid_filler, hero_banner_card, send_action};
 
-/// Both panels share this height so the row reads as one block.
-const PANEL_HEIGHT: f32 = 304.0;
-const INBOX_WIDTH: f32 = 372.0;
-/// Rows that fit `PANEL_HEIGHT` below the inbox title.
-const INBOX_ROWS: usize = 4;
-/// 2:3 cover; four rows plus title and insets add up to `PANEL_HEIGHT`.
-const INBOX_THUMB_WIDTH: f32 = 36.0;
-/// Below this content width the inbox moves under the focus card.
-const STACK_BELOW_WIDTH: f32 = 900.0;
+const FOCUS_HEIGHT: f32 = 304.0;
+/// 2:3 cover, as tall as the two text lines beside it plus their gap.
+const UPDATE_THUMB_WIDTH: f32 = 40.0;
+/// Rows of `本周更新` before the rest is left to `我的追番`.
+const UPDATE_ROWS: usize = 4;
 
-/// `接着看 + 待看更新`, or a first-run prompt when there is nothing to resume or catch up on.
-pub(super) fn section(app: &AninekoApp, content_width: f32) -> view::AnyView {
-    let focus = app.home_focus_item();
-    let focus_id = focus.as_ref().map(|item| item.subject_id);
-    // The focused episode is already one click away; listing it twice would waste a row.
-    let updates: Vec<PendingUpdateItem> = app
-        .pending_update_items()
-        .into_iter()
-        .filter(|item| Some(item.subject_id) != focus_id)
-        .collect();
+/// `接着看`, or what to do when there is nothing to play.
+pub(super) fn focus_section(app: &AninekoApp) -> view::AnyView {
+    match app.home_focus_item() {
+        Some(item) => focus_card(app, &item),
+        None if app
+            .subjects_in_collection(CollectionStatus::Watching)
+            .is_empty() =>
+        {
+            empty_focus()
+        }
+        None => caught_up(app),
+    }
+}
 
-    let Some(focus) = focus else {
-        return empty_focus();
-    };
-    let focus = focus_card(app, &focus);
-    let inbox = inbox(&updates);
-    if content_width < STACK_BELOW_WIDTH {
-        return view::widget(column(GRID_GAP))
-            .children((focus, inbox))
-            .into_any();
+/// How many `本周更新` cards fit side by side.
+pub(crate) fn update_cols(content_width: f32) -> usize {
+    ((content_width / 340.0) as usize).clamp(1, 4)
+}
+
+/// `本周更新`: half-watched episodes, then the next episode of every airing show in `在看`.
+pub(super) fn updates_section(app: &AninekoApp, content_width: f32) -> Option<view::AnyView> {
+    let items = app.home_update_items();
+    let unfollowed = app.unfollowed_airing().len();
+    if items.is_empty() && unfollowed == 0 {
+        return None;
     }
 
-    let focus = view::widget(Stack::column(0.0).with_layout(|l| {
-        l.flex_grow = Some(1.0);
-        l.flex_basis = Some(LengthSpec::Px(0.0));
-        l.min_width = Some(LengthSpec::Px(0.0));
-        l.align_items = AlignSpec::Stretch;
-    }))
-    .children((focus,));
-    let inbox = view::widget(
-        Stack::column(0.0)
-            .width(LengthSpec::Px(INBOX_WIDTH))
-            .with_layout(|l| {
-                l.flex_shrink = Some(0.0);
-                l.align_items = AlignSpec::Stretch;
-            }),
-    )
-    .children((inbox,));
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(GRID_GAP)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Start;
-                l.min_width = Some(LengthSpec::Px(0.0));
-            }),
-    )
-    .children((focus, inbox))
-    .into_any()
+    let trailing = view::widget(cluster(SpacingRole::Label)).with(|row| {
+        if unfollowed > 0 {
+            row.add(view::widget(muted_text(format!(
+                "{unfollowed} 部在看的新番还没开启更新提醒"
+            ))));
+            row.add(
+                view::widget(secondary_button("全部开启", ControlSize::Small))
+                    .on_cx::<Activate>(|_, _, cx| send_action(cx, TrackingAction::FollowAllAiring)),
+            );
+        }
+    });
+
+    let cols = update_cols(content_width);
+    let limit = cols * UPDATE_ROWS;
+    let subtitle = if items.len() > limit {
+        format!("前 {limit} 部，共 {} 部", items.len())
+    } else {
+        String::new()
+    };
+    let rows: Vec<view::AnyView> = items[..items.len().min(limit)]
+        .chunks(cols)
+        .map(|chunk| {
+            view::widget(
+                Stack::row(0.0)
+                    .gap_step(GRID_GAP)
+                    .width(LengthSpec::Fill)
+                    .with_layout(|l| {
+                        l.align_items = AlignSpec::Stretch;
+                        l.min_width = Some(LengthSpec::Px(0.0));
+                    }),
+            )
+            .with(|row| {
+                for item in chunk {
+                    row.add(update_card(item));
+                }
+                for _ in chunk.len()..cols {
+                    row.add(grid_filler());
+                }
+            })
+            .into_any()
+        })
+        .collect();
+
+    Some(section(
+        section_header("本周更新", &subtitle, trailing),
+        view::widget(column(GRID_GAP)).children(rows),
+    ))
 }
 
 /// The action that plays a continue-watching item from wherever it lives.
@@ -106,6 +128,14 @@ pub(super) fn resume_action(item: &ContinueWatchingItem) -> Option<AppAction> {
     }
 }
 
+fn watched_until(item: &ContinueWatchingItem) -> String {
+    format!(
+        "看到 {} / {}",
+        format_mm_ss(item.position_secs),
+        format_mm_ss(item.duration_secs.max(item.position_secs))
+    )
+}
+
 fn focus_card(app: &AninekoApp, item: &ContinueWatchingItem) -> view::AnyView {
     let Some(subject) = app.subject(item.subject_id) else {
         // Purely local files have no catalogue entry to draw a banner from.
@@ -118,21 +148,16 @@ fn focus_card(app: &AninekoApp, item: &ContinueWatchingItem) -> view::AnyView {
         .into_any();
     };
     let subject_id = subject.id;
-    let ep = format_ep(item.episode_number);
+    let ep = episode_label(item.episode_number);
     let in_progress = item.position_secs > 1.0;
-    let progress = if in_progress {
-        format!(
-            "第 {ep} 话 · 看到 {} / {}",
-            format_mm_ss(item.position_secs),
-            format_mm_ss(item.duration_secs.max(item.position_secs))
+    let (eyebrow, meta, label) = if in_progress {
+        (
+            "接着看",
+            format!("{ep} · {}", watched_until(item)),
+            format!("继续播放{ep}"),
         )
     } else {
-        format!("第 {ep} 话")
-    };
-    let label = if in_progress {
-        format!("继续播放第 {ep} 话")
-    } else {
-        format!("播放第 {ep} 话")
+        ("下一话", ep.clone(), format!("播放{ep}"))
     };
     let resume = resume_action(item);
     let play = view::widget(media_primary_button(label, ControlSize::Medium).icon(PLAY_ICON))
@@ -147,82 +172,17 @@ fn focus_card(app: &AninekoApp, item: &ContinueWatchingItem) -> view::AnyView {
         });
     hero_banner_card(
         subject,
-        if in_progress {
-            "接着看"
-        } else {
-            "下一话"
-        },
-        Some(progress),
-        PANEL_HEIGHT,
+        eyebrow,
+        Some(meta),
+        FOCUS_HEIGHT,
         vec![play.into_any(), detail.into_any()],
         None,
     )
 }
 
-fn inbox(updates: &[PendingUpdateItem]) -> view::AnyView {
-    let count = updates.len();
-    let heading = view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Sm)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.justify_content = JustifySpec::SpaceBetween;
-                l.flex_shrink = Some(0.0);
-            }),
-    )
-    .children((
-        view::widget(section_title("待看更新")),
-        view::widget(muted_text(if count > INBOX_ROWS {
-            format!("前 {INBOX_ROWS} 部，共 {count} 部")
-        } else if count > 0 {
-            format!("还有 {count} 部")
-        } else {
-            String::new()
-        })),
-    ));
-
-    let mut card = framed_surface_card(TITLE_GAP.step());
-    card.style = std::mem::take(&mut card.style).padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl);
-    Arc::make_mut(&mut card.style.layout).min_height = Some(LengthSpec::Px(PANEL_HEIGHT));
-    view::widget(card)
-        .with(|list| {
-            list.add(heading);
-            if updates.is_empty() {
-                list.add(
-                    view::empty_state("追到最新了")
-                        .message("在看的番剧有新一话放送后会出现在这里")
-                        .icon(CHECK_ICON)
-                        .action(
-                            view::widget(
-                                secondary_button("看看放送日历", ControlSize::Small)
-                                    .icon(CALENDAR_ICON),
-                            )
-                            .on_cx::<Activate>(|_, _, cx| {
-                                send_action(cx, ShellAction::Navigate(Route::Schedule));
-                            }),
-                        ),
-                );
-            }
-            if !updates.is_empty() {
-                list.add(
-                    view::widget(column(LIST_GAP)).children(
-                        updates
-                            .iter()
-                            .take(INBOX_ROWS)
-                            .map(inbox_row)
-                            .collect::<Vec<_>>(),
-                    ),
-                );
-            }
-        })
-        .into_any()
-}
-
-fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
+fn update_card(item: &HomeUpdateItem) -> view::AnyView {
     let subject_id = item.subject_id;
-    let episode_id = item.episode_id;
-    let ep = format_ep(item.episode_number);
+    let ep = item.episode_number.map(episode_label);
 
     let mut thumb = Thumbnail::new(poster_slot(subject_id))
         .fit(ContentFit::Cover)
@@ -230,20 +190,33 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
     thumb.style.radius = Some(RadiusTier::Sm);
     {
         let l = Arc::make_mut(&mut thumb.style.layout);
-        l.width = Some(LengthSpec::Px(INBOX_THUMB_WIDTH));
-        l.height = Some(LengthSpec::Px(INBOX_THUMB_WIDTH * 1.5));
+        l.width = Some(LengthSpec::Px(UPDATE_THUMB_WIDTH));
+        l.height = Some(LengthSpec::Px(UPDATE_THUMB_WIDTH * 1.5));
         l.flex_shrink = Some(0.0);
     }
 
-    let mut state = vec![format!("第 {ep} 话")];
-    match item.status {
-        EpisodeStatus::Cached => state.push("已下载".into()),
-        EpisodeStatus::Downloading => state.push("下载中".into()),
-        _ => {}
+    let mut line: Vec<String> = ep.iter().cloned().collect();
+    match (&item.resume, &item.air_label) {
+        (Some(resume), _) => line.push(watched_until(resume)),
+        (None, Some(when)) => line.push(format!("{when} 放送")),
+        (None, None) => line.push(item.state.label_zh().to_owned()),
     }
     if item.backlog > 1 {
-        state.push(format!("攒了 {} 话", item.backlog));
+        line.push(format!("攒了 {} 话", item.backlog));
     }
+
+    let resume = item.resume.as_ref().and_then(resume_action);
+    let play_action = match item.state {
+        EpisodeState::Ready | EpisodeState::Watched => resume.or_else(|| {
+            (subject_id > 0).then_some(AppAction::Playback(PlaybackAction::PlayEpisode {
+                subject_id,
+                episode_id: item.episode_id,
+                source_id: None,
+            }))
+        }),
+        EpisodeState::Unaired | EpisodeState::Waiting | EpisodeState::Downloading => None,
+    };
+
     let detail_hit = overlay_hit_button(
         format!("查看 {} 详情", item.title),
         Some(RadiusTier::Sm),
@@ -268,15 +241,17 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
             None,
             Some(1),
         )),
-        view::widget(meta_text(state.join(" · "), SemanticColorRole::Muted)),
+        view::widget(meta_text(line.join(" · "), episode_state_role(item.state))),
         view::widget(detail_hit).on_cx::<Activate>(move |_, _, cx| {
-            send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
+            if subject_id > 0 && !is_synthetic_local_subject_id(subject_id) {
+                send_action(cx, ShellAction::OpenAnimeDetail(subject_id));
+            }
         }),
     ));
 
     let icon_action = |icon, tip: String, kind, action: AppAction| {
         view::widget(
-            IconButton::new(icon, tip.clone())
+            IconButton::new(icon, format!("{} · {tip}", item.title))
                 .kind(kind)
                 .size(ControlSize::Small)
                 .with_tooltip(tip),
@@ -284,43 +259,72 @@ fn inbox_row(item: &PendingUpdateItem) -> view::AnyView {
         .on_cx::<Activate>(move |_, _, cx| send_action(cx, action.clone()))
         .into_any()
     };
-    let play = icon_action(
-        PLAY_ICON,
-        format!("播放第 {ep} 话"),
-        ButtonKind::Subtle,
-        AppAction::Playback(PlaybackAction::PlayEpisode {
-            subject_id,
-            episode_id,
-            source_id: None,
-        }),
-    );
-    let check_in = icon_action(
-        CHECK_ICON,
-        format!("标记第 {ep} 话已看"),
-        ButtonKind::Ghost,
-        AppAction::Tracking(TrackingAction::QuickCheckInNext(subject_id)),
-    );
+    let ep_name = ep.unwrap_or_default();
+    let can_check_in = item.resume.is_none() && item.state != EpisodeState::Unaired;
 
-    view::widget(
-        Stack::row(0.0)
-            .gap_step(SpacingStep::Md)
-            .width(LengthSpec::Fill)
-            .with_layout(|l| {
-                l.align_items = AlignSpec::Center;
-                l.min_width = Some(LengthSpec::Px(0.0));
+    let mut card = surface_card(SpacingStep::Md);
+    card.style = std::mem::take(&mut card.style).padding_step(SpacingStep::Xl, SpacingStep::Lg);
+    {
+        let l = Arc::make_mut(&mut card.style.layout);
+        l.direction = Some(nana_ui::runtime::FlexDirection::Row);
+        l.align_items = AlignSpec::Center;
+        l.flex_grow = Some(1.0);
+        l.flex_basis = Some(LengthSpec::Px(0.0));
+        l.min_width = Some(LengthSpec::Px(0.0));
+    }
+    view::widget(card)
+        .children((
+            view::widget(thumb),
+            info,
+            view::widget(cluster(SpacingRole::IconTools)).with(|tools| {
+                if can_check_in {
+                    tools.add(icon_action(
+                        CHECK_ICON,
+                        format!("标记{ep_name}已看"),
+                        ButtonKind::Ghost,
+                        AppAction::Tracking(TrackingAction::QuickCheckInNext(subject_id)),
+                    ));
+                }
+                if let Some(action) = play_action {
+                    tools.add(icon_action(
+                        PLAY_ICON,
+                        format!("播放{ep_name}"),
+                        ButtonKind::Subtle,
+                        action,
+                    ));
+                }
             }),
-    )
-    .children((
-        view::widget(thumb),
-        info,
-        view::widget(cluster(SpacingRole::IconTools)).children((play, check_in)),
-    ))
-    .into_any()
+        ))
+        .into_any()
+}
+
+fn caught_up(app: &AninekoApp) -> view::AnyView {
+    let next = app
+        .home_update_items()
+        .into_iter()
+        .find_map(|item| {
+            let ep = item.episode_number.map(episode_label)?;
+            Some(match item.air_label {
+                Some(when) => format!("下一次更新：《{}》{ep}，{when}", item.title),
+                None => format!("《{}》{ep}{}", item.title, item.state.label_zh()),
+            })
+        })
+        .unwrap_or_else(|| "在看的番剧有新一话可以看时会出现在这里".to_owned());
+    view::empty_state("追到最新了")
+        .message(next)
+        .icon(CHECK_ICON)
+        .action(
+            view::widget(secondary_button("看看放送日历", ControlSize::Small).icon(CALENDAR_ICON))
+                .on_cx::<Activate>(|_, _, cx| {
+                send_action(cx, ShellAction::Navigate(Route::Schedule));
+            }),
+        )
+        .into_any()
 }
 
 fn empty_focus() -> view::AnyView {
     view::empty_state("还没有在追的番剧")
-        .message("去找番挑一部加入「在看」，或添加本地目录直接播放")
+        .message("去找番挑一部，点「追这部」就会留意它的每一话；也可以添加本地目录直接播放")
         .icon(DISCOVER_ICON)
         .action(view::widget(buttons()).children((
             view::widget(primary_button("去找番", ControlSize::Small)).on_cx::<Activate>(

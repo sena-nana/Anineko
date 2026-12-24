@@ -1081,7 +1081,7 @@ impl AninekoShell {
         let cw = self.workspace_content_width();
         let next_bucket = (
             views::poster_cols_for_width(cw),
-            views::continue_watching_cols_for_width(cw),
+            views::home_focus::update_cols(cw),
         );
         if next_bucket != self.last_grid_bucket {
             self.last_grid_bucket = next_bucket;
@@ -1182,7 +1182,7 @@ impl AninekoShell {
         let content_width = self.workspace_content_width();
         let current_grid_bucket = (
             views::poster_cols_for_width(content_width),
-            views::continue_watching_cols_for_width(content_width),
+            views::home_focus::update_cols(content_width),
         );
         self.last_grid_bucket = current_grid_bucket;
 
@@ -1295,7 +1295,11 @@ impl AninekoShell {
             return;
         }
         for item in pending {
+            let play = item.subject_id.zip(item.play_episode);
             let launch_args = match item.target_route {
+                _ if play.is_some() => {
+                    play.map(|(sid, ep)| format!("action=play&subject_id={sid}&episode_id={ep}"))
+                }
                 Some(Route::Detail(sid)) => Some(format!("action=open_detail&subject_id={sid}")),
                 Some(Route::Cache) => Some("action=open_cache".to_owned()),
                 _ => item
@@ -1475,7 +1479,11 @@ impl AninekoShell {
                 self.mark_cached_page_dirty(CachedPageKey::Settings);
                 self.visible_textures_dirty = true;
             }
-            if changes.player_runtime_changed {
+            if changes.episode_states_changed {
+                self.mark_cached_page_dirty(CachedPageKey::Schedule);
+                self.mark_cached_page_dirty(CachedPageKey::Library);
+            }
+            if changes.player_runtime_changed || changes.episode_states_changed {
                 self.mark_cached_page_dirty(CachedPageKey::Tracking);
             }
             if changes.discover_changed {

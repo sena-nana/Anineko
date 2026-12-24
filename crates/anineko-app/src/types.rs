@@ -60,7 +60,9 @@ pub type NavRoute = Route;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BangumiAuthMethod {
-    /// Bangumi Personal Access Token (`https://next.bgm.tv/demo/access-token`, recommended).
+    /// One button that opens Bangumi in the browser, for builds that carry their own Bangumi app.
+    OneClick,
+    /// Bangumi Personal Access Token (`https://next.bgm.tv/demo/access-token`).
     #[default]
     AccessToken,
     /// Browser OAuth2 Authorization Code flow with local loopback callback.
@@ -71,8 +73,9 @@ impl BangumiAuthMethod {
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::AccessToken => "访问令牌 (推荐)",
-            Self::OAuth2 => "OAuth2 授权",
+            Self::OneClick => "用 Bangumi 登录",
+            Self::AccessToken => "访问令牌",
+            Self::OAuth2 => "自己的应用",
         }
     }
 }
@@ -457,7 +460,7 @@ impl WatchSideTab {
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::Episodes => "选集",
-            Self::Sources => "数据源",
+            Self::Sources => "片源",
             Self::Info => "简介与评价",
         }
     }
@@ -755,7 +758,7 @@ impl DownloadFilter {
             Self::All => "全部",
             Self::Downloading => "下载中",
             Self::Seeding => "做种中",
-            Self::StreamCache => "流缓存",
+            Self::StreamCache => "临时缓存",
             Self::Completed => "已完成",
             Self::Paused => "已暂停",
             Self::ArchivedLibrary => "已归档媒体库",
@@ -1115,7 +1118,16 @@ impl LocalLibrarySort {
     }
 }
 
-/// Aired-but-unwatched next episode surfaced in the Home Dashboard's `待看更新` list.
+/// How far a local show has been watched, for its poster in the media library.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LibraryProgress {
+    /// Last local episode seen to the end.
+    pub reached: Option<f32>,
+    /// Local episodes not seen yet.
+    pub watchable: usize,
+}
+
+/// One followed anime with an aired episode the user has not seen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingUpdateItem {
     pub subject_id: SubjectId,
@@ -1123,10 +1135,33 @@ pub struct PendingUpdateItem {
     /// `None` until the subject's episode list has been loaded.
     pub episode_id: Option<u64>,
     pub episode_number: f32,
-    pub episode_title: String,
     /// Aired episodes not watched yet, including this one.
     pub backlog: u32,
-    pub status: EpisodeStatus,
+    pub state: EpisodeState,
+}
+
+/// One card of the home page's `本周更新`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeUpdateItem {
+    pub subject_id: SubjectId,
+    pub title: String,
+    pub episode_id: Option<u64>,
+    /// The next episode to watch, or the next one to air when the user is caught up.
+    pub episode_number: Option<f32>,
+    pub state: EpisodeState,
+    pub backlog: u32,
+    /// When the next episode airs; set only for [`EpisodeState::Unaired`].
+    pub air_label: Option<String>,
+    /// Set for a half-watched episode.
+    pub resume: Option<ContinueWatchingItem>,
+}
+
+/// What a pending follow applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowTarget {
+    Subject(SubjectId),
+    /// Every airing anime in `在看` that is not followed yet.
+    AllAiring,
 }
 
 /// Resumable episode entry surfaced in the Home Dashboard's `继续观看` row.
@@ -1289,6 +1324,8 @@ pub struct TickChanges {
     pub settings_changed: bool,
     /// Player runtime availability or its install progress changed.
     pub player_runtime_changed: bool,
+    /// An episode may have become ready, started downloading or stopped waiting.
+    pub episode_states_changed: bool,
 }
 
 impl TickChanges {
@@ -1304,6 +1341,7 @@ impl TickChanges {
             || self.library_changed
             || self.settings_changed
             || self.player_runtime_changed
+            || self.episode_states_changed
     }
 
     /// Returns `true` when the active page for `route` must be remounted.
@@ -1319,10 +1357,14 @@ impl TickChanges {
             Route::Detail(_) => {
                 self.bangumi_changed || self.sources_changed || self.downloads_changed
             }
-            Route::Schedule => self.bangumi_changed || self.discover_changed,
+            Route::Schedule => {
+                self.bangumi_changed || self.discover_changed || self.episode_states_changed
+            }
             Route::Cache => self.downloads_changed,
             Route::Discover => self.discover_changed || self.bangumi_changed,
-            Route::Tracking => self.bangumi_changed || self.player_runtime_changed,
+            Route::Tracking => {
+                self.bangumi_changed || self.player_runtime_changed || self.episode_states_changed
+            }
             Route::Library => {
                 self.library_changed || self.downloads_changed || self.bangumi_changed
             }

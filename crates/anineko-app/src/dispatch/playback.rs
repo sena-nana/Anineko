@@ -420,6 +420,17 @@ impl AninekoApp {
                     );
                 }
             }
+            PlaybackAction::PlayNextSource => {
+                let Some(source_id) = self.next_source().map(|s| s.id.clone()) else {
+                    self.push_toast("没有别的片源了", None, ToastSeverity::Info);
+                    return;
+                };
+                self.dispatch(PlaybackAction::PlayEpisode {
+                    subject_id: self.playback.subject_id,
+                    episode_id: Some(self.playback.episode_id),
+                    source_id: Some(source_id),
+                });
+            }
             PlaybackAction::RetryCurrentPlaybackSource => {
                 self.playback.last_playback_error = None;
                 self.player.fallback_attempts = 0;

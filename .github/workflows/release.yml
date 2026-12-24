@@ -1,6 +1,9 @@
 name: Release
 
 # Pushing a tag such as v0.2.0 builds the installer and drafts a release.
+# Optional repository secrets:
+#   BANGUMI_CLIENT_ID, BANGUMI_CLIENT_SECRET  one-click login (see README)
+#   SIGN_PFX_BASE64, SIGN_PFX_PASSWORD        code signing
 # The in-app updater only sees it once the draft is published.
 on:
   push:
@@ -34,9 +37,24 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       - name: Build
-        run: cargo build -p anineko-desktop --profile dist --locked
-      - name: Build installer
+        env:
+          ANINEKO_BANGUMI_CLIENT_ID: ${{ secrets.BANGUMI_CLIENT_ID }}
+          ANINEKO_BANGUMI_CLIENT_SECRET: ${{ secrets.BANGUMI_CLIENT_SECRET }}
         run: |
+          [ -n "$ANINEKO_BANGUMI_CLIENT_ID" ] || echo "::warning::No Bangumi app configured: this build asks for an access token to log in"
+          cargo build -p anineko-desktop --profile dist --locked
+      - name: Build installer
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          sign=()
+          if [ -n "$SIGN_PFX_BASE64" ]; then
+            sign=("-DSIGN")
+            pwsh -NoProfile -File packaging/windows/sign.ps1 target/dist/anineko-desktop.exe
+          else
+            echo "::warning::No signing certificate configured: Windows will warn about this installer"
+          fi
           command -v makensis >/dev/null || export PATH="$PATH:/c/Program Files (x86)/NSIS"
           command -v makensis >/dev/null || choco install nsis -y --no-progress
           root="$(pwd -W)"
@@ -44,6 +62,7 @@ jobs:
             "-DVERSION=$VERSION" \
             "-DEXE=$root/target/dist/anineko-desktop.exe" \
             "-DOUT=$root/anineko-$VERSION-setup.exe" \
+            "${sign[@]}" \
             packaging/windows/anineko.nsi
       - name: Draft release
         env:

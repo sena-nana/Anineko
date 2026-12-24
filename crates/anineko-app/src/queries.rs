@@ -11,7 +11,7 @@ use crate::types::*;
 use anineko_core::{
     AirDay, BangumiSubject, CollectionStatus, DownloadState, DownloadTaskSnapshot, EpisodeStatus,
     LocalLibraryFilter, LocalLibraryGroup, LocalMediaItem, MediaSourceItem, ScheduleEntry,
-    SourceProtocol, StorageIntent, SubjectImages, today_unix_day,
+    SourceProtocol, StorageIntent, SubjectImages, now_unix_minute,
 };
 use anineko_tracker::AnimeSubject;
 
@@ -25,14 +25,22 @@ impl AninekoApp {
         self.catalog_revision = self.catalog_revision.saturating_add(1);
         // The demo catalog states its own aired episodes.
         if self.services.is_live_runtime() {
-            self.aired_day = today_unix_day();
-            for subject in &mut self.catalog.subjects {
-                subject.refresh_aired_state(self.aired_day);
-            }
+            self.stamp_air_times();
+            self.refresh_aired_episodes();
         }
         if let Ok(mut guard) = self.rec_cache.write() {
             *guard = None;
         }
+    }
+
+    /// Lets episodes become watchable as their air time passes; `true` when one did.
+    pub(crate) fn refresh_aired_episodes(&mut self) -> bool {
+        self.aired_minute = now_unix_minute();
+        let mut changed = false;
+        for subject in &mut self.catalog.subjects {
+            changed |= subject.refresh_aired_state(self.aired_minute);
+        }
+        changed
     }
 
     pub(crate) fn push_subject(&mut self, subject: BangumiSubject) {
@@ -790,12 +798,6 @@ impl AninekoApp {
         items
     }
 
-    /// The single item the Home focus card should resume: whatever was watched most recently.
-    #[must_use]
-    pub fn home_focus_item(&self) -> Option<ContinueWatchingItem> {
-        self.continue_watching_items().into_iter().next()
-    }
-
     /// Followed anime that have aired episodes the user has not watched yet (`待看更新`).
     ///
     /// Shows with the smallest backlog come first: those are the ones actually being kept up with,
@@ -805,7 +807,7 @@ impl AninekoApp {
         let mut out: Vec<PendingUpdateItem> = self
             .subjects_in_collection(CollectionStatus::Watching)
             .into_iter()
-            .filter_map(pending_update_for)
+            .filter_map(|s| self.pending_update_for(s))
             .collect();
         out.sort_by_key(|item| item.backlog);
         out
@@ -873,6 +875,8 @@ impl AninekoApp {
                 user_rate: None,
                 user_comment: None,
                 user_tags: Vec::new(),
+                specials: Vec::new(),
+                related: Vec::new(),
                 episodes: Vec::new(),
             })
         })
@@ -905,6 +909,28 @@ impl AninekoApp {
         }
         items.sort_by_key(|a| std::cmp::Reverse(a.quality_score));
         items
+    }
+
+    /// The search result being played, if playback came from one.
+    #[must_use]
+    pub fn current_source(&self) -> Option<&MediaSourceItem> {
+        let id = self.player.current_source_id.as_deref()?;
+        self.catalog.sources.iter().find(|s| s.id == id)
+    }
+
+    /// What `换一个` plays: the source ranked after the current one, wrapping around.
+    #[must_use]
+    pub fn next_source(&self) -> Option<&MediaSourceItem> {
+        let sources =
+            self.sources_for_episode(self.playback.subject_id, Some(self.playback.episode_number));
+        let current = self
+            .current_source()
+            .and_then(|cur| sources.iter().position(|s| s.id == cur.id));
+        match current {
+            Some(_) if sources.len() < 2 => None,
+            Some(at) => sources.get((at + 1) % sources.len()).copied(),
+            None => sources.first().copied(),
+        }
     }
 
     /// Number of currently enabled online streaming / self-hosted HTTP/HLS sources.
@@ -1549,7 +1575,7 @@ impl AninekoApp {
 }
 
 /// Progress from which an episode counts as finished (the rest is the ending and previews).
-const FINISHED_RATIO: f32 = 0.95;
+pub(crate) const FINISHED_RATIO: f32 = 0.95;
 
 /// The first aired, unwatched episode after `number`, ready to start from the beginning.
 fn next_unwatched_after(subject: &BangumiSubject, number: f32) -> Option<ContinueWatchingItem> {
@@ -1567,39 +1593,6 @@ fn next_unwatched_after(subject: &BangumiSubject, number: f32) -> Option<Continu
         progress_ratio: 0.0,
         source_label: "下一话".into(),
         file_path: next.local_path.clone(),
-    })
-}
-
-/// Next unwatched aired episode of one followed subject, or `None` when the user is caught up.
-fn pending_update_for(subject: &BangumiSubject) -> Option<PendingUpdateItem> {
-    let pending =
-        |status: EpisodeStatus| !matches!(status, EpisodeStatus::Watched | EpisodeStatus::Unaired);
-    if let Some(next) = subject.episodes.iter().find(|ep| pending(ep.status)) {
-        let backlog = subject
-            .episodes
-            .iter()
-            .filter(|ep| pending(ep.status))
-            .count() as u32;
-        return Some(PendingUpdateItem {
-            subject_id: subject.id,
-            title: subject.display_title().to_owned(),
-            episode_id: Some(next.id),
-            episode_number: next.number,
-            episode_title: next.display_title().to_owned(),
-            backlog,
-            status: next.status,
-        });
-    }
-    // Episode lists load lazily; fall back to the aggregate counters until they arrive.
-    let backlog = subject.unwatched_aired_count();
-    (subject.episodes.is_empty() && backlog > 0).then(|| PendingUpdateItem {
-        subject_id: subject.id,
-        title: subject.display_title().to_owned(),
-        episode_id: None,
-        episode_number: (subject.watched_episodes + 1) as f32,
-        episode_title: String::new(),
-        backlog,
-        status: EpisodeStatus::Unwatched,
     })
 }
 

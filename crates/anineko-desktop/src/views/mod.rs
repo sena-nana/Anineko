@@ -22,8 +22,8 @@ pub(crate) mod watch;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anineko_app::{AninekoApp, AppAction, Route, ShellAction};
-use anineko_core::BangumiSubject;
+use anineko_app::{AninekoApp, AppAction, Route, ShellAction, episode_label};
+use anineko_core::{BangumiSubject, CollectionStatus, EpisodeState, ScheduleEntry};
 use nana_ui::runtime::view::{self, IntoView};
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ContentFit, Easing, JustifySpec, LengthSpec, OverflowSpec,
@@ -56,15 +56,46 @@ pub(crate) fn poster_cols_for_width(content_width: f32) -> usize {
     ((avail + POSTER_GAP) / 200.0).floor().clamp(3.0, 8.0) as usize
 }
 
-/// Computes responsive 16:9 Continue Watching columns (`3` cols desktop standard, `2` narrow, `4` ultrawide).
+/// One colour per episode state, wherever a state is shown.
 #[must_use]
-pub(crate) fn continue_watching_cols_for_width(content_width: f32) -> usize {
-    if content_width < 900.0 {
-        2
-    } else if content_width >= 1720.0 {
-        4
+pub(crate) const fn episode_state_role(state: EpisodeState) -> SemanticColorRole {
+    match state {
+        EpisodeState::Ready => SemanticColorRole::AccentOnSoft,
+        EpisodeState::Downloading => SemanticColorRole::Warning,
+        EpisodeState::Waiting => SemanticColorRole::Muted,
+        EpisodeState::Watched => SemanticColorRole::Success,
+        EpisodeState::Unaired => SemanticColorRole::Faint,
+    }
+}
+
+/// Calendar caption: broadcast time and episode, plus its state for followed shows.
+pub(crate) fn schedule_sub_line(
+    app: &AninekoApp,
+    entry: &ScheduleEntry,
+    subject: &BangumiSubject,
+) -> String {
+    let mut parts = Vec::new();
+    let air = entry.air_time.trim();
+    if !air.is_empty() {
+        parts.push(air.to_owned());
+    }
+    let week = app.week_episode(subject);
+    match week {
+        Some((number, _)) => parts.push(episode_label(number)),
+        None if entry.latest_episode > 0 => {
+            parts.push(episode_label(entry.latest_episode as f32));
+        }
+        None => {}
+    }
+    if subject.collection == Some(CollectionStatus::Watching)
+        && let Some((_, state)) = week
+    {
+        parts.push(state.label_zh().to_owned());
+    }
+    if parts.is_empty() {
+        format!("★ {:.1}", subject.score)
     } else {
-        3
+        parts.join(" · ")
     }
 }
 
@@ -661,8 +692,8 @@ mod tests {
         assert_eq!(poster_cols_for_width(1384.0), 6);
         assert_eq!(poster_cols_for_width(1864.0), 8);
 
-        assert_eq!(continue_watching_cols_for_width(800.0), 2);
-        assert_eq!(continue_watching_cols_for_width(1384.0), 3);
-        assert_eq!(continue_watching_cols_for_width(1864.0), 4);
+        assert_eq!(home_focus::update_cols(300.0), 1);
+        assert_eq!(home_focus::update_cols(800.0), 2);
+        assert_eq!(home_focus::update_cols(1384.0), 4);
     }
 }
